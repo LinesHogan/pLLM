@@ -217,12 +217,12 @@ def _traffic(binding: TensorDeclaration, facts: BackendCompileFacts, symbol: Tas
 
 
 def _copy_kernels(operation: TensorOperation, batch: TensorBatch) -> int:
-    if operation.mode == "read" or operation.copy_fields == ():
+    if operation.mode == "read" or operation.copy_fields in ((), "defer"):
         return 0
     batch = operation.scoped(batch)
     with KernelCountMode() as counter:
         for field in range(len(batch.roots[0]) if batch.roots else 0):
-            if operation.copy_fields is not None and field not in operation.copy_fields:
+            if isinstance(operation.copy_fields, tuple) and field not in operation.copy_fields:
                 continue
             pool, slots = batch.field_slots(field)
             indices = torch.empty(len(slots), dtype=torch.long, device="meta")
