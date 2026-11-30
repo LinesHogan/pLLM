@@ -54,11 +54,7 @@ def _live_nodes(nodes: tuple[Node, ...]) -> tuple[Node, ...]:
     return tuple(node for node in nodes if node in live)
 
 
-_ZERO_FACTORIES = (
-    torch.ops.aten.zeros.default,
-    torch.ops.aten.zeros_like.default,
-    torch.ops.aten.new_zeros.default,
-)
+_LINEAR_DIV = (torch.ops.aten.div.Tensor, torch.ops.aten.div.Scalar)
 
 
 def _partial_role(name: str, a: Node, b: Node, roles: Mapping[Node, ShardRole]) -> Literal["partial"] | None:
@@ -104,7 +100,14 @@ def _partial_role(name: str, a: Node, b: Node, roles: Mapping[Node, ShardRole]) 
     if name == "mul":
         return "partial" if input_roles.count("partial") == 1 else None
     if name == "div":
-        return "partial" if input_roles[0] == "partial" and all(r is None for r in input_roles[1:]) else None
+        return (
+            "partial"
+            if a.target in _LINEAR_DIV
+            and a.kwargs.get("rounding_mode") is None
+            and input_roles[0] == "partial"
+            and all(r is None for r in input_roles[1:])
+            else None
+        )
     if name in _PARTIAL_LINEAR_UNARY and len(tensor_inputs) == 1:
         return "partial"
     return None
@@ -139,7 +142,7 @@ def _check_graphs(
                     continue
                 allowed = index < len(allow_partial_outputs) and allow_partial_outputs[index]
                 role = roles.get(node)
-                if allowed and role != "partial" and node.target not in _ZERO_FACTORIES:
+                if allowed and role != "partial":
                     raise _reject("replicated readout on row-parallel projection")
                 if not allowed and role == "partial":
                     raise _reject("partial sum outside row-parallel readout")

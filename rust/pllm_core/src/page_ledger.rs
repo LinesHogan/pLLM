@@ -144,16 +144,12 @@ impl Pages {
 struct Write {
     targets: Vec<Pages>,
     sources: Vec<Pages>,
-    owner_pin: Option<i64>,
 }
 
-fn row_reused_in_place(src: &Pages, dst: &Pages, row_idx: usize, width: usize) -> bool {
-    dst.written.as_ref().is_some_and(|w| {
-        (0..width).any(|field| {
-            let idx = row_idx * width + field;
-            w[idx] && src.slots[idx] == dst.slots[idx]
-        })
-    })
+fn reused_slot(src: &Pages, dst: &Pages, row_idx: usize, field: usize, width: usize) -> Option<i64> {
+    let idx = row_idx * width + field;
+    let written = dst.written.as_ref()?;
+    (written[idx] && src.slots[idx] == dst.slots[idx]).then_some(src.slots[idx])
 }
 
 struct Pin {
@@ -338,7 +334,6 @@ impl Arena {
             Write {
                 targets: groups,
                 sources: Vec::new(),
-                owner_pin: None,
             },
             columns,
             None,
@@ -484,16 +479,7 @@ impl Arena {
             })
             .collect();
         let columns = ref_columns(&after, &targets);
-        Ok(self.prepare(
-            Write {
-                targets,
-                sources,
-                owner_pin,
-            },
-            columns,
-            copy_fields,
-            waits,
-        ))
+        Ok(self.prepare(Write { targets, sources }, columns, copy_fields, waits))
     }
 
     fn write_masks(
@@ -544,24 +530,26 @@ impl Arena {
         }
     }
 
-    fn mark_mutated_in_place(&mut self, resource: usize, state: StateRef, owner_pin: Option<i64>) {
-        if let Some(pin_id) = owner_pin {
-            if let Some(pin) = self.pins.get_mut(&pin_id) {
-                for group in &mut pin.pages {
-                    if group.resource == resource {
-                        if let Some(pos) = group.refs.iter().position(|r| *r == state) {
-                            group.mutated[pos] = true;
-                        }
-                    }
-                }
+    fn for_held_slot_mut(
+        &mut self,
+        resource: usize,
+        field: usize,
+        slot: i64,
+        mut apply: impl FnMut(&mut Pages, usize),
+    ) {
+        for group in self
+            .pins
+            .values_mut()
+            .flat_map(|pin| &mut pin.pages)
+            .chain(self.releases.values_mut().flat_map(|rel| &mut rel.pages))
+        {
+            if group.resource != resource || !group.held[field] {
+                continue;
             }
-        }
-        for release in self.releases.values_mut() {
-            for group in &mut release.pages {
-                if group.resource == resource {
-                    if let Some(pos) = group.refs.iter().position(|r| *r == state) {
-                        group.mutated[pos] = true;
-                    }
+            let width = group.held.len();
+            for pos in 0..group.refs.len() {
+                if group.slots[pos * width + field] == slot {
+                    apply(group, pos);
                 }
             }
         }
@@ -574,9 +562,13 @@ impl Arena {
             .expect("publish each issued write once");
         for (src, dst) in write.sources.iter().zip(&write.targets) {
             let width = pools[src.resource].width;
-            for (i, &state) in src.refs.iter().enumerate() {
-                if row_reused_in_place(src, dst, i, width) {
-                    self.mark_mutated_in_place(src.resource, state, write.owner_pin);
+            for i in 0..src.rows.len() {
+                for field in 0..width {
+                    if let Some(slot) = reused_slot(src, dst, i, field, width) {
+                        self.for_held_slot_mut(src.resource, field, slot, |group, pos| {
+                            group.mutated[pos] = true;
+                        });
+                    }
                 }
             }
         }
@@ -613,12 +605,22 @@ impl Arena {
             .writes
             .remove(&id)
             .expect("abort each issued write once");
-        for (src, dst) in write.sources.iter().zip(&write.targets) {
-            let table = &mut self.tables[src.resource];
-            let width = pools[src.resource].width;
-            for (i, &row) in src.rows.iter().enumerate() {
-                if completion != 0 && row_reused_in_place(src, dst, i, width) {
-                    table.rows[row].readiness = completion;
+        if completion != 0 {
+            for (src, dst) in write.sources.iter().zip(&write.targets) {
+                let width = pools[src.resource].width;
+                for (i, &row) in src.rows.iter().enumerate() {
+                    let mut any_reused = false;
+                    for field in 0..width {
+                        if let Some(slot) = reused_slot(src, dst, i, field, width) {
+                            any_reused = true;
+                            self.for_held_slot_mut(src.resource, field, slot, |group, pos| {
+                                group.readiness[pos] = completion;
+                            });
+                        }
+                    }
+                    if any_reused {
+                        self.tables[src.resource].rows[row].readiness = completion;
+                    }
                 }
             }
         }
@@ -1521,6 +1523,61 @@ mod tests {
         arena.release_pin(&mut [&mut pool], owner_pin_2, 0, false, 0);
         arena.release_pin(&mut [&mut pool], external_pin, 0, false, 0);
         assert_eq!(pool.free_count(0), 2);
+    }
+
+    #[test]
+    fn historical_pin_tracks_slot_mutation_across_unchanged_version_and_abort_fences() {
+        // Case 1: v0 pinned -> v1 leaves field unchanged -> v2 reuses physical slot in place -> v0 cannot be re-pinned.
+        let (mut arena, mut pool) = fixture(true, 3);
+        let (pin_v0, _) = arena.pin(&mut [&mut pool], &refs(&[0]), 1).unwrap();
+        let noop_v1 = arena
+            .prepare_transition(
+                &mut [&mut pool],
+                &refs(&[0]),
+                Some((&[0, 0], &[])),
+                None,
+                &[],
+                None,
+            )
+            .unwrap();
+        arena.publish(&mut [&mut pool], noop_v1.id, 11);
+        let reuse_v2 = arena
+            .prepare_transition(
+                &mut [&mut pool],
+                &refs(&[1]),
+                None,
+                None,
+                &[0],
+                Some(pin_v0),
+            )
+            .unwrap();
+        assert_eq!(reuse_v2.copies[0].source, reuse_v2.copies[0].target);
+        arena.publish(&mut [&mut pool], reuse_v2.id, 12);
+        assert!(arena.pin(&mut [&mut pool], &refs(&[0]), 2).is_err());
+        arena.release_pin(&mut [&mut pool], pin_v0, 0, false, 1);
+
+        // Case 2: v0 pinned -> in-place write aborted with event 22 -> COW publishes v1 -> pin(v0) still waits on 22.
+        let (mut arena2, mut pool2) = fixture(true, 3);
+        let (hold_v0, _) = arena2.pin(&mut [&mut pool2], &refs(&[0]), 1).unwrap();
+        let aborted = arena2
+            .prepare_transition(
+                &mut [&mut pool2],
+                &refs(&[0]),
+                None,
+                None,
+                &[0],
+                Some(hold_v0),
+            )
+            .unwrap();
+        arena2.abort(&mut [&mut pool2], aborted.id, 22);
+        let cow = arena2
+            .prepare_transition(&mut [&mut pool2], &refs(&[0]), None, None, &[], None)
+            .unwrap();
+        arena2.publish(&mut [&mut pool2], cow.id, 33);
+        let (late_v0, waits) = arena2.pin(&mut [&mut pool2], &refs(&[0]), 4).unwrap();
+        assert!(waits.contains(&22));
+        arena2.release_pin(&mut [&mut pool2], late_v0, 0, false, 4);
+        arena2.release_pin(&mut [&mut pool2], hold_v0, 0, false, 1);
     }
 
     #[test]

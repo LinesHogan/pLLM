@@ -458,6 +458,40 @@ def test_in_place_write_blocks_late_pin_and_abort_restores_exact_snapshot() -> N
         torch.testing.assert_close(arena.snapshot(pin, refs[0])[TAIL], expected)
     finally:
         arena.wait_release(arena.release_pin(pin))
+    # Aborting a prepared decode BEFORE append must preserve the committed prefix.
+    write_unused = arena.prepare_transition(refs, fields=((TAIL,),), copy_fields="defer", in_place_fields=(TAIL,))
+    prepare_decode(arena, decode, write_unused)
+    arena.abort(write_unused)
+    pin = arena.pin_exact(refs)
+    try:
+        torch.testing.assert_close(arena.snapshot(pin, refs[0])[TAIL], expected)
+    finally:
+        arena.wait_release(arena.release_pin(pin))
+    # Aborting a serial in-place append must also restore the committed prefix.
+    fields = (TAIL, LayoutFieldId(2), LayoutFieldId(3))
+    write_serial = arena.prepare_transition(refs, fields=(fields,), copy_fields="defer", in_place_fields=fields[:2])
+    _, serial_slots = arena.slot_matrix(write_serial, write_serial.after_refs)
+    serial_batch = TensorBatch(
+        selection(write_serial.after_refs), (), write_serial.after_refs, None, deferred=write_serial.deferred
+    )
+    serial_operand = ProjectionOperands(
+        IDENTITY,
+        math.targets[0],
+        HiddenPhase.DECODE,
+        torch.full((1, 3), 8.0),
+        torch.ones(1, 2),
+        torch.zeros(2, 3),
+        torch.tensor(False),
+        embedding=torch.empty(0, 0),
+    )
+    with patch.object(OverlayTransition, "chunk_offset", return_value=2):
+        OverlayBatch(math).serial((serial_operand,), 0, serial_slots.T, pools, serial_batch, PreparedScan(step, 4))
+    arena.abort(write_serial)
+    pin = arena.pin_exact(refs)
+    try:
+        torch.testing.assert_close(arena.snapshot(pin, refs[0])[TAIL], expected)
+    finally:
+        arena.wait_release(arena.release_pin(pin))
     # Post-publish exact pin of an earlier version held by owner_pin must also be rejected.
     owner_pin = arena.pin_exact(refs)
     try:

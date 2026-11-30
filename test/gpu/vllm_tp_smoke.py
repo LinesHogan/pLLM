@@ -726,6 +726,31 @@ def test_tp_projection(kind, targets, monkeypatch, m4_reference):
     )
 
 
+def _record_all_carries(worker):
+    from test.gpu.vllm_tp_smoke import _FINAL
+
+    _FINAL.clear()
+    arena = worker.workload_runner.require_session().deployment.execution.arena
+    retire = arena.retire
+
+    def record(refs):
+        pin = arena.pin_exact(refs, torch.cuda.current_stream(arena.device))
+        try:
+            for ref in sorted(refs, key=lambda item: (item.layout_id, item.lineage_id)):
+                _FINAL.append(
+                    (
+                        int(ref.layout_id),
+                        int(ref.lineage_id),
+                        tuple(field.cpu().numpy().tobytes() for field in arena.snapshot(pin, ref)),
+                    )
+                )
+        finally:
+            arena.wait_release(arena.release_pin(pin))
+        return retire(refs)
+
+    arena.retire = record
+
+
 def test_tp_stateful_residual_and_lookahead(monkeypatch, m4_reference):
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     workload = StatefulLookaheadResidual()
@@ -741,33 +766,36 @@ def test_tp_stateful_residual_and_lookahead(monkeypatch, m4_reference):
         )
         with pllm.make_llm(settings, workload=workload) as handle:
             llm = handle.require_llm()
-            llm.collective_rpc(_m4_instrument)
+            llm.collective_rpc(_record_all_carries)
             output = handle.generate(PROMPTS, params)
-            carries = llm.collective_rpc(_m4_fields)
+            carries = llm.collective_rpc(_final)
             greedy_out = handle.generate(PROMPTS, greedy)
             diagnostics = handle.diagnostics()
             assert diagnostics.active_states == diagnostics.inference_pins == 0
             if tp == 2:
-                # Replicated carries must be bitwise identical across TP ranks.
+                # Every retired carry across both resources must be bitwise identical across TP ranks.
                 assert len(carries) == 2 and carries[0] and carries[0] == carries[1]
-        rank0_carries = [
-            torch.frombuffer(bytearray(field), dtype=torch.float32) for snapshot in carries[0] for field in snapshot
-        ]
-        observed.append((tokens(output), _m4_scores(output), tokens(greedy_out), rank0_carries))
+        by_layout: dict[int, list[torch.Tensor]] = {}
+        for layout_id, _, fields in carries[0]:
+            by_layout.setdefault(layout_id, []).append(torch.frombuffer(bytearray(fields[0]), dtype=torch.float32))
+        # Both `memory` and `memory_late` resources must be captured for all prompts.
+        assert len(by_layout) == 2 and all(len(items) == len(PROMPTS) for items in by_layout.values())
+        observed.append((tokens(output), _m4_scores(output), tokens(greedy_out), by_layout))
     assert observed[0][0] == observed[1][0]
     assert observed[0][2] == observed[1][2]
     rounding = max(_m4_rounding_unit(result[1]) for result in observed)
     error = (observed[1][1] - observed[0][1]).abs()
     assert error.square().mean().sqrt() <= m4_reference.square().mean().sqrt() + rounding
     torch.testing.assert_close(observed[1][1], observed[0][1], rtol=0, atol=m4_reference.max().item() + 2 * rounding)
-    assert len(observed[0][3]) == len(observed[1][3]) and len(observed[0][3]) >= 2
     max_carry_diff = 0.0
-    for c1, c2 in zip(observed[0][3], observed[1][3], strict=True):
-        max_carry_diff = max(max_carry_diff, (c1 - c2).abs().max().item())
-        torch.testing.assert_close(c2, c1, rtol=0, atol=5e-2)
+    for layout_id in sorted(observed[0][3]):
+        for c1, c2 in zip(observed[0][3][layout_id], observed[1][3][layout_id], strict=True):
+            max_carry_diff = max(max_carry_diff, (c1 - c2).abs().max().item())
+            torch.testing.assert_close(c2, c1, rtol=0, atol=5e-2)
     print(
         f"TP stateful residual + lookahead: TP1 vs TP2 greedy+forced token parity; "
         f"logprob max_abs={error.max():.6g}, RMS={error.square().mean().sqrt():.6g}; "
-        f"carry max_abs={max_carry_diff:.6g}; replicated state bitwise identical across TP ranks",
+        f"both resources ({len(PROMPTS)} reqs each) carry max_abs={max_carry_diff:.6g}; "
+        "replicated state bitwise identical across TP ranks",
         flush=True,
     )

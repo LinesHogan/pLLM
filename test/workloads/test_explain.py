@@ -542,10 +542,54 @@ def test_tp_projection_admission(model_config):
             next_value, _ = super().update(value, inputs, targets)
             return next_value, targets.float()
 
+    class FloorDivDownChunk(DenseChunkTraining):
+        @pllm.train_in_forward(
+            state="weights",
+            targets=(pllm.model.Projection("down_proj", 0),),
+            weight="value",
+            operator="dense",
+            chunk=3,
+            tokens="all",
+        )
+        def update(
+            self,
+            value: torch.Tensor = pllm.parameter("weights", "value"),
+            inputs: torch.Tensor = pllm.operand("input"),
+            targets: torch.Tensor = pllm.operand("target"),
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            next_value, linear = super().update(value, inputs, targets)
+            return next_value, torch.div(linear, 3.0, rounding_mode="floor")
+
+    class FilledZeroDownChunk(DenseChunkTraining):
+        @pllm.train_in_forward(
+            state="weights",
+            targets=(pllm.model.Projection("down_proj", 0),),
+            weight="value",
+            operator="dense",
+            chunk=3,
+            tokens="all",
+        )
+        def update(
+            self,
+            value: torch.Tensor = pllm.parameter("weights", "value"),
+            inputs: torch.Tensor = pllm.operand("input"),
+            targets: torch.Tensor = pllm.operand("target"),
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            next_value, _ = super().update(value, inputs, targets)
+            out = torch.zeros_like(targets.float())
+            out.fill_(1.0)
+            return next_value, out
+
     pllm.explain(
         replace(DenseChunkTraining(), targets=(pllm.model.Projection("down_proj", 0),)),
         replace(model_config, tensor_parallel_size=2),
     )
-    for bad in (NonlinearDownChunk(), SelfProductDownChunk(), ReplicatedReadoutDownChunk()):
+    for bad in (
+        NonlinearDownChunk(),
+        SelfProductDownChunk(),
+        ReplicatedReadoutDownChunk(),
+        FloorDivDownChunk(),
+        FilledZeroDownChunk(),
+    ):
         with pytest.raises(ValueError, match="not shard-local"):
             pllm.explain(bad, replace(model_config, tensor_parallel_size=2))
