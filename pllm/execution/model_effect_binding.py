@@ -99,6 +99,8 @@ def declare_parameter_overlay(
     )
     targets = effect.targets
     b.overlay_targets = targets
+    # Pending rows remain reader-visible: exact snapshots include their full contents.
+    # Excluding them from reader pins would break retained-version snapshots.
     state = b.state(
         effect.state,
         layout,
@@ -347,7 +349,7 @@ def _check_activation_fields(
         allowed = (b.dimensions.dtype,)
     if not valid:
         raise ValueError(f"activation fields {names} must be shaped {rule} for {operator}; got {shapes}")
-    (layout,) = (entry.layout for entry in b.layouts.layouts if entry.resource == state.declaration.resource)
+    layout = b.logical_states[state.declaration.resource]
     for name, view in zip(names, views, strict=True):
         if layout.fields[view.field].dtype not in allowed:
             raise ValueError(
@@ -547,7 +549,7 @@ def _trace_programs(
     """Trace each @pllm.custom_forward method into a token program over the model's layers."""
     probe = b.probe
     assert probe is not None and probe.causal_domain is not None
-    layouts = {entry.resource: entry.layout for entry in b.layouts.layouts}
+    layouts = b.logical_states
     tensor = TokenTensor(
         (1, probe.hidden_size),
         probe.tensor_dtype.torch,

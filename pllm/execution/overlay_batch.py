@@ -134,6 +134,14 @@ class OverlayBatch:
             reads, writes = self.page_slots(target, slots[:, i : i + 1], batch, train)
             values = {name: pool[src] for name, pool, src in zip(math.buffers, pools, reads[:, 0], strict=True)}
             values.update(invariants)
+            if train and isinstance(chunk, GradientUpdate):
+                # The serial fallback must own its working tensors just like the gathered tile body.
+                owned = {name: value.clone() if name in math.buffers else value for name, value in values.items()}
+                results.append(math.result(operand, owned))
+                for name, pool, dst in zip(math.buffers, pools, writes[:, 0], strict=True):
+                    if dst >= 0:
+                        pool[dst].copy_(owned[name])
+                continue
             if not train or not isinstance(chunk, ChunkUpdate):
                 results.append(math.result(operand, values))
                 continue
@@ -395,10 +403,10 @@ class DecodeOverlay:
         self.mutable_invariants = frozenset(invariants) if mutable_invariants is None else mutable_invariants
         self.batch_invariant = batch_invariant
         width = len(pools)
-        self.tail_fields = (
-            tuple(math.buffers.index(f"_pending_rows_{name}") for name in math.chunk.arguments[1:])
-            if isinstance(math.chunk, ChunkUpdate)
-            else ()
+        self.tail_fields = tuple(
+            int(field) - target * width
+            for field, _ in math.write_contract.prefix_appends
+            if target * width <= int(field) < (target + 1) * width
         )
         self.tail_bounds = {
             i: torch.zeros((len(pools[i]), 2), device=pools[i].device, dtype=torch.long) for i in self.tail_fields
@@ -448,6 +456,11 @@ class DecodeOverlay:
             for row, index in zip(batch.selection.rows, batch.selection.state_indices, strict=True)
         }
         fields = tuple(batch.field_slots(self.target * width + i) for i in range(width))
+        if batch.deferred is not None:
+            for field in self.tail_fields:
+                slots = batch.deferred.reused_slots.get((self.math.resource, self.target * width + field), ())
+                if slots:
+                    batch.deferred.abort_callbacks.append(partial(self.invalidate_reused, field, slots))
         self.host[width : 2 * width] = -1
         self.host[-1, : len(identities)] = 1
         for i, (_, slots) in enumerate(fields):
@@ -464,6 +477,10 @@ class DecodeOverlay:
             values = self.math.invariant_values(self.target, batch)
             for name in self.mutable_invariants:
                 self.invariants[name].copy_(values[name])
+
+    def invalidate_reused(self, field: int, slots: tuple[int, ...]) -> None:
+        """An aborted append has no committed watermark; the next append clears its stale suffix."""
+        self.tail_bounds[field][list(slots), 0] = -2
 
     def page(self, index: int, name: str) -> tuple[torch.Tensor, torch.Tensor]:
         """A request's readable page of one field: the field's pool and a one-element slot index."""

@@ -28,9 +28,10 @@ from pllm.contracts.sampler import PackedSamplerGuidanceBatch, SamplerFeedback, 
 from pllm.contracts.semantic_graph import ImplementationId, SemanticOutputKind, StateResource, TaskSymbol
 from pllm.contracts.state_ref import StateRef
 from pllm.contracts.tensor_layout import LayoutFieldId
+from pllm.contracts.write_contract import CopyAll, CopyPolicy, DeferCopies, WriteContract
 from pllm.execution.cuda_stream import CudaStreamReadiness, upload
 from pllm.execution.ptts.page_borrow import BorrowedStateRoot, borrowed_root
-from pllm.execution.ptts.page_bundle import CopyFields, DeferredCopies, PagePin, PagePublication, PageWrite
+from pllm.execution.ptts.page_bundle import DeferredCopies, PagePin, PagePublication, PageWrite
 from pllm.execution.ptts.request_state import RequestStateSelection, StateAddress
 from pllm.execution.ptts.slot_pools import Slots
 from pllm.execution.ptts.state_refs import StateRefs
@@ -339,7 +340,11 @@ FieldSlots = Callable[[int], tuple[torch.Tensor, tuple[int, ...]]]
 
 @dataclass(frozen=True, slots=True)
 class PoolSGD:
-    """Apply ordinary SGD to private parameter views, shared by batch and region training."""
+    """Apply ordinary SGD to owned parameter views, shared by batch and region training.
+
+    Weighted training reuses these aliases across optimizer steps. Gradient overlays instead pass
+    gathered/cloned working tensors and store their complete results to split-slot destinations.
+    """
 
     lr: float
 
@@ -510,13 +515,15 @@ class TensorOperation:
     publish: bool = False
     version: Literal["input", "private", "published"] = "input"
     produced: ProducedVersions = ()
-    copy_fields: CopyFields = None
+    copy_policy: CopyPolicy = CopyAll()
+    in_place_fields: tuple[LayoutFieldId, ...] = ()
     select_fields: (
         Callable[[TensorFrame, RequestStateSelection, tuple[int, ...]], tuple[tuple[LayoutFieldId, ...], ...]] | None
     ) = None
     capture_resident: Callable[[int], int] = _no_resident
     # The state the operation changes; its body sees that state's selection and roots. Empty for a reader.
     resource: StateResource = StateResource("")
+    write_contract: WriteContract | None = None
 
     def input_shapes(
         self, rows: int, hidden: int, training_shapes: tuple[tuple[int, ...], ...]
@@ -560,7 +567,9 @@ class TensorOperation:
 
     def batch(self, context: StateTaskContext, version: Literal["input", "private", "published"]) -> TensorBatch:
         return self.scoped(
-            read_batch(context, version, self.resource, self.produced, defer_copies=self.copy_fields == "defer")
+            read_batch(
+                context, version, self.resource, self.produced, defer_copies=isinstance(self.copy_policy, DeferCopies)
+            )
         )
 
     def execute(self, context: StateTaskContext) -> ProjectionResiduals:
@@ -575,7 +584,8 @@ class TensorOperation:
                     write = context.prepare_owned_write(
                         batch.selection.refs.take(selected),
                         fields=fields,
-                        copy_fields=self.copy_fields,
+                        copy_fields=self.copy_policy,
+                        in_place_fields=self.in_place_fields,
                     )
                 batch = self.batch(context, "private")
             output = self.body(data, batch, context)
@@ -592,7 +602,7 @@ class TensorOperation:
                     and self.optimizer is not None
                     and len(output.gradients) == len(selected)
                 )
-                write = context.prepare_owned_write(batch.selection.refs.take(selected), copy_fields=self.copy_fields)
+                write = context.prepare_owned_write(batch.selection.refs.take(selected), copy_fields=self.copy_policy)
                 roots = context.arena.lazy_roots((write,), np.zeros(len(selected), dtype=np.int64), write.after_refs)
                 self.apply_gradients(roots, roots.field_slots, tuple(batch.roots[index] for index in selected), output)
             if write is None:

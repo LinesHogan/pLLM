@@ -29,6 +29,8 @@ from pllm.contracts.sampler import PackedSamplerRowBatch
 from pllm.contracts.semantic_graph import StateResource, TaskId, TaskSymbol
 from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.visibility import VisibilitySource
+from pllm.contracts.write_contract import IN_PLACE, OVERWRITE, PREFIX_APPEND, WriteContract
+from pllm.execution.op_contract import authored_write_contract
 from pllm.execution.parameter_projection import parameter_correction
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.ptts.slot_pools import Slots
@@ -81,6 +83,19 @@ class ChunkUpdate:
     chunk: int
     arguments: tuple[str, ...]
     invariants: tuple[str, ...] = ()
+
+    @property
+    def write_contract(self) -> WriteContract:
+        return WriteContract(
+            (
+                (self.arguments[0], OVERWRITE),
+                ("_pending_length", OVERWRITE),
+                *(
+                    (f"_pending_rows_{name}", PREFIX_APPEND("_pending_length", self.chunk))
+                    for name in self.arguments[1:]
+                ),
+            )
+        )
 
     def __call__(self, **values: torch.Tensor) -> UpdateOutput:
         plan = self.prepare(values)
@@ -162,14 +177,18 @@ class ChunkUpdate:
         if readout is None or (full and plan.analysis is not None):
             count = values["_pending_length"].new_full((), len(values[columns[0]]))
             return self.counted(self.prepare(values), count, values, destinations)
+        dest = values if destinations is None else destinations
         tails = tuple(values[f"_pending_rows_{name}"] for name in columns)
         rows = tuple(
-            torch.cat((tail[:pending], values[name])) if pending else values[name]
+            values[name]
+            if full == 0 and tail is dest[f"_pending_rows_{name}"]
+            else torch.cat((tail[:pending], values[name]))
+            if pending
+            else values[name]
             for tail, name in zip(tails, columns, strict=True)
         )
         invariants = tuple(values[name] for name in self.invariants)
         outputs: list[torch.Tensor] = []
-        dest = values if destinations is None else destinations
         updated = values[carry]
         if full:
             updated, scanned = execute_scan(plan, values[carry], tuple(row[:full] for row in rows), invariants, None)
@@ -180,8 +199,11 @@ class ChunkUpdate:
         trained = length.new_full((), full)
         remaining = length.new_full((), total - full)
         tails = tuple(dest[f"_pending_rows_{name}"] for name in columns)
-        for tail, row in zip(tails, rows, strict=True):
-            tail[: total - full].copy_(row[full:])
+        for name, tail, row in zip(columns, tails, rows, strict=True):
+            if full == 0 and values[f"_pending_rows_{name}"] is tail:
+                tail[pending:total].copy_(values[name])
+            else:
+                tail[: total - full].copy_(row[full:])
             tail[total - full :].zero_()
         length.copy_(remaining)
         if total > full:
@@ -246,6 +268,17 @@ class GradientUpdate:
     chunk: int
     flush: bool
     bindings: Mapping[str, str]
+
+    @property
+    def write_contract(self) -> WriteContract:
+        """Gathered parameters and accumulators are fully stored to separate destination slots."""
+        parameters = tuple(name for name, source in self.bindings.items() if source in self.effect.applied_fields)
+        return WriteContract(
+            tuple(
+                (name, OVERWRITE)
+                for name in (*parameters, *(f"_pending_grad_{p}" for p in parameters), "_pending_length")
+            )
+        )
 
     @property
     def input_name(self) -> str:
@@ -354,7 +387,10 @@ class ProjectionTask:
         selection = self.context.selection.scoped(math.resource)
         written = math.row_written_fields(self.rows.row_batch, selection, tuple(range(len(selection.refs))))
         write = self.context.prepare_owned_write(
-            selection.refs, fields=written, copy_fields="defer" if isinstance(math.chunk, ChunkUpdate) else None
+            selection.refs,
+            fields=written,
+            copy_fields=math.write_contract.copy_policy,
+            in_place_fields=math.in_place_fields(self.rows.row_batch, selection),
         )
         batch = read_batch(self.context, "private", math.resource, defer_copies=True)
         generations = self.context.arena.write_generations(write, math.resource) if write.deferred is not None else None
@@ -420,6 +456,39 @@ class OverlayTransition:
     custom_forward: bool = False
 
     @property
+    def write_contract(self) -> WriteContract:
+        """Lower argument names to physical fields; custom forwards still borrow whole private roots."""
+        if self.chunk is None or self.custom_forward:
+            names = {name: i for i, name in enumerate(self.buffers)}
+            names.update(
+                {name: self.buffers.index(field) for name, field in self.arguments.items() if field in self.buffers}
+            )
+            authored = authored_write_contract(self.function, names, resource=self.resource)
+            if authored is not None:
+                return WriteContract(
+                    tuple(
+                        (target * len(self.buffers) + int(field), mode)
+                        for target in range(len(self.targets))
+                        for field, mode in authored.fields
+                    ),
+                    resource=self.resource,
+                    gate=authored.gate,
+                )
+            return WriteContract(
+                tuple((i, IN_PLACE) for i in range(len(self.targets) * len(self.buffers))), resource=self.resource
+            )
+        return WriteContract(
+            tuple(
+                entry
+                for target in range(len(self.targets))
+                for entry in self.chunk.write_contract.remap(
+                    lambda name: target * len(self.buffers) + self.buffers.index(self.arguments[str(name)])
+                ).fields
+            ),
+            resource=self.resource,
+        )
+
+    @property
     def targets(self) -> tuple[Projection, ...]:
         """The model-order targets of this transition's rank-local projections."""
         return tuple(projection.target for projection in self.projections)
@@ -469,7 +538,7 @@ class OverlayTransition:
                     if data.step.overlay_updates:
                         results = tuple(data.step.overlay_updates[o.identity, target] for o in group)
                     elif self.executor is None:
-                        values = self.private_values(target_index, group_indices, batch)
+                        values = self.private_values(target_index, group_indices, batch, writing=train)
                         results = tuple(self.result(o, v) for o, v in zip(group, values, strict=True))
                     else:
                         results = self.executor.run(group, target_index, group_indices, batch)
@@ -515,7 +584,9 @@ class OverlayTransition:
             counters=count_updates(tuple(updates.values())),
         )
 
-    def private_values(self, target: int, indices: tuple[int, ...], batch: TensorBatch) -> tuple[Tensors, ...]:
+    def private_values(
+        self, target: int, indices: tuple[int, ...], batch: TensorBatch, *, writing: bool = False
+    ) -> tuple[Tensors, ...]:
         """Borrow each request's private pages and the target's shared fields.
 
         The task already owns these pages; borrowing their views avoids copying every dense carry twice.
@@ -523,9 +594,19 @@ class OverlayTransition:
         width = len(self.buffers)
         fields = tuple(batch.field_slots(target * width + i) for i in range(width))
         invariants = self.invariant_values(target, batch)
+
+        def value(field: int, pool: torch.Tensor, slot: int) -> torch.Tensor:
+            if batch.deferred is None:
+                return pool[slot]
+            source, destination = batch.deferred.slots(self.resource, target * width + field, slot, writing)
+            return pool[destination if writing and destination >= 0 else source]
+
         return tuple(
             {
-                **{name: pool[slots[index]] for name, (pool, slots) in zip(self.buffers, fields, strict=True)},
+                **{
+                    name: value(field, pool, slots[index])
+                    for field, (name, (pool, slots)) in enumerate(zip(self.buffers, fields, strict=True))
+                },
                 **invariants,
             }
             for index in indices
@@ -534,7 +615,7 @@ class OverlayTransition:
     def chunk_offset(self, row: PackedPhaseRow, count: int) -> int | None:
         """The contiguous training frontier, when the backend supplied complete row metadata."""
         if (
-            isinstance(self.chunk, ChunkUpdate)
+            self.write_contract.prefix_appends
             and self.visibility.in_forward
             and RequestKeyField.REQUEST_ID in self.keys
             and not self.custom_forward
@@ -551,13 +632,13 @@ class OverlayTransition:
         self, rows: PackedPhaseRowBatch, selection: RequestStateSelection, selected: tuple[int, ...]
     ) -> tuple[tuple[LayoutFieldId, ...], ...]:
         """Share unchanged chunk carries; tails still receive private writable pages."""
-        fields = tuple(LayoutFieldId(i) for i in range(len(self.targets) * len(self.buffers)))
-        if not isinstance(self.chunk, ChunkUpdate):
+        contract = self.write_contract
+        fields = tuple(LayoutFieldId(int(field)) for field, _ in contract.fields)
+        prefixes = contract.prefix_appends
+        if not prefixes:
             return (fields,) * len(selected)
-        carry = self.arguments[self.chunk.arguments[0]]
-        names = {carry, "_pending_length", *(f"_pending_rows_{name}" for name in self.chunk.arguments[1:])}
-        fields = tuple(field for field in fields if self.buffers[field % len(self.buffers)] in names)
-        tails = tuple(field for field in fields if self.buffers[field % len(self.buffers)] != carry)
+        tail_fields = {key for key, _ in prefixes} | {mode.length_field for _, mode in prefixes}
+        tails = tuple(field for field in fields if field in tail_fields or contract.mode(field).requires_pre_copy)
         counts = Counter(row.identity for row in rows.rows if row.phase in self.phases)
         by_state = dict(zip(selection.for_resource(self.resource).state_indices, selection.rows, strict=True))
         writes: list[tuple[LayoutFieldId, ...]] = []
@@ -565,9 +646,21 @@ class OverlayTransition:
             row = by_state[index]
             count = counts[row.identity]
             offset = self.chunk_offset(row, count)
-            complete = offset is None or offset % self.chunk.chunk + count >= self.chunk.chunk
+            complete = offset is None or any(offset % mode.capacity + count >= mode.capacity for _, mode in prefixes)
             writes.append(fields if complete else tails)
         return tuple(writes)
+
+    def in_place_fields(self, rows: PackedPhaseRowBatch, selection: RequestStateSelection) -> tuple[LayoutFieldId, ...]:
+        """Reuse tails only when every selected span preserves its incoming prefix on abort."""
+        prefixes = self.write_contract.prefix_appends
+        counts = Counter(row.identity for row in rows.rows if row.phase in self.phases)
+        offsets = tuple((self.chunk_offset(row, counts[row.identity]), counts[row.identity]) for row in selection.rows)
+        # Completing a chunk clears its old prefix. Unknown frontiers also need private storage.
+        return tuple(
+            LayoutFieldId(int(field))
+            for field, mode in prefixes
+            if all(offset is not None and offset % mode.capacity + count < mode.capacity for offset, count in offsets)
+        )
 
     def written_fields(
         self, data: TensorFrame, selection: RequestStateSelection, selected: tuple[int, ...]

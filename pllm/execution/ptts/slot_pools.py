@@ -17,7 +17,10 @@ import torch
 from pllm import _core
 from pllm.contracts.tensor_layout import TensorLayoutSpec
 from pllm.execution.admission import WindowBackpressure
-from pllm.execution.ptts.page_bundle_planning import page_stride_bytes
+from pllm.execution.ptts.page_bundle_planning import page_stride_bytes, sparse_entry_capacity
+from pllm.execution.ptts.page_events import PageEvents as PageEvents
+from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool
+from pllm.execution.sparse_field import SparseFieldPool, sparse_tensor, sparse_version
 from pllm.kernels.page_copy import copy_pages
 
 
@@ -28,42 +31,6 @@ class PageSlot:
 
 
 Slots = npt.NDArray[np.int64]
-
-
-class PageEvents:
-    """Keep CUDA objects alive for the numeric event IDs retained by a Rust ledger."""
-
-    def __init__(self) -> None:
-        self._events: dict[int, torch.cuda.Event] = {}
-
-    def add(self, event: torch.cuda.Event | None) -> int:
-        """Register a completion without querying or waiting on it."""
-        if event is None:
-            return 0
-        key = id(event)
-        self._events[key] = event
-        return key
-
-    def get(self, key: int) -> torch.cuda.Event | None:
-        """Resolve a retained event for an explicit page snapshot."""
-        return self._events[key] if key else None
-
-    def completed(self) -> Slots:
-        """Poll fences; queries never wait for device work."""
-        return np.fromiter((key for key, event in self._events.items() if event.query()), dtype=np.int64)
-
-    def order(self, keys: Slots, stream: torch.cuda.Stream | None) -> None:
-        """Enqueue the ledger's reuse and producer dependencies on the consuming stream."""
-        for key in keys.tolist():
-            assert stream is not None
-            stream.wait_event(self._events[key])
-
-    def retain(self, keys: Slots) -> None:
-        """Discard event objects only after the ledger stops referring to them."""
-        retained = set(keys.tolist())
-        for key in tuple(self._events):
-            if key not in retained:
-                del self._events[key]
 
 
 class SlotPools:
@@ -120,6 +87,30 @@ class SlotPools:
                 ) from error
             tensors.append(pool)
         self.tensors = tuple(tensors)
+        self.sparse: dict[int, SparseFieldPool] = {}
+        self.sparse_entries: dict[int, SparseEntryPool] = {}
+        self._sparse_pages: dict[tuple[int, int], torch.Tensor] = {}
+        for index, (field, capacity) in enumerate(zip(layout.fields, capacities, strict=True)):
+            if field.sparse_dim is not None and device.type == "cuda" and not host:
+                count = field.shape[field.sparse_dim]
+                self.sparse_entries[index] = SparseEntryPool(
+                    field.shape,
+                    field.sparse_dim,
+                    capacity,
+                    sparse_entry_capacity(capacity, count),
+                    dtype=field.dtype.torch,
+                    device=device,
+                )
+            # Eager CPU dispatch retains private entry-granular tensor handles.
+            if field.sparse_dim is not None and device.type == "cpu" and not host:
+                pool = SparseFieldPool(
+                    torch.zeros(field.shape, dtype=field.dtype.torch),
+                    field.sparse_dim,
+                    # Reserve seed, all C page slots, and live recurrence/swap working versions.
+                    capacity=max((capacity + 4) * field.shape[field.sparse_dim], 1),
+                )
+                self.sparse[index] = pool
+                self._sparse_pages[index, -1] = sparse_tensor(pool.initial_version())
         self.ledger = _core.SlotLedger(list(capacities))
         self._events = PageEvents()
 
@@ -140,11 +131,31 @@ class SlotPools:
     def tensor(self, field: int, page: PageSlot) -> torch.Tensor:
         """Borrow one live allocation; the caller retains its hold while using the view."""
         self.ledger.check_page(field, page.slot_id, page.generation)
-        return self.tensors[field][page.slot_id]
+        return self.sparse_view(field, page.slot_id)
 
     def copy_from(self, field: int, source: torch.Tensor, rows: torch.Tensor, slots: torch.Tensor) -> None:
         """Copy selected source rows into leased slots; negative destinations disable padded entries."""
-        copy_pages(source, self.tensors[field], rows, slots)
+        if field in self.sparse:
+            # Drop the previous destination handle before allocating its replacement.
+            selected = [
+                self.sparse_view(field, int(row)) if source is self.tensors[field] else source[int(row)]
+                for row in (int(row) for row in rows.unbind())
+            ]
+            for value, slot in zip(selected, (int(slot) for slot in slots.unbind()), strict=True):
+                if slot < 0:
+                    continue
+                self._sparse_pages.pop((field, slot), None)
+                version = sparse_version(value)
+                pool = self.sparse[field]
+                if version is not None and version.pool is pool:
+                    self._sparse_pages[field, slot] = sparse_tensor(pool.fork(version))
+                else:
+                    seed = sparse_version(self._sparse_pages[field, -1])
+                    assert seed is not None
+                    self._sparse_pages[field, slot] = sparse_tensor(pool.write_dense(seed, value))
+            return
+        destination = self.dense_pool(field)
+        copy_pages(source, destination, rows, slots)
 
     def views(self, slots: Slots, generations: Slots, *, host: bool = False) -> tuple[torch.Tensor, ...]:
         """One tensor view per field of a version, after checking none of its pages was reclaimed.
@@ -156,9 +167,62 @@ class SlotPools:
         assert all(alive or field in self.writer_fields for field, alive in enumerate(live))
         tensors = self.host_tensors if host and self.host_tensors else self.tensors
         return tuple(
-            tensor[slot] if alive else torch.empty(tensor.shape[1:], dtype=tensor.dtype, device="meta")
-            for tensor, slot, alive in zip(tensors, slots.tolist(), live, strict=True)
+            self.sparse_view(field, slot)
+            if alive and (field in self.sparse or field in self.sparse_entries)
+            else tensor[slot]
+            if alive
+            else torch.empty(tensor.shape[1:], dtype=tensor.dtype, device="meta")
+            for field, (tensor, slot, alive) in enumerate(zip(tensors, slots.tolist(), live, strict=True))
         )
+
+    def sparse_view(self, field: int, slot: int) -> torch.Tensor:
+        """Borrow a private page handle after the caller has authorized its slot."""
+        if field in self.sparse_entries:
+            # A borrowed tensor must preserve writes through the view.
+            return self.dense_pool(field)[slot]
+        if field not in self.sparse:
+            return self.tensors[field][slot]
+        key = field, slot
+        if key not in self._sparse_pages:
+            seed = sparse_version(self._sparse_pages[field, -1])
+            assert seed is not None
+            self._sparse_pages[key] = sparse_tensor(self.sparse[field].fork(seed))
+        return self._sparse_pages[key]
+
+    def zero_slots(self, field: int, slots: torch.Tensor) -> None:
+        if field in self.sparse:
+            for slot in (int(slot) for slot in slots.unbind()):
+                self._sparse_pages.pop((field, slot), None)
+            return
+        self.dense_pool(field).index_fill_(0, slots, 0)
+
+    def dense_pool(self, field: int) -> torch.Tensor:
+        """Materialize a field before handing its stable storage to dense kernels."""
+        if field in self.sparse_entries:
+            pool = self.sparse_entries[field]
+            live = pool.live_slots
+            pool.order()
+            if live:
+                slots = torch.tensor(live, dtype=torch.int64, device=pool.entries.device)
+                self.tensors[field].index_copy_(0, slots, pool.materialize(slots))
+                pool.release_slots(live)
+            del self.sparse_entries[field]
+        if field in self.sparse:
+            for (index, slot), value in tuple(self._sparse_pages.items()):
+                if index == field:
+                    if slot >= 0:
+                        self.tensors[field][slot].copy_(value)
+                    del self._sparse_pages[index, slot]
+            del self.sparse[field]
+        return self.tensors[field]
+
+    def record_stream(self, stream: torch.cuda.Stream) -> None:
+        """Retain dense and indirect storage on every declared consumer stream."""
+        for tensor in self.tensors:
+            tensor.record_stream(stream)
+        for pool in self.sparse_entries.values():
+            pool.entry_map.record_stream(stream)
+            pool.entries.record_stream(stream)
 
     def hold(self, slots: Slots) -> None:
         """Add a batch of holders, including repeated shared pages."""

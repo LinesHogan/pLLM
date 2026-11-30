@@ -14,7 +14,7 @@ from pllm.contracts.parameter_overlay import (
     ProjectionDelta,
     ProjectionShape,
 )
-from pllm.contracts.tensor_layout import TensorDType
+from pllm.contracts.tensor_layout import TensorDType, normalize_sparse_dim
 from pllm.execution.declaration import Dimensions, FieldShard, LayoutField
 from pllm.execution.parameter_projection import validate_custom_projection_operator
 
@@ -36,10 +36,24 @@ class Field:
 
     shape: tuple[int, ...] | Callable[[int, int], tuple[int, ...]]
     dtype: torch.dtype | Literal["auto"] = "auto"
+    sparse_dim: int | None = None
+    dense: bool = False
+
+    def __post_init__(self) -> None:
+        if self.dense and self.sparse_dim is not None:
+            raise ValueError("cannot specify both sparse_dim and dense=True")
+        if not callable(self.shape):
+            object.__setattr__(self, "sparse_dim", normalize_sparse_dim(self.sparse_dim, len(self.shape)))
+
+    @property
+    def storage_hint(self) -> Literal["dense", "auto"] | int:
+        return self.sparse_dim if self.sparse_dim is not None else "dense" if self.dense else "auto"
 
     def size(self, in_features: int, out_features: int) -> tuple[int, ...]:
         """The shape for one target projection's widths, or for the hidden width outside adapters."""
-        return self.shape(in_features, out_features) if callable(self.shape) else self.shape
+        shape = self.shape(in_features, out_features) if callable(self.shape) else self.shape
+        normalize_sparse_dim(self.sparse_dim, len(shape))
+        return shape
 
     def at_projection(self, projection: ProjectionShape) -> Field:
         """Bind a field before computing its global and rank-local storage."""
@@ -54,7 +68,7 @@ class TargetRows(Field):
 
     def at_projection(self, projection: ProjectionShape) -> Field:
         """Keep target rows replicated when column output rows are partitioned."""
-        return Field((*self.shape, projection.target_size), self.dtype)
+        return Field((*self.shape, projection.target_size), self.dtype, self.sparse_dim, self.dense)
 
 
 def layout_field(
@@ -62,7 +76,12 @@ def layout_field(
 ) -> LayoutField:
     """Resolve a projection-sized field with the storage dtype chosen by authoring."""
     return LayoutField(
-        name, lambda model: field.size(*dimensions(model)), dtype, 8 if dtype is TensorDType.INT64 else 16
+        name,
+        lambda model: field.size(*dimensions(model)),
+        dtype,
+        8 if dtype is TensorDType.INT64 else 16,
+        sparse_dim=field.sparse_dim,
+        dense=field.dense,
     )
 
 
@@ -258,7 +277,9 @@ def overlay_field(name: str, field: Field, projection: ProjectionShape, size: in
         if len(axes) != 1 or shape[axes[0]] != local[axes[0]] * projection.partitions:
             raise ValueError(f"{name}: TP fields must partition one feature axis evenly; use tensor_parallel_size=1")
         shard = FieldShard(shape, axes[0], size // projection.partitions)
-    return LayoutField(name, local, dtype, 8 if dtype is TensorDType.INT64 else 16, shard)
+    return LayoutField(
+        name, local, dtype, 8 if dtype is TensorDType.INT64 else 16, shard, field.sparse_dim, field.dense
+    )
 
 
 def _check_target_fields(

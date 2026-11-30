@@ -69,12 +69,12 @@ from pllm.contracts.state_feed import FeedBinding
 from pllm.contracts.state_ref import StateRef
 from pllm.contracts.tensor_layout import (
     LayoutFieldId,
-    StateTensorLayout,
     TensorDType,
     TensorFieldSpec,
     TensorLayoutRequest,
-    TensorLayoutSpec,
+    normalize_sparse_dim,
 )
+from pllm.contracts.write_contract import CopyAll, CopyOnly, CopyPolicy, WriteContract
 from pllm.execution.attention_methods import AttentionProgram
 from pllm.execution.causal_batch import CausalBinder
 from pllm.execution.custom_forward import CustomForwardTask
@@ -89,10 +89,12 @@ from pllm.execution.declaration import (
     operation_mode,
     planned_implementation,
 )
+from pllm.execution.logical_state import FieldStorageDecision, LogicalFieldSpec, LogicalStateSchema
 from pllm.execution.model_sites import SiteOwners
 from pllm.execution.module_state import copy_initial
+from pllm.execution.op_contract import authored_write_contract
 from pllm.execution.overlay_batch import OverlayBatch
-from pllm.execution.overlay_task import ChunkUpdate, OverlayTransition
+from pllm.execution.overlay_task import OverlayTransition
 from pllm.execution.ptts.page_bundle import PagePublication
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.scan import ScanContext
@@ -236,7 +238,10 @@ class TensorDeclaration:
         host: bool = False,
     ) -> None:
         self.graph = SemanticGraph(WorkloadId(name), ())
-        self.layouts = TensorLayoutRequest(())
+        self.logical_states: dict[str, LogicalStateSchema] = {}
+        self._layouts: TensorLayoutRequest | None = None
+        self.task_write_policies: dict[TaskSymbol, tuple[WriteContract | None, CopyPolicy]] = {}
+        self.layout_decisions: dict[tuple[str, int], FieldStorageDecision] = {}
         self.effects = BackendAttachmentSpec()
         self.operations: dict[TaskSymbol, TensorOperation] = {}
         self.field_shards: dict[str, dict[int, FieldShard]] = {}
@@ -272,6 +277,20 @@ class TensorDeclaration:
         self.field_views: dict[tuple[str, str], FieldView] = {}
         self.imports: dict[str, tuple[FieldView, ...]] = {}
         self.position_states: tuple[tuple[str, float], ...] = ()
+
+    @property
+    def layouts(self) -> TensorLayoutRequest:
+        if self._layouts is None:
+            raise RuntimeError("physical layouts are not finalized until storage synthesis completes")
+        return self._layouts
+
+    def finalize_layouts(
+        self, layouts: TensorLayoutRequest, decisions: dict[tuple[str, int], FieldStorageDecision]
+    ) -> None:
+        if self._layouts is not None:
+            raise RuntimeError("physical layouts are already finalized")
+        self._layouts = layouts
+        self.layout_decisions = dict(decisions)
 
     @contextmanager
     def member(self, name: str, declaration: MemberDeclaration) -> Generator[None]:
@@ -497,8 +516,19 @@ class TensorDeclaration:
     ) -> TensorOperation:
         """A declared operation; a chunked overlay transition runs through its OverlayBatch."""
         operation, math = self.operations[symbol], self.overlay_math
-        if math is None or math.chunk is None or symbol != math.task:
+        if math is None or symbol != math.task:
             return operation
+        if math.chunk is None:
+            return replace(
+                operation,
+                write_contract=math.write_contract,
+                # Gates and custom-forward borrowed roots need preservation until their own lowering.
+                copy_policy=(
+                    CopyOnly(tuple(LayoutFieldId(int(field)) for field, _ in math.write_contract.fields))
+                    if math.write_contract.gate is not None or math.custom_forward
+                    else math.write_contract.copy_policy
+                ),
+            )
         overlay = OverlayBatch(math, limits.get(symbol) if capture else None)
         batched = replace(math, executor=overlay)
         return replace(
@@ -506,9 +536,23 @@ class TensorDeclaration:
             body=partial(native_body, batched),
             trace_body=batched.trace,
             capture_resident=overlay.resident,
-            copy_fields="defer" if isinstance(math.chunk, ChunkUpdate) else operation.copy_fields,
-            select_fields=math.written_fields if isinstance(math.chunk, ChunkUpdate) else operation.select_fields,
+            write_contract=math.write_contract,
+            copy_policy=math.write_contract.copy_policy,
+            select_fields=math.written_fields,
         )
+
+    def _resolve_task_write_policy(
+        self,
+        task: TensorTask,
+        declaration: SemanticTask,
+        resource: StateResource,
+    ) -> tuple[WriteContract | None, CopyPolicy]:
+        """Read the policy resolved during whole-program analysis."""
+        from pllm.execution.storage_policy import resolve_task_write_policy
+
+        if task.symbol in self.task_write_policies:
+            return self.task_write_policies[task.symbol]
+        return resolve_task_write_policy(self, task, declaration, resource)
 
     def _tensor_operation(
         self,
@@ -548,6 +592,12 @@ class TensorDeclaration:
                 executor.warmup(*sample, host_inputs=host_inputs, map_host=map_host)
         else:
             executor = FieldWriteExecutor(task.writer, step_capture)
+            layout = self.logical_states[task.writer.resource]
+            executor.write_contract = executor.contract_for(tuple(field.shape for field in layout.fields))
+        resource = task.writer.resource if task.writer is not None else task.resource
+        if not resource and state is not None:
+            resource = state.declaration.resource
+        contract, copies = self._resolve_task_write_policy(task, declaration, resource)
         return TensorOperation(
             declaration.implementations[0].implementation_id,
             executor,
@@ -560,6 +610,8 @@ class TensorDeclaration:
                 ),
             ),
             optimizer=optimizer,
+            write_contract=contract,
+            copy_policy=copies,
             capture_resident=executor.resident,
             resource=StateResource("") if state is None else state.declaration.resource,
         )
@@ -634,6 +686,7 @@ class TensorDeclaration:
             task.symbol
             for rewrite in self.sites.rewrites
             for source in rewrite.results
+            if source.producer is None
             for task in self.tensor_tasks[source.task].dependencies(self.tensor_tasks)
         )
 
@@ -762,15 +815,27 @@ class TensorDeclaration:
                 return field.dtype(self.dimensions)
             return field.dtype
 
-        layout = TensorLayoutSpec(
-            f"{self.graph.workload_id}.{name}@1",
+        def storage_hint(field: LayoutField, shape: tuple[int, ...]) -> Literal["auto", "dense"] | int:
+            if field.sparse_dim is None:
+                return "dense" if field.dense else "auto"
+            dim = normalize_sparse_dim(field.sparse_dim, len(shape))
+            assert dim is not None
+            return dim
+
+        self.logical_states[name] = LogicalStateSchema(
+            StateResource(name),
             tuple(
-                TensorFieldSpec(LayoutFieldId(i), shape, dtype(field), field.alignment)
+                LogicalFieldSpec(
+                    LayoutFieldId(i),
+                    field.name,
+                    shape,
+                    dtype(field),
+                    field.alignment,
+                    None if field.shard is None else (field.shard.axis,),
+                    storage_hint(field, shape),
+                )
                 for i, (field, shape) in enumerate(zip(fields, shapes, strict=True))
             ),
-        )
-        self.layouts = TensorLayoutRequest(
-            tuple(sorted((*self.layouts.layouts, StateTensorLayout(name, layout)), key=lambda entry: entry.resource))
         )
         if optimizer is not None and scope is StateScope.INSTANCE:
             self.zero_start_fields[name] = frozenset(range(1, ADAM))  # every AdamW field after the parameters
@@ -837,6 +902,15 @@ class TensorDeclaration:
         self.graph = replace(self.graph, tasks=tuple(sorted((*self.graph.tasks, task), key=lambda item: item.symbol)))
         if function is not None:
             optimizer = None if changes is None or changes.optimizer is None else changes.page_update()
+            contract = (
+                None
+                if changes is None
+                else authored_write_contract(
+                    function,
+                    {field.name: i for i, field in enumerate(changes.fields)},
+                    resource=changes.declaration.resource,
+                )
+            )
             self.operations[task.symbol] = operation_type(
                 implementations[0].implementation_id,
                 partial(native_body, function),
@@ -848,6 +922,11 @@ class TensorDeclaration:
                 select=select,
                 optimizer=optimizer,
                 resource=StateResource("") if changes is None else changes.declaration.resource,
+                write_contract=contract,
+                # Native borrowed-root callables do not claim split-slot destinations.
+                copy_policy=CopyAll()
+                if contract is None or changes is None
+                else CopyOnly(tuple(LayoutFieldId(i) for i in range(len(changes.fields)))),
             )
         return Call(task.symbol, outputs)
 
@@ -1104,6 +1183,10 @@ class TensorDeclaration:
                 "@pllm.export, @pllm.train_in_forward, @pllm.custom_residual, @pllm.custom_attention, a custom_forward or a "
                 "pllm.model.ActivationPatch/Adapter"
             )
+        return self.graph, self.layouts, self.effects
+
+    def finalize_composition(self) -> None:
+        """Bind batch fields and feed routes once composition is complete."""
         if self.graph.training_mode in ("batch", "weighted_batch"):
             from pllm.contracts.host_batch import CausalTrainBatch, WeightedCEBatch, WeightedRowBatch
             from pllm.execution.state_execution import batch_task_closure
@@ -1132,4 +1215,3 @@ class TensorDeclaration:
             bounds = tuple((fname, over) for res, fname, _, over in self.effects.route_bounds if res == feed.resource)
             if bounds:
                 self.feeds = (replace(feed, route_bounds=bounds),)
-        return self.graph, self.layouts, self.effects

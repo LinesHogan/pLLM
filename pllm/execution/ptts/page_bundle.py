@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field as dataclass_field, replace
 from itertools import chain
 from math import isfinite, prod
 from multiprocessing.connection import Connection
@@ -23,6 +23,7 @@ from pllm.contracts.compilation import PlanBundle
 from pllm.contracts.semantic_graph import StateEffectKind
 from pllm.contracts.state_ref import LayoutId, LineageId, StateRef, VersionId
 from pllm.contracts.tensor_layout import LayoutFieldId
+from pllm.contracts.write_contract import CopyAll, CopyOnly, CopyPolicy, DeferCopies
 from pllm.execution.admission import WindowBackpressure
 from pllm.execution.cuda_stream import upload
 from pllm.execution.ptts.page_borrow import PageFieldTransfer
@@ -30,7 +31,18 @@ from pllm.execution.ptts.slot_pools import PageEvents, PageSlot, SlotPools, Slot
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.shared_tensor import CudaIpcStorage, RemoteCompletion
 
+# Legacy arena callers can still pass raw fields; None has only one meaning here: copy all.
 CopyFields = tuple[LayoutFieldId, ...] | Literal["defer"] | None
+
+
+def to_legacy_copy_fields(policy: CopyPolicy) -> CopyFields:
+    match policy:
+        case CopyAll():
+            return None
+        case CopyOnly(fields):
+            return fields
+        case DeferCopies():
+            return "defer"
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -54,6 +66,10 @@ class DeferredCopies:
 
     resource_ids: Mapping[str, int]
     fields: dict[tuple[str, int], dict[int, int]]
+    reused_slots: dict[tuple[str, int], tuple[int, ...]] = dataclass_field(
+        default_factory=lambda: dict[tuple[str, int], tuple[int, ...]]()
+    )
+    abort_callbacks: list[Callable[[], None]] = dataclass_field(default_factory=lambda: list[Callable[[], None]]())
 
     @classmethod
     def of(cls, copies: list[_core.PageCopy], resources: tuple[str, ...]) -> DeferredCopies:
@@ -61,6 +77,10 @@ class DeferredCopies:
             {name: index for index, name in enumerate(resources)},
             {
                 (resources[resource], field): dict(zip(destinations.tolist(), sources.tolist(), strict=True))
+                for resource, field, sources, destinations in copies
+            },
+            {
+                (resources[resource], field): tuple(destinations[sources == destinations].tolist())
                 for resource, field, sources, destinations in copies
             },
         )
@@ -466,10 +486,14 @@ class PageBundleArena:
         stream: torch.cuda.Stream | None = None,
         *,
         fields: tuple[tuple[LayoutFieldId, ...], ...] | None = None,
-        copy_fields: CopyFields = None,
+        copy_fields: CopyPolicy | CopyFields = CopyAll(),
+        in_place_fields: tuple[LayoutFieldId, ...] = (),
+        owner_pin: PagePin | None = None,
     ) -> PageWrite:
         """Unwritten fields share the source. Deferred writers claim each destination before overwriting it."""
         self._require_stream(stream)
+        if isinstance(copy_fields, (CopyAll, CopyOnly, DeferCopies)):
+            copy_fields = to_legacy_copy_fields(copy_fields)
         field_columns = None
         if fields is not None:
             offsets = np.cumsum([0, *(len(value) for value in fields)], dtype=np.int64)
@@ -479,6 +503,8 @@ class PageBundleArena:
             field_columns,
             None if copy_fields is None or copy_fields == "defer" else np.asarray(copy_fields, dtype=np.int64),
             self._events.completed(),
+            np.asarray(in_place_fields, dtype=np.int64),
+            None if owner_pin is None else owner_pin.pin_id,
         )
         try:
             prepared = self._ledger.prepare_transition(*args)
@@ -516,9 +542,15 @@ class PageBundleArena:
         for resource, field, source, destination in copies:
             pools = self.pools[self.resource_names[resource]]
             if not len(source):
-                pools.tensors[field].index_fill_(0, upload(destination, self.device), 0)
+                if field in pools.sparse_entries:
+                    pools.sparse_entries[field].init_zero_slots(destination)
+                else:
+                    pools.zero_slots(field, upload(destination, self.device))
             else:
-                pairs = upload(np.stack((source, destination)), self.device)
+                changed = source != destination
+                if not changed.any():
+                    continue
+                pairs = upload(np.stack((source[changed], destination[changed])), self.device)
                 pools.copy_from(field, pools.tensors[field], pairs[0], pairs[1])
 
     def write_generations(self, token: PageWrite, resource: str) -> Slots:
@@ -565,6 +597,10 @@ class PageBundleArena:
     def abort(self, token: PageWrite) -> None:
         """End logical ownership now; future physical reuse waits for the queued writes."""
         self._issued_write(token)
+        if token.deferred is not None:
+            with self._scope(token.stream), torch.no_grad():
+                for callback in token.deferred.abort_callbacks:
+                    callback()
         completion = self._record(token.stream)
         completed = self._events.completed()
         retained = self._ledger.publish(token.operation_id, self._events.add(completion), completed, True)
@@ -670,14 +706,14 @@ class PageBundleArena:
 
     def field_pool(self, resource: str, field: LayoutFieldId) -> torch.Tensor:
         """Bind stable graph storage; each invocation still supplies pin-authorized read slots."""
-        return self.pools[resource].tensors[field].detach()
+        return self.pools[resource].dense_pool(field).detach()
 
     def field_slots(
         self, access: tuple[PagePin | PageWrite, ...], refs: StateRefs, field: LayoutFieldId
     ) -> tuple[torch.Tensor, tuple[int, ...]]:
         """The field pool and each selected exact-version slot."""
         resource, slots = self.slots(access, np.arange(len(access), dtype=np.int64), refs)
-        return self.pools[resource].tensors[field].detach(), tuple(slots[:, field].tolist())
+        return self.pools[resource].dense_pool(field).detach(), tuple(slots[:, field].tolist())
 
     def _held_fields(
         self, access: PagePin | PageWrite, refs: StateRefs, fields: tuple[LayoutFieldId, ...]
@@ -826,8 +862,7 @@ class PageBundleArena:
             # The arena may be destroyed after asynchronous cancellation. CUDA's
             # allocator must retain its backing on every declared reader/writer lane.
             for pools in self.pools.values():
-                for tensor in pools.tensors:
-                    tensor.record_stream(stream)
+                pools.record_stream(stream)
             self._storage_streams[stream.cuda_stream] = stream
 
     def _record(self, stream: torch.cuda.Stream | None) -> torch.cuda.Event | None:

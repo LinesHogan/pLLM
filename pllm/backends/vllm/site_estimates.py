@@ -15,7 +15,16 @@ from torch import Tensor
 
 from pllm.backends.vllm.model_sites import ModelSites, SublayerBoundary, ValueProjection
 from pllm.execution.compile_facts import BackendCompileFacts
-from pllm.execution.model_sites import PatchInput, Place, ResidualRewrite, StateInput, position
+from pllm.execution.model_sites import (
+    PatchInput,
+    Place,
+    ResidualRewrite,
+    SiteMemory,
+    position,
+    state_inputs,
+)
+from pllm.execution.residual_state import StepMemory
+from pllm.execution.residual_state_schedule import StepMemorySchedule
 from pllm.execution.site_memory import SiteMemorySchedule
 from pllm.execution.task_memory import meta_site_state
 from pllm.execution.tensor_declaration import TensorDeclaration
@@ -37,8 +46,14 @@ class _MemoryExample(SiteMemorySchedule):
         memory = rewrite.memory
         assert memory is not None
         self.memory = memory
-        self.update = memory.update(rewrite, rewrite.places[0])
-        self.views = (memory.carry.view, *memory.pending)
+        self.rewrite = rewrite
+        if isinstance(memory, SiteMemory):
+            self.update = memory.update(rewrite, rewrite.places[0])
+        self.views = (
+            (memory.carry.view, *memory.pending)
+            if isinstance(memory, SiteMemory)
+            else tuple(s.view for s in memory.carries)
+        )
         layout = next(item.layout for item in binding.layouts.layouts if item.resource == memory.carry.resource)
         self.pools = tuple(
             view.read(torch.empty((rows, *field.shape), dtype=field.dtype.torch, device="meta"), pooled=True)
@@ -53,6 +68,11 @@ class _MemoryExample(SiteMemorySchedule):
         self._buckets = {}
 
 
+class _StepExample(StepMemorySchedule, _MemoryExample):
+    def __init__(self, rewrite: ResidualRewrite, binding: TensorDeclaration, rows: int) -> None:
+        _MemoryExample.__init__(self, rewrite, binding, rows)
+
+
 class _SiteExample(ModelSites):
     def __init__(self, binding: TensorDeclaration, facts: BackendCompileFacts) -> None:
         rewrites = binding.sites.rewrites
@@ -62,25 +82,14 @@ class _SiteExample(ModelSites):
         self.rows, self.active = None, None
         self._prefetch = {}
         self._requests_of = torch.empty(self.count, dtype=torch.long, device="meta")
-        carries = {rewrite.memory.carry for rewrite in rewrites if rewrite.memory is not None}
-        self.state_inputs = tuple(
-            dict.fromkeys(
-                source
-                for rewrite in rewrites
-                for _, source in (*rewrite.inputs, *rewrite.read_inputs)
-                if isinstance(source, StateInput) and source not in carries
-            )
-        )
+        self.state_inputs = state_inputs(tuple(rewrites), None)
         self.state_values = {}
         for source in self.state_inputs:
             value = meta_site_state(binding, replace(source, module=None), self.count if source.request else None)
             assert isinstance(value, Tensor)
             self.state_values[source] = value
         self._result_sources = tuple(dict.fromkeys(source for rewrite in rewrites for source in rewrite.results))
-        self.result_values = {
-            source: torch.empty((self.count, *source.shape), dtype=source.dtype, device="meta")
-            for source in self._result_sources
-        }
+        self.result_values = {source: source.allocate(self.count, "meta") for source in self._result_sources}
         head, heads = facts.probe.head_dim, facts.probe.kv_heads
         self.earlier_values = {
             source: torch.empty(
@@ -96,7 +105,9 @@ class _SiteExample(ModelSites):
             for source in rewrite.earlier
         }
         self._memories = {
-            rewrite.name: _MemoryExample(rewrite, binding, self.count)
+            (rewrite.name, rewrite.places[0]): (
+                _StepExample if isinstance(rewrite.memory, StepMemory) else _MemoryExample
+            )(rewrite, binding, self.count)
             for rewrite in rewrites
             if rewrite.memory is not None
         }
@@ -235,6 +246,8 @@ def _estimate_staging(
         graph, eager = counts[name]
         counts[name] = graph, eager + counter.count
     for source, value in sites.result_values.items():
+        if source.producer is not None:
+            continue
         name = next(rewrite.name for rewrite in binding.sites.rewrites if source in rewrite.results)
         with KernelCountMode() as counter:
             value.copy_(torch.empty_like(value))

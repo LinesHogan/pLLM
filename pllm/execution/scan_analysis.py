@@ -439,7 +439,25 @@ class _Extract:
         return ScanAnalysis(kind, GraphModule(self.source, self.graph), GraphModule(self.source, read), scale=scale)
 
 
-def functional_graph(step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs: Specs) -> GraphModule | None:
+_TEMP_VIEW_MUTATIONS: dict[OpOverload, OpOverload] = {
+    torch.ops.aten.squeeze_.default: torch.ops.aten.squeeze.default,
+    torch.ops.aten.squeeze_.dim: torch.ops.aten.squeeze.dim,
+}
+
+
+def _is_temp_view_mutation(node: Node, input_storages: set[torch.UntypedStorage]) -> bool:
+    """True for PyTorch's internal squeeze_ on a fresh, single-use temporary (e.g., 1D @ 2D matmul)."""
+    target = node.target
+    if not isinstance(target, OpOverload) or target not in _TEMP_VIEW_MUTATIONS or not node.args:
+        return False
+    receiver = node.args[0]
+    if not isinstance(receiver, Node) or receiver.op == "placeholder" or len(receiver.users) != 1:
+        return False
+    meta = receiver.meta.get("val")
+    return isinstance(meta, torch.Tensor) and meta.untyped_storage() not in input_storages
+
+
+def functional_graph(step: Callable[..., object], specs: Specs) -> GraphModule | None:
     """Trace shape-only inputs and reject effects before removing unused computations."""
     with disable_current_modes(), torch.inference_mode(False), FakeTensorMode(allow_non_fake_inputs=True):
         samples = tuple(
@@ -448,15 +466,29 @@ def functional_graph(step: Callable[..., tuple[torch.Tensor, torch.Tensor]], spe
         source = make_fx(lambda *args: step(*args), tracing_mode="fake")(*samples)
         if any(value.requires_grad for value in (*source.parameters(), *source.buffers())):
             return None
+        input_storages = {
+            node.meta["val"].untyped_storage()
+            for node in source.graph.nodes
+            if node.op == "placeholder" and isinstance(node.meta.get("val"), torch.Tensor)
+        }
+        rewritten = False
         for node in source.graph.nodes:
-            if node.op == "call_function":
-                target = node.target
-                if target is not operator.getitem and (
-                    not isinstance(target, OpOverload)
-                    or target._schema.is_mutable  # pyright: ignore[reportPrivateUsage]
-                    or torch.Tag.nondeterministic_seeded in target.tags
-                ):  # pyright: ignore[reportPrivateUsage]
-                    return None
+            if node.op != "call_function":
+                continue
+            target = node.target
+            if _is_temp_view_mutation(node, input_storages):
+                assert isinstance(target, OpOverload)
+                node.target = _TEMP_VIEW_MUTATIONS[target]
+                rewritten = True
+                continue
+            if target is not operator.getitem and (
+                not isinstance(target, OpOverload)
+                or target._schema.is_mutable  # pyright: ignore[reportPrivateUsage]
+                or torch.Tag.nondeterministic_seeded in target.tags
+            ):  # pyright: ignore[reportPrivateUsage]
+                return None
+        if rewritten:
+            source.recompile()
         return source
 
 

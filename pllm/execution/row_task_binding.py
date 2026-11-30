@@ -35,6 +35,7 @@ from pllm.contracts.semantic_graph import (
     TaskSymbol,
 )
 from pllm.contracts.tensor_layout import LayoutFieldId
+from pllm.contracts.write_contract import CopyOnly
 from pllm.execution.binding_base import SGD
 from pllm.execution.declaration import Call, Dimensions, LayoutField, Shape, State, When, native
 from pllm.execution.ptts.page_borrow import borrowed_root
@@ -377,7 +378,7 @@ def declare_weighted_train(
         implementations=(native(identity),),
     )
     b.operations[transition.symbol] = replace(
-        b.operations[transition.symbol], mode="transition", copy_fields=(), publish=True
+        b.operations[transition.symbol], mode="transition", copy_policy=CopyOnly(()), publish=True
     )
     return transition
 

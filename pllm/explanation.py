@@ -25,9 +25,11 @@ from pllm.contracts.semantic_graph import (
 from pllm.contracts.tensor_layout import TensorFieldSpec
 from pllm.cost_estimates import CostEstimate, OpCost, estimate_tasks
 from pllm.execution.attention_methods import AttentionCost
+from pllm.execution.logical_state import FieldStorageDecision
 from pllm.execution.preemption import preemption_policy
 from pllm.execution.ptts.page_bundle_planning import page_stride_bytes
 from pllm.execution.trace import EVENT_CAPACITY, MAX_SNAPSHOT_BYTES
+from pllm.explain_advice import ExplainAdvice as ExplainAdvice, advice as _advice, lookahead as _lookahead
 
 if TYPE_CHECKING:
     from pllm.backends.vllm.hidden_taps import HiddenTapLayout
@@ -100,6 +102,7 @@ class StateCost:
     host_bytes: int
     transfer_bytes_per_row: int
     transfer_bytes_per_step: int
+    layout_decisions: tuple[FieldStorageDecision, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +183,8 @@ class ExplainResult:
     # Base forward plus every task's matmul and projection FLOPs per row; None when the base is unknown.
     flops_per_token_estimate: float | None
     shared_layer_groups: tuple[tuple[int, ...], ...] = ()
+    advice: tuple[ExplainAdvice, ...] = ()
+    lookahead: tuple[str, ...] = ()
 
     def __str__(self) -> str:
         forward = f"eager: {self.eager_reason}" if self.eager_reason else "CUDA graphs: no effect needs eager"
@@ -191,6 +196,7 @@ class ExplainResult:
             f"base     {self.model.base_forward_flops_per_token_estimate} FLOP/token [estimate: dense projections and LM head; excludes attention over KV history]",
             "member  effect  anchor / lane / graph  state reads (origin, distance)",
         ]
+        lines.extend(self.lookahead)
         for member in self.members:
             lines.append(f"kernels  {member.name}: {member.kernels} / step")
             for task in member.tasks:
@@ -210,7 +216,9 @@ class ExplainResult:
                         f"  estimate / step ({estimate.rows} rows): {estimate.matmul_flops_estimate} matmul FLOP + "
                         f"{estimate.projection_flops_estimate} projection FLOP; "
                         f"state read/write {estimate.state_read_bytes_estimate}/{estimate.state_write_bytes_estimate} bytes, "
-                        f"optimizer {estimate.optimizer_bytes_estimate} bytes (included), sampler {estimate.sampler_bytes_estimate} bytes"
+                        f"optimizer {estimate.optimizer_bytes_estimate} bytes (included), sampler {estimate.sampler_bytes_estimate} bytes; "
+                        f"pre-copy {estimate.pre_copy_bytes_estimate} bytes "
+                        f"({estimate.avoided_pre_copy_bytes_estimate} bytes avoided before the body)"
                     )
                 else:
                     lines.append(
@@ -233,6 +241,14 @@ class ExplainResult:
             f"{state.name}  {state.scope}  {state.bytes_per_root}  {state.reserved_bytes}  "
             + ", ".join(
                 f"field {field.field_id}: {field.dtype} x {pages} pages"
+                + next(
+                    (
+                        f" [sparse_dim={decision.resolved_sparse_dim}, {decision.origin}]"
+                        for decision in state.layout_decisions
+                        if decision.field_id == field.field_id and decision.resolved_sparse_dim is not None
+                    ),
+                    "",
+                )
                 for field, pages in zip(state.fields, state.pages, strict=True)
             )
             + f"; source: {state.source}; placement: {state.placement}; host bytes: {state.host_bytes}; "
@@ -296,6 +312,16 @@ class ExplainResult:
                 f"<= {capacity.blocks} blocks, {capacity.bytes} KV bytes/request "
                 f"[native admission bound, block size {capacity.block_size}, includes in-flight tokens; "
                 "prompt sink worst case]; prefix caching disabled"
+            )
+        for item in self.advice:
+            lines.extend(
+                (
+                    f"advice   {item.target}",
+                    f"  Summary: {item.summary}",
+                    f"  Why: {item.reason}",
+                    f"  Suggestion: {item.suggestion}",
+                    f"  Expected benefit: {item.expected_benefit}",
+                )
             )
         return "\n".join(lines)
 
@@ -472,6 +498,7 @@ def _states(plan: PlanBundle, binding: TensorDeclaration, rows: int) -> tuple[St
                 storage.host_bytes,
                 transfer,
                 transfer * rows,
+                tuple(binding.layout_decisions[storage.resource, field.field_id] for field in layout.fields),
             )
         )
     return tuple(costs)
@@ -817,4 +844,6 @@ def explain_facts(
         _kernel_sum(tuple(costs.values()), tuple(sites.values())),
         _flops_per_token(shape.base_forward_flops_per_token_estimate, tuple(costs.values())),
         requirements.shared_layer_groups,
+        advice=_advice(binding, costs),
+        lookahead=_lookahead(binding),
     )

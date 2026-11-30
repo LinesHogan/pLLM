@@ -10,6 +10,7 @@ from typing import TypeVar
 import torch
 from cattrs import Converter
 from cattrs.errors import ForbiddenExtraKeysError
+from cattrs.gen import make_dict_unstructure_fn, override
 from cattrs.strategies import configure_tagged_union
 
 from pllm.contracts.semantic_graph import (
@@ -24,9 +25,13 @@ from pllm.contracts.semantic_graph import (
     StepIdInputSource,
     TaskResultInputSource,
 )
+from pllm.contracts.tensor_layout import TensorFieldSpec
 
 T = TypeVar("T")
 _converter = Converter(forbid_extra_keys=True, detailed_validation=False)
+_converter.register_unstructure_hook(
+    TensorFieldSpec, make_dict_unstructure_fn(TensorFieldSpec, _converter, sparse_dim=override(omit_if_default=True))
+)
 _converter.register_unstructure_hook(torch.device, str)
 _converter.register_structure_hook(torch.device, lambda value, _target: torch.device(str(value)))
 _converter.register_unstructure_hook(IntEnum, lambda value: value.value)

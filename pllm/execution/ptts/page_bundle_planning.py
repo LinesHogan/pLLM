@@ -97,6 +97,22 @@ def page_stride_bytes(field: TensorFieldSpec) -> int:
     return (size + field.alignment_bytes - 1) // field.alignment_bytes * field.alignment_bytes
 
 
+def sparse_entry_capacity(slot_capacity: int, count: int) -> int:
+    """Entry pool size for a CUDA sparse field with `slot_capacity` version pages and `count` entries."""
+    return max((slot_capacity + 4) * min(count, 64) + count, count * 2)
+
+
+def sparse_entry_bytes(field: TensorFieldSpec, slot_capacity: int) -> int:
+    """Device bytes reserved by `SparseEntryPool` (entry payloads plus int64 entry map)."""
+    if field.sparse_dim is None:
+        return 0
+    count = field.shape[field.sparse_dim]
+    entry_elements = prod(size for axis, size in enumerate(field.shape) if axis != field.sparse_dim)
+    payload_bytes = sparse_entry_capacity(slot_capacity, count) * entry_elements * field.dtype.itemsize
+    map_bytes = slot_capacity * count * 8
+    return payload_bytes + map_bytes
+
+
 def version_capacity(lineages: int, history: int, *, written: bool) -> int:
     """Pages per field that the admitted lineages of one state can hold at the same time.
 
@@ -172,7 +188,13 @@ class PageBundleProviderFacts:
             for field in range(len(layout.fields))
         )
         reserved_bytes = sum(
-            pages * page_stride_bytes(field) + max(field.alignment_bytes - field.dtype.itemsize, 0)
+            pages * page_stride_bytes(field)
+            + max(field.alignment_bytes - field.dtype.itemsize, 0)
+            + (
+                sparse_entry_bytes(field, pages)
+                if self.device_kind is StateDeviceKind.CUDA and state.placement != "host"
+                else 0
+            )
             for pages, field in zip(capacities, layout.fields, strict=True)
         )
         return StateProviderPlan(

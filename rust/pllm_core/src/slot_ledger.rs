@@ -22,7 +22,7 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
-    fn new(capacities: Vec<usize>) -> Self {
+    pub(crate) fn new(capacities: Vec<usize>) -> Self {
         let offsets: Vec<usize> = capacities
             .iter()
             .scan(0, |start, &capacity| {
@@ -123,6 +123,23 @@ impl Pool {
             generations,
             waits,
         ))
+    }
+
+    pub(crate) fn slot_events(&self, field: usize, slots: &[i64]) -> Vec<i64> {
+        self.fences
+            .iter()
+            .filter(|(_, pending)| slots.iter().any(|&slot| pending[self.index(field, slot as usize)]))
+            .map(|(event, _)| *event)
+            .collect()
+    }
+
+    pub(crate) fn holder_count(&self, field: usize, slot: usize) -> i64 {
+        self.holders[self.offsets[field] + slot]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_sole_owner(&self, field: usize, slot: usize) -> bool {
+        self.holder_count(field, slot) == 1
     }
 
     pub fn share(&mut self, field: usize, slots: &[i64]) {

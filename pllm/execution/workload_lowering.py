@@ -9,7 +9,6 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from inspect import signature
-from math import prod
 from types import FunctionType, MethodType
 from typing import TYPE_CHECKING, Literal
 
@@ -290,7 +289,7 @@ class WorkloadContext:
             if resource in self.binding.initial_values:
                 self.binding.initial_values[resource](self.binding.dimensions, 0)
             else:
-                layout = next(item.layout for item in self.binding.layouts.layouts if item.resource == resource)
+                layout = self.binding.logical_states[resource]
                 shards = self.binding.field_shards[resource]
                 tensors = tuple(
                     torch.empty(shards[i].shape if i in shards else field.shape, dtype=field.dtype.torch, device="meta")
@@ -367,7 +366,7 @@ class WorkloadContext:
             )
         self.parameter(route.resource, route.field)
         view = self.binding.field_views[route.resource, route.field]
-        layout = next(item.layout for item in self.binding.layouts.layouts if item.resource == route.resource)
+        layout = self.binding.logical_states[route.resource]
         spec = layout.fields[view.field]
         if view.shape != () or spec.dtype is not TensorDType.INT64:
             raise ValueError(
@@ -630,7 +629,11 @@ class WorkloadContext:
             raise ValueError(
                 f"StateImport supplies one imported resource per workload; {', '.join(b.imports)} are imported"
             )
-        results = tuple(dict.fromkeys(source.task for rewrite in b.sites.rewrites for source in rewrite.results))
+        results = tuple(
+            dict.fromkeys(
+                source.task for rewrite in b.sites.rewrites for source in rewrite.results if source.producer is None
+            )
+        )
         if results or not b.graph.tasks and b.graph.model_reads:
             states = tuple(self.states[str(resource)] for resource in b.graph.model_reads)
             b.compute(
@@ -921,6 +924,7 @@ def lower_workload(context: WorkloadContext, b: TensorDeclaration, capabilities:
     for component in context.components:
         component.binding = b
         component.adapters = adapters
+    # Stage 1: logical declarations and complete operation/effect composition.
     context.declare_values()
     ordered = sorted(context.operations, key=lambda operation: not operation.effect.declared_first)
     for operation in ordered:
@@ -952,8 +956,19 @@ def lower_workload(context: WorkloadContext, b: TensorDeclaration, capabilities:
         for capability in ("compute/cuda@1", "transition/full_root@1", "backend/tensor_parallel@1")
     ):
         context.overlap_sampler()
+    # Stage 2: whole-program read/write analysis over logical schemas.
+    from pllm.execution.residual_state_binding import analyze_step_memories, finalize_step_memories
+    from pllm.execution.storage_policy import analyze_field_accesses, synthesize_physical_layouts
+
+    analyses = analyze_step_memories(context, b)
+    accesses = analyze_field_accesses(context, b, analyses)
+    # Stage 3: pure physical synthesis, then execution binding and composition signing.
+    layouts, decisions = synthesize_physical_layouts(b.logical_states, accesses)
+    b.finalize_layouts(layouts, decisions)
+    finalize_step_memories(context, b, analyses)
     context.validate_pretrained()
     context.sign_composition()
+    b.finalize_composition()
 
 
 def model_declaration(name: str, facts: BackendCompileFacts, causal: CausalBinder | None) -> TensorDeclaration:
@@ -1010,7 +1025,7 @@ def reserve_resources(
         + declaration.attention.storage_bytes
         + facts.probe.max_packed_rows
         * sum(
-            prod(source.shape) * source.dtype.itemsize
+            source.row_bytes
             for source in {source for rewrite in declaration.sites.rewrites for source in rewrite.results}
         )
     )

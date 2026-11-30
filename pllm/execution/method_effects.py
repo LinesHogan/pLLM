@@ -26,13 +26,18 @@ from pllm.contracts.semantic_graph import (
     StateScope,
     TrainingMode,
 )
-from pllm.contracts.tensor_layout import TensorDType
 from pllm.contracts.visibility import VisibilityKind
 from pllm.execution.attention_methods import AttentionFact, AttentionMethod
 from pllm.execution.binding_base import SGD, Field, TargetRows
 from pllm.execution.causal_batch import declare_batch_train
 from pllm.execution.compile_facts import BackendRequirements
-from pllm.execution.declaration import Dimensions, LayoutField, Shape, When
+from pllm.execution.declaration import Dimensions, When
+from pllm.execution.effect_base import (
+    Effect as Effect,
+    Initializer,
+    TrainReduction as TrainReduction,
+    initialize_author_fields,
+)
 from pllm.execution.method_inputs import (
     Attention,
     Batch,
@@ -45,89 +50,37 @@ from pllm.execution.method_inputs import (
 )
 from pllm.execution.model_effect_binding import (
     declare_parameter_overlay,
-    declare_site_memory,
     write_result,
 )
 from pllm.execution.model_sites import (
     DepthInput,
-    EarlierInput,
-    PatchInput,
-    Place,
-    ResidualRewrite,
-    ResultInput,
-    Site,
-    SiteInput,
-    SiteMemory,
     StateInput,
 )
 from pllm.execution.overlay_parallel import admit_update
 from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate, overlay_gradient
-from pllm.execution.row_task_binding import declare_parameters, declare_weighted_train
+from pllm.execution.residual_effects import (
+    SITE_TENSORS as SITE_TENSORS,
+    CustomResidual as CustomResidual,
+    OnLayer as OnLayer,
+)
+from pllm.execution.row_task_binding import declare_weighted_train
 from pllm.execution.state_init import Fed
-from pllm.execution.tensor_frame import Tensors, UpdateOutput
+from pllm.execution.tensor_frame import UpdateOutput
 from pllm.execution.tensor_program import PoolSGD
 from pllm.execution.tensor_task import TensorExport
 from pllm.execution.token_program import Tokens
 from pllm.kernels.adamw import AdamWConfig
 
 if TYPE_CHECKING:
-    from pllm.execution.workload_lowering import Operation, WorkloadContext
+    from pllm.execution.workload_lowering import Operation
     from pllm.usage import InstanceState
 
-# How @pllm.train reduces the selected per-row losses within each state in this step.
-TrainReduction = Literal["mean", "sum"]
-Initializer = Callable[[Tensors, torch.Generator], None]
 # The tokens whose projection operands train a @pllm.train_in_forward state.
 TOKEN_PHASES: dict[str, tuple[HiddenPhase, ...]] = {
     "prefill": (HiddenPhase.PREFILL,),
     "decode": (HiddenPhase.DECODE,),
     "all": (HiddenPhase.PREFILL, HiddenPhase.DECODE),
 }
-
-
-class Effect:
-    """An operation effect owns its declaration and attachment policy."""
-
-    kind: ClassVar[str] = "compute"
-    training: ClassVar[bool] = False
-    # Whether the effect acts inside the model forward, so it owns request training unless a sampler pairs with it.
-    model_effect: ClassVar[bool] = False
-    tuple_output: ClassVar[bool] = False
-    # The phase the effect runs in when no `@pllm.on` names one; None means the author must name it.
-    phase: ClassVar[When | None] = None
-
-    state: str = ""
-    update_rows: str = ""
-    reduction: TrainReduction
-
-    def description(self) -> MemberDeclaration:
-        """The public effect name and its timing settings."""
-        return MemberDeclaration(self.kind)
-
-    def requirements(self) -> BackendRequirements:
-        """What the backend must provide for this effect, beyond what the method's inputs need."""
-        return BackendRequirements()
-
-    @property
-    def reads_taps(self) -> bool:
-        """Whether the backend taps the rows the method's inputs read."""
-        return True
-
-    @property
-    def declared_first(self) -> bool:
-        """Whether other methods' declarations read what this one declares, so it is declared before them."""
-        return False
-
-    def accumulates(self, operation: Operation, field: str) -> bool:
-        """Whether this effect carries the field's previous value into its next version."""
-        return False
-
-    def declare(self, operation: Operation) -> None:
-        operation.tensor()
-
-    @property
-    def outputs(self) -> tuple[str, ...]:
-        return ("value",)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -431,13 +384,6 @@ class Gradient:
         )
 
 
-def _author_fields(
-    initialize: Initializer, names: tuple[str, ...], values: Tensors, generator: torch.Generator
-) -> None:
-    """Run the author's initializer on the fields it declared, not on the generated pending ones."""
-    initialize({name: values[name] for name in names}, generator)
-
-
 def _chunked_in_forward(
     function: Callable[..., Any],
     initialize: Initializer | None,
@@ -452,7 +398,7 @@ def _chunked_in_forward(
 ) -> tuple[Callable[..., UpdateOutput], Initializer | None]:
     """Generate pending state before layout interning and bind the existing chunk executor."""
     if initialize is not None:
-        initialize = partial(_author_fields, initialize, tuple(fields))
+        initialize = partial(initialize_author_fields, initialize, tuple(fields))
     arguments = tuple(key for key in bindings if key not in invariants)
     sources = tuple(bindings[key] for key in arguments)
     if chunk < 1:
@@ -683,34 +629,6 @@ class TrainInForward(Effect):
         )
 
 
-SITE_TENSORS: dict[str, int] = {"attention": 2, "mlp": 2, "both": 2, "value": 1, "final": 1}
-# The places a site owns in each chosen layer.
-_SITE_KINDS: dict[str, tuple[Literal["attention", "mlp", "value"], ...]] = {
-    "attention": ("attention",),
-    "mlp": ("mlp",),
-    "both": ("attention", "mlp"),
-    "value": ("value",),
-}
-
-
-def _site_inputs(
-    function: Callable[..., torch.Tensor], leading: int, context: WorkloadContext, method: str
-) -> tuple[tuple[str, SiteInput], ...]:
-    """The marker inputs after a method's `leading` site tensors (the stream and branch output, or value rows)."""
-    parameters = tuple(signature(function, eval_str=False).parameters.items())
-    if len(parameters) < leading or any(
-        parameter.default is not SignatureParameter.empty for _, parameter in parameters[:leading]
-    ):
-        tensors = ("x", "y") if leading == 2 else ("x",)
-        raise TypeError(f"{method}: take the site tensors {', '.join(tensors)} first, without defaults, then markers")
-    inputs: list[tuple[str, SiteInput]] = []
-    for name, parameter in parameters[leading:]:
-        if not isinstance(parameter.default, InputMarker):
-            raise TypeError(f"{name}: give every input after the site tensors a source as its default")
-        inputs.append((name, parameter.default.bind(context).site_input(context)))
-    return tuple(inputs)
-
-
 @dataclass(frozen=True, kw_only=True)
 class CustomAttention(Effect):
     kind: ClassVar[str] = "custom_attention"
@@ -799,152 +717,3 @@ class CustomAttention(Effect):
         binding.attention.add(AttentionMethod(operation.name, layers, operation.function, tuple(inputs)))
         binding.attention.layouts += expand_layouts(self.layouts(), count)
         binding.model_reads(tuple(source.resource for _, source in inputs if isinstance(source, StateInput)))
-
-
-@dataclass(frozen=True, kw_only=True)
-class CustomResidual(Effect):
-    kind: ClassVar[str] = "custom_residual"
-
-    site: Site
-    layers: tuple[int, ...] | None
-    read: str
-    streams: int
-    state: str
-    chunk: int | None
-
-    phase: ClassVar[When | None] = When.IN_FORWARD
-    model_effect: ClassVar[bool] = True
-
-    def accumulates(self, operation: Operation, field: str) -> bool:
-        return bool(self.state) and self.chunk is not None
-
-    def requirements(self) -> BackendRequirements:
-        return BackendRequirements(custom_residual=True, stateful_residual=bool(self.state))
-
-    @property
-    def declared_first(self) -> bool:
-        """A stateful method allocates the carry state that other methods may read."""
-        return bool(self.state)
-
-    @property
-    def reads_taps(self) -> bool:
-        """It reads state and earlier values of the forward, never tapped rows."""
-        return False
-
-    def places(self, count: int) -> tuple[Place, ...]:
-        """The owned places: the chosen layers' sublayer adds or value rows, or the final stream."""
-        if self.site == "final":
-            if self.layers is not None:
-                raise ValueError('@pllm.custom_residual(site="final") rewrites the one final stream; remove layers=')
-            return (("final", count),)
-        layers = tuple(range(count)) if self.layers is None else self.layers
-        if (
-            not layers
-            or tuple(sorted(set(layers))) != layers
-            or not all(type(layer) is int and 0 <= layer < count for layer in layers)
-        ):
-            raise ValueError(f"@pllm.custom_residual(layers={layers!r}): give sorted distinct layers in 0..{count - 1}")
-        return tuple((kind, layer) for layer in layers for kind in _SITE_KINDS[self.site])
-
-    def declare(self, operation: Operation) -> None:
-        """Own the chosen sites' residual updates (or value rows) with the method; it reads states and earlier values."""
-        context = operation.context
-        if operation.gradient is not None or operation.rows:
-            raise ValueError(
-                "@pllm.custom_residual rewrites every row of its sites: remove rows= and @pllm.differentiate"
-            )
-        if operation.phase is not When.IN_FORWARD:
-            raise ValueError("@pllm.custom_residual runs inside the forward; remove @pllm.on")
-        if context.binding.host:
-            raise ValueError("@pllm.custom_residual acts inside a model forward; compile this workload with make_llm")
-        places = self.places(context.binding.dimensions.layer_count)
-        memory = None if not self.state else self.memory(operation, places)
-        reader = context.method(self.read) if self.read else None
-        rewrite = ResidualRewrite(
-            operation.name,
-            self.site,
-            places,
-            operation.function,
-            _site_inputs(operation.function, SITE_TENSORS[self.site], context, operation.name),
-            reader,
-            () if reader is None else _site_inputs(reader, 1, context, self.read),
-            self.streams,
-            memory,
-        )
-        if rewrite.streams < 1 or (self.read and self.site in ("value", "final")):
-            raise ValueError("@pllm.custom_residual takes streams >= 1, and read= only at attention/MLP sites")
-        if memory is not None and (
-            rewrite.read is not None
-            or any(
-                isinstance(source, (EarlierInput, PatchInput, ResultInput)) or source.request and source != memory.carry
-                for _, source in rewrite.inputs
-                if not isinstance(source, DepthInput)
-            )
-        ):
-            raise ValueError(
-                f"a stateful @pllm.custom_residual reads its carry pllm.parameter({self.state!r}, ...), instance "
-                "state and pllm.depth(), without read="
-            )
-        context.binding.sites.add(rewrite)
-        context.binding.model_reads(
-            tuple(
-                source.resource
-                for _, source in (*rewrite.inputs, *rewrite.read_inputs)
-                if isinstance(source, StateInput) and (memory is None or source != memory.carry)
-            )
-        )
-
-    def memory(self, operation: Operation, places: tuple[Place, ...]) -> SiteMemory:
-        """Declare the request state the method carries chunk by chunk, with the framework's unfinished-chunk rows,
-        and the transition that advances it inside the forward."""
-        context, b = operation.context, operation.context.binding
-        definition = context.state_definition(self.state, "@pllm.custom_residual(state=...) needs a declared state")
-        if (
-            definition.scope is not StateScope.REQUEST
-            or definition.optimizer is not None
-            or len(definition.fields) != 1
-            or self.chunk is None
-            or len(places) != 1
-            or places[0][0] not in ("attention", "mlp")
-        ):
-            raise ValueError(
-                f"@pllm.custom_residual(state={self.state!r}) needs one attention or MLP site of one layer, chunk=, "
-                "and a pllm.RequestState with one field, its carry, and no optimizer"
-            )
-        chunk = self.chunk
-        if chunk < 1:
-            raise ValueError("@pllm.custom_residual(chunk=) must be positive")
-        ((name, shape),) = definition.fields.items()
-        if isinstance(shape, Field):
-            raise TypeError(f"{name}: give the carry a fixed shape or a function of the model dimensions")
-        rows: Shape = lambda dimensions: (max(1, chunk - 1), dimensions.hidden_size)  # noqa: E731
-        initialize = definition.init.initializer(context.binding, self.state, (name,))
-        if initialize is not None:
-            initialize = partial(_author_fields, initialize, (name,))
-        state, ports = declare_parameters(
-            b,
-            self.state,
-            (
-                LayoutField(name, shape, context.field_dtype(self.state, name, definition.dtype), definition.alignment),
-                LayoutField("_pending_rows_x", rows, lambda dimensions: dimensions.dtype),
-                LayoutField("_pending_rows_y", rows, lambda dimensions: dimensions.dtype),
-                LayoutField("_pending_length", (), TensorDType.INT64),
-            ),
-            optimizer=None,
-            initialize=initialize,
-            scope=StateScope.REQUEST,
-            keys=definition.request_keys,
-        )
-        context.states[self.state] = state
-        context.parameters.update({(self.state, field): port for field, port in ports.items()})
-        declare_site_memory(b, operation.name, state)
-        views = b.field_views
-        return SiteMemory(
-            StateInput(state.declaration.resource, views[self.state, name], True),
-            (
-                views[self.state, "_pending_rows_x"],
-                views[self.state, "_pending_rows_y"],
-                views[self.state, "_pending_length"],
-            ),
-            chunk,
-        )

@@ -362,6 +362,11 @@ class StateVersion(InputMarker):
 
 
 @dataclass(frozen=True)
+class CurrentResidual(InputMarker):
+    """The source layer's stream, resolved only inside @pllm.on_layer."""
+
+
+@dataclass(frozen=True)
 class Result(InputMarker):
     operation: str
 

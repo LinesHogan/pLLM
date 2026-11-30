@@ -1,0 +1,435 @@
+"""Sole-owner append, exact-pin forks, abort recovery and split-slot residual writes."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+import torch
+
+import pllm
+from pllm import _core, testing
+from pllm.config import ExecutionOptions
+from pllm.contracts.hidden_locator import HiddenPhase
+from pllm.contracts.packed_rows import PackedRows, label_rows
+from pllm.contracts.parameter_overlay import ParameterOverlayOperator, Projection, ProjectionOperands, ProjectionShape
+from pllm.contracts.request_identity import RequestIdentity
+from pllm.contracts.semantic_graph import StateResource, TaskSymbol
+from pllm.contracts.tensor_layout import LayoutFieldId
+from pllm.contracts.tensor_policy import TensorPolicy
+from pllm.contracts.visibility import VisibilitySource
+from pllm.contracts.write_contract import INDEXED_SPARSE, OVERWRITE, PREFIX_APPEND, FieldWriteMode
+from pllm.execution.cuda_stream import PinnedStaging
+from pllm.execution.overlay_batch import DecodeOverlay, OverlayBatch
+from pllm.execution.overlay_task import ChunkUpdate, OverlayTransition
+from pllm.execution.ptts.page_bundle import PageBundleArena, PageWrite
+from pllm.execution.ptts.request_state import RequestStateSelection, ResourceSelection
+from pllm.execution.ptts.slot_pools import Slots
+from pllm.execution.ptts.state_refs import StateRefs
+from pllm.execution.residual_state import StepMemory
+from pllm.execution.residual_state_binding import merge_write_modes
+from pllm.execution.residual_state_schedule import StepMemorySchedule
+from pllm.execution.scan_execution import PreparedScan
+from pllm.execution.step_input import StepInput
+from pllm.execution.tensor_program import TensorBatch
+from pllm.kernels.page_copy import append_tail, clear_tail
+from test.dense_update import DenseUpdate, DenseUpdateConfig
+
+EMPTY = np.empty(0, dtype=np.int64)
+RESOURCE = StateResource("dense_fast_weights")
+IDENTITY = RequestIdentity("append", 0, 0)
+TAIL = LayoutFieldId(1)
+
+
+def columns(refs: Slots) -> tuple[Slots, Slots, Slots, Slots]:
+    return refs[0], refs[1], refs[2], refs[3]
+
+
+def native(pinned: bool = True, capacity: int = 3) -> tuple[_core.PageLedger, _core.SlotLedger, Slots]:
+    pool = _core.SlotLedger([capacity])
+    ledger = _core.PageLedger([pool], np.array([[0, 1, 0]], dtype=np.int64), [[pinned]])
+    operation, refs, _, _, _ = ledger.prepare_admission(np.array([0], dtype=np.int64), EMPTY)
+    ledger.publish(operation, 0, EMPTY, False)
+    return ledger, pool, refs
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_native_reuse_preserves_generation_and_exact_refcounts(abort: bool) -> None:
+    ledger, pool, refs = native(capacity=1)
+    initial = ledger.inspect("live")[0]
+    for _ in range(4):
+        operation, after, copies, _, _ = ledger.prepare_transition(columns(refs), None, None, EMPTY, np.array([0]))
+        _, _, src, dst = copies[0]
+        np.testing.assert_array_equal(src, dst)
+        np.testing.assert_array_equal(ledger.inspect("private")[0][3], initial[3])
+        assert pool.free_count(0) == 0
+        ledger.publish(operation, 0, EMPTY, abort)
+        if not abort:
+            refs = after
+    # A single release must reclaim the sole remaining hold.
+    ledger.retire(columns(refs))
+    assert pool.free_count(0) == 1
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("abort", [False, True])
+def test_reader_pin_forks_and_writer_only_history_pin_reuses(pinned: bool, abort: bool) -> None:
+    ledger, pool, refs = native(pinned)
+    pin, _ = ledger.pin_exact(columns(refs), 0)
+    operation, after, copies, _, _ = ledger.prepare_transition(columns(refs), None, None, EMPTY, np.array([0]))
+    _, _, src, dst = copies[0]
+    assert bool(np.array_equal(src, dst)) == (not pinned)
+    ledger.publish(operation, 0, EMPTY, abort)
+    ledger.release_pin(pin, 0, False, 0, EMPTY)
+    assert pool.free_count(0) == 2
+    ledger.retire(columns(refs if abort else after))
+    assert pool.free_count(0) == 3
+
+
+def test_native_shared_hold_forks_and_default_stays_copy_on_write() -> None:
+    ledger, pool, refs = native()
+    slots = ledger.inspect("live")[0][2]
+    pool.hold(slots)  # Same physical hold as another lineage; Rust tests cover the second table row.
+    operation, _, copies, _, _ = ledger.prepare_transition(columns(refs), None, None, EMPTY, np.array([0]))
+    assert not np.array_equal(copies[0][2], copies[0][3])
+    ledger.publish(operation, 0, EMPTY, True)
+    pool.release(slots, 0, EMPTY)
+    operation, _, copies, _, _ = ledger.prepare_transition(columns(refs), None, None, EMPTY)
+    assert not np.array_equal(copies[0][2], copies[0][3])
+    ledger.publish(operation, 0, EMPTY, True)
+    ledger.retire(columns(refs))
+    assert pool.free_count(0) == 3
+
+
+def step(weight: torch.Tensor, x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    return weight + y.T @ x, x @ weight.T
+
+
+def arena_and_math() -> tuple[PageBundleArena, OverlayTransition]:
+    target = Projection("down_proj", 0)
+    workload = DenseUpdate(DenseUpdateConfig((target,), chunk_size=4, tokens="all"))
+    facts = testing.backend_facts(3, pages=6, max_rows=8, memory_bytes=1 << 20, targets={target: (3, 2)})
+    plan = workload.plan_backend(*workload.specialize(facts, ExecutionOptions())).plan
+    arena = PageBundleArena(plan)
+    chunk = ChunkUpdate(step, 4, ("weight", "x", "y"))
+    buffers = ("delta", "_pending_rows_x", "_pending_rows_y", "_pending_length")
+    math = OverlayTransition(
+        buffers,
+        (ProjectionShape(target, 3, 2),),
+        (HiddenPhase.DECODE,),
+        lambda x, state: x,
+        chunk,
+        {"weight": "delta", "x": "input", "y": "target", **{name: name for name in buffers[1:]}},
+        VisibilitySource.post_sampler(0),
+        TaskSymbol("append"),
+        ParameterOverlayOperator.DENSE_ADD,
+        RESOURCE,
+        {},
+        chunk,
+    )
+    return arena, math
+
+
+def selection(refs: StateRefs, offset: int = 0) -> RequestStateSelection:
+    rows = label_rows((IDENTITY,), [1], [1], [offset + 1], offset).row_batch
+    return RequestStateSelection(
+        PackedRows(rows, np.array([0], dtype=np.int64)),
+        (ResourceSelection(RESOURCE, {}, refs, np.array([0], dtype=np.int64)),),
+    )
+
+
+class CPUStaging(PinnedStaging):
+    """Exercise decode tables on CPU without allocating a CUDA staging ring."""
+
+    def __init__(self, *, capacity: int = 0, slots: int = 0) -> None:
+        self.host = np.zeros(capacity, dtype=np.int64)
+
+    def take(self, size: int) -> Slots:
+        self.host = np.zeros(size, dtype=np.int64)
+        return self.host
+
+    def copy_to(self, destination: torch.Tensor) -> None:
+        destination.copy_(torch.tensor(self.host).reshape(destination.shape))
+
+
+def prepare_decode(arena: PageBundleArena, decode: DecodeOverlay, write: PageWrite) -> None:
+    _, slots = arena.slot_matrix(write, write.after_refs)
+    pools = arena.pools[RESOURCE].tensors
+    batch = TensorBatch(
+        selection(write.after_refs),
+        (),
+        write.after_refs,
+        None,
+        field_slots=lambda field: (pools[field], tuple(int(s) for s in slots[:, field])),
+        deferred=write.deferred,
+    )
+    decode.reserve()
+    decode.prepare(batch, (IDENTITY,), arena.write_generations(write, RESOURCE))
+
+
+def test_decode_reuse_fork_and_abort_watermark_recovery() -> None:
+    arena, math = arena_and_math()
+    refs = arena.publish(arena.prepare_admission((RESOURCE,))).after_refs
+    pools = arena.pools[RESOURCE].tensors
+    with patch("pllm.execution.overlay_batch.PinnedStaging", CPUStaging):
+        decode = DecodeOverlay(math, 0, pools, {}, 1, TensorPolicy(), ())
+    original = arena.root(refs[0]).pages[TAIL]
+    for length in range(3):
+        write = arena.prepare_transition(refs, fields=((TAIL,),), copy_fields="defer", in_place_fields=(TAIL,))
+        prepare_decode(arena, decode, write)
+        assert int(decode.table[TAIL, 0]) == int(decode.table[len(pools) + TAIL, 0]) == original.slot_id
+        decode.append(TAIL, slice(0, 1), torch.full((1, 3), float(length + 1)), torch.tensor([length]))
+        refs = arena.publish(write).after_refs
+        assert arena.root(refs[0]).pages[TAIL] == original
+    expected = torch.tensor([[1.0] * 3, [2.0] * 3, [3.0] * 3, [0.0] * 3])
+    torch.testing.assert_close(pools[TAIL][original.slot_id], expected)
+    pin = arena.pin_exact(refs)
+    write = arena.prepare_transition(refs, fields=((TAIL,),), copy_fields="defer", in_place_fields=(TAIL,))
+    prepare_decode(arena, decode, write)
+    assert int(decode.table[TAIL, 0]) != int(decode.table[len(pools) + TAIL, 0])
+    decode.append(TAIL, slice(0, 1), torch.full((1, 3), 9.0), torch.tensor([3]))
+    torch.testing.assert_close(pools[TAIL][original.slot_id], expected)
+    fork = int(decode.table[len(pools) + TAIL, 0])
+    torch.testing.assert_close(pools[TAIL][fork, :3], expected[:3])
+    arena.abort(write)
+    arena.wait_release(arena.release_pin(pin))
+    # Aborting a longer speculative suffix must not preserve its dirty watermark.
+    write = arena.prepare_transition(refs, fields=((TAIL,),), copy_fields="defer", in_place_fields=(TAIL,))
+    prepare_decode(arena, decode, write)
+    decode.append(TAIL, slice(0, 1), torch.full((1, 3), 7.0), torch.tensor([3]))
+    arena.abort(write)
+    assert int(decode.tail_bounds[TAIL][original.slot_id, 0]) == -2
+    write = arena.prepare_transition(refs, fields=((TAIL,),), copy_fields="defer", in_place_fields=(TAIL,))
+    prepare_decode(arena, decode, write)
+    decode.append(TAIL, slice(0, 1), torch.full((1, 3), 5.0), torch.tensor([2]))
+    refs = arena.publish(write).after_refs
+    torch.testing.assert_close(
+        pools[TAIL][original.slot_id], torch.tensor([[1.0] * 3, [2.0] * 3, [5.0] * 3, [0.0] * 3])
+    )
+    arena.retire(refs)
+
+
+def test_eager_fill_skips_reused_copies_and_chunk_completion_needs_private_tail() -> None:
+    arena, math = arena_and_math()
+    refs = arena.publish(arena.prepare_admission((RESOURCE,))).after_refs
+    pools = arena.pools[RESOURCE]
+    with patch.object(pools, "copy_from", wraps=pools.copy_from) as copy:
+        write = arena.prepare_transition(refs, fields=((TAIL,),), in_place_fields=(TAIL,))
+        assert copy.call_count == 0
+    arena.abort(write)
+    rows = label_rows((IDENTITY,), [1], [1], [1], 0).row_batch
+    for offset in range(4):
+        with patch.object(OverlayTransition, "chunk_offset", return_value=offset):
+            fields = math.in_place_fields(rows, selection(refs))
+        assert (TAIL in fields) == (offset < 3)
+    arena.retire(refs)
+
+
+@pytest.mark.parametrize("same_slot", [False, True])
+def test_contiguous_append_avoids_prefix_cat_on_same_slot(same_slot: bool) -> None:
+    chunk = ChunkUpdate(step, 4, ("weight", "x", "y"))
+    values = {
+        "weight": torch.ones(2, 3),
+        "x": torch.full((1, 3), 2.0),
+        "y": torch.full((1, 2), 3.0),
+        "_pending_rows_x": torch.zeros(4, 3),
+        "_pending_rows_y": torch.zeros(4, 2),
+        "_pending_length": torch.tensor(0),
+    }
+    values["_pending_rows_x"][0].fill_(1)
+    values["_pending_rows_y"][0].fill_(1)
+    dest = values if same_slot else {name: torch.empty_like(value) for name, value in values.items()}
+    with patch("torch.cat", wraps=torch.cat) as cat:
+        result = chunk.contiguous(values, PreparedScan(step, 4), 1, dest)
+    assert cat.call_count == (1 if same_slot else 3)
+    torch.testing.assert_close(result.output, torch.full((1, 2), 6.0))
+    torch.testing.assert_close(dest["_pending_rows_x"], torch.tensor([[1.0] * 3, [2.0] * 3, [0.0] * 3, [0.0] * 3]))
+
+
+@pytest.mark.parametrize("destinations", [(1,), (0, -1, 2)])
+def test_clear_tail_all_destination_lanes(destinations: tuple[int, ...]) -> None:
+    pool = torch.ones(3, 4, 2)
+    bounds = torch.tensor([[4, 3]] * 3)
+    clear_tail(pool, bounds, torch.tensor(destinations))
+    for slot in range(3):
+        assert bool(torch.all(pool[slot] == (0 if slot in destinations else 1)))
+        assert int(bounds[slot, 1]) == (0 if slot in destinations else 3)
+        assert int(bounds[slot, 0]) == 4
+
+
+@pytest.mark.parametrize("left,right,expected", [(1, 4, 4), (None, 4, None), (4, None, None)])
+def test_sparse_mode_merge_keeps_axis_and_max_writes(left: int | None, right: int | None, expected: int | None) -> None:
+    assert merge_write_modes(INDEXED_SPARSE(0, left), INDEXED_SPARSE(0, right)) == INDEXED_SPARSE(0, expected)
+    assert merge_write_modes(INDEXED_SPARSE(0, left), INDEXED_SPARSE(1, right)) == OVERWRITE
+
+
+class SparseTokenChunk(pllm.Workload):
+    memory = pllm.RequestState(fields={"bank": pllm.Field((8, 3), torch.float32, sparse_dim=0)})
+
+    @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+    def step(
+        self, x: torch.Tensor, y: torch.Tensor, bank: torch.Tensor = pllm.parameter("memory", "bank")
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        return x + y, {"bank": bank.index_copy(0, torch.tensor([0], device=x.device), x)}
+
+    @step.chunk_rule(chunk=2)
+    def block(
+        self, x: torch.Tensor, y: torch.Tensor, bank: torch.Tensor = pllm.parameter("memory", "bank")
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        return x + y, {"bank": bank.index_copy(0, torch.tensor([0, 1], device=x.device), x)}
+
+
+def test_binding_merges_token_and_chunk_sparse_limits() -> None:
+    with testing.compile_execution(
+        SparseTokenChunk(), testing.backend_facts(3, layer_count=1, max_rows=8)
+    ) as execution:
+        memory = execution.math.model_sites[0].memory
+        assert isinstance(memory, StepMemory) and memory.recurrence is not None
+        assert memory.recurrence.write_contract.mode("bank") == INDEXED_SPARSE(0, 2)
+
+
+class DenseCarry(pllm.Workload):
+    memory = pllm.RequestState(fields={"value": (3,)})
+
+    @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+    def step(
+        self, x: torch.Tensor, y: torch.Tensor, value: torch.Tensor = pllm.parameter("memory", "value")
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        return x + value, {"value": value + y.sum(0)}
+
+
+@pytest.mark.parametrize("mode", [OVERWRITE, PREFIX_APPEND(0, 3)])
+def test_step_memory_reads_source_and_writes_destination_without_precopy(mode: FieldWriteMode) -> None:
+    facts = testing.backend_facts(3, layer_count=1, max_rows=8, pages=6, memory_bytes=1 << 20)
+    with testing.compile_execution(DenseCarry(), facts) as execution:
+        execution.admit((IDENTITY,))
+        (rewrite,) = execution.math.model_sites
+        memory = rewrite.memory
+        assert isinstance(memory, StepMemory) and memory.recurrence is not None
+        # Both modes use the same full-result schedule; test its split-slot transport independently.
+        contract = replace(memory.recurrence.write_contract, fields=(("value", mode),))
+        rewrite = replace(
+            rewrite, memory=replace(memory, recurrence=replace(memory.recurrence, write_contract=contract))
+        )
+        schedule = StepMemorySchedule(rewrite, execution.arena, 1, 8)
+        rows = label_rows((IDENTITY,), [1], [1], [0], 0)
+        pool = execution.arena.pools[memory.carry.resource]
+        with patch.object(pool, "copy_from", wraps=pool.copy_from) as copy:
+            context = execution.start_step(StepInput(rows.row_batch, rows))
+            execution.advance_to(context, "model.execute")
+            assert copy.call_count == 0
+            write = context.pending_write(memory.carry.resource)
+            assert write is not None and write.deferred is not None
+            schedule.prepare(rows.row_batch, context)
+            src, dst = int(schedule.table[2, 0]), int(schedule.table[3, 0])
+            assert src != dst
+            pool.tensors[0][dst].fill_(123)
+            output = schedule(torch.ones(1, 3), torch.ones(1, 3), ())
+            torch.testing.assert_close(output, torch.ones(1, 3))
+            torch.testing.assert_close(pool.tensors[0][src], torch.zeros(3))
+            torch.testing.assert_close(pool.tensors[0][dst], torch.ones(3))
+            execution.advance_to(context, "next.prepare")
+            execution.finish_step(context)
+            assert copy.call_count == 0
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_mixed_transition_copies_only_the_pinned_lane(abort: bool) -> None:
+    arena, _ = arena_and_math()
+    refs = arena.publish(arena.prepare_admission((RESOURCE, RESOURCE))).after_refs
+    before = tuple(arena.root(ref).pages[TAIL] for ref in refs)
+    pin = arena.pin_exact(refs.take((0,)))
+    pools = arena.pools[RESOURCE]
+    with patch.object(pools, "copy_from", wraps=pools.copy_from) as copy:
+        write = arena.prepare_transition(refs, fields=((TAIL,), (TAIL,)), in_place_fields=(TAIL,))
+    assert copy.call_count == 1
+    assert copy.call_args.args[2].numel() == copy.call_args.args[3].numel() == 1
+    _, slots = arena.slot_matrix(write, write.after_refs)
+    assert slots[0, TAIL] != before[0].slot_id
+    assert slots[1, TAIL] == before[1].slot_id
+    if abort:
+        arena.abort(write)
+    else:
+        refs = arena.publish(write).after_refs
+    arena.wait_release(arena.release_pin(pin))
+    arena.retire(refs)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("destinations", [(1,), (0, -1, 2)])
+def test_cuda_graph_clear_tail_all_destination_lanes(destinations: tuple[int, ...]) -> None:
+    pool = torch.ones(3, 4, 2, device="cuda")
+    bounds = torch.tensor([[4, 3]] * 3, device="cuda")
+    slots = torch.tensor(destinations, device="cuda")
+    clear_tail(pool, bounds, slots)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        clear_tail(pool, bounds, slots)
+    pool.fill_(2)
+    bounds[:, 1].fill_(3)
+    graph.replay()
+    expected = torch.full_like(pool, 2)
+    expected_bounds = torch.tensor([[4, 3]] * 3, device="cuda")
+    for slot in destinations:
+        if slot >= 0:
+            expected[slot].zero_()
+            expected_bounds[slot, 1] = 0
+    torch.testing.assert_close(pool, expected)
+    torch.testing.assert_close(bounds, expected_bounds)
+
+
+@pytest.mark.gpu
+def test_cuda_graph_append_replays_reuse_and_fork_with_fixed_tables() -> None:
+    pool = torch.zeros(2, 4, 3, device="cuda")
+    bounds = torch.full((2, 2), -2, dtype=torch.long, device="cuda")
+    rows = torch.ones(1, 3, device="cuda")
+    sources = torch.zeros(1, dtype=torch.long, device="cuda")
+    destinations = sources.clone()
+    lengths = sources.clone()
+    generations = sources.clone()
+    append_tail(pool, rows, bounds, sources, destinations, lengths, generations)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        append_tail(pool, rows, bounds, sources, destinations, lengths, generations)
+    for length in range(3):
+        lengths.fill_(length)
+        rows.fill_(length + 1)
+        graph.replay()
+    expected = torch.tensor([[1.0] * 3, [2.0] * 3, [3.0] * 3, [0.0] * 3], device="cuda")
+    torch.testing.assert_close(pool[0], expected)
+    destinations.fill_(1)
+    lengths.fill_(3)
+    rows.fill_(4)
+    graph.replay()
+    torch.testing.assert_close(pool[0], expected)
+    torch.testing.assert_close(pool[1, :3], expected[:3])
+    torch.testing.assert_close(pool[1, 3], torch.full((3,), 4.0, device="cuda"))
+
+
+def test_serial_overlay_preserves_same_slot_tensor_identity() -> None:
+    arena, math = arena_and_math()
+    refs = arena.publish(arena.prepare_admission((RESOURCE,))).after_refs
+    fields = (TAIL, LayoutFieldId(2), LayoutFieldId(3))
+    write = arena.prepare_transition(refs, fields=(fields,), copy_fields="defer", in_place_fields=fields[:2])
+    _, slots = arena.slot_matrix(write, write.after_refs)
+    pools = arena.pools[RESOURCE].tensors
+    batch = TensorBatch(selection(write.after_refs), (), write.after_refs, None, deferred=write.deferred)
+    operand = ProjectionOperands(
+        IDENTITY,
+        math.targets[0],
+        HiddenPhase.DECODE,
+        torch.ones(1, 3),
+        torch.ones(1, 2),
+        torch.zeros(2, 3),
+        torch.tensor(False),
+        embedding=torch.empty(0, 0),
+    )
+    with patch.object(OverlayTransition, "chunk_offset", return_value=1), patch("torch.cat", wraps=torch.cat) as cat:
+        OverlayBatch(math).serial((operand,), 0, slots.T, pools, batch, PreparedScan(step, 4))
+    assert cat.call_count == 1  # Only the output concatenation, with no tail-prefix concatenations.
+    arena.abort(write)
+    arena.retire(refs)
