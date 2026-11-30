@@ -245,19 +245,23 @@ class WriteContract:
 
     @property
     def prefix_appends(self) -> tuple[tuple[FieldKey, PrefixAppendWrite], ...]:
-        return tuple((key, mode) for key, mode in self.fields if isinstance(mode, PrefixAppendWrite))
+        prefixes: list[tuple[FieldKey, PrefixAppendWrite]] = []
+        for key, mode in self.fields:
+            match mode:
+                case PrefixAppendWrite():
+                    prefixes.append((key, mode))
+                case _:
+                    continue
+        return tuple(prefixes)
 
     def remap(self, field: Callable[[FieldKey], FieldKey]) -> WriteContract:
-        return WriteContract(
-            tuple(
-                (
-                    field(key),
-                    replace(mode, length_field=field(mode.length_field))
-                    if isinstance(mode, PrefixAppendWrite)
-                    else mode,
-                )
-                for key, mode in self.fields
-            ),
-            resource=self.resource,
-            gate=self.gate,
-        )
+        fields: list[tuple[FieldKey, FieldWriteMode]] = []
+        for key, mode in self.fields:
+            mapped_key = field(key)
+            match mode:
+                case PrefixAppendWrite(length_field=length):
+                    mode = replace(mode, length_field=field(length))
+                case _:
+                    pass
+            fields.append((mapped_key, mode))
+        return WriteContract(tuple(fields), resource=self.resource, gate=self.gate)

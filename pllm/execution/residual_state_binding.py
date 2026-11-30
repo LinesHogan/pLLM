@@ -130,11 +130,14 @@ def analyze_step_memory(operation: Operation, rewrites: list[ResidualRewrite]) -
                     inferred = analysis.write_contract.mode(name) if analysis.source is not None else OVERWRITE
                     if expert is not None:
                         inferred = expert.mode(name)
-                    if inferred.kind == "indexed_sparse":
-                        inferred = replace(inferred, dim=inferred.dim % state[name].ndim)
+                    match inferred:
+                        case IndexedSparseWrite():
+                            dim = inferred.dim % state[name].ndim
+                            inferred = replace(inferred, dim=dim)
+                        case _:
+                            dim = 0
                     source = dict(memory.fields)[name]
                     graph = analysis.source
-                    dim = inferred.dim if inferred.kind == "indexed_sparse" else 0
                     if graph is None:
                         dense_reads.add((str(source.resource), source.view.field))
                     else:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import cast
 
 import torch
 from torch import Tensor
@@ -45,6 +46,13 @@ class StepMemorySchedule(SiteMemorySchedule):
         self._counts = None
         self._buckets = {}
 
+    _exact_width: int | None = None
+
+    @property
+    def _step_memory(self) -> StepMemory:
+        # The constructor narrows the inherited memory slot to StepMemory.
+        return cast(StepMemory, self.memory)
+
     def prepare(self, rows: PackedPhaseRowBatch, context: StateTaskContext) -> None:
         """Stage separate source and destination slots, claiming deferred writes once."""
         resource = self.memory.carry.resource
@@ -58,8 +66,8 @@ class StepMemorySchedule(SiteMemorySchedule):
             packed.setdefault(ref, []).extend(range(start, end))
         positions = write.before_refs.positions(StateRefs.of(tuple(packed)))
         _, slots = context.arena.slot_matrix(write, write.after_refs)
-        memory = self.memory
-        assert isinstance(memory, StepMemory) and memory.recurrence is not None
+        memory = self._step_memory
+        assert memory.recurrence is not None
         changed = dict(memory.recurrence.write_contract.fields)
         width = len(self.views)
         self._counts = tuple(map(len, packed.values()))
@@ -85,63 +93,94 @@ class StepMemorySchedule(SiteMemorySchedule):
         return table[2:] if table.shape[0] == 2 + width else table[2 + width :]
 
     def __call__(self, stream: Tensor, branch: Tensor, invariants: tuple[Tensor, ...]) -> Tensor:
-        assert isinstance(self.memory, StepMemory)
-        if stream.device.type == "cpu" and self.storage.sparse and self._counts is not None:
-            written = torch.empty_like(stream)
-            sources = (*self.memory.invariants(self.rewrite), *self.rewrite.results)
-            for lane, count in enumerate(self._counts):
-                if not count:
-                    continue
-                start = int(self.table[0, lane])
-                indices = self.rows[start : start + count]
-                width = len(self.views)
-                slots = tuple(int(slot) for slot in self.table[2 : 2 + width, lane].unbind())
-                destinations = tuple(int(slot) for slot in self.destination_slots(self.table)[:, lane].unbind())
-                state = {
-                    name: self.storage.sparse_view(source.view.field, slot)
-                    for (name, source), slot in zip(self.memory.fields, slots, strict=True)
-                }
-
-                def select(value: object) -> object:
-                    return value.index_select(0, indices) if isinstance(value, Tensor) else value
-
-                extras: dict[SiteInput, object] = {
-                    source: tree_map(select, value) if isinstance(source, ResultInput) else value
-                    for source, value in zip(sources, invariants, strict=True)
-                }
-                output, updated = self.memory.run(
-                    self.rewrite,
-                    self.rewrite.places[0],
-                    state,
-                    stream.index_select(0, indices),
-                    branch.index_select(0, indices),
-                    extras,
-                )
-                # Snapshot all replacements before copying so simultaneous swaps ({"a": b, "b": a}) stay atomic.
-                staged = {
-                    name: updated[name].clone()
-                    for (name, _), src, slot in zip(self.memory.fields, slots, destinations, strict=True)
-                    if slot >= 0 and (slot != src or updated[name] is not state[name])
-                }
-                for (name, source), slot in zip(self.memory.fields, destinations, strict=True):
-                    if name in staged:
-                        self.storage.sparse_view(source.view.field, slot).copy_(staged[name])
-                written.index_copy_(0, indices, output)
-            return written
-        if not stream.is_cuda and self._counts is not None:
-            written = torch.empty_like(stream)
-            table = self.table[:, : len(self._counts)]
-            for width in sorted(set(self._counts)):
-                if not width:
-                    continue
-                active = table[1] == width
-                self._exact_width = width
-                try:
-                    self.bucket(table, active, width, stream, branch, written, invariants)
-                finally:
-                    self._exact_width = None
-            return written
+        counts = self._counts
+        if counts is not None:
+            if self._use_cpu_sparse(stream):
+                return self._run_cpu_sparse(stream, branch, invariants, counts)
+            if self._use_cpu_exact(stream):
+                return self._run_cpu_exact(stream, branch, invariants, counts)
         return super().__call__(stream, branch, invariants)
+
+    def _use_cpu_sparse(self, stream: Tensor) -> bool:
+        return stream.device.type == "cpu" and bool(self.storage.sparse)
+
+    @staticmethod
+    def _use_cpu_exact(stream: Tensor) -> bool:
+        # Shape estimation on the meta device also uses exact host counts.
+        return not stream.is_cuda
+
+    def _run_cpu_sparse(
+        self, stream: Tensor, branch: Tensor, invariants: tuple[Tensor, ...], counts: tuple[int, ...]
+    ) -> Tensor:
+        memory = self._step_memory
+        written = torch.empty_like(stream)
+        sources = (*memory.invariants(self.rewrite), *self.rewrite.results)
+        for lane, count in enumerate(counts):
+            if not count:
+                continue
+            start = int(self.table[0, lane])
+            indices = self.rows[start : start + count]
+            width = len(self.views)
+            slots = tuple(int(slot) for slot in self.table[2 : 2 + width, lane].unbind())
+            destinations = tuple(int(slot) for slot in self.destination_slots(self.table)[:, lane].unbind())
+            state = {
+                name: self.storage.sparse_view(source.view.field, slot)
+                for (name, source), slot in zip(memory.fields, slots, strict=True)
+            }
+
+            def select(value: object) -> object:
+                return value.index_select(0, indices) if isinstance(value, Tensor) else value
+
+            extras: dict[SiteInput, object] = {
+                source: tree_map(select, value) if isinstance(source, ResultInput) else value
+                for source, value in zip(sources, invariants, strict=True)
+            }
+            output, updated = memory.run(
+                self.rewrite,
+                self.rewrite.places[0],
+                state,
+                stream.index_select(0, indices),
+                branch.index_select(0, indices),
+                extras,
+            )
+            # Snapshot all replacements before copying so simultaneous swaps ({"a": b, "b": a}) stay atomic.
+            staged = {
+                name: updated[name].clone()
+                for (name, _), src, slot in zip(memory.fields, slots, destinations, strict=True)
+                if slot >= 0 and (slot != src or updated[name] is not state[name])
+            }
+            for (name, source), slot in zip(memory.fields, destinations, strict=True):
+                if name in staged:
+                    self.storage.sparse_view(source.view.field, slot).copy_(staged[name])
+            written.index_copy_(0, indices, output)
+        return written
+
+    def _run_cpu_exact(
+        self, stream: Tensor, branch: Tensor, invariants: tuple[Tensor, ...], counts: tuple[int, ...]
+    ) -> Tensor:
+        written = torch.empty_like(stream)
+        table = self.table[:, : len(counts)]
+        for width in sorted(set(counts)):
+            if not width:
+                continue
+            active = table[1] == width
+            self._exact_width = width
+            try:
+                self.bucket(table, active, width, stream, branch, written, invariants)
+            finally:
+                self._exact_width = None
+        return written
+
+    def _can_run_gated(self, width: int) -> bool:
+        memory = self._step_memory
+        return (
+            width == 1
+            and not memory.buffered
+            and memory.recurrence is not None
+            and memory.recurrence.gated is not None
+            and not self.storage.sparse
+            and not self.storage.sparse_entries
+        )
 
     def bucket(
         self,
@@ -153,18 +192,22 @@ class StepMemorySchedule(SiteMemorySchedule):
         written: Tensor,
         invariants: tuple[Tensor, ...],
     ) -> None:
-        memory = self.memory
-        assert isinstance(memory, StepMemory)
-        if (
-            width == 1
-            and not memory.buffered
-            and memory.recurrence is not None
-            and memory.recurrence.gated is not None
-            and not self.storage.sparse
-            and not self.storage.sparse_entries
-        ):
-            self._gated_bucket(table, active, stream, branch, written, invariants)
-            return
+        if self._can_run_gated(width):
+            self._run_gated_bucket(table, active, stream, branch, written, invariants)
+        else:
+            self._run_dense_bucket(table, active, width, stream, branch, written, invariants)
+
+    def _run_dense_bucket(
+        self,
+        table: Tensor,
+        active: Tensor,
+        width: int,
+        stream: Tensor,
+        branch: Tensor,
+        written: Tensor,
+        invariants: tuple[Tensor, ...],
+    ) -> None:
+        memory = self._step_memory
         fields = {
             name: pool.index_select(0, slots)
             for (name, _), pool, slots in zip(memory.fields, self.pools, table[2 : 2 + len(self.views)], strict=True)
@@ -203,7 +246,7 @@ class StepMemorySchedule(SiteMemorySchedule):
             indices.masked_fill(~valid.flatten(), -1),
         )
 
-    def _gated_bucket(
+    def _run_gated_bucket(
         self,
         table: Tensor,
         active: Tensor,
@@ -213,8 +256,8 @@ class StepMemorySchedule(SiteMemorySchedule):
         invariants: tuple[Tensor, ...],
     ) -> None:
         """Execute width-one lanes with masked state and output destinations."""
-        memory = self.memory
-        assert isinstance(memory, StepMemory) and memory.recurrence is not None
+        memory = self._step_memory
+        assert memory.recurrence is not None
         gated = memory.recurrence.gated
         assert gated is not None
         fields = {name: index for index, (name, _) in enumerate(memory.fields)}
@@ -245,7 +288,7 @@ class StepMemorySchedule(SiteMemorySchedule):
             tensors.append(output)
         if tensors:
             copy_pages(
-                torch.cat(tensors),
+                torch.cat(tensors).contiguous(),
                 written,
                 torch.arange(len(active), device=stream.device),
                 indices.masked_fill(~active, -1),
@@ -264,12 +307,11 @@ class StepMemorySchedule(SiteMemorySchedule):
         Candidate tails in a padded bucket have no state or output effect. Decode
         uses a width-one bucket, which never evaluates the chunk rule.
         """
-        memory = self.memory
-        assert isinstance(memory, StepMemory)
+        memory = self._step_memory
         if memory.buffered:
             output, state = memory.run_buffered(self.rewrite, self.rewrite.places[0], state, x, y, count, extras)
             return state, output
-        if getattr(self, "_exact_width", None) is not None:
+        if self._exact_width is not None:
             output, state = memory.run(self.rewrite, self.rewrite.places[0], state, x, y, extras)
             return state, output
         changed = dict(memory.recurrence.write_contract.fields) if memory.recurrence is not None else {}

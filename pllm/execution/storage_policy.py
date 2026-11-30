@@ -12,7 +12,13 @@ from typing import TYPE_CHECKING
 
 from torch.fx import GraphModule, Node
 
-from pllm.contracts.semantic_graph import SemanticTask, StateEffectKind, StateResource, StateSelectionInputSource
+from pllm.contracts.semantic_graph import (
+    SemanticTask,
+    StateEffectKind,
+    StateResource,
+    StateSelectionInputSource,
+    TaskSymbol,
+)
 from pllm.contracts.tensor_layout import (
     LayoutFieldId,
     StateTensorLayout,
@@ -67,8 +73,9 @@ def has_dense_read(graph: GraphModule, placeholder: Node, dim: int) -> bool:
     return False
 
 
-def _blocked(field: LogicalFieldSpec, summary: FieldAccessSummary) -> tuple[IndexedSparseWrite | None, str]:
-    sparse = tuple(mode for mode in summary.write_modes if isinstance(mode, IndexedSparseWrite))
+def _blocked(
+    field: LogicalFieldSpec, summary: FieldAccessSummary, sparse: list[IndexedSparseWrite]
+) -> tuple[IndexedSparseWrite | None, str]:
     if not sparse:
         return None, "No indexed writer was proven."
     first = sparse[0]
@@ -111,15 +118,21 @@ def synthesize_physical_layouts(
                 (resource, field.field_id),
                 FieldAccessSummary(resource, field.field_id, field.name, (), (), False, field.shard or (), False),
             )
-            mode, reason = _blocked(field, summary)
+            sparse: list[IndexedSparseWrite] = []
+            for writer in summary.write_modes:
+                match writer:
+                    case IndexedSparseWrite():
+                        sparse.append(writer)
+                    case _:
+                        continue
+            mode, reason = _blocked(field, summary, sparse)
             explicit = field.storage_hint if isinstance(field.storage_hint, int) else None
             resolved: int | None = None
             if explicit is not None:
                 resolved = explicit
                 origin = "explicit"
-                incompatible = any(
-                    not isinstance(writer, IndexedSparseWrite) or writer.dim % len(field.shape) != explicit
-                    for writer in summary.write_modes
+                incompatible = len(sparse) != len(summary.write_modes) or any(
+                    writer.dim % len(field.shape) != explicit for writer in sparse
                 )
                 reason = (
                     "Dense fallback: a writer does not preserve complete sparse entries."
@@ -148,14 +161,18 @@ def synthesize_physical_layouts(
     return TensorLayoutRequest(tuple(layouts)), decisions
 
 
+_TaskContracts = dict[TaskSymbol, tuple[WriteContract | None, CopyPolicy]]
+
+
 def analyze_field_accesses(
     ctx: WorkloadContext, binding: TensorDeclaration, analyses: tuple[StepMemoryAnalysis, ...] = ()
-) -> dict[tuple[str, int], FieldAccessSummary]:
+) -> tuple[dict[tuple[str, int], FieldAccessSummary], _TaskContracts]:
     """Combine residual, overlay and authored task contracts before storage selection."""
     if not analyses:
         from pllm.execution.residual_state_binding import analyze_step_memories
 
         analyses = analyze_step_memories(ctx, binding)
+    task_contracts: _TaskContracts = {}
     summaries: dict[tuple[str, int], FieldAccessSummary] = {
         (resource, field.field_id): FieldAccessSummary(
             resource,
@@ -215,7 +232,7 @@ def analyze_field_accesses(
         resource = task.writer.resource if task.writer is not None else task.resource
         declaration = next(item for item in binding.graph.tasks if item.symbol == symbol)
         contract, policy = resolve_task_write_policy(binding, task, declaration, resource)
-        binding.task_write_policies[symbol] = contract, policy
+        task_contracts[symbol] = contract, policy
         covered.add(str(symbol))
         if contract is not None:
             add(str(symbol), contract)
@@ -267,7 +284,12 @@ def analyze_field_accesses(
             for _, source in result.producer.inputs:
                 if isinstance(source, StateInput):
                     dense(str(source.resource), source.view.field)
-    return summaries
+    return summaries, task_contracts
+
+
+def install_task_copy_policies(binding: TensorDeclaration, task_contracts: _TaskContracts) -> None:
+    """Install the contracts and copy policies resolved during logical analysis."""
+    binding.task_write_policies.update(task_contracts)
 
 
 def resolve_task_write_policy(

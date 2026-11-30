@@ -368,6 +368,47 @@ class GradientUpdate:
         return UpdateOutput(output, updates > 0, updates, trained, {"tail_rows": length.clone()})
 
 
+@dataclass(frozen=True, slots=True)
+class _ChunkStepPlan:
+    all_fields: tuple[LayoutFieldId, ...]
+    row_fields: tuple[tuple[LayoutFieldId, ...], ...] | None
+    in_place_fields: tuple[LayoutFieldId, ...]
+
+    def written_fields(
+        self, resource: StateResource, selection: RequestStateSelection, selected: tuple[int, ...]
+    ) -> tuple[tuple[LayoutFieldId, ...], ...]:
+        if self.row_fields is None:
+            return (self.all_fields,) * len(selected)
+        by_state = dict(zip(selection.for_resource(resource).state_indices, self.row_fields, strict=True))
+        return tuple(by_state[index] for index in selected)
+
+
+def _analyze_chunk_rows(
+    transition: OverlayTransition, rows: PackedPhaseRowBatch, selection: RequestStateSelection
+) -> _ChunkStepPlan:
+    contract = transition.write_contract
+    fields = tuple(LayoutFieldId(int(field)) for field, _ in contract.fields)
+    prefixes = contract.prefix_appends
+    if not prefixes:
+        return _ChunkStepPlan(fields, None, ())
+
+    prefix_fields = {field for field, _ in prefixes}
+    tail_fields = prefix_fields | {mode.length_field for _, mode in prefixes}
+    tails = tuple(field for field in fields if field in tail_fields or contract.mode(field).requires_pre_copy)
+    reusable = prefix_fields.copy()
+    counts = Counter(row.identity for row in rows.rows if row.phase in transition.phases)
+    row_fields: list[tuple[LayoutFieldId, ...]] = []
+    for row in selection.rows:
+        count = counts[row.identity]
+        offset = transition.chunk_offset(row, count)
+        pending = {
+            field for field, mode in prefixes if offset is not None and offset % mode.capacity + count < mode.capacity
+        }
+        row_fields.append(tails if pending == prefix_fields else fields)
+        reusable.intersection_update(pending)
+    return _ChunkStepPlan(fields, tuple(row_fields), tuple(LayoutFieldId(int(f)) for f, _ in prefixes if f in reusable))
+
+
 class ProjectionTask:
     """One invocation's projection segments; private writes remain owned by StateExecution."""
 
@@ -385,12 +426,13 @@ class ProjectionTask:
     def prepare(self, math: OverlayTransition) -> tuple[TensorBatch, Slots | None]:
         """Open the private transition before replay; carries with incomplete chunks stay shared."""
         selection = self.context.selection.scoped(math.resource)
-        written = math.row_written_fields(self.rows.row_batch, selection, tuple(range(len(selection.refs))))
+        plan = _analyze_chunk_rows(math, self.rows.row_batch, selection)
+        written = plan.written_fields(math.resource, selection, tuple(range(len(selection.refs))))
         write = self.context.prepare_owned_write(
             selection.refs,
             fields=written,
             copy_fields=math.write_contract.copy_policy,
-            in_place_fields=math.in_place_fields(self.rows.row_batch, selection),
+            in_place_fields=plan.in_place_fields,
         )
         batch = read_batch(self.context, "private", math.resource, defer_copies=True)
         generations = self.context.arena.write_generations(write, math.resource) if write.deferred is not None else None
@@ -632,35 +674,11 @@ class OverlayTransition:
         self, rows: PackedPhaseRowBatch, selection: RequestStateSelection, selected: tuple[int, ...]
     ) -> tuple[tuple[LayoutFieldId, ...], ...]:
         """Share unchanged chunk carries; tails still receive private writable pages."""
-        contract = self.write_contract
-        fields = tuple(LayoutFieldId(int(field)) for field, _ in contract.fields)
-        prefixes = contract.prefix_appends
-        if not prefixes:
-            return (fields,) * len(selected)
-        tail_fields = {key for key, _ in prefixes} | {mode.length_field for _, mode in prefixes}
-        tails = tuple(field for field in fields if field in tail_fields or contract.mode(field).requires_pre_copy)
-        counts = Counter(row.identity for row in rows.rows if row.phase in self.phases)
-        by_state = dict(zip(selection.for_resource(self.resource).state_indices, selection.rows, strict=True))
-        writes: list[tuple[LayoutFieldId, ...]] = []
-        for index in selected:
-            row = by_state[index]
-            count = counts[row.identity]
-            offset = self.chunk_offset(row, count)
-            complete = offset is None or any(offset % mode.capacity + count >= mode.capacity for _, mode in prefixes)
-            writes.append(fields if complete else tails)
-        return tuple(writes)
+        return _analyze_chunk_rows(self, rows, selection).written_fields(self.resource, selection, selected)
 
     def in_place_fields(self, rows: PackedPhaseRowBatch, selection: RequestStateSelection) -> tuple[LayoutFieldId, ...]:
         """Reuse tails only when every selected span preserves its incoming prefix on abort."""
-        prefixes = self.write_contract.prefix_appends
-        counts = Counter(row.identity for row in rows.rows if row.phase in self.phases)
-        offsets = tuple((self.chunk_offset(row, counts[row.identity]), counts[row.identity]) for row in selection.rows)
-        # Completing a chunk clears its old prefix. Unknown frontiers also need private storage.
-        return tuple(
-            LayoutFieldId(int(field))
-            for field, mode in prefixes
-            if all(offset is not None and offset % mode.capacity + count < mode.capacity for offset, count in offsets)
-        )
+        return _analyze_chunk_rows(self, rows, selection).in_place_fields
 
     def written_fields(
         self, data: TensorFrame, selection: RequestStateSelection, selected: tuple[int, ...]

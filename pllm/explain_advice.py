@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 from pllm.contracts.semantic_graph import TaskSymbol
-from pllm.contracts.write_contract import DeferCopies, get_op_contract
+from pllm.contracts.write_contract import DeferCopies, WriteContract, get_op_contract
 from pllm.cost_estimates import CostEstimate
 
 if TYPE_CHECKING:
@@ -106,20 +106,25 @@ def advice(binding: TensorDeclaration, costs: Mapping[str, EstimatedTask]) -> tu
             'If every element is replaced without reading its old value, declare @pllm.op_contract(writes="overwrite"). '
             "For an accumulating update, set chunk= to the number of rows per complete update."
         )
-        if gate is not None:
-            reason = f"The update can be skipped by {gate!r}; this write path preserves old values for skipped calls."
-            suggestion = (
-                "Move unconditional full-field replacements into a separate update method; "
-                f"keep when={gate!r} on the conditional method."
-            )
-        elif contract is not None and isinstance(contract.copy_policy, DeferCopies):
-            reason = (
-                "The write contract permits replacement, but this write path still borrows initialized state pages."
-            )
-            suggestion = (
-                "Return complete replacement tensors with @pllm.write(...), or use chunk= on an accumulating update "
-                "to give the writer separate output pages."
-            )
+        match gate, contract:
+            case _ if gate is not None:
+                reason = (
+                    f"The update can be skipped by {gate!r}; this write path preserves old values for skipped calls."
+                )
+                suggestion = (
+                    "Move unconditional full-field replacements into a separate update method; "
+                    f"keep when={gate!r} on the conditional method."
+                )
+            case None, WriteContract(copy_policy=DeferCopies()):
+                reason = (
+                    "The write contract permits replacement, but this write path still borrows initialized state pages."
+                )
+                suggestion = (
+                    "Return complete replacement tensors with @pllm.write(...), or use chunk= on an accumulating update "
+                    "to give the writer separate output pages."
+                )
+            case _:
+                pass
         result.append(
             ExplainAdvice(
                 target,

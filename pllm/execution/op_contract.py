@@ -5,11 +5,56 @@ from __future__ import annotations
 import ast
 import inspect
 import textwrap
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import partial
-from typing import Any, cast
+from types import FunctionType
+from typing import cast
 
 from pllm.contracts.write_contract import FieldKey, OpContract, WriteContract, WriteKind, get_op_contract
+
+
+def _forwarded_call(function: FunctionType) -> tuple[ast.FunctionDef, ast.Call] | None:
+    try:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+    except (OSError, TypeError, SyntaxError):
+        return None
+    match tree.body:
+        case [ast.FunctionDef() as definition]:
+            match definition.body:
+                case [ast.Return(value=ast.Call() as call)] | [
+                    ast.Expr(value=ast.Constant()),
+                    ast.Return(value=ast.Call() as call),
+                ]:
+                    return definition, call
+                case _:
+                    return None
+        case _:
+            return None
+
+
+def _forwarded_arguments(
+    helper: Callable[..., object], call: ast.Call
+) -> tuple[inspect.Signature, dict[str, str]] | None:
+    args: list[str] = []
+    kwargs: dict[str, str] = {}
+    for arg in call.args:
+        match arg:
+            case ast.Name(id=name):
+                args.append(name)
+            case _:
+                return None
+    for keyword in call.keywords:
+        match keyword:
+            case ast.keyword(arg=str() as key, value=ast.Name(id=name)):
+                kwargs[key] = name
+            case _:
+                return None
+    try:
+        signature = inspect.signature(helper)
+        bound = signature.bind(*args, **kwargs)
+    except (TypeError, ValueError):
+        return None
+    return signature, {name: value for name, value in bound.arguments.items() if isinstance(value, str)}
 
 
 def authored_write_contract(fn: object, fields: Mapping[str, FieldKey], *, resource: str = "") -> WriteContract | None:
@@ -24,57 +69,40 @@ def authored_write_contract(fn: object, fields: Mapping[str, FieldKey], *, resou
     if isinstance(fn, partial):
         # Bound arguments can hide a state field or predicate; do not infer through them.
         return None
-    owner = fn.__self__ if inspect.ismethod(fn) else None
-    function = fn.__func__ if inspect.ismethod(fn) else fn
+    owner, function = (fn.__self__, fn.__func__) if inspect.ismethod(fn) else (None, fn)
     if not inspect.isfunction(function):
         return None
-    try:
-        tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
-    except (OSError, TypeError, SyntaxError):
+    parsed = _forwarded_call(function)
+    if parsed is None:
         return None
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
-        return None
-    body = tree.body[0].body
-    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
-        body = body[1:]
-    if len(body) != 1 or not isinstance(body[0], ast.Return) or not isinstance(body[0].value, ast.Call):
-        return None
-    call = body[0].value
+    definition, call = parsed
     closure = inspect.getclosurevars(function)
-    names: dict[str, Any] = {**closure.globals, **closure.nonlocals}
-    if isinstance(call.func, ast.Name):
-        helper = names.get(call.func.id)
-    elif (
-        owner is not None
-        and isinstance(call.func, ast.Attribute)
-        and isinstance(call.func.value, ast.Name)
-        and tree.body[0].args.args
-        and call.func.value.id == tree.body[0].args.args[0].arg
-    ):
-        # Do not invoke descriptors or properties during discovery.
-        helper = inspect.getattr_static(owner, call.func.attr, None)
-        if isinstance(helper, (staticmethod, classmethod)):
-            helper = cast(Any, helper).__func__
-        elif inspect.isfunction(helper):
-            helper = helper.__get__(owner)
-    else:
-        return None
+    match call.func:
+        case ast.Name(id=name):
+            names: dict[str, object] = {**closure.globals, **closure.nonlocals}
+            helper = names.get(name)
+        case ast.Attribute(value=ast.Name(id=name), attr=attr) if (
+            owner is not None and definition.args.args and name == definition.args.args[0].arg
+        ):
+            # Do not invoke descriptors or properties during discovery.
+            helper = inspect.getattr_static(owner, attr, None)
+            match helper:
+                case staticmethod() | classmethod():
+                    descriptor = cast("staticmethod[..., object] | classmethod[object, ..., object]", helper)
+                    helper = descriptor.__func__
+                case _ if inspect.isfunction(helper):
+                    helper = helper.__get__(owner)
+                case _:
+                    pass
+        case _:
+            return None
     contract = get_op_contract(helper)
     if contract is None or not callable(helper):
         return None
-    if any(not isinstance(arg, ast.Name) for arg in call.args) or any(
-        keyword.arg is None or not isinstance(keyword.value, ast.Name) for keyword in call.keywords
-    ):
+    arguments = _forwarded_arguments(helper, call)
+    if arguments is None:
         return None
-    try:
-        signature = inspect.signature(helper)
-        bound = signature.bind(
-            *(arg.id for arg in call.args if isinstance(arg, ast.Name)),
-            **{kw.arg: kw.value.id for kw in call.keywords if kw.arg is not None and isinstance(kw.value, ast.Name)},
-        )
-    except (TypeError, ValueError):
-        return None
-    forwarded = {name: value for name, value in bound.arguments.items() if isinstance(value, str)}
+    signature, forwarded = arguments
     modes: dict[str, WriteKind]
     if isinstance(contract.writes, str):
         mode = contract.writes
