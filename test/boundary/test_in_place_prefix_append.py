@@ -484,7 +484,7 @@ def test_in_place_write_blocks_late_pin_and_abort_restores_exact_snapshot() -> N
         torch.tensor(False),
         embedding=torch.empty(0, 0),
     )
-    with patch.object(OverlayTransition, "chunk_offset", return_value=2):
+    with patch.object(OverlayTransition, "chunk_offset", return_value=6):
         OverlayBatch(math).serial((serial_operand,), 0, serial_slots.T, pools, serial_batch, PreparedScan(step, 4))
     arena.abort(write_serial)
     pin = arena.pin_exact(refs)
@@ -547,3 +547,49 @@ def test_deferred_decode_prepare_handles_unchunked_overwrite_overlay() -> None:
         prepare_decode(execution.arena, decode, write)
         execution.arena.abort(write)
         execution.retire((IDENTITY,))
+
+
+def test_partial_lane_direct_append_abort_preserves_untouched_lane() -> None:
+    arena, math = arena_and_math()
+    id0, id1 = IDENTITY, RequestIdentity("req-1", 1, 0)
+    refs = arena.publish(arena.prepare_admission((RESOURCE, RESOURCE))).after_refs
+    pools = arena.pools[RESOURCE].tensors
+    with patch("pllm.execution.overlay_batch.PinnedStaging", CPUStaging):
+        decode = DecodeOverlay(math, 0, pools, {}, 2, TensorPolicy(), ())
+
+    def prepare_two(write: PageWrite) -> None:
+        _, slots = arena.slot_matrix(write, write.after_refs)
+        rows = label_rows((id0, id1), [1, 1], [1, 1], [1, 1], 0).row_batch
+        sel = RequestStateSelection(
+            PackedRows(rows, np.array([0, 1], dtype=np.int64)),
+            (ResourceSelection(RESOURCE, {}, write.after_refs, np.array([0, 1], dtype=np.int64)),),
+        )
+        batch = TensorBatch(
+            sel,
+            (),
+            write.after_refs,
+            None,
+            field_slots=lambda field: (pools[field], tuple(int(s) for s in slots[:, field])),
+            deferred=write.deferred,
+        )
+        decode.reserve()
+        decode.prepare(batch, (id0, id1), arena.write_generations(write, RESOURCE))
+
+    for length in range(2):
+        write = arena.prepare_transition(refs, fields=((TAIL,), (TAIL,)), copy_fields="defer", in_place_fields=(TAIL,))
+        prepare_two(write)
+        decode.append(TAIL, slice(0, 2), torch.full((2, 3), float(length + 1)), torch.tensor([length, length]))
+        refs = arena.publish(write).after_refs
+    expected = torch.tensor([[1.0] * 3, [2.0] * 3, [0.0] * 3, [0.0] * 3])
+    write = arena.prepare_transition(refs, fields=((TAIL,), (TAIL,)), copy_fields="defer", in_place_fields=(TAIL,))
+    prepare_two(write)
+    # Only lane 0 appends before abort; lane 1 must keep its committed prefix intact.
+    decode.append(TAIL, slice(0, 1), torch.full((1, 3), 9.0), torch.tensor([2]))
+    arena.abort(write)
+    pin = arena.pin_exact(refs)
+    try:
+        torch.testing.assert_close(arena.snapshot(pin, refs[0])[TAIL], expected)
+        torch.testing.assert_close(arena.snapshot(pin, refs[1])[TAIL], expected)
+    finally:
+        arena.wait_release(arena.release_pin(pin))
+    arena.retire(refs)

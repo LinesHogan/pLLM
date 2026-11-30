@@ -775,9 +775,11 @@ def test_tp_stateful_residual_and_lookahead(monkeypatch, m4_reference):
             if tp == 2:
                 # Every retired carry across both resources must be bitwise identical across TP ranks.
                 assert len(carries) == 2 and carries[0] and carries[0] == carries[1]
-        by_layout: dict[int, list[torch.Tensor]] = {}
-        for layout_id, _, fields in carries[0]:
-            by_layout.setdefault(layout_id, []).append(torch.frombuffer(bytearray(fields[0]), dtype=torch.float32))
+        by_layout: dict[int, dict[int, torch.Tensor]] = {}
+        for layout_id, lineage_id, fields in carries[0]:
+            by_layout.setdefault(layout_id, {})[lineage_id] = torch.frombuffer(
+                bytearray(fields[0]), dtype=torch.float32
+            )
         # Both `memory` and `memory_late` resources must be captured for all prompts.
         assert len(by_layout) == 2 and all(len(items) == len(PROMPTS) for items in by_layout.values())
         observed.append((tokens(output), _m4_scores(output), tokens(greedy_out), by_layout))
@@ -789,7 +791,9 @@ def test_tp_stateful_residual_and_lookahead(monkeypatch, m4_reference):
     torch.testing.assert_close(observed[1][1], observed[0][1], rtol=0, atol=m4_reference.max().item() + 2 * rounding)
     max_carry_diff = 0.0
     for layout_id in sorted(observed[0][3]):
-        for c1, c2 in zip(observed[0][3][layout_id], observed[1][3][layout_id], strict=True):
+        assert set(observed[0][3][layout_id]) == set(observed[1][3][layout_id])
+        for lineage_id in sorted(observed[0][3][layout_id]):
+            c1, c2 = observed[0][3][layout_id][lineage_id], observed[1][3][layout_id][lineage_id]
             max_carry_diff = max(max_carry_diff, (c1 - c2).abs().max().item())
             torch.testing.assert_close(c2, c1, rtol=0, atol=5e-2)
     print(
