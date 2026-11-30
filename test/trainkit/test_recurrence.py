@@ -1,0 +1,173 @@
+"""Test chunk routing, sparse states, and projection-based derivative checks.
+Read test_scan.py next for independently differentiated parallel recurrences.
+"""
+
+from collections.abc import Mapping
+from typing import cast
+
+import pytest
+import torch
+from torch import Tensor
+from torch.autograd.function import FunctionCtx
+
+from pllm_trainkit import EquivalenceFailure, EquivalencePass, affine_scan, run_chunked, verify_chunk_equivalence
+from pllm_trainkit._rules import sequential
+from test.trainkit.helpers import backward, coupled, custom_add
+
+
+@pytest.mark.parametrize("length,chunk", [(6, 3), (7, 3), (2, 4), (1, 4), (1, 1), (5, 1)])
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_run_routing_and_sparse_state(length: int, chunk: int, checkpoint: bool) -> None:
+    calls: list[int] = []
+
+    def step(x: Tensor, state: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        h = custom_add(x, 0.5 * state["h"])
+        return h.sin(), {"h": h}
+
+    def chunk_rule(x: Tensor, state: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        calls.append(x.shape[1])
+        h = affine_scan(torch.full_like(x, 0.5), x, carry=state["h"])
+        return h.sin(), {"h": h[:, -1]}
+
+    x = torch.randn(2, length, 3, dtype=torch.float64, requires_grad=True)
+    state = {"h": torch.randn(2, 3, dtype=torch.float64, requires_grad=True), "fixed": torch.ones(1)}
+    y, end = run_chunked(step, chunk_rule, x, state, chunk=chunk, checkpoint=checkpoint)
+    expected, reference = sequential(step, x, state)
+    assert calls == [chunk] * (length // chunk if length > 1 else 0)
+    assert end["fixed"] is state["fixed"]
+    torch.testing.assert_close(y, expected)
+    torch.testing.assert_close(end["h"], reference["h"])
+    weight = torch.randn_like(y)
+    grads = torch.autograd.grad((y * weight).sum() + end["h"].square().sum(), (x, state["h"]))
+    ref_grads = torch.autograd.grad((expected * weight).sum() + reference["h"].square().sum(), (x, state["h"]))
+    for a, b in zip(grads, ref_grads, strict=True):
+        torch.testing.assert_close(a, b)
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.bfloat16])
+def test_nonlinear_coupled_parity(dtype: torch.dtype) -> None:
+    generator = torch.Generator().manual_seed(17)
+    parameter = (torch.randn(3, 3, generator=generator, dtype=dtype) * 0.1).requires_grad_()
+    x = torch.randn(2, 5, 3, generator=generator, dtype=dtype)
+    state = {
+        "h": torch.randn(2, 3, generator=generator, dtype=dtype) * 0.1,
+        "s": torch.randn(2, 3, 3, generator=generator, dtype=dtype) * 0.1,
+        "fixed": torch.ones(1, dtype=dtype),
+    }
+    step, chunk = coupled(parameter)
+    rng = torch.random.get_rng_state().clone()
+    result = verify_chunk_equivalence(
+        step, chunk, x, state, params=(parameter,), bf16_cosine=0.99, bf16_relative_l2=0.05
+    )
+    assert isinstance(result, EquivalencePass), result
+    assert "state_only/grad_params[0]" in result.checks
+    assert "output_only/grad_state[h]" in result.checks
+    assert parameter.grad is None
+    assert torch.equal(rng, torch.random.get_rng_state())
+
+
+class WrongGradient(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: FunctionCtx, value: Tensor) -> Tensor:
+        return value.clone()
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, *grad_outputs: Tensor) -> Tensor:
+        return grad_outputs[0].flip(-1)
+
+
+@pytest.mark.parametrize("bug", ["forward", "transpose", "output_grad", "state_grad", "param_grad"])
+def test_verifier_catches_bugs(bug: str) -> None:
+    parameter = torch.tensor([[0.2, 0.3], [-0.1, 0.4]], dtype=torch.float64, requires_grad=True)
+    step, chunk = coupled(parameter)
+    x = torch.randn(2, 4, 2, dtype=torch.float64)
+    state = {"h": torch.zeros(2, 2, dtype=torch.float64), "s": torch.eye(2, dtype=torch.float64).repeat(2, 1, 1)}
+
+    def broken(value: Tensor, carry: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        if bug == "transpose":
+            _, transposed = coupled(parameter.T)
+            return transposed(value, carry)
+        if bug == "param_grad":
+            _, detached = coupled(parameter.detach())
+            return detached(value, carry)
+        y, updates = chunk(value, carry)
+        match bug:
+            case "forward":
+                return y + 0.1, updates
+            case "output_grad":
+                return cast(Tensor, WrongGradient.apply(y)), updates
+            case "state_grad":
+                return y, {key: tensor.detach() for key, tensor in updates.items()}
+            case _:
+                raise AssertionError(bug)
+
+    result = verify_chunk_equivalence(step, broken, x, state, params=(parameter,))
+    assert isinstance(result, EquivalenceFailure)
+    assert result.diagnostics
+    if bug.endswith("grad"):
+        assert all("grad_" in message for message in result.diagnostics)
+    if bug == "output_grad":
+        assert any("output_only/" in message for message in result.diagnostics)
+    if bug == "state_grad":
+        assert any("state_only/" in message for message in result.diagnostics)
+    if bug == "param_grad":
+        assert any("grad_params[0]" in message for message in result.diagnostics)
+
+
+def test_invalid_inputs_forward_only_and_state_keys() -> None:
+    step, chunk = coupled(torch.eye(2))
+    state = {"h": torch.zeros(1, 2), "s": torch.eye(2).unsqueeze(0)}
+    x = torch.ones(1, 3, 2)
+    for length, size in [(0, 2), (3, 0), (3, -1)]:
+        with pytest.raises(ValueError):
+            run_chunked(step, chunk, x[:, :length], state, chunk=size)
+    assert isinstance(verify_chunk_equivalence(step, chunk, x, state, check_grads=False), EquivalencePass)
+
+    def extra(value: Tensor, carry: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        y, update = chunk(value, carry)
+        return y, {**update, "extra": value[:, -1]}
+
+    result = verify_chunk_equivalence(step, extra, x, state)
+    assert isinstance(result, EquivalenceFailure) and "state keys" in result.diagnostics[0]
+    x.requires_grad_()
+    y, _ = run_chunked(step, chunk, x, state, chunk=2, checkpoint=True)
+    backward(y.square().sum())
+    assert x.grad is not None
+
+
+class InvalidBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: FunctionCtx, value: Tensor) -> Tensor:
+        return value.clone()
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, *grad_outputs: Tensor) -> Tensor:
+        return grad_outputs[0][..., :1]
+
+
+def test_invalid_backward_reports_failure() -> None:
+    step, chunk = coupled(torch.eye(2, dtype=torch.float64))
+    x = torch.randn(1, 3, 2, dtype=torch.float64)
+    state = {"h": torch.zeros(1, 2, dtype=torch.float64), "s": torch.eye(2, dtype=torch.float64).unsqueeze(0)}
+
+    def broken(value: Tensor, carry: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        y, update = chunk(value, carry)
+        return cast(Tensor, InvalidBackward.apply(y)), update
+
+    result = verify_chunk_equivalence(step, broken, x, state)
+    assert isinstance(result, EquivalenceFailure)
+    assert "backward failed" in result.diagnostics[0]
+
+
+def test_equivalence_catches_detached_gradients_inside_no_grad() -> None:
+    def step(value: Tensor, carry: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        return 2.0 * value, {}
+
+    def detached_chunk(value: Tensor, carry: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        return (2.0 * value).detach(), {}
+
+    x = torch.ones(1, 3, 2)
+    with torch.no_grad():
+        result = verify_chunk_equivalence(step, detached_chunk, x, {}, check_grads=True)
+    assert isinstance(result, EquivalenceFailure)
+    assert any("grad_x" in line for line in result.diagnostics)
