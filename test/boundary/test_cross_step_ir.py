@@ -545,3 +545,15 @@ def test_broadcast_and_dtype_promoting_where_branches_are_not_misextracted() -> 
     )
     assert d_result.write_contract.mode("state") == OVERWRITE
     assert d_result.transitions == ()
+
+
+def test_meta_device_factory_skips_gated_graph_installation() -> None:
+    def step(state: torch.Tensor, x: torch.Tensor):
+        offset = torch.arange(3, device=state.device, dtype=state.dtype)
+        return state + offset, (torch.where(x.sum() > 0, state + offset + x, state),)
+
+    result = analyze_pure_transition(
+        step, (torch.empty(3, device="meta"), torch.empty(3, device="meta")), state_fields=("state",)
+    )
+    assert result.write_contract.mode("state") == OVERWRITE
+    assert result.transitions == ()

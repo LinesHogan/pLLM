@@ -950,7 +950,7 @@ def custom_residual(
     Omitted fields retain their storage. Attach @method.chunk_rule(chunk=K) to a
     second method with the same marker signature to process full prefill chunks;
     tails and decode always run the single-token method. Fields may have different dtypes.
-    Multiple target layers advance the same declared state in model execution order.
+    Use one target site per declared state.
 
     With `state` and explicit legacy `chunk`, the method is a stateful sublayer at one site: it
     sees one chunk of one request, `write(x, y, carry=pllm.parameter(state, ...), ...) -> (stream, next carry)`,

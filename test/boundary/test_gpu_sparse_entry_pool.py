@@ -446,3 +446,27 @@ def test_gated_schedule_ptts_prepare_and_publication() -> None:
             execution.finish_step(context)
             (ref,) = execution.latest((identity,))
             assert torch.equal(execution.snapshot(ref)[0], state)
+
+
+def test_sparse_entry_oob_index_parity_and_atomic_dense_init(device_name: str) -> None:
+    device = _device(device_name)
+    pool = SparseEntryPool((4, 3), 0, 2, 6, device=device)
+    pool.init_zero_slots([0])
+    plan = pool.prepare_step([0], [0], 3)
+    ids = torch.tensor([[1, 4, -1]], device=device)
+    values = torch.tensor([[[1.0, 2.0, 3.0], [9.0, 9.0, 9.0], [8.0, 8.0, 8.0]]], device=device)
+    pool.scatter(plan, ids, values)
+    pool.commit_step(plan, ids, plan.out_replaced)
+    gathered = pool.gather(torch.tensor([0], device=device), ids)
+    torch.testing.assert_close(gathered[0, 0].cpu(), torch.tensor([1.0, 2.0, 3.0]))
+    torch.testing.assert_close(gathered[0, 1].cpu(), torch.zeros(3))
+    torch.testing.assert_close(gathered[0, 2].cpu(), torch.zeros(3))
+    # Exhaust remaining capacity on slot 1, then verify a failing init_dense_slot leaves slot 0 intact.
+    pool.init_dense_slot(1, torch.ones((4, 3), device=device))
+    with pytest.raises(RuntimeError, match="sparse entry capacity exhausted"):
+        pool.init_dense_slot(0, torch.full((4, 3), 5.0, device=device))
+    materialized = pool.materialize(torch.tensor([0], device=device))[0].cpu()
+    torch.testing.assert_close(materialized[1], torch.tensor([1.0, 2.0, 3.0]))
+    torch.testing.assert_close(materialized[0], torch.zeros(3))
+    pool.release_slots([0, 1])
+    assert pool.free_entries == 6

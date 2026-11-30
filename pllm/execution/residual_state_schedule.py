@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import cast
 
 import torch
 from torch import Tensor
@@ -13,8 +12,9 @@ from pllm.contracts.packed_rows import PackedPhaseRowBatch
 from pllm.contracts.state_ref import StateRef
 from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.gated_transition import execute_gated_transition
-from pllm.execution.model_sites import ResidualRewrite, ResultInput, SiteInput
+from pllm.execution.model_sites import ResidualRewrite, ResultInput, SiteInput, TensorTree
 from pllm.execution.ptts.page_bundle import PageBundleArena
+from pllm.execution.ptts.slot_pools import SlotPools
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.residual_state import StepMemory
 from pllm.execution.site_memory import SiteMemorySchedule, request_spans
@@ -32,7 +32,7 @@ class StepMemorySchedule(SiteMemorySchedule):
         self.rewrite = rewrite
         self.name = rewrite.name
         self.views = tuple(source.view for source in memory.carries)
-        self.storage = arena.pools[memory.carry.resource]
+        self.storage: SlotPools | None = arena.pools[memory.carry.resource]
         self.pools = tuple(
             self.storage.tensors[view.field]
             if view.field in self.storage.sparse
@@ -50,16 +50,19 @@ class StepMemorySchedule(SiteMemorySchedule):
 
     @property
     def _step_memory(self) -> StepMemory:
-        # The constructor narrows the inherited memory slot to StepMemory.
-        return cast(StepMemory, self.memory)
+        memory = self.memory
+        assert isinstance(memory, StepMemory)
+        return memory
 
     def prepare(self, rows: PackedPhaseRowBatch, context: StateTaskContext) -> None:
         """Stage separate source and destination slots, claiming deferred writes once."""
         resource = self.memory.carry.resource
         write = context.pending_write(resource)
         assert write is not None
-        selection = context.selection.for_resource(resource)
-        indices = dict(zip((row.identity for row in context.selection.rows), selection.state_indices, strict=True))
+        selection = context.selection.scoped(resource)
+        indices = dict(
+            zip((row.identity for row in selection.rows), selection.for_resource(resource).state_indices, strict=True)
+        )
         packed: dict[StateRef, list[int]] = {}
         for start, end in request_spans(rows):
             ref = selection.refs[int(indices[rows.identity(start)])]
@@ -92,7 +95,7 @@ class StepMemorySchedule(SiteMemorySchedule):
         width = len(self.views)
         return table[2:] if table.shape[0] == 2 + width else table[2 + width :]
 
-    def __call__(self, stream: Tensor, branch: Tensor, invariants: tuple[Tensor, ...]) -> Tensor:
+    def __call__(self, stream: Tensor, branch: Tensor, invariants: tuple[TensorTree, ...]) -> Tensor:
         counts = self._counts
         if counts is not None:
             if self._use_cpu_sparse(stream):
@@ -102,7 +105,7 @@ class StepMemorySchedule(SiteMemorySchedule):
         return super().__call__(stream, branch, invariants)
 
     def _use_cpu_sparse(self, stream: Tensor) -> bool:
-        return stream.device.type == "cpu" and bool(self.storage.sparse)
+        return stream.device.type == "cpu" and self.storage is not None and bool(self.storage.sparse)
 
     @staticmethod
     def _use_cpu_exact(stream: Tensor) -> bool:
@@ -110,8 +113,10 @@ class StepMemorySchedule(SiteMemorySchedule):
         return not stream.is_cuda
 
     def _run_cpu_sparse(
-        self, stream: Tensor, branch: Tensor, invariants: tuple[Tensor, ...], counts: tuple[int, ...]
+        self, stream: Tensor, branch: Tensor, invariants: tuple[TensorTree, ...], counts: tuple[int, ...]
     ) -> Tensor:
+        storage = self.storage
+        assert storage is not None
         memory = self._step_memory
         written = torch.empty_like(stream)
         sources = (*memory.invariants(self.rewrite), *self.rewrite.results)
@@ -124,14 +129,14 @@ class StepMemorySchedule(SiteMemorySchedule):
             slots = tuple(int(slot) for slot in self.table[2 : 2 + width, lane].unbind())
             destinations = tuple(int(slot) for slot in self.destination_slots(self.table)[:, lane].unbind())
             state = {
-                name: self.storage.sparse_view(source.view.field, slot)
+                name: storage.sparse_view(source.view.field, slot)
                 for (name, source), slot in zip(memory.fields, slots, strict=True)
             }
 
-            def select(value: object) -> object:
-                return value.index_select(0, indices) if isinstance(value, Tensor) else value
+            def select(value: Tensor) -> Tensor:
+                return value.index_select(0, indices)
 
-            extras: dict[SiteInput, object] = {
+            extras: dict[SiteInput, TensorTree] = {
                 source: tree_map(select, value) if isinstance(source, ResultInput) else value
                 for source, value in zip(sources, invariants, strict=True)
             }
@@ -151,12 +156,12 @@ class StepMemorySchedule(SiteMemorySchedule):
             }
             for (name, source), slot in zip(memory.fields, destinations, strict=True):
                 if name in staged:
-                    self.storage.sparse_view(source.view.field, slot).copy_(staged[name])
+                    storage.sparse_view(source.view.field, slot).copy_(staged[name])
             written.index_copy_(0, indices, output)
         return written
 
     def _run_cpu_exact(
-        self, stream: Tensor, branch: Tensor, invariants: tuple[Tensor, ...], counts: tuple[int, ...]
+        self, stream: Tensor, branch: Tensor, invariants: tuple[TensorTree, ...], counts: tuple[int, ...]
     ) -> Tensor:
         written = torch.empty_like(stream)
         table = self.table[:, : len(counts)]
@@ -178,8 +183,7 @@ class StepMemorySchedule(SiteMemorySchedule):
             and not memory.buffered
             and memory.recurrence is not None
             and memory.recurrence.gated is not None
-            and not self.storage.sparse
-            and not self.storage.sparse_entries
+            and (self.storage is None or (not self.storage.sparse and not self.storage.sparse_entries))
         )
 
     def bucket(
@@ -190,7 +194,7 @@ class StepMemorySchedule(SiteMemorySchedule):
         stream: Tensor,
         branch: Tensor,
         written: Tensor,
-        invariants: tuple[Tensor, ...],
+        invariants: tuple[TensorTree, ...],
     ) -> None:
         if self._can_run_gated(width):
             self._run_gated_bucket(table, active, stream, branch, written, invariants)
@@ -205,7 +209,7 @@ class StepMemorySchedule(SiteMemorySchedule):
         stream: Tensor,
         branch: Tensor,
         written: Tensor,
-        invariants: tuple[Tensor, ...],
+        invariants: tuple[TensorTree, ...],
     ) -> None:
         memory = self._step_memory
         fields = {
@@ -219,11 +223,10 @@ class StepMemorySchedule(SiteMemorySchedule):
         x, y = (value.index_select(0, indices).view(len(active), width, -1) for value in (stream, branch))
         sources = (*memory.invariants(self.rewrite), *self.rewrite.results)
 
-        def select_result(value: object) -> Tensor:
-            assert isinstance(value, Tensor)
+        def select_result(value: Tensor) -> Tensor:
             return value.index_select(0, indices).reshape(len(active), width, *value.shape[1:])
 
-        extras: dict[SiteInput, object] = {
+        extras: dict[SiteInput, TensorTree] = {
             source: tree_map(select_result, value) if isinstance(source, ResultInput) else value
             for source, value in zip(sources, invariants, strict=True)
         }
@@ -253,7 +256,7 @@ class StepMemorySchedule(SiteMemorySchedule):
         stream: Tensor,
         branch: Tensor,
         written: Tensor,
-        invariants: tuple[Tensor, ...],
+        invariants: tuple[TensorTree, ...],
     ) -> None:
         """Execute width-one lanes with masked state and output destinations."""
         memory = self._step_memory
@@ -266,20 +269,21 @@ class StepMemorySchedule(SiteMemorySchedule):
         destinations = self.destination_slots(table)
         dst = torch.stack(tuple(destinations[index] for index in order)).masked_fill(~active[None], -1)
         indices = self.rows.index_select(0, table[0].clamp_max(len(self.rows) - 1))
-        inputs = tuple(value.index_select(0, indices).unsqueeze(1) for value in (stream, branch))
+        inputs: list[Tensor] = [value.index_select(0, indices).unsqueeze(1) for value in (stream, branch)]
         sources = (*memory.invariants(self.rewrite), *self.rewrite.results)
-        inputs += tuple(
-            value.index_select(0, indices).unsqueeze(1)
-            if isinstance(source, ResultInput)
-            else value.unsqueeze(0).expand(len(active), *value.shape)
-            for source, value in zip(sources, invariants, strict=True)
-        )
+        for source, value in zip(sources, invariants, strict=True):
+            assert isinstance(value, Tensor)
+            inputs.append(
+                value.index_select(0, indices).unsqueeze(1)
+                if isinstance(source, ResultInput)
+                else value.unsqueeze(0).expand(len(active), *value.shape)
+            )
         outputs = execute_gated_transition(
             gated,
             {key: self.pools[fields[str(key)]] for key in gated.state_fields},
             src,
             dst,
-            inputs,
+            tuple(inputs),
         )
         tensors: list[Tensor] = []
         for output in outputs:
@@ -300,7 +304,7 @@ class StepMemorySchedule(SiteMemorySchedule):
         x: Tensor,
         y: Tensor,
         count: Tensor,
-        extras: Mapping[SiteInput, object],
+        extras: Mapping[SiteInput, TensorTree],
     ) -> tuple[dict[str, Tensor], Tensor]:
         """Bounded masked scan; full chunks commit only when all K rows are live.
 
@@ -320,8 +324,7 @@ class StepMemorySchedule(SiteMemorySchedule):
         def call(indices: Tensor, active: Tensor, *, chunk: bool) -> None:
             nonlocal state, output
 
-            def select_result(value: object) -> Tensor:
-                assert isinstance(value, Tensor)
+            def select_result(value: Tensor) -> Tensor:
                 return value.index_select(0, indices)
 
             kwargs = {s: tree_map(select_result, v) if isinstance(s, ResultInput) else v for s, v in extras.items()}

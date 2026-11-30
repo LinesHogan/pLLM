@@ -152,11 +152,13 @@ def test_chunk_dispatch_tail_decode_and_equivalence() -> None:
 
 
 class EarlyRouter(CoupledFields):
+    memory_late = pllm.RequestState({"a": lambda d: (d.hidden_size,)})
+
     @pllm.on_layer(layers=(4, 8), offset=-2)
     def route(self, x: torch.Tensor = pllm.residual()) -> torch.Tensor:
         return x.sigmoid()
 
-    @pllm.custom_residual(site="mlp", layers=(4, 8), state="memory")
+    @pllm.custom_residual(site="mlp", layers=(4,), state="memory")
     def step(
         self,
         x: torch.Tensor,
@@ -167,20 +169,54 @@ class EarlyRouter(CoupledFields):
         updated = a + route.squeeze(0)
         return x + y + updated, {"a": updated}
 
+    @pllm.custom_residual(site="mlp", layers=(8,), state="memory_late")
+    def step_late(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        a: torch.Tensor = pllm.parameter("memory_late", "a"),
+        route: torch.Tensor = pllm.result("route"),
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        updated = a + route.squeeze(0)
+        return x + y + updated, {"a": updated}
+
 
 def test_prograde_edges_and_explanation() -> None:
     binding = _binding(EarlyRouter())
-    memory = binding.sites.rewrites[0].memory
-    assert isinstance(memory, StepMemory) and memory.recurrence is not None
-    edges = [edge for edge in memory.recurrence.edges if edge.delta_step == 0]
+    edges = [
+        edge
+        for rewrite in binding.sites.rewrites
+        if isinstance(rewrite.memory, StepMemory) and rewrite.memory.recurrence is not None
+        for edge in rewrite.memory.recurrence.edges
+        if edge.delta_step == 0
+    ]
     assert [(edge.field, edge.source_layer, edge.target_layer, edge.delta_layer) for edge in edges] == [
         ("route", 2, 4, 2),
         ("route", 6, 8, 2),
     ]
-    assert memory.recurrence.lookahead_slacks == (2, 2)
+    assert all(
+        rewrite.memory.recurrence.lookahead_slacks == (2,)
+        for rewrite in binding.sites.rewrites
+        if isinstance(rewrite.memory, StepMemory) and rewrite.memory.recurrence is not None
+    )
     assert all("2 layers of scheduling slack" in line for line in _lookahead(binding))
     assert all("route" in line for line in _lookahead(binding))
-    assert len(binding.graph.tasks) == 2  # Memory opening and publication; no pre-forward route task.
+    assert len(binding.graph.tasks) == 4  # Two independent carried states; no pre-forward route task.
+
+
+def test_multi_layer_shared_step_memory_is_rejected() -> None:
+    class SharedAcrossLayers(CoupledFields):
+        @pllm.custom_residual(site="mlp", layers=(4, 8), state="memory")
+        def step(
+            self,
+            x: torch.Tensor,
+            y: torch.Tensor,
+            a: torch.Tensor = pllm.parameter("memory", "a"),
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            return x + y + a, {"a": a + 1}
+
+    with pytest.raises(ValueError, match="one attention or MLP site of one layer"):
+        _binding(SharedAcrossLayers())
 
 
 @pytest.mark.parametrize("offset,layers", [(0, (4,)), (1, (4,)), (-5, (4,)), (-1, (0,))])
@@ -362,8 +398,8 @@ def test_layer_hooks_compute_and_consume_auxiliary_results() -> None:
         context = execution.start_step(StepInput(rows.row_batch, rows))
         execution.advance_to(context, "model.execute")
         sites.prepare(rows.row_batch, context, execution.directory)
-        carry = torch.zeros(3)
         for source, target in ((2, 4), (6, 8)):
+            carry = torch.zeros(3)
             stream = torch.full((3, 3), source / 10)
             branch = torch.full((3, 3), 0.2)
             sites._ends[source](branch.clone(), stream.clone())
@@ -574,3 +610,72 @@ def test_residual_decorator_preserves_method_signatures() -> None:
     assert_type(owner.block(x, x), tuple[torch.Tensor, dict[str, torch.Tensor]])
     assert tuple(inspect.signature(owner.step).parameters) == ("x", "y", "scale")
     assert tuple(inspect.signature(TypedResidual.step).parameters) == ("self", "x", "y", "scale")
+
+
+def test_on_layer_rejects_value_input_and_skipped_custom_forward_segments() -> None:
+    class ValueLookahead(pllm.Workload):
+        @pllm.on_layer(layers=(4,), offset=-2)
+        def route(self, v: torch.Tensor = pllm.value(2)) -> torch.Tensor:
+            return v
+
+        @pllm.custom_residual(site="mlp", layers=(4,))
+        def use(self, x: torch.Tensor, y: torch.Tensor, route: torch.Tensor = pllm.result("route")) -> torch.Tensor:
+            return x + y + route.mean()
+
+    with pytest.raises(ValueError, match="residual streams only"):
+        _binding(ValueLookahead())
+
+    class AdaptiveSkipLookahead(pllm.Workload):
+        @pllm.on_layer(layers=(4,), offset=-2)
+        def route(self, x: torch.Tensor = pllm.residual()) -> torch.Tensor:
+            return x.sigmoid()
+
+        @pllm.custom_residual(site="mlp", layers=(4,))
+        def use(self, x: torch.Tensor, y: torch.Tensor, route: torch.Tensor = pllm.result("route")) -> torch.Tensor:
+            return x + y + 0.01 * route
+
+        @pllm.custom_forward(tokens="decode")
+        def skip(self, layers: pllm.model.Layers) -> torch.Tensor:
+            hidden = layers(stop=2)[1]
+            active = hidden[:, :1] > 0
+            return layers(start=2, hidden=hidden, active=active)[-1]
+
+    config = pllm.ModelConfig("Qwen/Qwen2.5-0.5B-Instruct", max_num_seqs=2)
+    with pytest.raises(ValueError, match="layers tokens skip"):
+        pllm.explain(AdaptiveSkipLookahead(), config)
+
+
+def test_explain_handles_gated_residual_and_auxiliary_module() -> None:
+    from pllm.backends.vllm.model_shape import ModelShape
+    from pllm.explanation import explain_facts
+    from pllm.testing import backend_facts
+
+    class GatedModuleRouter(pllm.Workload):
+        projection = pllm.InstanceState(init=pllm.FromModule(lambda d: torch.nn.Linear(d.hidden_size, d.hidden_size)))
+        memory = pllm.RequestState({"carry": (3,)})
+
+        @pllm.on_layer(layers=(4,), offset=-2)
+        def route(self, x: torch.Tensor = pllm.residual(), projection: Any = pllm.module("projection")) -> torch.Tensor:
+            return projection(x).sigmoid()
+
+        @pllm.custom_residual(site="mlp", layers=(4,), state="memory")
+        def step(
+            self,
+            x: torch.Tensor,
+            y: torch.Tensor,
+            carry: torch.Tensor = pllm.parameter("memory", "carry"),
+            route: torch.Tensor = pllm.result("route"),
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            gate = x.sum() > 0
+            return x + y + carry + 0.01 * route, {"carry": torch.where(gate, carry + y.squeeze(0), carry)}
+
+    facts = backend_facts(3, layer_count=6, vocab_size=16, max_rows=8, pages=16, memory_bytes=1 << 20)
+    report = explain_facts(
+        GatedModuleRouter(),
+        pllm.ModelConfig("generic", dtype="float32", max_num_seqs=2),
+        ModelShape("GenericDecoder", 3, 6, 16, 16, ()),
+        facts,
+        (),
+    )
+    assert report.peak_memory_bytes > 0
+    assert "route: computed after layer 2, consumed at layer 4" in str(report)

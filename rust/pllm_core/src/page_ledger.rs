@@ -568,10 +568,57 @@ impl Arena {
         }
     }
 
-    fn pin(&mut self, pools: &mut [&mut Pool], refs: &Refs<'_>, stream: i64) -> (i64, Vec<i64>) {
+    fn has_in_place_write(&self, resource: usize, row: usize, slot: i64, field: usize) -> bool {
+        self.writes.values().any(|write| {
+            write
+                .sources
+                .iter()
+                .zip(&write.targets)
+                .filter(|(src, _)| src.resource == resource)
+                .any(|(src, dst)| {
+                    let Some(written) = dst.written.as_ref() else {
+                        return false;
+                    };
+                    let width = src.held.len();
+                    src.rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &r)| r == row)
+                        .any(|(i, _)| {
+                            let idx = i * width + field;
+                            written[idx] && src.slots[idx] == slot && dst.slots[idx] == slot
+                        })
+                })
+        })
+    }
+
+    fn pin(
+        &mut self,
+        pools: &mut [&mut Pool],
+        refs: &Refs<'_>,
+        stream: i64,
+    ) -> PyResult<(i64, Vec<i64>)> {
         let mut groups = self.select(refs, false);
         for group in &mut groups {
-            group.held.clone_from(&self.tables[group.resource].pinned);
+            let pinned = &self.tables[group.resource].pinned;
+            let width = pinned.len();
+            for (i, &row) in group.rows.iter().enumerate() {
+                for (field, &is_pinned) in pinned.iter().enumerate() {
+                    if is_pinned
+                        && self.has_in_place_write(
+                            group.resource,
+                            row,
+                            group.slots[i * width + field],
+                            field,
+                        )
+                    {
+                        return Err(PyRuntimeError::new_err(
+                            "cannot pin a version while an in-place write is modifying its slot",
+                        ));
+                    }
+                }
+            }
+            group.held.clone_from(pinned);
         }
         let events = unique_events(groups.iter().flat_map(|p| p.readiness.iter().copied()));
         for group in &groups {
@@ -586,7 +633,7 @@ impl Arena {
                 stream,
             },
         );
-        (id, events)
+        Ok((id, events))
     }
 
     fn release_pin(
@@ -1042,7 +1089,7 @@ impl PageLedger {
         let refs = Refs::read(&refs)?;
         let (id, waits) = self.with_pools(py, |arena, pools| {
             py.allow_threads(|| arena.pin(pools, &refs, stream))
-        });
+        })?;
         Ok((id, waits.into_pyarray(py)))
     }
 
@@ -1353,7 +1400,7 @@ mod tests {
         for pinned in [true, false] {
             let (mut arena, mut pool) = fixture(pinned, 3);
             let slot = arena.tables[0].rows[0].slots[0];
-            let (pin, _) = arena.pin(&mut [&mut pool], &refs(&[0]), 0);
+            let (pin, _) = arena.pin(&mut [&mut pool], &refs(&[0]), 0).unwrap();
             let prepared = arena
                 .prepare_transition(&mut [&mut pool], &refs(&[0]), None, None, &[0], None)
                 .unwrap();
@@ -1372,19 +1419,20 @@ mod tests {
         let (mut arena, mut pool) = fixture(true, 3);
         let slot = arena.tables[0].rows[0].slots[0];
         let generation = arena.tables[0].rows[0].generations[0];
-        let (owner_pin, _) = arena.pin(&mut [&mut pool], &refs(&[0]), 0);
+        let (owner_pin, _) = arena.pin(&mut [&mut pool], &refs(&[0]), 0).unwrap();
         let prepared = arena
             .prepare_transition(&mut [&mut pool], &refs(&[0]), None, None, &[0], Some(owner_pin))
             .unwrap();
         assert_eq!(prepared.copies[0].source, vec![slot]);
         assert_eq!(prepared.copies[0].target, vec![slot]);
+        assert!(arena.pin(&mut [&mut pool], &refs(&[0]), 0).is_err());
         arena.publish(&mut [&mut pool], prepared.id, 0);
         arena.release_pin(&mut [&mut pool], owner_pin, 0, false, 0);
         assert!(pool.is_sole_owner(0, slot as usize));
         assert_eq!(arena.tables[0].rows[0].generations, vec![generation]);
 
-        let (owner_pin_2, _) = arena.pin(&mut [&mut pool], &refs(&[1]), 0);
-        let (external_pin, _) = arena.pin(&mut [&mut pool], &refs(&[1]), 0);
+        let (owner_pin_2, _) = arena.pin(&mut [&mut pool], &refs(&[1]), 0).unwrap();
+        let (external_pin, _) = arena.pin(&mut [&mut pool], &refs(&[1]), 0).unwrap();
         let forked = arena
             .prepare_transition(&mut [&mut pool], &refs(&[1]), None, None, &[0], Some(owner_pin_2))
             .unwrap();

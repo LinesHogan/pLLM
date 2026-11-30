@@ -486,3 +486,29 @@ def test_tp_projection_admission(model_config):
         with pytest.raises(ValueError, match="sharded fields are projection-local.*tensor_parallel_size=1"):
             pllm.explain(workload, replace(model_config, tensor_parallel_size=2))
     pllm.explain(ExportB(), replace(model_config, tensor_parallel_size=2))
+
+    # Row-parallel chunked readouts must stay linear across ranks before the all-reduce.
+    class NonlinearDownChunk(DenseChunkTraining):
+        @pllm.train_in_forward(
+            state="weights",
+            targets=(pllm.model.Projection("down_proj", 0),),
+            weight="value",
+            operator="dense",
+            chunk=3,
+            tokens="all",
+        )
+        def update(
+            self,
+            value: torch.Tensor = pllm.parameter("weights", "value"),
+            inputs: torch.Tensor = pllm.operand("input"),
+            targets: torch.Tensor = pllm.operand("target"),
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            next_value, linear = super().update(value, inputs, targets)
+            return next_value, linear.square()
+
+    pllm.explain(
+        replace(DenseChunkTraining(), targets=(pllm.model.Projection("down_proj", 0),)),
+        replace(model_config, tensor_parallel_size=2),
+    )
+    with pytest.raises(ValueError, match="not shard-local"):
+        pllm.explain(NonlinearDownChunk(), replace(model_config, tensor_parallel_size=2))

@@ -433,3 +433,29 @@ def test_serial_overlay_preserves_same_slot_tensor_identity() -> None:
     assert cat.call_count == 1  # Only the output concatenation, with no tail-prefix concatenations.
     arena.abort(write)
     arena.retire(refs)
+
+
+def test_in_place_write_blocks_late_pin_and_abort_restores_exact_snapshot() -> None:
+    arena, math = arena_and_math()
+    refs = arena.publish(arena.prepare_admission((RESOURCE,))).after_refs
+    pools = arena.pools[RESOURCE].tensors
+    with patch("pllm.execution.overlay_batch.PinnedStaging", CPUStaging):
+        decode = DecodeOverlay(math, 0, pools, {}, 1, TensorPolicy(), ())
+    for length in range(2):
+        write = arena.prepare_transition(refs, fields=((TAIL,),), copy_fields="defer", in_place_fields=(TAIL,))
+        prepare_decode(arena, decode, write)
+        decode.append(TAIL, slice(0, 1), torch.full((1, 3), float(length + 1)), torch.tensor([length]))
+        refs = arena.publish(write).after_refs
+    expected = torch.tensor([[1.0] * 3, [2.0] * 3, [0.0] * 3, [0.0] * 3])
+    write = arena.prepare_transition(refs, fields=((TAIL,),), copy_fields="defer", in_place_fields=(TAIL,))
+    prepare_decode(arena, decode, write)
+    with pytest.raises(RuntimeError, match="in-place write"):
+        arena.pin_exact(refs)
+    decode.append(TAIL, slice(0, 1), torch.full((1, 3), 9.0), torch.tensor([2]))
+    arena.abort(write)
+    pin = arena.pin_exact(refs)
+    try:
+        torch.testing.assert_close(arena.snapshot(pin, refs[0])[TAIL], expected)
+    finally:
+        arena.wait_release(arena.release_pin(pin))
+    arena.retire(refs)

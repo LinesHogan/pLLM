@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
 
 import torch
 from torch import Tensor
@@ -44,6 +43,7 @@ from pllm.execution.model_sites import (
     ResidualRewrite,
     ResultInput,
     StateInput,
+    TensorTree,
     position,
     state_inputs,
 )
@@ -315,13 +315,15 @@ class ModelSites:
             if source.producer is not None:
                 continue
             value = context.results[source.task, "value"]
+            target = self.result_values[source]
+            assert isinstance(target, Tensor)
             if source in self._prefetch:
                 assert context.prefetch_stream is not None
                 with torch.cuda.stream(context.prefetch_stream):
-                    self.result_values[source][: len(value)].copy_(value)
+                    target[: len(value)].copy_(value)
                     self._prefetch[source].record(context.prefetch_stream)
             else:
-                self.result_values[source][: len(value)].copy_(value)
+                target[: len(value)].copy_(value)
         requests = tuple(dict.fromkeys(row.identity for row in rows.rows))
         # Each packed row's index into `requests`, the order request state is staged in below.
         index = {identity: position for position, identity in enumerate(requests)}
@@ -342,9 +344,9 @@ class ModelSites:
     def remember(self, rewrite: ResidualRewrite, stream: Tensor, branch: Tensor) -> Tensor:
         """Advance private PTTS memory through device-counted request buckets."""
         memory = self._memories[rewrite.name, rewrite.places[0]]
-        invariants = tuple(self.state(source) for source in memory.memory.invariants(rewrite))
+        invariants: tuple[TensorTree, ...] = tuple(self.state(source) for source in memory.memory.invariants(rewrite))
         if isinstance(memory.memory, StepMemory):
-            invariants += tuple(self.result(source) for source in rewrite.results)
+            invariants = (*invariants, *(self.result(source) for source in rewrite.results))
         return memory(stream, branch, invariants)
 
     def current_rows(self, values: Tensor) -> Tensor:
@@ -355,7 +357,7 @@ class ModelSites:
         staged = self.state_values[source]
         return staged.index_select(0, self.current_rows(self._requests_of)) if source.request else staged
 
-    def result(self, source: ResultInput) -> Any:
+    def result(self, source: ResultInput) -> TensorTree:
         if source in self._prefetch:
             torch.cuda.current_stream().wait_event(self._prefetch[source])
         return tree_map(self.current_rows, self.result_values[source])
@@ -531,7 +533,8 @@ class SublayerBoundary:
                 self._normalize(normed, torch.zeros_like(normed))
         for source in self.keeps:
             self.sites.keep(source, residual)
-        self.sites.produce(self.before)
+        if self.before is not None:
+            self.sites.produce(self.before)
 
     def _normalize(self, branch: Tensor, stream: Tensor) -> None:
         normed, residual = self.norm(branch, stream)

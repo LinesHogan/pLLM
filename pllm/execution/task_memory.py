@@ -39,7 +39,7 @@ from pllm.contracts.state_ref import LayoutId, LineageId, StateRef, VersionId
 from pllm.execution.compile_facts import BackendCompileFacts
 from pllm.execution.declaration import Call
 from pllm.execution.host_runtime import HostConfig, measured_timeline
-from pllm.execution.model_sites import EarlierInput, PatchInput, ResultInput, SiteInput, StateInput
+from pllm.execution.model_sites import EarlierInput, PatchInput, ResultInput, SiteInput, StateInput, TensorTree
 from pllm.execution.module_graph import ModuleCall
 from pllm.execution.ptts.request_state import RequestStateSelection, ResourceSelection
 from pllm.execution.ptts.slot_pools import Slots
@@ -501,7 +501,7 @@ def derive_host_resources(binding: TensorDeclaration, config: HostConfig) -> Sch
     return measured_timeline(config, held, costs, ((rows, config.hidden_size),))
 
 
-SiteArgument = torch.Tensor | int | ModuleCall | Callable[[torch.Tensor], torch.Tensor]
+SiteArgument = TensorTree | int | ModuleCall | Callable[[torch.Tensor], torch.Tensor]
 
 
 def _identity(value: torch.Tensor) -> torch.Tensor:
@@ -563,7 +563,7 @@ def _site_arguments(
     binding: TensorDeclaration,
     facts: BackendCompileFacts,
     state: Callable[[StateInput, int | None], torch.Tensor | ModuleCall],
-    result: Callable[[ResultInput], torch.Tensor],
+    result: Callable[[ResultInput], TensorTree],
     device: torch.device,
 ) -> dict[str, dict[str, SiteArgument]]:
     arguments: dict[str, dict[str, SiteArgument]] = {}

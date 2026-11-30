@@ -4,7 +4,7 @@ import operator
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 import torch
 from torch._ops import OpOverload
@@ -457,7 +457,7 @@ def _is_temp_view_mutation(node: Node, input_storages: set[torch.UntypedStorage]
     return isinstance(meta, torch.Tensor) and meta.untyped_storage() not in input_storages
 
 
-def functional_graph(step: Callable[..., object], specs: Specs) -> GraphModule | None:
+def functional_graph(step: Callable[..., Any], specs: Specs) -> GraphModule | None:
     """Trace shape-only inputs and reject effects before removing unused computations."""
     with disable_current_modes(), torch.inference_mode(False), FakeTensorMode(allow_non_fake_inputs=True):
         samples = tuple(

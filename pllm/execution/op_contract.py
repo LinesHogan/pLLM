@@ -8,7 +8,7 @@ import textwrap
 from collections.abc import Callable, Mapping
 from functools import partial
 from types import FunctionType
-from typing import cast
+from typing import Any
 
 from pllm.contracts.write_contract import FieldKey, OpContract, WriteContract, WriteKind, get_op_contract
 
@@ -32,9 +32,7 @@ def _forwarded_call(function: FunctionType) -> tuple[ast.FunctionDef, ast.Call] 
             return None
 
 
-def _forwarded_arguments(
-    helper: Callable[..., object], call: ast.Call
-) -> tuple[inspect.Signature, dict[str, str]] | None:
+def _forwarded_arguments(helper: Callable[..., Any], call: ast.Call) -> tuple[inspect.Signature, dict[str, str]] | None:
     args: list[str] = []
     kwargs: dict[str, str] = {}
     for arg in call.args:
@@ -57,12 +55,20 @@ def _forwarded_arguments(
     return signature, {name: value for name, value in bound.arguments.items() if isinstance(value, str)}
 
 
-def authored_write_contract(fn: object, fields: Mapping[str, FieldKey], *, resource: str = "") -> WriteContract | None:
+def _unwrap_descriptor(raw: staticmethod[Any, Any] | classmethod[Any, Any, Any]) -> Callable[..., Any]:
+    return raw.__func__
+
+
+def authored_write_contract(
+    fn: Callable[..., Any] | None, fields: Mapping[str, FieldKey], *, resource: str = ""
+) -> WriteContract | None:
     """Use explicit promises, or a sole return of a directly referenced contracted call.
 
     Other statements, computed arguments, dynamic dispatch and unavailable source retain
     the conservative fallback. Merely mentioning a helper cannot certify surrounding code.
     """
+    if fn is None:
+        return None
     contract = get_op_contract(fn)
     if contract is not None:
         return contract.bind(fields, resource=resource)
@@ -77,27 +83,28 @@ def authored_write_contract(fn: object, fields: Mapping[str, FieldKey], *, resou
         return None
     definition, call = parsed
     closure = inspect.getclosurevars(function)
+    helper: Callable[..., Any] | None = None
     match call.func:
         case ast.Name(id=name):
-            names: dict[str, object] = {**closure.globals, **closure.nonlocals}
-            helper = names.get(name)
+            names: dict[str, Any] = {**closure.globals, **closure.nonlocals}
+            candidate = names.get(name)
+            helper = candidate if callable(candidate) else None
         case ast.Attribute(value=ast.Name(id=name), attr=attr) if (
             owner is not None and definition.args.args and name == definition.args.args[0].arg
         ):
             # Do not invoke descriptors or properties during discovery.
-            helper = inspect.getattr_static(owner, attr, None)
-            match helper:
-                case staticmethod() | classmethod():
-                    descriptor = cast("staticmethod[..., object] | classmethod[object, ..., object]", helper)
-                    helper = descriptor.__func__
-                case _ if inspect.isfunction(helper):
-                    helper = helper.__get__(owner)
-                case _:
-                    pass
+            raw = inspect.getattr_static(owner, attr, None)
+            if isinstance(raw, (staticmethod, classmethod)):
+                # inspect.getattr_static narrows descriptors with erased type parameters.
+                helper = _unwrap_descriptor(raw)  # pyright: ignore[reportUnknownArgumentType]
+            elif inspect.isfunction(raw):
+                helper = raw.__get__(owner)
+            elif callable(raw):
+                helper = raw
         case _:
             return None
     contract = get_op_contract(helper)
-    if contract is None or not callable(helper):
+    if contract is None or helper is None:
         return None
     arguments = _forwarded_arguments(helper, call)
     if arguments is None:

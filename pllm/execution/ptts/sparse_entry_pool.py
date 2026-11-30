@@ -190,12 +190,32 @@ class SparseEntryPool:
                 self._host_map[slot].fill(eid)
         self._ready = self._record(stream)
 
+    def _reclaimable_for_slot(self, slot: int) -> int:
+        """Unique entries held solely by `slot` that releasing it would return to the free pool."""
+        owned = {int(eid) for eid in self._host_map[slot] if eid >= 0}
+        if not owned:
+            return 0
+        other = {
+            int(eid) for idx in range(len(self._host_map)) if idx != slot for eid in self._host_map[idx] if eid >= 0
+        }
+        return len(owned - other)
+
     def init_dense_slot(self, slot: int, dense_tensor: torch.Tensor, stream: torch.cuda.Stream | None = None) -> None:
         """Admit one dense value with contiguous payloads along the sparse axis."""
         self._slots((slot,))
         if slot < 0 or tuple(dense_tensor.shape) != self.shape or dense_tensor.dtype != self.entries.dtype:
             raise ValueError("dense initialization requires a valid slot and matching shape/dtype")
+        if any(slot in (*p.src_slots, *p.dst_slots) for p in self._plans):
+            raise RuntimeError("cannot release slots referenced by an uncommitted plan")
         stream = self._stream(stream)
+        self.collect_completed()
+        while self.free_entries + self._reclaimable_for_slot(slot) < self.num_entries and self._pending:
+            self._flush_one()
+        if self.free_entries + self._reclaimable_for_slot(slot) < self.num_entries:
+            raise RuntimeError(
+                f"sparse entry capacity exhausted: need {self.num_entries}, "
+                f"free {self.free_entries + self._reclaimable_for_slot(slot)}"
+            )
         self.release_slots((slot,), stream)
         allocated = self._allocate(self.num_entries, stream)
         with _stream_scope(stream):
@@ -294,7 +314,7 @@ class SparseEntryPool:
             for k in range(k_max):
                 eid = int(plan.allocated[offset + k])
                 index = int(delta.ids[lane, k])
-                if index < 0:
+                if index < 0 or index >= self.num_entries:
                     released.append(eid)
                 else:
                     self._host_map[dst, index] = eid

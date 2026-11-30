@@ -9,7 +9,7 @@ import inspect
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial, wraps
-from typing import Literal, ParamSpec, TypeVar, cast
+from typing import Any, Literal, ParamSpec, TypeVar
 
 from pllm.contracts.tensor_layout import LayoutFieldId
 
@@ -44,11 +44,11 @@ class OpContract:
             object.__setattr__(self, "writes", writes)
         if isinstance(writes, str):
             modes = (writes,)
-        elif isinstance(cast(object, writes), tuple) and writes:
+        elif isinstance(writes, tuple) and writes:  # pyright: ignore[reportUnnecessaryIsInstance]
             if any(
-                not isinstance(cast(object, entry), tuple)
+                not isinstance(entry, tuple)  # pyright: ignore[reportUnnecessaryIsInstance]
                 or len(entry) != 2
-                or not isinstance(cast(object, entry[0]), str)
+                or not isinstance(entry[0], str)  # pyright: ignore[reportUnnecessaryIsInstance]
                 or not entry[0].isidentifier()
                 for entry in writes
             ):
@@ -60,7 +60,9 @@ class OpContract:
             raise ValueError("op_contract writes must be a mode or a non-empty mapping of field names to modes")
         if any(mode not in ("in_place", "overwrite", "indexed") for mode in modes):
             raise ValueError("op_contract writes modes must be 'in_place', 'overwrite', or 'indexed'")
-        if self.when is not None and (not isinstance(cast(object, self.when), str) or not self.when.isidentifier()):
+        if self.when is not None and (
+            not isinstance(self.when, str) or not self.when.isidentifier()  # pyright: ignore[reportUnnecessaryIsInstance]
+        ):
             raise ValueError("op_contract when must be a boolean argument or predicate name, or None")
         if type(self.dim) is not int:
             raise ValueError("op_contract dim must be an integer axis")
@@ -116,36 +118,40 @@ def op_contract(
         if get_op_contract(fn) is not None:
             raise ValueError("op_contract is already declared on this callable")
         try:
-            setattr(fn, "__pllm_op_contract__", contract)
+            vars(fn)["__pllm_op_contract__"] = contract
             return fn
-        except (AttributeError, TypeError):
+        except TypeError:
 
             @wraps(fn)
             def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
                 return fn(*args, **kwargs)
 
-            setattr(wrapped, "__pllm_op_contract__", contract)
+            vars(wrapped)["__pllm_op_contract__"] = contract
             return wrapped
 
     return decorate
 
 
-def get_op_contract(fn: object) -> OpContract | None:
+def get_op_contract(fn: Callable[..., Any] | None) -> OpContract | None:
     """Find an attached contract through partials, bound methods and transparent wrappers."""
     seen: set[int] = set()
-    while id(fn) not in seen:
-        seen.add(id(fn))
-        value = getattr(fn, "__pllm_op_contract__", None)
+    current: Callable[..., Any] | None = fn
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        try:
+            attrs = vars(current)
+        except TypeError:
+            attrs = {}
+        value = attrs.get("__pllm_op_contract__")
         if isinstance(value, OpContract):
             return value
-        if isinstance(fn, partial):
-            fn = fn.func
-        elif inspect.ismethod(fn):
-            fn = fn.__func__
+        if isinstance(current, partial):
+            current = current.func
+        elif inspect.ismethod(current):
+            current = current.__func__
         else:
-            fn = getattr(fn, "__wrapped__", None)
-        if fn is None:
-            break
+            wrapped = attrs.get("__wrapped__")
+            current = wrapped if callable(wrapped) else None
     return None
 
 

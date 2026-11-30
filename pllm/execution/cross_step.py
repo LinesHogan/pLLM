@@ -8,11 +8,12 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import Any, cast
+from typing import Any
 
 import torch
 from torch.fx import Graph, GraphModule, Node
-from torch.fx.node import map_arg
+from torch.fx.node import Argument, map_arg
+from torch.utils._pytree import tree_leaves
 
 from pllm.contracts.cross_step import GatedTransition, RecurrenceGraph, StateEdge
 from pllm.contracts.tensor_layout import normalize_sparse_dim
@@ -46,25 +47,44 @@ class TransitionAnalysis:
         return self.recurrence.write_contract
 
 
-def _states(value: Any, fields: tuple[str, ...]) -> dict[str, Any]:
+def _states(value: Argument, fields: tuple[str, ...]) -> dict[str, Argument]:
     if isinstance(value, dict):
-        if set(cast(dict[str, Any], value)) != set(fields):
+        if set(value) != set(fields):
             raise ValueError("next-state keys must match state fields")
         return {key: value[key] for key in fields}
-    if isinstance(value, tuple) and len(cast(tuple[Any, ...], value)) == len(fields):
-        return dict(zip(fields, cast(tuple[Any, ...], value), strict=True))
+    if isinstance(value, tuple) and len(value) == len(fields):
+        return dict(zip(fields, value, strict=True))
     raise ValueError("next states must be a tuple or dict matching state fields")
 
 
-def _outputs(source: GraphModule, fields: tuple[str, ...]) -> tuple[Any, dict[str, Any]]:
-    value: Any = next(n for n in source.graph.nodes if n.op == "output").args[0]
-    if not isinstance(value, tuple) or len(cast(tuple[Any, ...], value)) != 2:
+def _tensor_states(
+    value: Mapping[str, torch.Tensor] | tuple[torch.Tensor, ...], fields: tuple[str, ...]
+) -> dict[str, torch.Tensor]:
+    if isinstance(value, Mapping):
+        if set(value) != set(fields):
+            raise ValueError("next-state keys must match state fields")
+        return {key: value[key] for key in fields}
+    if isinstance(value, tuple) and len(value) == len(fields):  # pyright: ignore[reportUnnecessaryIsInstance]
+        return dict(zip(fields, value, strict=True))
+    raise ValueError("next states must be a tuple or dict matching state fields")
+
+
+def _unpack_pair(value: tuple[Any, ...]) -> tuple[Argument, Argument]:
+    if len(value) != 2:
         raise ValueError("transition must return (output, next_states)")
-    pair = cast(tuple[Any, Any], value)
-    return pair[0], _states(pair[1], fields)
+    return value[0], value[1]
 
 
-def _cut(source: GraphModule, value: Any, *, negate: bool = False) -> GraphModule:
+def _outputs(source: GraphModule, fields: tuple[str, ...]) -> tuple[Argument, dict[str, Argument]]:
+    value = next(n for n in source.graph.nodes if n.op == "output").args[0]
+    if not isinstance(value, tuple):
+        raise ValueError("transition must return (output, next_states)")
+    # PyTorch's recursive FX Argument stub widens tuple narrowing to tuple[Unknown, ...].
+    output, states = _unpack_pair(value)  # pyright: ignore[reportUnknownArgumentType]
+    return output, _states(states, fields)
+
+
+def _cut(source: GraphModule, value: Argument, *, negate: bool = False) -> GraphModule:
     graph = Graph()
     mapping = {n: graph.placeholder(n.name) for n in source.graph.nodes if n.op == "placeholder"}
 
@@ -80,7 +100,7 @@ def _cut(source: GraphModule, value: Any, *, negate: bool = False) -> GraphModul
     return GraphModule(source, graph)
 
 
-def _dependencies(value: Any) -> set[Node]:
+def _dependencies(value: Argument) -> set[Node]:
     result: set[Node] = set()
 
     def visit(node: Node) -> Node:
@@ -123,26 +143,38 @@ def _expert_transition(
     signature = inspect.signature(step)
     name = contract.gate
     owner = step.__self__ if inspect.ismethod(step) else step
-    predicate = getattr(owner, name, None)
+    raw_predicate = inspect.getattr_static(owner, name, None)
+    predicate = (
+        raw_predicate.__get__(owner) if inspect.isfunction(raw_predicate) and inspect.ismethod(step) else raw_predicate
+    )
     if name in signature.parameters:
 
-        def gate(*args: Any) -> Any:
+        def parameter_gate(*args: torch.Tensor) -> torch.Tensor:
             bound = signature.bind(*args)
             bound.apply_defaults()
-            return bound.arguments[name]
+            value = bound.arguments[name]
+            assert isinstance(value, torch.Tensor)
+            return value
 
+        gate: Callable[..., torch.Tensor] = parameter_gate
     elif callable(predicate):
-        gate = predicate
+
+        def named_gate(*args: torch.Tensor) -> torch.Tensor:
+            value = predicate(*args)
+            assert isinstance(value, torch.Tensor)
+            return value
+
+        gate = named_gate
     else:
         return ()
 
-    def heavy(*args: Any) -> dict[str, Any]:
+    def heavy(*args: torch.Tensor) -> dict[FieldKey, torch.Tensor]:
         # Expert overwrite promises can include mutation. Isolate state arguments
         # so a readout alias still observes the incoming state after the update.
         private = tuple(value.clone() if i < len(fields) else value for i, value in enumerate(args))
         _, states = step(*private)
-        values = _states(states, fields)
-        return {str(key): values[str(key)] for key, _ in contract.fields}
+        values = _tensor_states(states, fields)
+        return {key: values[str(key)] for key, _ in contract.fields}
 
     return (GatedTransition(gate, readout, heavy, tuple(k for k, _ in contract.fields), contract, fields),)
 
@@ -176,6 +208,17 @@ def _indexed_write(updated: Node, incoming: Node) -> IndexedSparseWrite | None:
     return IndexedSparseWrite(dim, int(meta.shape[0]))
 
 
+def _has_meta_device(module: GraphModule) -> bool:
+    """Reject extracted subgraphs that baked `device='meta'` into factory ops during meta tracing."""
+    for node in module.graph.nodes:
+        if any(
+            isinstance(value, torch.device) and value.type == "meta"
+            for value in (*tree_leaves(node.args), *tree_leaves(node.kwargs))
+        ):
+            return True
+    return False
+
+
 def analyze_pure_transition(
     step: Callable[..., Any],
     samples: tuple[torch.Tensor, ...],
@@ -207,11 +250,9 @@ def analyze_pure_transition(
             fields=tuple(
                 (
                     key,
-                    replace(
-                        mode, dim=cast(int, normalize_sparse_dim(mode.dim, samples[state_fields.index(str(key))].ndim))
-                    ),
+                    replace(mode, dim=normalize_sparse_dim(mode.dim, samples[state_fields.index(str(key))].ndim)),
                 )
-                if mode.kind == "indexed_sparse"
+                if isinstance(mode, IndexedSparseWrite)
                 else (key, mode)
                 for key, mode in contract.fields
             ),
@@ -276,13 +317,18 @@ def analyze_pure_transition(
             heavy_only = _dependencies(values) - (unconditional_output | _dependencies(condition))
             if not any(n.op == "call_function" for n in heavy_only):
                 continue
+            gate_graph = _cut(source, condition, negate=negated)
+            readout_graph = _cut(source, output)
+            heavy_graph = _cut(source, values)
+            if any(_has_meta_device(sub) for sub in (gate_graph, readout_graph, heavy_graph)):
+                continue
             gate_name = f"~{condition.name}" if negated else condition.name
             contract = WriteContract(tuple((key, OVERWRITE) for key in values), resource, gate_name)
             transitions.append(
                 GatedTransition(
-                    _cut(source, condition, negate=negated),
-                    _cut(source, output),
-                    _cut(source, values),
+                    gate_graph,
+                    readout_graph,
+                    heavy_graph,
                     tuple(values),
                     contract,
                     state_fields,
@@ -309,12 +355,12 @@ _WHERE = (torch.ops.aten.where.self, torch.ops.aten.where.ScalarSelf, torch.ops.
 _SHAPES = (torch.ops.aten.view.default, torch.ops.aten.reshape.default, torch.ops.aten.unsqueeze.default)
 
 
-def _literal(value: Any, expected: int) -> bool:
-    return type(value) in (int, float) and value == expected
+def _literal(value: Argument, expected: int) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == expected
 
 
-def _zero(value: Any) -> bool:
-    if type(value) in (int, float):
+def _zero(value: Argument) -> bool:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
         return value == 0
     return isinstance(value, Node) and (
         value.target == torch.ops.aten.zeros_like.default
@@ -325,7 +371,7 @@ def _zero(value: Any) -> bool:
     )
 
 
-def _increment(value: Any, cursor: Node) -> bool:
+def _increment(value: Argument, cursor: Node) -> bool:
     return (
         isinstance(value, Node)
         and value.target == torch.ops.aten.add.Tensor
@@ -334,7 +380,7 @@ def _increment(value: Any, cursor: Node) -> bool:
     )
 
 
-def _reset(value: Any, cursor: Node, capacity: int) -> bool:
+def _reset(value: Argument, cursor: Node, capacity: int) -> bool:
     return (
         isinstance(value, Node)
         and value.target in (torch.ops.aten.eq.Scalar, torch.ops.aten.eq.Tensor)
@@ -344,7 +390,7 @@ def _reset(value: Any, cursor: Node, capacity: int) -> bool:
     )
 
 
-def _cycle(value: Any, cursor: Node) -> int | None:
+def _cycle(value: Argument, cursor: Node) -> int | None:
     meta: torch.Tensor = cursor.meta["val"]
     if meta.numel() != 1 or meta.dtype not in (torch.int32, torch.int64) or not isinstance(value, Node):
         return None
@@ -361,21 +407,21 @@ def _cycle(value: Any, cursor: Node) -> int | None:
     return None
 
 
-def _unshape(value: Any, *, expand: bool = False) -> Any:
+def _unshape(value: Argument, *, expand: bool = False) -> Argument:
     shapes = (*_SHAPES, torch.ops.aten.expand.default) if expand else _SHAPES
     while isinstance(value, Node) and value.target in shapes:
         value = value.args[0]
     return value
 
 
-def _append(value: Any, buffer: Node, cursor: Node) -> bool:
+def _append(value: Argument, buffer: Node, cursor: Node) -> bool:
     if not isinstance(value, Node) or not value.args or value.args[0] is not buffer:
         return False
     if value.target == torch.ops.aten.index_put.default:
         indices = value.args[1]
         return (
             isinstance(indices, (list, tuple))
-            and len(cast(list[Any], indices)) == 1
+            and len(indices) == 1
             and _unshape(indices[0]) is cursor
             and (len(value.args) < 4 or value.args[3] is False)
             and not value.kwargs.get("accumulate", False)
@@ -400,7 +446,7 @@ def _append(value: Any, buffer: Node, cursor: Node) -> bool:
     return False
 
 
-def _prefix_mask(value: Any, cursor: Node, capacity: int, buffer: Node, *, appended: bool) -> bool:
+def _prefix_mask(value: Argument, cursor: Node, capacity: int, buffer: Node, *, appended: bool) -> bool:
     if not isinstance(value, Node) or value.target != torch.ops.aten.lt.Tensor:
         return False
     positions, bound = value.args
@@ -446,9 +492,9 @@ def _prove_prefix_append(
     source: GraphModule,
     buffer: Node,
     cursor: Node,
-    updated: Any,
-    output: Any,
-    states: dict[str, Any],
+    updated: Argument,
+    output: Argument,
+    states: dict[str, Argument],
     key: str,
     length: str,
     capacity: int,

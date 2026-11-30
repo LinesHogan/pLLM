@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import prod
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import torch
 from torch.utils._pytree import tree_leaves, tree_map
@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 Site = Literal["attention", "mlp", "both", "value", "final"]
 # One owned place: the residual add after a layer's attention or MLP, a layer's value rows, or the final stream.
 Place = tuple[Literal["attention", "mlp", "value", "final"], int]
+# A tensor or nested container of tensors returned by an auxiliary producer or pre-forward task.
+TensorTree = torch.Tensor | tuple["TensorTree", ...] | list["TensorTree"] | dict[str, "TensorTree"]
 
 
 class SiteValues(Protocol):
@@ -37,7 +39,7 @@ class SiteValues(Protocol):
 
     def state(self, source: StateInput) -> torch.Tensor: ...
     def earlier(self, source: EarlierInput) -> torch.Tensor: ...
-    def result(self, source: ResultInput) -> Any: ...
+    def result(self, source: ResultInput) -> TensorTree: ...
     def patch(self, source: PatchInput, layer: int) -> Callable[[torch.Tensor], torch.Tensor]: ...
     def patch_into(self, source: PatchInput, layer: int, target: torch.Tensor) -> None: ...
 
@@ -114,7 +116,7 @@ class ResultInput:
     shape: tuple[int, ...] = ()
     dtype: torch.dtype = torch.float32
     producer: LayerComputation | None = None
-    template: Any = field(default=None, compare=False, hash=False, repr=False)
+    template: TensorTree | None = field(default=None, compare=False, hash=False, repr=False)
 
     @property
     def row_bytes(self) -> int:
@@ -122,17 +124,17 @@ class ResultInput:
             return prod(self.shape) * self.dtype.itemsize
         return sum(value.numel() * value.element_size() for value in tree_leaves(self.template))
 
-    def allocate(self, rows: int, device: torch.device | str) -> Any:
+    def allocate(self, rows: int, device: torch.device | str) -> TensorTree:
         """Allocate token buffers with the auxiliary result's tensor structure."""
         if self.template is None:
             return torch.zeros((rows, *self.shape), dtype=self.dtype, device=device)
 
-        def allocate_tensor(value: Any) -> torch.Tensor:
+        def allocate_tensor(value: torch.Tensor) -> torch.Tensor:
             return torch.zeros((rows, *value.shape[1:]), dtype=value.dtype, device=device)
 
         return tree_map(allocate_tensor, self.template)
 
-    def value(self, values: SiteValues, depth: int) -> Any:
+    def value(self, values: SiteValues, depth: int) -> TensorTree:
         return values.result(self)
 
 
@@ -140,12 +142,12 @@ class ResultInput:
 class LayerComputation:
     """A pure auxiliary evaluated after its source layer, once per scheduled row batch."""
 
-    function: Callable[..., Any]
+    function: Callable[..., TensorTree]
     inputs: tuple[tuple[str, StateInput | EarlierInput | DepthInput], ...]
     source_layer: int
     target_layer: int
 
-    def call(self, values: SiteValues) -> Any:
+    def call(self, values: SiteValues) -> TensorTree:
         return self.function(**{name: source.value(values, self.source_layer) for name, source in self.inputs})
 
 
@@ -316,7 +318,7 @@ class _ChunkValues:
     def earlier(self, source: EarlierInput) -> torch.Tensor:
         raise AssertionError("stateful custom residuals read no earlier values")
 
-    def result(self, source: ResultInput) -> Any:
+    def result(self, source: ResultInput) -> TensorTree:
         raise AssertionError("stateful custom residuals read no method results")
 
     def patch(self, source: PatchInput, layer: int) -> Callable[[torch.Tensor], torch.Tensor]:

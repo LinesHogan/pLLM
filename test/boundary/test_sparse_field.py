@@ -563,6 +563,18 @@ def test_escaped_dense_view_subsequent_mutation_persists() -> None:
     torch.testing.assert_close(pool.materialize(committed)[:2], torch.full((2, 3), 3.0))
 
 
+def test_escaped_dense_view_aliases_across_index_copy() -> None:
+    pool = SparseFieldPool(torch.zeros((4, 3)), dim=0, capacity=20)
+    bank = sparse_tensor(pool.initial_version())
+    view = bank[:2]
+    bank.index_copy_(0, torch.tensor([1]), torch.full((1, 3), 5.0))
+    torch.testing.assert_close(view[1], torch.full((3,), 5.0))
+    view[0].fill_(7.0)
+    committed = sparse_version(bank)
+    assert committed is not None
+    torch.testing.assert_close(pool.materialize(committed)[:2], torch.tensor([[7.0] * 3, [5.0] * 3]))
+
+
 def test_cuda_provider_plan_reserves_sparse_entry_pool_bytes() -> None:
     from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType, TensorFieldSpec
     from pllm.execution.ptts.page_bundle_planning import page_stride_bytes, sparse_entry_bytes

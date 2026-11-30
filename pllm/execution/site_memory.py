@@ -17,7 +17,7 @@ from pllm.contracts.packed_rows import PackedPhaseRowBatch
 from pllm.contracts.state_ref import StateRef
 from pllm.execution.cuda_graph import device_branch
 from pllm.execution.cuda_stream import PinnedStaging
-from pllm.execution.model_sites import ResidualRewrite, SiteMemory
+from pllm.execution.model_sites import ResidualRewrite, SiteMemory, TensorTree
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.residual_state import StepMemory
@@ -85,16 +85,21 @@ class SiteMemorySchedule:
         with self.row_staging.fill(self.rows) as host:
             host[: sum(self._counts)] = tuple(i for group in packed.values() for i in group)
 
-    def __call__(self, stream: Tensor, branch: Tensor, invariants: tuple[Tensor, ...]) -> Tensor:
+    def __call__(self, stream: Tensor, branch: Tensor, invariants: tuple[TensorTree, ...]) -> Tensor:
+        tensors: list[Tensor] = []
+        for value in invariants:
+            assert isinstance(value, Tensor)
+            tensors.append(value)
+        invariant_tensors = tuple(tensors)
         # Buckets overwrite every live row; padded model lanes have no consumer.
         written = torch.empty_like(stream)
         table = self.table[:, : min(len(stream), self.table.shape[1])]
         widths = (*tuple(2**p for p in range((len(stream) - 1).bit_length())), len(stream))
-        self.buckets(table, (1,), 0, stream, branch, written, invariants)
+        self.buckets(table, (1,), 0, stream, branch, written, invariant_tensors)
         if len(stream) > 1:
             # One shared conditional keeps library scratch bounded across capture sizes.
             with device_branch((table[1] > 1).any()):
-                self.buckets(table, widths[1:], 1, stream, branch, written, invariants)
+                self.buckets(table, widths[1:], 1, stream, branch, written, invariant_tensors)
         return written
 
     def buckets(

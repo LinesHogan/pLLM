@@ -233,3 +233,22 @@ def test_chunk_writer_conflict_retains_indexed_evidence() -> None:
     decision = binding(ConflictingChunk()).layout_decisions["memory", 0]
     assert decision.origin == "blocked_fallback"
     assert "Conflicting writers" in decision.reason
+
+
+def test_explicit_sparse_dim_on_tp_sharded_axis_is_rejected() -> None:
+    schema = LogicalStateSchema(
+        StateResource("adapter"),
+        (LogicalFieldSpec(LayoutFieldId(0), "weight", (64, 64), TensorDType.FLOAT32, 16, None, 0),),
+    )
+    summary = FieldAccessSummary(
+        resource="adapter",
+        field_id=LayoutFieldId(0),
+        field_name="weight",
+        writers=("step",),
+        write_modes=(IndexedSparseWrite(0, 2),),
+        dense_read=False,
+        tp_sharded_axes=(0,),
+        packed_optimizer=False,
+    )
+    with pytest.raises(ValueError, match="tensor-parallel sharded axis"):
+        synthesize_physical_layouts({"adapter": schema}, {("adapter", 0): summary})

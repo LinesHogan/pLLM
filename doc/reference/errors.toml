@@ -523,11 +523,11 @@ why_zh = '''残差改写作用于这一层的每一行'''
 fix_zh = '''在方法里用掩码'''
 
 [[section.error]]
-message = '''@pllm.custom_residual(state=...) needs one attention or MLP site of one layer, chunk=, and a pllm.RequestState with one field, its carry, and no optimizer'''
-why = '''A stateful sublayer keeps one carried memory per request and updates it chunk by chunk.'''
-fix = '''Complete the declaration as the message lists.'''
-why_zh = '''带状态的子层每个请求一份携带量、按块更新'''
-fix_zh = '''按报错补齐声明'''
+message = '''@pllm.custom_residual(state=...) needs one attention or MLP site of one layer, chunk=, and a nonempty pllm.RequestState without an optimizer'''
+why = '''A stateful sublayer keeps carried memory per request at one attention or MLP site.'''
+fix = '''Use one target site and a nonempty `pllm.RequestState` without an optimizer.'''
+why_zh = '''带状态的子层在单个注意力或 MLP 位置按请求保存状态'''
+fix_zh = '''使用单个目标位置以及非空、无优化器的 `pllm.RequestState`'''
 
 [[section.error]]
 message = '''... advances its memory once per token, but a @pllm.custom_forward may run its layer several times or not at all per token; drop state= or the custom forward'''

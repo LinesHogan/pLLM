@@ -129,6 +129,16 @@ def synthesize_physical_layouts(
             explicit = field.storage_hint if isinstance(field.storage_hint, int) else None
             resolved: int | None = None
             if explicit is not None:
+                if explicit in summary.tp_sharded_axes:
+                    raise ValueError(
+                        f"{resource}.{field.name}: sparse_dim={explicit} cannot use a tensor-parallel sharded axis; "
+                        "choose a replicated axis or tensor_parallel_size=1"
+                    )
+                if summary.packed_optimizer:
+                    raise ValueError(
+                        f"{resource}.{field.name}: sparse_dim={explicit} is incompatible with packed optimizer state; "
+                        "omit sparse_dim or remove the optimizer"
+                    )
                 resolved = explicit
                 origin = "explicit"
                 incompatible = len(sparse) != len(summary.write_modes) or any(

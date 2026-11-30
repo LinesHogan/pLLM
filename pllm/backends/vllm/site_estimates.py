@@ -20,6 +20,7 @@ from pllm.execution.model_sites import (
     Place,
     ResidualRewrite,
     SiteMemory,
+    StateInput,
     position,
     state_inputs,
 )
@@ -71,6 +72,7 @@ class _MemoryExample(SiteMemorySchedule):
 class _StepExample(StepMemorySchedule, _MemoryExample):
     def __init__(self, rewrite: ResidualRewrite, binding: TensorDeclaration, rows: int) -> None:
         _MemoryExample.__init__(self, rewrite, binding, rows)
+        self.storage = None
 
 
 class _SiteExample(ModelSites):
@@ -225,17 +227,24 @@ def _estimate_values(
         counts[name] = graph + counter.count, eager
 
 
+def _rewrite_reads_state(rewrite: ResidualRewrite, source: StateInput) -> bool:
+    if any(value == source for _, value in (*rewrite.inputs, *rewrite.read_inputs)):
+        return True
+    return any(
+        value == source
+        for result in rewrite.results
+        if result.producer is not None
+        for _, value in result.producer.inputs
+    )
+
+
 def _estimate_staging(
     sites: _SiteExample,
     binding: TensorDeclaration,
     counts: dict[str, tuple[int, int]],
 ) -> None:
     for source in sites.state_inputs:
-        name = next(
-            rewrite.name
-            for rewrite in binding.sites.rewrites
-            if any(value == source for _, value in (*rewrite.inputs, *rewrite.read_inputs))
-        )
+        name = next(rewrite.name for rewrite in binding.sites.rewrites if _rewrite_reads_state(rewrite, source))
         value = sites.state_values[source]
         with KernelCountMode() as counter:
             if source.request:
@@ -248,6 +257,7 @@ def _estimate_staging(
     for source, value in sites.result_values.items():
         if source.producer is not None:
             continue
+        assert isinstance(value, Tensor)
         name = next(rewrite.name for rewrite in binding.sites.rewrites if source in rewrite.results)
         with KernelCountMode() as counter:
             value.copy_(torch.empty_like(value))

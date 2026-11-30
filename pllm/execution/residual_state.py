@@ -7,34 +7,37 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import cast
+from typing import Any
 
 import torch
+from torch.utils._pytree import tree_map
 
 from pllm.contracts.cross_step import RecurrenceGraph
-from pllm.execution.model_sites import DepthInput, Place, ResidualRewrite, ResultInput, SiteInput, StateInput
+from pllm.execution.model_sites import (
+    DepthInput,
+    Place,
+    ResidualRewrite,
+    ResultInput,
+    SiteInput,
+    StateInput,
+    TensorTree,
+)
 from pllm.execution.module_graph import ModuleCall
 from pllm.execution.overlay_task import join_tail, save_tail
 from pllm.execution.sparse_field import SparseFieldPool, sparse_tensor, sparse_version
 
-_StepResult = tuple[torch.Tensor, object]
+StepUpdates = torch.Tensor | dict[str, torch.Tensor]
+StepResult = tuple[torch.Tensor, StepUpdates]
+SiteArgument = TensorTree | int | ModuleCall
 
 
-def _slice_result(value: object, start: int, end: int) -> object:
-    """Slice token tensors while preserving the auxiliary result structure."""
-    if isinstance(value, torch.Tensor):
-        return value[start:end]
-    if isinstance(value, tuple):
-        items = cast(tuple[object, ...], value)
-        values = tuple(_slice_result(item, start, end) for item in items)
-        if hasattr(items, "_fields"):
-            return cast(Callable[..., object], type(items))(*values)
-        return values
-    if isinstance(value, list):
-        return [_slice_result(item, start, end) for item in cast(list[object], value)]
-    if isinstance(value, dict):
-        return {key: _slice_result(item, start, end) for key, item in cast(dict[object, object], value).items()}
-    return value
+def _slice_result(value: TensorTree, start: int, end: int) -> TensorTree:
+    """Slice token tensors while preserving non-tensor leaves in auxiliary results."""
+
+    def slice_leaf(item: TensorTree) -> TensorTree:
+        return item[start:end] if isinstance(item, torch.Tensor) else item
+
+    return tree_map(slice_leaf, value)
 
 
 @dataclass(frozen=True)
@@ -43,7 +46,7 @@ class StepMemory:
 
     fields: tuple[tuple[str, StateInput], ...]
     chunk: int = 1
-    rule: Callable[..., object] | None = None
+    rule: Callable[..., StepResult] | None = None
     recurrence: RecurrenceGraph | None = None
     buffered: bool = False
     sparse_dims: tuple[tuple[str, int], ...] = ()
@@ -66,32 +69,34 @@ class StepMemory:
         state: dict[str, torch.Tensor],
         x: torch.Tensor,
         y: torch.Tensor,
-        extras: Mapping[SiteInput, object],
+        extras: Mapping[SiteInput, TensorTree],
         *,
         chunk: bool = False,
         writes: set[str] | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         values = {source: state[name] for name, source in self.fields}
-        kwargs: dict[str, object] = {}
+        kwargs: dict[str, SiteArgument] = {}
         for name, source in rewrite.inputs:
             if isinstance(source, DepthInput):
                 kwargs[name] = rewrite.depth(place)
             elif isinstance(source, StateInput) and source in values:
                 kwargs[name] = values[source]
             elif isinstance(source, StateInput) and source.module is not None:
-                kwargs[name] = ModuleCall(source.module, cast(torch.Tensor, extras[source]), False)
+                tensor = extras[source]
+                assert isinstance(tensor, torch.Tensor)
+                kwargs[name] = ModuleCall(source.module, tensor, False)
             else:
                 kwargs[name] = extras[source]
         function = self.rule if chunk else rewrite.write
         assert function is not None
-        output, updates = cast(_StepResult, function(x, y, **kwargs))
+        output, updates = function(x, y, **kwargs)
         merged = merge_state(state, updates)
         for name, _ in self.sparse_dims:
             version = sparse_version(state[name])
             if version is not None and sparse_version(merged[name]) is None:
                 merged[name] = sparse_tensor(version.pool.write_dense(version, merged[name]))
         if writes is not None:
-            writes.update(cast(dict[str, torch.Tensor], updates) if isinstance(updates, dict) else state)
+            writes.update(updates if isinstance(updates, dict) else state)
         return output, merged
 
     def run(
@@ -101,7 +106,7 @@ class StepMemory:
         state: dict[str, torch.Tensor],
         x: torch.Tensor,
         y: torch.Tensor,
-        extras: Mapping[SiteInput, object] | None = None,
+        extras: Mapping[SiteInput, TensorTree] | None = None,
         *,
         use_chunks: bool = True,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
@@ -138,7 +143,7 @@ class StepMemory:
         x: torch.Tensor,
         y: torch.Tensor,
         count: torch.Tensor,
-        extras: Mapping[SiteInput, object],
+        extras: Mapping[SiteInput, TensorTree],
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Legacy chunk= semantics with separate dtype-preserving carry tensors."""
         length = state["_pending_length"]
@@ -174,31 +179,34 @@ class StepMemory:
         return torch.cat(outputs).index_select(0, positions), current
 
 
-def merge_state(state: dict[str, torch.Tensor], updates: object) -> dict[str, torch.Tensor]:
+def merge_state(state: dict[str, torch.Tensor], updates: StepUpdates) -> dict[str, torch.Tensor]:
     """Keep omitted tensors by identity, including in-place updates made by the author."""
     if isinstance(updates, torch.Tensor) and len(state) == 1:
         updates = {next(iter(state)): updates}
-    fields = cast(dict[str, object], updates) if isinstance(updates, dict) else None
-    if fields is None or not fields.keys() <= state.keys():
+    if not isinstance(updates, dict) or not updates.keys() <= state.keys():
         raise ValueError(
             "stateful residual must return (output, dict of declared fields); one field also accepts a tensor"
         )
     merged = dict(state)
-    for name, value in fields.items():
-        if not isinstance(value, torch.Tensor) or value.shape != state[name].shape or value.dtype != state[name].dtype:
+    for name, value in updates.items():
+        if (
+            not isinstance(value, torch.Tensor)  # pyright: ignore[reportUnnecessaryIsInstance]
+            or value.shape != state[name].shape
+            or value.dtype != state[name].dtype
+        ):
             raise ValueError(f"stateful residual field {name!r} must preserve its shape and dtype")
         merged[name] = value
     return merged
 
 
 def check_chunk_rule_equivalence(
-    step: Callable[..., object],
-    step_chunk: Callable[..., object],
+    step: Callable[..., StepResult],
+    step_chunk: Callable[..., StepResult],
     x: torch.Tensor,
     y: torch.Tensor,
     *,
     state: Mapping[str, torch.Tensor],
-    inputs: Mapping[str, object] | None = None,
+    inputs: Mapping[str, Any] | None = None,
     rtol: float = 1e-5,
     atol: float = 1e-6,
 ) -> None:
@@ -214,18 +222,18 @@ def check_chunk_rule_equivalence(
     if len(x) < 1 or len(x) != len(y):
         raise ValueError("chunk samples need the same positive token count")
 
-    def clone_inputs() -> dict[str, object]:
+    def clone_inputs() -> dict[str, Any]:
         return {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in (inputs or {}).items()}
 
     sequential = {k: v.clone() for k, v in state.items()}
     outputs: list[torch.Tensor] = []
     kwargs = clone_inputs()
     for i in range(len(x)):
-        output, updates = cast(_StepResult, step(x[i : i + 1].clone(), y[i : i + 1].clone(), **sequential, **kwargs))
+        output, updates = step(x[i : i + 1].clone(), y[i : i + 1].clone(), **sequential, **kwargs)
         sequential = merge_state(sequential, updates)
         outputs.append(output.clone())
     chunk_state = {k: v.clone() for k, v in state.items()}
-    output, updates = cast(_StepResult, step_chunk(x.clone(), y.clone(), **chunk_state, **clone_inputs()))
+    output, updates = step_chunk(x.clone(), y.clone(), **chunk_state, **clone_inputs())
     chunk_state = merge_state(chunk_state, updates)
     try:
         torch.testing.assert_close(torch.cat(outputs), output, rtol=rtol, atol=atol)

@@ -4,7 +4,7 @@ Run explicitly with pytest; all new multi-GPU evidence lives in this file. Worke
 callbacks observe final state through vLLM's existing callable collective_rpc.
 """
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 
 import pytest
@@ -45,6 +45,58 @@ class ExportingDummy(DummyWorkload):
         from test.gpu.vllm_tp_smoke import _EXPORTS
 
         _EXPORTS.append(event.invocation_id)
+
+
+@dataclass(frozen=True)
+class StatefulLookaheadResidual(pllm.Workload):
+    """Multi-state custom residual with a prefill chunk rule and lookahead auxiliary producer."""
+
+    scale: float = 1e-3
+    memory = pllm.RequestState({"carry": lambda d: (d.hidden_size,)}, dtype=torch.float32)
+    memory_late = pllm.RequestState({"carry": lambda d: (d.hidden_size,)}, dtype=torch.float32)
+
+    @pllm.on_layer(layers=(4, 8), offset=-2)
+    def route(self, x: torch.Tensor = pllm.residual()) -> torch.Tensor:
+        return x.float().sigmoid()
+
+    @pllm.custom_residual(site="mlp", layers=(4,), state="memory")
+    def early(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        carry: torch.Tensor = pllm.parameter("memory", "carry"),
+        route: torch.Tensor = pllm.result("route"),
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        next_carry = 0.9 * carry + 0.1 * route.squeeze(0)
+        delta = (self.scale * next_carry).to(x.dtype)
+        return x + y + delta, {"carry": next_carry}
+
+    @early.chunk_rule(chunk=4)
+    def early_chunk(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        carry: torch.Tensor = pllm.parameter("memory", "carry"),
+        route: torch.Tensor = pllm.result("route"),
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        current = carry
+        outputs = []
+        for idx in range(len(x)):
+            current = 0.9 * current + 0.1 * route[idx]
+            outputs.append(x[idx : idx + 1] + y[idx : idx + 1] + (self.scale * current).to(x.dtype))
+        return torch.cat(outputs), {"carry": current}
+
+    @pllm.custom_residual(site="mlp", layers=(8,), state="memory_late")
+    def late(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        carry: torch.Tensor = pllm.parameter("memory_late", "carry"),
+        route: torch.Tensor = pllm.result("route"),
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        next_carry = 0.95 * carry + 0.05 * route.squeeze(0)
+        delta = (self.scale * next_carry).to(x.dtype)
+        return x + y + delta, {"carry": next_carry}
 
 
 def _exports(worker):
@@ -670,5 +722,41 @@ def test_tp_projection(kind, targets, monkeypatch, m4_reference):
         f"logprob max_abs={(observed[1][2] - observed[0][2]).abs().max():.6g}; "
         f"field max_abs={max((a - b).abs().max().item() for x, y in zip(observed[1][1], observed[0][1]) for a, b in zip(x, y)):.6g}; "
         "zero host syncs",
+        flush=True,
+    )
+
+
+def test_tp_stateful_residual_and_lookahead(monkeypatch, m4_reference):
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    workload = StatefulLookaheadResidual()
+    params = _m4_params()
+    observed = []
+    for tp in (1, 2):
+        settings = replace(
+            config(),
+            tensor_parallel_size=tp,
+            multiprocessing=True,
+            execution=ExecutionOptions(cuda_graph_pool_budget_bytes=256 << 20),
+        )
+        with pllm.make_llm(settings, workload=workload) as handle:
+            llm = handle.require_llm()
+            if tp == 2:
+                llm.collective_rpc(_record_retirement)
+            output = handle.generate(PROMPTS, params)
+            diagnostics = handle.diagnostics()
+            assert diagnostics.active_states == diagnostics.inference_pins == 0
+            if tp == 2:
+                finals = llm.collective_rpc(_final)
+                assert len(finals) == 2 and finals[0] and finals[0] == finals[1]
+        observed.append((tokens(output), _m4_scores(output)))
+    assert observed[0][0] == observed[1][0]
+    rounding = max(_m4_rounding_unit(result[1]) for result in observed)
+    error = (observed[1][1] - observed[0][1]).abs()
+    assert error.square().mean().sqrt() <= m4_reference.square().mean().sqrt() + rounding
+    torch.testing.assert_close(observed[1][1], observed[0][1], rtol=0, atol=m4_reference.max().item() + 2 * rounding)
+    print(
+        f"TP stateful residual + lookahead: TP1 vs TP2 token parity; "
+        f"logprob max_abs={error.max():.6g}, RMS={error.square().mean().sqrt():.6g}; "
+        f"replicated state digests identical across ranks",
         flush=True,
     )

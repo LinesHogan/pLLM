@@ -460,6 +460,13 @@ def _check_adaptive(b: TensorDeclaration, programs: tuple[tuple[Tokens, TokenPro
                     )
                 if any(source.kind == "value" and step.start <= source.layer < step.stop for source in rewrite.earlier):
                     raise ValueError(f"{rewrite.name} reads a layer tokens skip; read layers below {step.start}")
+                if any(
+                    result.producer is not None and step.start <= result.producer.source_layer < step.stop
+                    for result in rewrite.results
+                ):
+                    raise ValueError(
+                        f"{rewrite.name} consumes an @on_layer producer on layers tokens skip; move it below {step.start}"
+                    )
         committed = {
             layer
             for step in program.steps

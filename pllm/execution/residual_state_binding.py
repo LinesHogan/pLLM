@@ -19,7 +19,8 @@ from pllm.contracts.write_contract import (
     WriteContract,
 )
 from pllm.execution.cross_step import analyze_pure_transition
-from pllm.execution.model_sites import ResidualRewrite, ResultInput, SiteInput, StateInput
+from pllm.execution.model_sites import ResidualRewrite, ResultInput, SiteInput, StateInput, TensorTree
+from pllm.execution.module_graph import ModuleCall
 from pllm.execution.op_contract import authored_write_contract
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.residual_state import StepMemory
@@ -74,10 +75,12 @@ def analyze_step_memory(operation: Operation, rewrites: list[ResidualRewrite]) -
                 state[name] = value
             versions = {key: value._version for key, value in state.items()}
             width = memory.chunk if chunk or memory.buffered else 1
-            extras: dict[SiteInput, object] = {}
+            extras: dict[SiteInput, TensorTree] = {}
             for _, source in rewrite.inputs:
                 if isinstance(source, StateInput) and source not in memory.carries:
-                    extras[source] = meta_site_state(binding, replace(source, module=None), None)
+                    meta_val = meta_site_state(binding, replace(source, module=None), None)
+                    assert isinstance(meta_val, torch.Tensor)
+                    extras[source] = meta_val
                 elif isinstance(source, ResultInput):
                     extras[source] = source.allocate(width, "meta")
             x = torch.empty(
@@ -269,7 +272,7 @@ def bind_legacy_memory(operation: Operation, rewrite: ResidualRewrite) -> Residu
     memory = rewrite.memory
     assert isinstance(memory, SiteMemory)
     binding = operation.context.binding
-    kwargs: dict[str, object] = {}
+    kwargs: dict[str, torch.Tensor | int | ModuleCall] = {}
     carry = meta_site_state(binding, memory.carry, None)
     assert isinstance(carry, torch.Tensor)
     for name, source in rewrite.inputs:

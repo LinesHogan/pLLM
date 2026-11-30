@@ -14,11 +14,11 @@ from torch import Tensor, fx
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.proxy import TraceError
 
-from pllm.execution.model_sites import PatchInput, Place, ResidualRewrite, SiteValues, activation_write
+from pllm.execution.model_sites import PatchInput, Place, ResidualRewrite, SiteValues, TensorTree, activation_write
 from pllm.execution.module_graph import ModuleCall
 from pllm.execution.torch_private import compile_math, compiling_method, set_tuple_output, tensor_node_metadata
 
-_Argument = Tensor | ModuleCall | int | Callable[[Tensor], Tensor]
+_Argument = TensorTree | ModuleCall | int | Callable[[Tensor], Tensor]
 
 
 _Key = tuple[tuple[int, ...], ...]

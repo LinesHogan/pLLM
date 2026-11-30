@@ -146,7 +146,7 @@ class OnLayer(Effect):
             or isinstance(source, StateInput)
             and source.request
             or isinstance(source, EarlierInput)
-            and source.position > 3 * (source_layer + 1)
+            and (source.kind != "residual" or source.position > 3 * (source_layer + 1))
             for _, source in inputs
         ):
             raise ValueError("on_layer reads instance state, depth and available residual streams only")
@@ -268,7 +268,7 @@ class CustomResidual(Effect):
         places = self.places(context.binding.dimensions.layer_count)
         memory = None if not self.state else self.memory(operation, places)
         reader = context.method(self.read) if self.read else None
-        rule_info = getattr(operation.function, "__pllm_chunk_rule__", None)
+        rule_info = vars(operation.function).get("__pllm_chunk_rule__")
         if rule_info is not None:
             if not isinstance(memory, StepMemory) or memory.buffered:
                 raise ValueError("chunk_rule requires state= without the legacy chunk= option")
@@ -334,10 +334,11 @@ class CustomResidual(Effect):
                 definition.scope is not StateScope.REQUEST
                 or definition.optimizer is not None
                 or not definition.fields
-                or any(place[0] not in ("attention", "mlp") for place in places)
+                or len(places) != 1
+                or places[0][0] not in ("attention", "mlp")
             ):
                 raise ValueError(
-                    "stateful custom residual needs attention/MLP sites and a nonempty RequestState without optimizer"
+                    "stateful custom residual needs one attention or MLP site of one layer and a nonempty RequestState without optimizer"
                 )
             if self.state in context.states:
                 raise ValueError("each carried RequestState needs one custom residual owner")

@@ -5,8 +5,11 @@ for execution against split-slot pools."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from typing import Any
+
+import torch
 
 from pllm.contracts.write_contract import FieldKey, WriteContract
 
@@ -80,9 +83,9 @@ class GatedTransition:
     write metadata alone cannot reveal an arbitrary black box's output computation.
     """
 
-    gate: Callable[..., object]
-    readout: Callable[..., object]
-    heavy: Callable[..., object]
+    gate: Callable[..., torch.Tensor]
+    readout: Callable[..., Any]
+    heavy: Callable[..., Mapping[FieldKey, torch.Tensor]]
     written_fields: tuple[FieldKey, ...]
     contract: WriteContract
     state_fields: tuple[FieldKey, ...] = ()

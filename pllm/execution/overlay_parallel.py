@@ -7,6 +7,7 @@ set of ATen operations is admitted; execution adds no checks or collectives.
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from math import prod
+from typing import Literal
 
 import torch
 from torch._ops import OpOverload
@@ -17,6 +18,10 @@ from pllm.contracts.parameter_overlay import ParameterOverlayOperator, Projectio
 from pllm.execution.binding_base import Field
 from pllm.execution.declaration import Dimensions
 from pllm.execution.tensor_frame import UpdateOutput
+
+ShardRole = int | Literal["partial"] | None
+_STRUCTURAL = frozenset({"t", "transpose", "permute", "unsqueeze", "squeeze", "detach", "clone", "alias", "_to_copy"})
+_PARTIAL_LINEAR_UNARY = _STRUCTURAL | {"neg", "view", "_unsafe_view", "reshape", "slice"}
 
 
 def _axis(whole: torch.Tensor, local: torch.Tensor, size: int) -> int | None:
@@ -48,11 +53,60 @@ def _live_nodes(nodes: tuple[Node, ...]) -> tuple[Node, ...]:
     return tuple(node for node in nodes if node in live)
 
 
-def _check_graphs(whole: tuple[Node, ...], local: tuple[Node, ...], size: int) -> None:
+def _partial_role(name: str, a: Node, b: Node, roles: Mapping[Node, ShardRole]) -> Literal["partial"] | None:
+    """Return 'partial' only when an op produces or linearly preserves an additive rank-local sum."""
+    if str(a.args) != str(b.args) or str(a.kwargs) != str(b.kwargs):
+        return None
+    tensor_inputs = tuple(node for node in a.all_input_nodes if isinstance(node.meta.get("val"), torch.Tensor))
+    input_roles = tuple(roles.get(node) for node in tensor_inputs)
+    if name in ("mm", "bmm") and len(tensor_inputs) == 2:
+        lhs, rhs = tensor_inputs
+        lhs_role, rhs_role = input_roles
+        lhs_val: torch.Tensor = lhs.meta["val"]
+        rhs_val: torch.Tensor = rhs.meta["val"]
+        if lhs_role == lhs_val.ndim - 1 and rhs_role == rhs_val.ndim - 2:
+            return "partial"
+        if (lhs_role == "partial" and rhs_role is None) or (lhs_role is None and rhs_role == "partial"):
+            return "partial"
+        return None
+    if name == "sum" and len(tensor_inputs) == 1 and isinstance(input_roles[0], int):
+        dims = a.args[1] if len(a.args) > 1 else None
+        val: torch.Tensor = tensor_inputs[0].meta["val"]
+        axes: tuple[int, ...] = (
+            tuple(range(val.ndim))
+            if dims is None
+            else tuple(d % val.ndim for d in dims if isinstance(d, int))
+            if isinstance(dims, (tuple, list))
+            else ()
+        )
+        return "partial" if input_roles[0] in axes else None
+    if not any(role == "partial" for role in input_roles) or any(isinstance(role, int) for role in input_roles):
+        return None
+    if name in ("add", "sub"):
+        return (
+            "partial"
+            if len(a.args) >= 2 and len(tensor_inputs) == 2 and all(r == "partial" for r in input_roles)
+            else None
+        )
+    if name == "mul":
+        return "partial" if input_roles.count("partial") == 1 else None
+    if name == "div":
+        return "partial" if input_roles[0] == "partial" and all(r is None for r in input_roles[1:]) else None
+    if name in _PARTIAL_LINEAR_UNARY and len(tensor_inputs) == 1:
+        return "partial"
+    return None
+
+
+def _check_graphs(
+    whole: tuple[Node, ...],
+    local: tuple[Node, ...],
+    size: int,
+    *,
+    allow_partial_outputs: tuple[bool, ...] = (),
+) -> None:
     if len(whole) != len(local):
         raise _reject("shape-dependent control flow")
-    axes: dict[Node, int | None] = {}
-    structural = {"t", "transpose", "permute", "unsqueeze", "squeeze", "detach", "clone", "alias", "_to_copy"}
+    roles: dict[Node, ShardRole] = {}
     for a, b in zip(whole, local, strict=True):
         label = str(a.target)
         op = a.target
@@ -65,12 +119,20 @@ def _check_graphs(whole: tuple[Node, ...], local: tuple[Node, ...], size: int) -
             )
         if isinstance(op, OpOverload) and torch.Tag.nondeterministic_seeded in op.tags:
             raise _reject("random updates; use deterministic shard-local math")
+        if a.op == "output":
+            outs = a.args[0] if a.args and isinstance(a.args[0], tuple) else ()
+            for index, node in enumerate(outs):
+                if isinstance(node, Node) and roles.get(node) == "partial":
+                    allowed = index < len(allow_partial_outputs) and allow_partial_outputs[index]
+                    if not allowed:
+                        raise _reject("partial sum outside row-parallel readout")
+            continue
         value: torch.Tensor | tuple[torch.Tensor, ...] | None = a.meta.get("val")
         part: torch.Tensor | tuple[torch.Tensor, ...] | None = b.meta.get("val")
         if not isinstance(value, torch.Tensor) or not isinstance(part, torch.Tensor):
             continue
         axis = _axis(value, part, size)
-        axes[a] = axis
+        roles[a] = axis
         if a.op != "call_function":
             continue
         if _shape_factory(a):
@@ -78,7 +140,7 @@ def _check_graphs(whole: tuple[Node, ...], local: tuple[Node, ...], size: int) -
             if str(a.args[start:]) != str(b.args[start:]) or str(a.kwargs) != str(b.kwargs):
                 raise _reject(label)
             continue
-        inputs = tuple(node for node in a.all_input_nodes if axes.get(node) is not None)
+        inputs = tuple(node for node in a.all_input_nodes if roles.get(node) is not None)
         if not inputs and axis is None:
             if str(a.args) != str(b.args) or str(a.kwargs) != str(b.kwargs):
                 raise _reject(label)
@@ -87,34 +149,40 @@ def _check_graphs(whole: tuple[Node, ...], local: tuple[Node, ...], size: int) -
             raise _reject(label)
         name = label.split(".")[1]
         if axis is None:
+            partial_role = _partial_role(name, a, b, roles)
+            if partial_role is None:
+                raise _reject(label)
+            roles[a] = partial_role
+            continue
+        if any(roles.get(node) == "partial" for node in inputs):
             raise _reject(label)
         if name in ("view", "_unsafe_view", "reshape"):
             source = inputs[0] if inputs else None
             if source is None:
                 raise _reject(label)
             tensor: torch.Tensor = source.meta["val"]
-            source_axis = axes[source]
-            assert source_axis is not None
+            source_axis = roles[source]
+            assert isinstance(source_axis, int)
             if prod(tensor.shape[:source_axis]) != prod(value.shape[:axis]):
                 raise _reject(label)
         elif name == "expand":
             # Autograd broadcasts replicated output gradients over each rank's output slice.
             source = a.all_input_nodes[0]
-            source_axis = axes.get(source)
-            if source_axis is not None:
+            source_axis = roles.get(source)
+            if isinstance(source_axis, int):
                 source_value: torch.Tensor = source.meta["val"]
                 if axis != source_axis + value.ndim - source_value.ndim:
                     raise _reject(label)
             if a.args[2:] != b.args[2:] or a.kwargs != b.kwargs:
                 raise _reject(label)
         elif (
-            name in structural
+            name in _STRUCTURAL
             or name in ("mm", "bmm", "addmm", "sum", "mean", "slice", "copy_")
             or torch.Tag.pointwise in op.tags
         ):
             if str(a.args) != str(b.args) or str(a.kwargs) != str(b.kwargs):
                 raise _reject(label)
-            if name == "slice" and inputs and a.args[1] == axes[inputs[0]]:
+            if name == "slice" and inputs and a.args[1] == roles[inputs[0]]:
                 if a.args[2:] != (0, 9223372036854775807):
                     raise _reject(label)
         elif name not in ("zeros", "zeros_like", "ones", "ones_like", "full", "full_like"):
@@ -145,13 +213,14 @@ class _Update:
         result = self.function(**bound)
         if self.chunked:
             assert isinstance(result, tuple)
-            return (result[0],)
+            return (result[0], result[1])
         assert isinstance(result, UpdateOutput)
         return (
             *(bound[key] for key, source in self.arguments.items() if source in self.fields),
             result.changed,
             result.update_count,
             result.trained_rows,
+            result.output,
         )
 
 
@@ -202,9 +271,21 @@ def admit_update(
         graphs = [make_fx(update, tracing_mode="fake")(*sample).graph for sample in samples]
         for graph in graphs:
             graph.eliminate_dead_code()
+        row_parallel = projection.input_partitions > 1
+        bound_fields = sum(1 for source in arguments.values() if source in fields)
+        allow_partial = (
+            ()
+            if gradient
+            else (False, row_parallel)
+            if chunked
+            else (*(False for _ in range(bound_fields)), False, False, False, row_parallel)
+        )
         try:
             _check_graphs(
-                _live_nodes(tuple(graphs[0].nodes)), _live_nodes(tuple(graphs[1].nodes)), projection.partitions
+                _live_nodes(tuple(graphs[0].nodes)),
+                _live_nodes(tuple(graphs[1].nodes)),
+                projection.partitions,
+                allow_partial_outputs=allow_partial,
             )
         except ValueError as error:
             message = f"{projection.target}: {error}"

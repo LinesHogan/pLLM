@@ -113,7 +113,8 @@ def run_sparse_chunks(
         raise ValueError("chunks must have a nonempty leading chunk dimension")
     spec = SparseSpec(chunk_fn, sparse_dim % table.ndim, chunks.shape[0])
     outputs, final, stats = cast(
-        tuple[Tensor, Tensor, SparseMemoryStats], _SparseLoop.apply(spec, table, chunks, *params)
+        tuple[Tensor, Tensor, SparseMemoryStats],
+        _SparseLoop.apply(spec, table, chunks, *params),  # pyright: ignore[reportUnknownMemberType]
     )
     if inspect is not None:
         inspect(stats)

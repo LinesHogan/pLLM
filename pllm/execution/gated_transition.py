@@ -7,7 +7,7 @@ compile-time extraction; this module only gathers, branches and stores at runtim
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import cast
+from typing import Any
 
 import torch
 
@@ -23,7 +23,7 @@ def execute_gated_transition(
     src: torch.Tensor,
     dst: torch.Tensor,
     inputs: tuple[torch.Tensor, ...] = (),
-) -> tuple[object, ...]:
+) -> tuple[Any, ...]:
     """Execute one transition on PTTS-issued split slots; return readouts by lane.
 
     Slot tables have shape [state_fields, lanes]; inputs have a leading lane axis.
@@ -50,14 +50,18 @@ def execute_gated_transition(
     gates: list[torch.Tensor] = []
     for args in arguments:
         gate = transition.gate(*args)
-        if not isinstance(gate, torch.Tensor) or gate.dtype != torch.bool or gate.numel() != 1:
+        if (
+            not isinstance(gate, torch.Tensor)  # pyright: ignore[reportUnnecessaryIsInstance]
+            or gate.dtype != torch.bool
+            or gate.numel() != 1
+        ):
             raise ValueError("each lane gate must be a scalar boolean tensor")
         gates.append(gate)
     positions = {key: i for i, key in enumerate(fields)}
     for lane, (args, gate) in enumerate(zip(arguments, gates, strict=True)):
         # A context manager cannot skip a Python body on CPU. Never read a CUDA
-        # predicate on the host; capture and warmup follow device_branch semantics.
-        if gate.is_cuda or bool(gate):
+        # or meta predicate on the host; capture and warmup follow device_branch semantics.
+        if gate.is_cuda or gate.is_meta or bool(gate):
             with device_branch(gate):
                 values = _heavy_values(transition.heavy(*args))
                 if set(values) != set(transition.written_fields):
@@ -71,7 +75,7 @@ def execute_gated_transition(
             index = positions[key]
             source, destination = src[index, lane : lane + 1], dst[index, lane : lane + 1]
             inherit = ~gate.reshape(1) & (destination >= 0) & (source != destination)
-            if inherit.is_cuda or bool(inherit):
+            if inherit.is_cuda or inherit.is_meta or bool(inherit):
                 with device_branch(inherit):
                     # Read from the snapshot, including when another lane writes
                     # its own source in place. Never copy stale private destinations.
@@ -84,13 +88,13 @@ def execute_gated_transition(
     return outputs
 
 
-def _heavy_values(value: object) -> dict[FieldKey, torch.Tensor]:
+def _heavy_values(value: Mapping[FieldKey, torch.Tensor]) -> dict[FieldKey, torch.Tensor]:
     """Validate opaque heavy results at the runtime boundary."""
-    if not isinstance(value, Mapping):
+    if not isinstance(value, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ValueError("heavy must return a mapping of fields to tensors")
     result: dict[FieldKey, torch.Tensor] = {}
-    for key, tensor in cast(Mapping[object, object], value).items():
-        if not isinstance(key, (str, int)) or not isinstance(tensor, torch.Tensor):
+    for key, tensor in value.items():
+        if not isinstance(key, (str, int)) or not isinstance(tensor, torch.Tensor):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueError("heavy must return a mapping of fields to tensors")
         result[key] = tensor
     return result
