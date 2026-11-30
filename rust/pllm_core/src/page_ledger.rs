@@ -108,6 +108,7 @@ struct Pages {
     slots: Vec<i64>,
     generations: Vec<i64>,
     readiness: Vec<i64>,
+    mutated: Vec<bool>,
     written: Option<Vec<bool>>,
     // The fields these pages hold; a pin holds only its table's pinned fields.
     held: Vec<bool>,
@@ -143,6 +144,16 @@ impl Pages {
 struct Write {
     targets: Vec<Pages>,
     sources: Vec<Pages>,
+    owner_pin: Option<i64>,
+}
+
+fn row_reused_in_place(src: &Pages, dst: &Pages, row_idx: usize, width: usize) -> bool {
+    dst.written.as_ref().is_some_and(|w| {
+        (0..width).any(|field| {
+            let idx = row_idx * width + field;
+            w[idx] && src.slots[idx] == dst.slots[idx]
+        })
+    })
 }
 
 struct Pin {
@@ -211,6 +222,7 @@ impl Arena {
                     slots: Vec::new(),
                     generations: Vec::new(),
                     readiness: Vec::new(),
+                    mutated: Vec::new(),
                     written: None,
                     held: vec![true; table.pinned.len()],
                 };
@@ -242,6 +254,7 @@ impl Arena {
             group.slots.extend_from_slice(&entry.slots);
             group.generations.extend_from_slice(&entry.generations);
             group.readiness.push(entry.readiness);
+            group.mutated.push(false);
         } else {
             assert!(!latest);
             let (held, position) = self
@@ -259,6 +272,9 @@ impl Arena {
             group
                 .readiness
                 .push(held.readiness.get(position).copied().unwrap_or(0));
+            group
+                .mutated
+                .push(held.mutated.get(position).copied().unwrap_or(false));
         }
     }
 
@@ -322,6 +338,7 @@ impl Arena {
             Write {
                 targets: groups,
                 sources: Vec::new(),
+                owner_pin: None,
             },
             columns,
             None,
@@ -467,7 +484,16 @@ impl Arena {
             })
             .collect();
         let columns = ref_columns(&after, &targets);
-        Ok(self.prepare(Write { targets, sources }, columns, copy_fields, waits))
+        Ok(self.prepare(
+            Write {
+                targets,
+                sources,
+                owner_pin,
+            },
+            columns,
+            copy_fields,
+            waits,
+        ))
     }
 
     fn write_masks(
@@ -518,11 +544,42 @@ impl Arena {
         }
     }
 
+    fn mark_mutated_in_place(&mut self, resource: usize, state: StateRef, owner_pin: Option<i64>) {
+        if let Some(pin_id) = owner_pin {
+            if let Some(pin) = self.pins.get_mut(&pin_id) {
+                for group in &mut pin.pages {
+                    if group.resource == resource {
+                        if let Some(pos) = group.refs.iter().position(|r| *r == state) {
+                            group.mutated[pos] = true;
+                        }
+                    }
+                }
+            }
+        }
+        for release in self.releases.values_mut() {
+            for group in &mut release.pages {
+                if group.resource == resource {
+                    if let Some(pos) = group.refs.iter().position(|r| *r == state) {
+                        group.mutated[pos] = true;
+                    }
+                }
+            }
+        }
+    }
+
     fn publish(&mut self, pools: &mut [&mut Pool], id: i64, completion: i64) {
         let write = self
             .writes
             .remove(&id)
             .expect("publish each issued write once");
+        for (src, dst) in write.sources.iter().zip(&write.targets) {
+            let width = pools[src.resource].width;
+            for (i, &state) in src.refs.iter().enumerate() {
+                if row_reused_in_place(src, dst, i, width) {
+                    self.mark_mutated_in_place(src.resource, state, write.owner_pin);
+                }
+            }
+        }
         for target in &write.targets {
             let table = &mut self.tables[target.resource];
             target.hold(table, pools[target.resource]);
@@ -556,6 +613,15 @@ impl Arena {
             .writes
             .remove(&id)
             .expect("abort each issued write once");
+        for (src, dst) in write.sources.iter().zip(&write.targets) {
+            let table = &mut self.tables[src.resource];
+            let width = pools[src.resource].width;
+            for (i, &row) in src.rows.iter().enumerate() {
+                if completion != 0 && row_reused_in_place(src, dst, i, width) {
+                    table.rows[row].readiness = completion;
+                }
+            }
+        }
         for group in write.targets.iter().chain(&write.sources) {
             for &row in &group.rows {
                 self.tables[group.resource].rows[row].writing = false;
@@ -600,6 +666,11 @@ impl Arena {
     ) -> PyResult<(i64, Vec<i64>)> {
         let mut groups = self.select(refs, false);
         for group in &mut groups {
+            if group.mutated.iter().any(|&m| m) {
+                return Err(PyRuntimeError::new_err(
+                    "cannot pin an earlier version whose slot was reused in place",
+                ));
+            }
             let pinned = &self.tables[group.resource].pinned;
             let width = pinned.len();
             for (i, &row) in group.rows.iter().enumerate() {
@@ -766,6 +837,7 @@ fn admit_pages(
         resource,
         slots: vec![0; refs.len() * pool.width],
         generations: vec![0; refs.len() * pool.width],
+        mutated: vec![false; refs.len()],
         written: Some(vec![true; refs.len() * pool.width]),
         held: vec![true; pool.width],
         refs,
@@ -1291,6 +1363,7 @@ impl PageLedger {
                             .flat_map(|&r| t.rows[r].generations.iter().copied())
                             .collect(),
                         readiness: rows.iter().map(|&r| t.rows[r].readiness).collect(),
+                        mutated: vec![false; rows.len()],
                         rows,
                         written: None,
                         held: vec![true; t.pinned.len()],
@@ -1385,6 +1458,11 @@ mod tests {
             assert!(!pool.is_sole_owner(0, slot as usize));
             if abort {
                 arena.abort(&mut [&mut pool], prepared.id, completion);
+                let (reader, waits) = arena
+                    .pin(&mut [&mut pool], &refs(&[version]), 99)
+                    .unwrap();
+                assert!(waits.contains(&completion));
+                arena.release_pin(&mut [&mut pool], reader, 0, false, 99);
             } else {
                 arena.publish(&mut [&mut pool], prepared.id, completion);
             }
@@ -1427,6 +1505,8 @@ mod tests {
         assert_eq!(prepared.copies[0].target, vec![slot]);
         assert!(arena.pin(&mut [&mut pool], &refs(&[0]), 0).is_err());
         arena.publish(&mut [&mut pool], prepared.id, 0);
+        // Even after publication, the overwritten v0 held by owner_pin cannot be re-pinned.
+        assert!(arena.pin(&mut [&mut pool], &refs(&[0]), 0).is_err());
         arena.release_pin(&mut [&mut pool], owner_pin, 0, false, 0);
         assert!(pool.is_sole_owner(0, slot as usize));
         assert_eq!(arena.tables[0].rows[0].generations, vec![generation]);

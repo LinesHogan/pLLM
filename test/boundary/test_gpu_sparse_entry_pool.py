@@ -470,3 +470,21 @@ def test_sparse_entry_oob_index_parity_and_atomic_dense_init(device_name: str) -
     torch.testing.assert_close(materialized[0], torch.zeros(3))
     pool.release_slots([0, 1])
     assert pool.free_entries == 6
+
+
+def test_sparse_dense_replacement_reconciles_pending_split_before_releasing(device_name: str) -> None:
+    device = _device(device_name)
+    pool = SparseEntryPool((4, 1), 0, 2, 4, device=device)
+    original = torch.arange(1.0, 5.0, device=device).reshape(4, 1)
+    pool.init_dense_slot(0, original)
+    plan = pool.prepare_step([0], [1], 0)
+    ids = torch.empty((1, 0), dtype=torch.long, device=device)
+    pool.scatter(plan, ids, torch.empty((1, 0, 1), device=device))
+    with patch.object(pool, "collect_completed", return_value=None):
+        pool.commit_step(plan, ids, plan.out_replaced)
+        with pytest.raises(RuntimeError, match="sparse entry capacity exhausted"):
+            pool.init_dense_slot(0, 2 * original)
+    torch.testing.assert_close(pool.materialize(torch.tensor([0], device=device))[0], original)
+    torch.testing.assert_close(pool.materialize(torch.tensor([1], device=device))[0], original)
+    pool.release_slots([0, 1])
+    assert pool.free_entries == 4

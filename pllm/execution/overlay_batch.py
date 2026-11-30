@@ -467,7 +467,7 @@ class DecodeOverlay:
             states = [indices[identity] for identity in identities]
             for j, field in enumerate(self.tail_fields):
                 self.host[2 * width + j, : len(states)] = generations[states, self.target * width + field]
-        if batch.deferred is not None:
+        if batch.deferred is not None and self.tail_fields:
             length_field = self.math.buffers.index("_pending_length")
             for j, field in enumerate(self.tail_fields):
                 reused = batch.deferred.reused_slots.get((self.math.resource, self.target * width + field), ())
@@ -484,11 +484,8 @@ class DecodeOverlay:
                     if matched:
                         length_slots = tuple(lane_info[slot][0] for slot in matched)
                         slot_gens = tuple(lane_info[slot][1] for slot in matched)
-                        pool_bounds = self.tail_bounds[field]
-                        slot_ids = torch.tensor(matched, dtype=torch.long, device=pool_bounds.device)
-                        prev_bounds = pool_bounds.index_select(0, slot_ids).clone()
                         batch.deferred.abort_callbacks.append(
-                            partial(self.invalidate_reused, field, matched, length_slots, slot_gens, prev_bounds)
+                            partial(self.invalidate_reused, field, matched, length_slots, slot_gens)
                         )
         self.staging.copy_to(self.table)
         if self.mutable_invariants:
@@ -502,22 +499,24 @@ class DecodeOverlay:
         slots: tuple[int, ...],
         length_slots: tuple[int, ...] = (),
         slot_gens: tuple[int, ...] = (),
-        prev_bounds: torch.Tensor | None = None,
     ) -> None:
         """Restore the pre-write suffix on abort and invalidate the cached dirty watermark."""
         if not slots:
             return
-        self.tail_bounds[field][list(slots), 0] = -2
-        if length_slots and prev_bounds is not None:
+        bounds = self.tail_bounds[field]
+        if length_slots:
             pool = self.pools[field]
             length_pool = self.pools[self.math.buffers.index("_pending_length")]
             slot_ids = torch.tensor(slots, dtype=torch.long, device=pool.device)
+            cur_bounds = bounds.index_select(0, slot_ids)
             lengths = length_pool.index_select(0, torch.tensor(length_slots, dtype=torch.long, device=pool.device))
             gens = torch.tensor(slot_gens, dtype=torch.long, device=pool.device)
-            keep_len = torch.where(prev_bounds[:, 0] == gens, prev_bounds[:, 1], lengths)
+            # If append committed for this generation, bounds[:, 1] == keep_len + 1; otherwise fall back to source length.
+            keep_len = torch.where(cur_bounds[:, 0] == gens, (cur_bounds[:, 1] - 1).clamp_min(0), lengths)
             positions = torch.arange(pool.shape[1], device=pool.device)
             keep = positions[None, :] < keep_len[:, None]
             pool[slot_ids] = torch.where(keep.unsqueeze(-1), pool.index_select(0, slot_ids), 0)
+        bounds[list(slots), 0] = -2
 
     def page(self, index: int, name: str) -> tuple[torch.Tensor, torch.Tensor]:
         """A request's readable page of one field: the field's pool and a one-element slot index."""

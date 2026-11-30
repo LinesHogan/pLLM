@@ -458,4 +458,58 @@ def test_in_place_write_blocks_late_pin_and_abort_restores_exact_snapshot() -> N
         torch.testing.assert_close(arena.snapshot(pin, refs[0])[TAIL], expected)
     finally:
         arena.wait_release(arena.release_pin(pin))
-    arena.retire(refs)
+    # Post-publish exact pin of an earlier version held by owner_pin must also be rejected.
+    owner_pin = arena.pin_exact(refs)
+    try:
+        write = arena.prepare_transition(
+            refs, fields=((TAIL,),), copy_fields="defer", in_place_fields=(TAIL,), owner_pin=owner_pin
+        )
+        prepare_decode(arena, decode, write)
+        decode.append(TAIL, slice(0, 1), torch.full((1, 3), 19.0), torch.tensor([2]))
+        next_refs = arena.publish(write).after_refs
+        with pytest.raises(RuntimeError, match="reused in place"):
+            arena.pin_exact(refs)
+    finally:
+        arena.wait_release(arena.release_pin(owner_pin))
+    arena.retire(next_refs)
+
+
+def test_deferred_decode_prepare_handles_unchunked_overwrite_overlay() -> None:
+    @pllm.op_contract(writes="overwrite")
+    def overwrite_update(weight: torch.Tensor, inputs: torch.Tensor) -> pllm.UpdateOutput:
+        weight.copy_(inputs.mean(0, keepdim=True).expand_as(weight))
+        return pllm.UpdateOutput.unchanged(inputs @ weight.T)
+
+    class UnchunkedOverwrite(pllm.Workload):
+        dense_fast_weights = pllm.RequestState({"value": pllm.Field(lambda i, o: (o, i))})
+
+        @pllm.train_in_forward(
+            state="dense_fast_weights", targets=(pllm.model.Projection("down_proj", 0),), tokens="all"
+        )
+        def update(
+            self,
+            value: torch.Tensor = pllm.parameter("dense_fast_weights", "value"),
+            inputs: torch.Tensor = pllm.operand("input"),
+        ) -> pllm.UpdateOutput:
+            return overwrite_update(value, inputs)
+
+    facts = testing.backend_facts(
+        3,
+        layer_count=1,
+        max_rows=4,
+        pages=4,
+        memory_bytes=1 << 20,
+        targets={pllm.model.Projection("down_proj", 0): (3, 2)},
+    )
+    with testing.compile_execution(UnchunkedOverwrite(), facts) as execution:
+        execution.admit((IDENTITY,))
+        math = execution.math.parameter_overlay
+        assert math is not None
+        pools = execution.arena.pools[math.resource].tensors
+        with patch("pllm.execution.overlay_batch.PinnedStaging", CPUStaging):
+            decode = DecodeOverlay(math, 0, pools, {}, 1, TensorPolicy(), ())
+        refs = StateRefs.of(execution.latest((IDENTITY,)))
+        write = execution.arena.prepare_transition(refs, fields=((LayoutFieldId(0),),), copy_fields="defer")
+        prepare_decode(execution.arena, decode, write)
+        execution.arena.abort(write)
+        execution.retire((IDENTITY,))

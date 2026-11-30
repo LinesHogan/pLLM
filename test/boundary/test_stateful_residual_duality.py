@@ -679,3 +679,46 @@ def test_explain_handles_gated_residual_and_auxiliary_module() -> None:
     )
     assert report.peak_memory_bytes > 0
     assert "route: computed after layer 2, consumed at layer 4" in str(report)
+
+
+def test_step_memory_cuda_dispatch_path_accepts_structured_on_layer_results() -> None:
+    from pllm.execution.site_memory import SiteMemorySchedule
+
+    class DictRouter(pllm.Workload):
+        memory = pllm.RequestState({"carry": (3,)})
+
+        @pllm.on_layer(layers=(2,), offset=-1)
+        def route(self, x: torch.Tensor = pllm.residual()) -> dict[str, torch.Tensor]:
+            return {"scale": x.sigmoid(), "bias": x * 0.1}
+
+        @pllm.custom_residual(site="mlp", layers=(2,), state="memory")
+        def step(
+            self,
+            x: torch.Tensor,
+            y: torch.Tensor,
+            carry: torch.Tensor = pllm.parameter("memory", "carry"),
+            route: dict[str, torch.Tensor] = pllm.result("route"),
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            next_carry = carry + route["scale"].squeeze(0) + route["bias"].squeeze(0)
+            return x + y + next_carry, {"carry": next_carry}
+
+    binding = _binding(DictRouter())
+    (rewrite,) = binding.sites.rewrites
+    memory = rewrite.memory
+    assert isinstance(memory, StepMemory)
+    schedule = object.__new__(StepMemorySchedule)
+    schedule.memory, schedule.rewrite = memory, rewrite
+    schedule.views = tuple(source.view for source in memory.carries)
+    schedule.storage = None
+    schedule.pools = (torch.zeros(2, 3),)
+    schedule.table = torch.tensor([[0], [2], [0], [1]], dtype=torch.long)
+    schedule.rows = torch.tensor([0, 1], dtype=torch.long)
+    schedule._counts = (2,)
+    x = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    y = torch.ones_like(x)
+    aux = {"scale": x.sigmoid(), "bias": x * 0.1}
+    # Invoke the shared SiteMemorySchedule.__call__ dispatch path used on CUDA.
+    actual = SiteMemorySchedule.__call__(schedule, x, y, (aux,))
+    expected, final = memory.run(rewrite, rewrite.places[0], {"carry": torch.zeros(3)}, x, y, {rewrite.results[0]: aux})
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(schedule.pools[0][1], final["carry"])

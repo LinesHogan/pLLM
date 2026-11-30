@@ -13,6 +13,7 @@ import torch
 from torch._ops import OpOverload
 from torch.fx import Node
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.utils._pytree import tree_leaves
 
 from pllm.contracts.parameter_overlay import ParameterOverlayOperator, ProjectionDelta
 from pllm.execution.binding_base import Field
@@ -53,11 +54,23 @@ def _live_nodes(nodes: tuple[Node, ...]) -> tuple[Node, ...]:
     return tuple(node for node in nodes if node in live)
 
 
+_ZERO_FACTORIES = (
+    torch.ops.aten.zeros.default,
+    torch.ops.aten.zeros_like.default,
+    torch.ops.aten.new_zeros.default,
+)
+
+
 def _partial_role(name: str, a: Node, b: Node, roles: Mapping[Node, ShardRole]) -> Literal["partial"] | None:
     """Return 'partial' only when an op produces or linearly preserves an additive rank-local sum."""
     if str(a.args) != str(b.args) or str(a.kwargs) != str(b.kwargs):
         return None
-    tensor_inputs = tuple(node for node in a.all_input_nodes if isinstance(node.meta.get("val"), torch.Tensor))
+    # Preserve operand multiplicity so nonlinear self-products like `z * z` see two partial inputs.
+    tensor_inputs = tuple(
+        arg
+        for arg in (*tree_leaves(a.args), *tree_leaves(a.kwargs))
+        if isinstance(arg, Node) and isinstance(arg.meta.get("val"), torch.Tensor)
+    )
     input_roles = tuple(roles.get(node) for node in tensor_inputs)
     if name in ("mm", "bmm") and len(tensor_inputs) == 2:
         lhs, rhs = tensor_inputs
@@ -122,10 +135,14 @@ def _check_graphs(
         if a.op == "output":
             outs = a.args[0] if a.args and isinstance(a.args[0], tuple) else ()
             for index, node in enumerate(outs):
-                if isinstance(node, Node) and roles.get(node) == "partial":
-                    allowed = index < len(allow_partial_outputs) and allow_partial_outputs[index]
-                    if not allowed:
-                        raise _reject("partial sum outside row-parallel readout")
+                if not isinstance(node, Node):
+                    continue
+                allowed = index < len(allow_partial_outputs) and allow_partial_outputs[index]
+                role = roles.get(node)
+                if allowed and role != "partial" and node.target not in _ZERO_FACTORIES:
+                    raise _reject("replicated readout on row-parallel projection")
+                if not allowed and role == "partial":
+                    raise _reject("partial sum outside row-parallel readout")
             continue
         value: torch.Tensor | tuple[torch.Tensor, ...] | None = a.meta.get("val")
         part: torch.Tensor | tuple[torch.Tensor, ...] | None = b.meta.get("val")

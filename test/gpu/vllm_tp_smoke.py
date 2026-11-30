@@ -730,6 +730,7 @@ def test_tp_stateful_residual_and_lookahead(monkeypatch, m4_reference):
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     workload = StatefulLookaheadResidual()
     params = _m4_params()
+    greedy = SamplingParams(max_tokens=32, temperature=0.0, seed=7, ignore_eos=True)
     observed = []
     for tp in (1, 2):
         settings = replace(
@@ -740,23 +741,33 @@ def test_tp_stateful_residual_and_lookahead(monkeypatch, m4_reference):
         )
         with pllm.make_llm(settings, workload=workload) as handle:
             llm = handle.require_llm()
-            if tp == 2:
-                llm.collective_rpc(_record_retirement)
+            llm.collective_rpc(_m4_instrument)
             output = handle.generate(PROMPTS, params)
+            carries = llm.collective_rpc(_m4_fields)
+            greedy_out = handle.generate(PROMPTS, greedy)
             diagnostics = handle.diagnostics()
             assert diagnostics.active_states == diagnostics.inference_pins == 0
             if tp == 2:
-                finals = llm.collective_rpc(_final)
-                assert len(finals) == 2 and finals[0] and finals[0] == finals[1]
-        observed.append((tokens(output), _m4_scores(output)))
+                # Replicated carries must be bitwise identical across TP ranks.
+                assert len(carries) == 2 and carries[0] and carries[0] == carries[1]
+        rank0_carries = [
+            torch.frombuffer(bytearray(field), dtype=torch.float32) for snapshot in carries[0] for field in snapshot
+        ]
+        observed.append((tokens(output), _m4_scores(output), tokens(greedy_out), rank0_carries))
     assert observed[0][0] == observed[1][0]
+    assert observed[0][2] == observed[1][2]
     rounding = max(_m4_rounding_unit(result[1]) for result in observed)
     error = (observed[1][1] - observed[0][1]).abs()
     assert error.square().mean().sqrt() <= m4_reference.square().mean().sqrt() + rounding
     torch.testing.assert_close(observed[1][1], observed[0][1], rtol=0, atol=m4_reference.max().item() + 2 * rounding)
+    assert len(observed[0][3]) == len(observed[1][3]) and len(observed[0][3]) >= 2
+    max_carry_diff = 0.0
+    for c1, c2 in zip(observed[0][3], observed[1][3], strict=True):
+        max_carry_diff = max(max_carry_diff, (c1 - c2).abs().max().item())
+        torch.testing.assert_close(c2, c1, rtol=0, atol=5e-2)
     print(
-        f"TP stateful residual + lookahead: TP1 vs TP2 token parity; "
+        f"TP stateful residual + lookahead: TP1 vs TP2 greedy+forced token parity; "
         f"logprob max_abs={error.max():.6g}, RMS={error.square().mean().sqrt():.6g}; "
-        f"replicated state digests identical across ranks",
+        f"carry max_abs={max_carry_diff:.6g}; replicated state bitwise identical across TP ranks",
         flush=True,
     )

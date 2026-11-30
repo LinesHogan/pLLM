@@ -209,7 +209,9 @@ class SparseEntryPool:
             raise RuntimeError("cannot release slots referenced by an uncommitted plan")
         stream = self._stream(stream)
         self.collect_completed()
-        while self.free_entries + self._reclaimable_for_slot(slot) < self.num_entries and self._pending:
+        # Reconcile all pending deltas before estimating reclaimable capacity so entries
+        # newly shared by in-flight splits are accounted for prior to releasing `slot`.
+        while self._pending:
             self._flush_one()
         if self.free_entries + self._reclaimable_for_slot(slot) < self.num_entries:
             raise RuntimeError(

@@ -86,20 +86,15 @@ class SiteMemorySchedule:
             host[: sum(self._counts)] = tuple(i for group in packed.values() for i in group)
 
     def __call__(self, stream: Tensor, branch: Tensor, invariants: tuple[TensorTree, ...]) -> Tensor:
-        tensors: list[Tensor] = []
-        for value in invariants:
-            assert isinstance(value, Tensor)
-            tensors.append(value)
-        invariant_tensors = tuple(tensors)
         # Buckets overwrite every live row; padded model lanes have no consumer.
         written = torch.empty_like(stream)
         table = self.table[:, : min(len(stream), self.table.shape[1])]
         widths = (*tuple(2**p for p in range((len(stream) - 1).bit_length())), len(stream))
-        self.buckets(table, (1,), 0, stream, branch, written, invariant_tensors)
+        self.buckets(table, (1,), 0, stream, branch, written, invariants)
         if len(stream) > 1:
             # One shared conditional keeps library scratch bounded across capture sizes.
             with device_branch((table[1] > 1).any()):
-                self.buckets(table, widths[1:], 1, stream, branch, written, invariant_tensors)
+                self.buckets(table, widths[1:], 1, stream, branch, written, invariants)
         return written
 
     def buckets(
@@ -110,7 +105,7 @@ class SiteMemorySchedule:
         stream: Tensor,
         branch: Tensor,
         written: Tensor,
-        invariants: tuple[Tensor, ...],
+        invariants: tuple[TensorTree, ...],
     ) -> None:
         """Compact bounded request spans; one-row decode skips all wider buckets."""
         lengths = table[1]
@@ -178,9 +173,13 @@ class SiteMemorySchedule:
         stream: Tensor,
         branch: Tensor,
         written: Tensor,
-        invariants: tuple[Tensor, ...],
+        invariants: tuple[TensorTree, ...],
     ) -> None:
         """Gather compacted requests, scan padded rows, and scatter only active outputs and writes."""
+        invariant_tensors: list[Tensor] = []
+        for value in invariants:
+            assert isinstance(value, Tensor)
+            invariant_tensors.append(value)
         fields = {
             name: pool.index_select(0, slots) for name, pool, slots in zip(_FIELDS, self.pools, table[2:], strict=True)
         }
@@ -190,7 +189,7 @@ class SiteMemorySchedule:
         valid = torch.arange(width, device=stream.device)[None] < count[:, None]
         indices = self.rows.index_select(0, positions.clamp_max(len(stream) - 1).flatten())
         x, y = (value.index_select(0, indices).view(len(active), width, -1) for value in (stream, branch))
-        fields, output = self.compute(fields, x, y, count, invariants)
+        fields, output = self.compute(fields, x, y, count, tuple(invariant_tensors))
         sources = torch.arange(len(active), device=stream.device)
         for name, pool, slots in zip(_FIELDS, self.pools, table[2:], strict=True):
             if name == "carry" and isinstance(self.memory, SiteMemory) and not self.memory.carry_written:
