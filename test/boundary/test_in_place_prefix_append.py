@@ -583,9 +583,24 @@ def test_partial_lane_direct_append_abort_preserves_untouched_lane() -> None:
     expected = torch.tensor([[1.0] * 3, [2.0] * 3, [0.0] * 3, [0.0] * 3])
     write = arena.prepare_transition(refs, fields=((TAIL,), (TAIL,)), copy_fields="defer", in_place_fields=(TAIL,))
     prepare_two(write)
-    # Only lane 0 appends before abort; lane 1 must keep its committed prefix intact.
-    decode.append(TAIL, slice(0, 1), torch.full((1, 3), 9.0), torch.tensor([2]))
+    # Lane 1 is skipped by length=-1; abort must restore lane 0 and preserve lane 1's committed prefix.
+    decode.append(TAIL, slice(0, 2), torch.full((2, 3), 9.0), torch.tensor([2, -1]))
     arena.abort(write)
+    pin = arena.pin_exact(refs)
+    try:
+        torch.testing.assert_close(arena.snapshot(pin, refs[0])[TAIL], expected)
+        torch.testing.assert_close(arena.snapshot(pin, refs[1])[TAIL], expected)
+    finally:
+        arena.wait_release(arena.release_pin(pin))
+    # Preparing a second disjoint write B before aborting write A must not lose A's rollback state.
+    refs_a, refs_b = refs.take((0,)), refs.take((1,))
+    write_a = arena.prepare_transition(refs_a, fields=((TAIL,),), copy_fields="defer", in_place_fields=(TAIL,))
+    prepare_decode(arena, decode, write_a)
+    decode.append(TAIL, slice(0, 1), torch.full((1, 3), 9.0), torch.tensor([2]))
+    write_b = arena.prepare_transition(refs_b, fields=((TAIL,),), copy_fields="defer", in_place_fields=(TAIL,))
+    prepare_decode(arena, decode, write_b)
+    arena.abort(write_a)
+    arena.abort(write_b)
     pin = arena.pin_exact(refs)
     try:
         torch.testing.assert_close(arena.snapshot(pin, refs[0])[TAIL], expected)

@@ -439,8 +439,7 @@ class DecodeOverlay:
         self.read_row: Callable[..., torch.Tensor] | None = None
         self.dense_readout: DenseReadout | None = None
         self.prompt_end = self.table.new_zeros((), dtype=torch.bool)
-        self._track_direct_append = False
-        self._direct_appended: dict[int, set[int]] = {}
+        self._direct_appended: dict[int, dict[int, int]] | None = None
 
     @property
     def buffers(self) -> list[torch.Tensor]:
@@ -481,18 +480,17 @@ class DecodeOverlay:
             states = [indices[identity] for identity in identities]
             for j, field in enumerate(self.tail_fields):
                 self.host[2 * width + j, : len(states)] = generations[states, self.target * width + field]
-        self._track_direct_append = False
-        self._direct_appended.clear()
+        self._direct_appended = None
         if batch.deferred is not None and self.tail_fields:
             length_field = self.math.buffers.index("_pending_length")
-            for j, field in enumerate(self.tail_fields):
+            touched: dict[int, dict[int, int]] | None = None
+            for field in self.tail_fields:
                 reused = batch.deferred.reused_slots.get((self.math.resource, self.target * width + field), ())
                 if reused:
                     lane_info = {
                         int(self.host[width + field, lane]): (
                             int(self.host[length_field, lane]),
                             int(self.host[width + length_field, lane]),
-                            int(self.host[2 * width + j, lane]),
                         )
                         for lane in range(len(identities))
                         if int(self.host[width + field, lane]) >= 0
@@ -501,11 +499,18 @@ class DecodeOverlay:
                     if matched:
                         length_slots = tuple(lane_info[slot][0] for slot in matched)
                         length_written = all(lane_info[slot][1] >= 0 for slot in matched)
-                        if not length_written:
-                            self._track_direct_append = True
-                        slot_gens = tuple(lane_info[slot][2] for slot in matched)
+                        if not length_written and touched is None:
+                            touched = {}
+                            self._direct_appended = touched
                         batch.deferred.abort_callbacks.append(
-                            partial(self.invalidate_reused, field, matched, length_slots, slot_gens, length_written)
+                            partial(
+                                self.invalidate_reused,
+                                field,
+                                matched,
+                                length_slots,
+                                length_written,
+                                touched,
+                            )
                         )
         self.staging.copy_to(self.table)
         if self.mutable_invariants:
@@ -518,8 +523,8 @@ class DecodeOverlay:
         field: int,
         slots: tuple[int, ...],
         length_slots: tuple[int, ...] = (),
-        slot_gens: tuple[int, ...] = (),
         length_written: bool = True,
+        touched: dict[int, dict[int, int]] | None = None,
     ) -> None:
         """Restore the pre-write suffix on abort and invalidate the cached dirty watermark."""
         if not slots:
@@ -535,15 +540,13 @@ class DecodeOverlay:
             positions = torch.arange(pool.shape[1], device=pool.device)
             keep = positions[None, :] < keep_len[:, None]
             pool[slot_ids] = torch.where(keep.unsqueeze(-1), pool.index_select(0, slot_ids), 0)
-        elif length_slots:
-            touched = self._direct_appended.get(field, ())
-            active = tuple((slot, gen) for slot, gen in zip(slots, slot_gens, strict=True) if slot in touched)
+        elif touched is not None:
+            recorded = touched.get(field, {})
+            active = tuple((slot, recorded[slot]) for slot in slots if slot in recorded)
             if active:
                 pool = self.pools[field]
                 slot_ids = torch.tensor([slot for slot, _ in active], dtype=torch.long, device=pool.device)
-                gens = torch.tensor([gen for _, gen in active], dtype=torch.long, device=pool.device)
-                cur_bounds = bounds.index_select(0, slot_ids)
-                keep_len = torch.where(cur_bounds[:, 0] == gens, (cur_bounds[:, 1] - 1).clamp_min(0), cur_bounds[:, 1])
+                keep_len = torch.tensor([keep for _, keep in active], dtype=torch.long, device=pool.device)
                 positions = torch.arange(pool.shape[1], device=pool.device)
                 keep = positions[None, :] < keep_len[:, None]
                 pool[slot_ids] = torch.where(keep.unsqueeze(-1), pool.index_select(0, slot_ids), 0)
@@ -606,10 +609,15 @@ class DecodeOverlay:
     def append(self, field: int, lanes: slice, rows: torch.Tensor, lengths: torch.Tensor) -> None:
         """Copy only the live prefix, append arriving rows and clear stale rows from recycled slots."""
         width = len(self.pools)
-        if self._track_direct_append and self.host.size:
-            touched = {int(s) for s in self.host[width + field, lanes] if int(s) >= 0}
-            if touched:
-                self._direct_appended.setdefault(field, set()).update(touched)
+        if self._direct_appended is not None and self.host.size:
+            capacity = self.pools[field].shape[1]
+            srcs = self.host[field, lanes]
+            dsts = self.host[width + field, lanes]
+            recorded = self._direct_appended.setdefault(field, {})
+            for src, dst, length in zip(srcs, dsts, lengths.detach().cpu().unbind(), strict=False):
+                src_i, dst_i, length_i = int(src), int(dst), int(length)
+                if src_i >= 0 and dst_i >= 0 and 0 <= length_i < capacity:
+                    recorded.setdefault(dst_i, length_i)
         slot = self.tail_fields.index(field)
         append_tail(
             self.pools[field],
