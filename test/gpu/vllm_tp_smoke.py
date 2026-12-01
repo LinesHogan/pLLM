@@ -372,10 +372,10 @@ def _record_routes(worker, forced=()):
     def sampled(*args, **kwargs):
         result = sample(*args, **kwargs)
         natural, logits = result
-        target = forced[len(_SAMPLES)].to(natural.device) if forced else natural
+        target = torch.tensor(forced[len(_SAMPLES)], device=natural.device, dtype=natural.dtype) if forced else natural
         chosen = logits.gather(1, target.reshape(-1, 1)).flatten()
         regret = logits.max(-1).values - chosen
-        _SAMPLES.append((natural.cpu(), chosen.cpu(), regret.cpu()))
+        _SAMPLES.append((natural.cpu().tolist(), chosen.cpu().tolist(), regret.cpu().tolist()))
         _ROUTE.append(natural.cpu())
         # A shared token history distinguishes TP rounding from an autoregressive cascade.
         natural.copy_(target)
@@ -436,7 +436,7 @@ def _route_generation(settings, workload, forced, native):
 
 @pytest.mark.parametrize("graphs", [False, "auto"])
 @pytest.mark.parametrize("route", ["step_loop", "recirculation", "early_exit"])
-def test_j5_routes(route, graphs):
+def test_j5_routes(route, graphs, monkeypatch):
     """Compare TP choices on shared histories, with strict rank/run/native equality.
 
     BF16 GEMMs/reduction order change across TP sizes. Allow 0.5 logit for
@@ -447,6 +447,7 @@ def test_j5_routes(route, graphs):
     from pllm.workloads.recirculation import RecirculationWorkload
     from pllm.workloads.step_loop import StepLoopWorkload
 
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     workloads = {"step_loop": StepLoopWorkload(), "recirculation": RecirculationWorkload(), "early_exit": EarlyExit()}
     settings = replace(config(graphs=graphs), execution=ExecutionOptions(cuda_graph_pool_budget_bytes=256 << 20))
     reference = repeated = None
@@ -458,14 +459,18 @@ def test_j5_routes(route, graphs):
         )
         if tp == 1:
             reference = observed
-            forced = tuple(sample[0] for sample in samples)
-            reference_scores = tuple(sample[1] for sample in samples)
+            forced = tuple(tuple(sample[0]) for sample in samples)
+            reference_scores = tuple(torch.tensor(sample[1]) for sample in samples)
             continue
         assert observed == reference
-        regret = max(float(sample[2].max()) for sample in samples)
-        agreeing = sum(int((sample[0] == target).sum()) for sample, target in zip(samples, forced, strict=True))
+        regret = max(float(torch.tensor(sample[2]).max()) for sample in samples)
+        agreeing = sum(
+            int((torch.tensor(sample[0]) == torch.tensor(target)).sum())
+            for sample, target in zip(samples, forced, strict=True)
+        )
         score_error = max(
-            float((sample[1] - score).abs().max()) for sample, score in zip(samples, reference_scores, strict=True)
+            float((torch.tensor(sample[1]) - score).abs().max())
+            for sample, score in zip(samples, reference_scores, strict=True)
         )
         assert regret <= tolerance and score_error <= tolerance, (route, graphs, regret, score_error)
         if repeated is not None:
