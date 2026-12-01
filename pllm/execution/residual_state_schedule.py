@@ -342,7 +342,7 @@ class StepMemorySchedule(SiteMemorySchedule):
 
         if memory.rule is None or len(x) == 1:
             for index in range(len(x)):
-                call(torch.tensor([index], device=x.device), count > index, chunk=False)
+                call(torch.arange(index, index + 1, device=x.device), count > index, chunk=False)
         else:
             width = memory.chunk
             full = torch.div(count, width, rounding_mode="floor") * width

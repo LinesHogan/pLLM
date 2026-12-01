@@ -488,3 +488,48 @@ def test_sparse_dense_replacement_reconciles_pending_split_before_releasing(devi
     torch.testing.assert_close(pool.materialize(torch.tensor([1], device=device))[0], original)
     pool.release_slots([0, 1])
     assert pool.free_entries == 4
+
+
+@pytest.mark.gpu
+def test_step_memory_dense_bucket_cuda_graph_capture() -> None:
+    device = _device("cuda:0")
+
+    class UngatedStepMemory(pllm.Workload):
+        memory = pllm.RequestState({"carry": (3,)})
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(
+            self, x: torch.Tensor, y: torch.Tensor, carry: torch.Tensor = pllm.parameter("memory", "carry")
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            next_carry = 0.5 * carry + y.squeeze(0)
+            return x + y + next_carry, {"carry": next_carry}
+
+    binding = TensorDeclaration("generic", Dimensions(3, 16, layer_count=1))
+    lower_workload(read_workload(UngatedStepMemory()), binding)
+    (rewrite,) = binding.sites.rewrites
+    assert isinstance(rewrite.memory, StepMemory)
+    schedule = object.__new__(StepMemorySchedule)
+    schedule.memory, schedule.rewrite = rewrite.memory, rewrite
+    schedule.views = tuple(source.view for source in rewrite.memory.carries)
+    layout = TensorLayoutSpec("test", (TensorFieldSpec(LayoutFieldId(0), (3,), TensorDType.FLOAT32, 16),))
+    schedule.storage = SlotPools(layout, (4,), device)
+    schedule.pools = schedule.storage.tensors
+    schedule.pools[0][:2].zero_()
+    schedule.table = torch.tensor([[0, 1], [1, 1], [0, 1], [2, 3]], device=device)
+    schedule.rows = torch.tensor([0, 1], device=device)
+    schedule._counts = (1, 1)
+    x = torch.ones((2, 3), device=device)
+    y = torch.full((2, 3), 2.0, device=device)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        # Warm up kernels outside graph capture.
+        schedule(x, y, ())
+    torch.cuda.current_stream(device).wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = schedule(x, y, ())
+    graph.replay()
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(captured.cpu(), torch.full((2, 3), 5.0))
+    torch.testing.assert_close(schedule.pools[0][2:4].cpu(), torch.full((2, 3), 2.0))
