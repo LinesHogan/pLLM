@@ -117,7 +117,7 @@ def release_compilation(cleanups: tuple[int, ...]) -> None:
 
 def eager_carry_count(value: torch.Tensor) -> bool:
     """A concrete count may guard a version-sensitive eager write outside mapped or captured math."""
-    if isinstance(value, FakeTensor) or is_functorch_wrapped_tensor(value) or torch.compiler.is_compiling():
+    if torch.compiler.is_compiling() or isinstance(value, FakeTensor) or is_functorch_wrapped_tensor(value):
         return False
     if value.is_cuda:
         with torch.cuda.device(value.device):
@@ -136,6 +136,45 @@ def scan_storage(value: torch.Tensor) -> torch.UntypedStorage:
     return _unwrapped(value).untyped_storage()
 
 
+def _byte_span(value: torch.Tensor) -> tuple[int, int]:
+    """Half-open byte interval touched by a strided tensor."""
+    unit = value.element_size()
+    first = stop = int(value.storage_offset()) * unit
+    if value.numel():
+        stop += unit
+        for size, stride in zip(value.shape, value.stride(), strict=True):
+            extent = (size - 1) * stride * unit
+            first += min(0, extent)
+            stop += max(0, extent)
+    return first, stop
+
+
+def _unbatch(value: torch.Tensor) -> torch.Tensor:
+    while is_batchedtensor(value):
+        value = get_unwrapped(value)
+    return value
+
+
+def _grad_root(value: torch.Tensor) -> torch.Tensor:
+    value = _unbatch(value)
+    base = value._base
+    return base if base is not None and base.dtype == value.dtype and not value.is_leaf else value
+
+
+def _rebase_scan_input(
+    value: torch.Tensor, storage: torch.UntypedStorage, span: tuple[int, int], root: torch.Tensor
+) -> bool:
+    physical = _unwrapped(value)
+    if physical.layout != torch.strided or physical.is_nested or physical.untyped_storage() != storage:
+        return False
+    first, stop = _byte_span(physical)
+    if max(first, span[0]) >= min(stop, span[1]):
+        return False
+    # Storage identity alone says nothing about a detached, independently trained view.
+    other = _grad_root(value)
+    return not torch.is_grad_enabled() or not (root.requires_grad or other.requires_grad) or root is other
+
+
 def _batch_strides(value: torch.Tensor) -> dict[int, tuple[int, int]]:
     """Size and byte stride of each hidden vmap dimension."""
     dims: dict[int, tuple[int, int]] = {}
@@ -146,16 +185,19 @@ def _batch_strides(value: torch.Tensor) -> dict[int, tuple[int, int]]:
     return dims
 
 
-def _scan_base(source: torch.Tensor) -> torch.Tensor:
-    """Expose batch dimensions and physical values while retaining the view's gradient path."""
-    while is_batchedtensor(source):
-        source = get_unwrapped(source)
-    if (
-        source._base is not None
-        and source._base.dtype == source.dtype
-        and source.requires_grad == source._base.requires_grad
-    ):
-        source = source._base
+def _through_view(value: torch.Tensor, source: torch.Tensor, root: torch.Tensor) -> bool:
+    node, target, base = _unbatch(value).grad_fn, source.grad_fn, root.grad_fn
+    while node is not None and node is not target and node is not base and len(node.next_functions) == 1:
+        node = node.next_functions[0][0]
+    return node is target
+
+
+def _scan_base(views: list[torch.Tensor]) -> torch.Tensor:
+    """Use the carry's own gradient edge for its views, or the common base for siblings."""
+    source = _unbatch(min(views, key=torch.Tensor.element_size))
+    root = _grad_root(source)
+    if root is not source and not all(_through_view(value, source, root) for value in views):
+        source = root
     if source.is_conj():
         source = source.conj()
     if source.is_neg():
@@ -166,30 +208,25 @@ def _scan_base(source: torch.Tensor) -> torch.Tensor:
 def _clone_scan_span(
     views: list[torch.Tensor], shape: tuple[int, ...], common: tuple[int, ...], first: int, stop: int, alignment: int
 ) -> torch.Tensor:
-    source = _scan_base(min(views, key=lambda t: (not t.requires_grad, t.element_size())))
+    source = _scan_base(views)
     unit = source.element_size()
-    width, tail = divmod(stop - first, unit)
+    width = (stop - first) // unit
     backing = source.as_strided((*shape, width), (*tuple(s // unit for s in common), 1), first // unit)
     padded = (stop - first + alignment - 1) // alignment * alignment
     if width * unit == padded:
         return backing.clone(memory_format=torch.contiguous_format)
-    private = torch.nn.functional.pad(backing, (0, padded // unit - width))
-    if tail:
-        # A narrower dtype view can extend past the final whole source element.
-        narrow = _scan_base(min(views, key=torch.Tensor.element_size))
-        size = narrow.element_size()
-        start = first + width * unit
-        suffix = narrow.as_strided((*shape, tail // size), (*tuple(s // size for s in common), 1), start // size)
-        private.view(narrow.dtype).narrow(-1, width * unit // size, tail // size).copy_(suffix)
-    return private
+    return torch.nn.functional.pad(backing, (0, padded // unit - width))
 
 
 @torch.compiler.allow_in_graph  # pyright: ignore[reportUnknownMemberType]
 def private_scan_inputs(carry: torch.Tensor, inputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
     """Clone the carry and rebase its input views onto the same private storage."""
-    storage = scan_storage(carry)
+    physical = _unwrapped(carry)
+    if physical.layout != torch.strided or physical.is_nested:
+        return (carry.clone(), *inputs)
+    storage, span, root = physical.untyped_storage(), _byte_span(physical), _grad_root(carry)
     group = (carry, *inputs)
-    aliases = [i for i, t in enumerate(inputs, start=1) if scan_storage(t) == storage]
+    aliases = [i for i, t in enumerate(inputs, start=1) if _rebase_scan_input(t, storage, span, root)]
     if not aliases:
         return (carry.clone(), *inputs)
 
@@ -206,17 +243,11 @@ def private_scan_inputs(carry: torch.Tensor, inputs: tuple[torch.Tensor, ...]) -
     alignment = max(t.element_size() for t in views)
     common = tuple(min(axis) // alignment * alignment for axis in zip(*strides, strict=True))
     offsets = [int(t.storage_offset()) * t.element_size() for t in views]
-    first = min(offsets) // alignment * alignment
+    spans = [_byte_span(t) for t in views]
+    first = min(start for start, _ in spans) // alignment * alignment
     stop = max(
-        (
-            offset
-            + (1 + sum((size - 1) * stride for size, stride in zip(t.shape, t.stride(), strict=True)))
-            * t.element_size()
-            + sum((size - 1) * (stride - base) for size, stride, base in zip(shape, layout, common, strict=True))
-            for t, offset, layout in zip(views, offsets, strides, strict=True)
-            if t.numel()
-        ),
-        default=first,
+        end + sum((size - 1) * (stride - base) for size, stride, base in zip(shape, layout, common, strict=True))
+        for (_, end), layout in zip(spans, strides, strict=True)
     )
     private = _clone_scan_span(views, shape, common, first, stop, alignment)
     result = list(group)
@@ -225,8 +256,6 @@ def private_scan_inputs(carry: torch.Tensor, inputs: tuple[torch.Tensor, ...]) -
         typed = private if private.dtype == t.dtype else private.view(t.dtype)
         batch = tuple(s + (a - b) // size for s, a, b in zip(typed.stride(), layout, common))
         view = typed.as_strided((*shape, *t.shape), (*batch, *t.stride()), (offset - first) // size)
-        if not t.requires_grad and view.requires_grad:
-            view = view.detach()
         if t.is_conj():
             view = view.conj()
         if t.is_neg():

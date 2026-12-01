@@ -119,9 +119,9 @@ struct Registration {
       at::getHostAllocator(at::kCUDA)->begin_allocate_to_pool(pool, std::move(pinned));
       release_host(pool);
     } else {
-      std::function<bool(cudaStream_t)> filter = [id, matches](cudaStream_t stream) {
+      std::function<bool(cudaStream_t)> filter = [id, matches, pool = pool](cudaStream_t stream) {
         bool joined = matches(stream);
-        pllm::WorkspaceScope::check_allocation(*id, stream, joined);
+        pllm::WorkspaceScope::check_allocation(*id, stream, joined, pool);
         return joined;
       };
       if (replace) {

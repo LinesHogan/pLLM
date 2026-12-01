@@ -112,40 +112,69 @@ std::vector<uintptr_t> joined_mm(uintptr_t side, const at::Tensor& left,
   return addresses;
 }
 
-// The pool keeps the same std::thread (and its cuBLAS handle) for eager
-// warmup and capture. Only the submitting thread forks and rejoins the stream.
+// Keep one host thread (and its cuBLAS handle) across warmup and capture.
 class ThreadMatmul {
  public:
   std::vector<uintptr_t> run(uintptr_t side, const at::Tensor& left, const at::Tensor& right,
-                             at::Tensor out, bool joined) {
+                             at::Tensor out, bool joined, bool clear, bool empty_before_join) {
+    return submit(side, joined, empty_before_join, out, [&] {
+      at::mm_out(out, left, right);
+      auto addresses = workspace_addresses();
+      if (clear) {
+        at::cuda::clearCublasWorkspaces();
+      }
+      return addresses;
+    });
+  }
+
+  std::vector<uintptr_t> copy(uintptr_t side, const at::Tensor& source, at::Tensor out) {
+    return submit(side, true, false, out, [&] {
+      out.copy_(source);
+      // Inspect the maps without initializing a cuBLAS handle on this cold thread.
+      std::vector<uintptr_t> addresses;
+      for (auto* cache : {&at::cuda::cublas_handle_stream_to_workspace(),
+                          &at::cuda::cublaslt_handle_stream_to_workspace()}) {
+        std::shared_lock lock(cache->mutex);
+        for (const auto& [key, workspace] : cache->map) {
+          if (reinterpret_cast<uintptr_t>(std::get<1>(key)) == side && workspace.first.get()) {
+            addresses.push_back(reinterpret_cast<uintptr_t>(workspace.first.get()));
+          }
+        }
+      }
+      return addresses;
+    });
+  }
+
+ private:
+  template <class Op>
+  std::vector<uintptr_t> submit(uintptr_t side, bool joined, bool empty_before_join, const at::Tensor& out, Op op) {
     auto body = c10::cuda::getCurrentCUDAStream();
     auto stream = c10::cuda::getStreamFromExternal(reinterpret_cast<cudaStream_t>(side), body.device_index());
     c10::cuda::CUDAEvent fork, join;
     if (joined) {
       fork.record(body);
-      fork.block(stream);
     }
-    auto rejoin = c10::make_scope_exit([&] {
-      if (joined) {
-        join.record(stream);
-        join.block(body);
-      }
-    });
-    auto gemm = std::make_shared<std::packaged_task<std::vector<uintptr_t>()>>([&] {
+    auto task = std::make_shared<std::packaged_task<std::vector<uintptr_t>()>>([&] {
       c10::cuda::CUDAStreamGuard guard(stream);
-      at::mm_out(out, left, right);
-      auto addresses = workspace_addresses();
-      if (joined) {
-        at::cuda::clearCublasWorkspaces();
+      if (empty_before_join) {
+        (void)at::empty(out.sizes(), out.options());
       }
-      return addresses;
+      if (joined) {
+        fork.block(stream);
+      }
+      auto rejoin = c10::make_scope_exit([&] {
+        if (joined) {
+          join.record(stream);
+          join.block(body);
+        }
+      });
+      return op();
     });
-    auto result = gemm->get_future();
-    worker_.run([gemm] { (*gemm)(); });
+    auto result = task->get_future();
+    worker_.run([task] { (*task)(); });
     return result.get();
   }
 
- private:
   c10::ThreadPool worker_{1};
 };
 
@@ -164,7 +193,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   module.def("joined_mm", &joined_mm);
   pybind11::class_<ThreadMatmul>(module, "ThreadMatmul")
       .def(pybind11::init<>())
-      .def("run", &ThreadMatmul::run, pybind11::call_guard<pybind11::gil_scoped_release>());
+      .def("run", &ThreadMatmul::run, pybind11::arg("side"), pybind11::arg("left"), pybind11::arg("right"),
+           pybind11::arg("out"), pybind11::arg("joined"), pybind11::arg("clear") = false,
+           pybind11::arg("empty_before_join") = false, pybind11::call_guard<pybind11::gil_scoped_release>())
+      .def("copy", &ThreadMatmul::copy, pybind11::call_guard<pybind11::gil_scoped_release>());
   module.def("frees", [] { return frees.load(); });
   // Host pool bookkeeping can also run without allocating any pinned memory.
   module.def("begin_host", [](c10::MempoolId_t pool) {

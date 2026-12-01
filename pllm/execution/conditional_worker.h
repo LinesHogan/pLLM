@@ -19,11 +19,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace pllm {
 
@@ -57,18 +56,25 @@ struct BlasWorkspace {
   static Owner install(at::cuda::WorkspaceMapWithMutex& cache, Key key, size_t bytes,
                        Retained& retained, c10::Allocator& allocator) {
     std::unique_lock lock(cache.mutex);
-    auto it = cache.map.find(key);
-    // A raw lookup since scope entry could already have recorded this address.
-    // Only a workspace already retained by this graph may be reused or resized.
-    TORCH_CHECK(it == cache.map.end() ||
-                    (it->second.first.get_deleter() == drop &&
-                     retained.count(*static_cast<Owner*>(it->second.first.get_context()))),
-                "BLAS workspace cache changed inside a captured operator; retry graph capture");
+    auto lookup = [&] {
+      auto it = cache.map.find(key);
+      // A raw lookup may have recorded this address, including while the
+      // mutex was released to allocate. Only resize entries owned by this graph.
+      TORCH_CHECK(it == cache.map.end() ||
+                      (it->second.first.get_deleter() == drop &&
+                       retained.count(*static_cast<Owner*>(it->second.first.get_context()))),
+                  "BLAS workspace cache changed inside a captured operator; retry graph capture");
+      return it;
+    };
+    auto it = lookup();
     if (it == cache.map.end() || it->second.second < bytes) {
       lock.unlock();
       auto allocation = allocator.allocate(bytes);
       lock.lock();
-      it = cache.map.insert_or_assign(key, std::make_pair(std::move(allocation), bytes)).first;
+      it = lookup();
+      if (it == cache.map.end() || it->second.second < bytes) {
+        it = cache.map.insert_or_assign(key, std::make_pair(std::move(allocation), bytes)).first;
+      }
     }
     return *retained.insert(share(it->second.first)).first;
   }
@@ -214,7 +220,7 @@ class ScopedWorkspaceCache {
         auto entry = it++;
         auto stream = static_cast<cudaStream_t>(std::get<1>(entry->first));
         if (!stream || stream == cudaStreamLegacy || stream == exclusive_ ||
-            entry->second.first.device() != device_ || parked_.is_shadow(entry->first)) {
+            entry->second.first.device() != device_ || is_marker(entry->second.first) || parked_.is_shadow(entry->first)) {
           continue;
         }
         if (device_.is_cuda()) {
@@ -224,7 +230,10 @@ class ScopedWorkspaceCache {
         }
         auto& token = parked_.keys[entry->first];
         Key shadow{&token, stream};
-        if (!cache_.map.count(shadow)) {
+        if (auto saved = cache_.map.find(shadow); saved != cache_.map.end()) {
+          saved->second = std::move(entry->second);
+          cache_.map.erase(entry);
+        } else {
           parked_.shadows.insert(&token);
           auto node = cache_.map.extract(entry);
           node.key() = shadow;
@@ -242,31 +251,63 @@ class ScopedWorkspaceCache {
   BlasWorkspace::Owner install(void* handle, cudaStream_t stream, size_t bytes,
                                BlasWorkspace::Retained& retained, c10::Allocator& allocator) {
     Key key{handle, stream};
+    auto owner = BlasWorkspace::install(cache_, key, bytes, retained, allocator);
     if (stream != exclusive_) {
-      temporary_.insert(key);
+      temporary_.insert_or_assign(key, owner);
     }
-    return BlasWorkspace::install(cache_, key, bytes, retained, allocator);
+    return owner;
   }
 
-  bool has_saved_entry(cudaStream_t stream) const {
+  // Torch allocates on a BLAS cache miss outside its map mutex. The filter
+  // holds an allocator lock, so it must never wait for a concurrent cache clear.
+  bool watch(cudaStream_t stream) {
+    std::unique_lock lock(cache_.mutex, std::try_to_lock);
+    if (!lock) {
+      return false;
+    }
+    cache_.map.try_emplace({this, stream}, c10::DataPtr(nullptr, nullptr, mark_clear, device_), 0);
+    return true;
+  }
+
+  bool watched(cudaStream_t stream) {
     std::shared_lock lock(cache_.mutex);
-    return std::any_of(parked_.keys.begin(), parked_.keys.end(), [&](auto& entry) {
-      return std::get<1>(entry.first) == stream && cache_.map.count({&entry.second, stream});
-    });
+    return cache_.map.count({this, stream});
   }
 
-  bool finish(c10::CaptureId_t capture, bool async) {
+  bool collect(c10::CaptureId_t capture, bool async, BlasWorkspace::Retained& retained,
+               const std::unordered_set<cudaStream_t>& unjoined, std::vector<uintptr_t>& check_pool) {
     std::unique_lock lock(cache_.mutex);
     bool intact = true;
     for (auto it = cache_.map.begin(); it != cache_.map.end();) {
       auto entry = it++;
       auto stream = static_cast<cudaStream_t>(std::get<1>(entry->first));
-      if (entry->second.first.device() == device_ && !parked_.is_shadow(entry->first) &&
-          entry->second.first.get_deleter() != BlasWorkspace::drop && in_capture(stream, capture, async)) {
-        // cudaMallocAsync can insert an allocation before CUDA invalidates
-        // the conditional capture. Neither allocator may leave it cached.
+      auto& data = entry->second.first;
+      if (data.device() != device_ || is_marker(data) || parked_.is_shadow(entry->first) ||
+          !in_capture(stream, capture, async)) {
+        continue;
+      }
+      // A foreign handle misses the eager entry parked at scope entry. Take
+      // ownership of the actual workspace it allocated, including on side streams.
+      if (data.get_deleter() == BlasWorkspace::drop) {
+        if (!retained.count(*static_cast<BlasWorkspace::Owner*>(data.get_context()))) {
+          intact = false;  // Another graph owns this stream's scratch.
+          continue;
+        }
+      } else {
+        if (async) {
+          // cudaMallocAsync may have published a pointer before CUDA reported
+          // that allocation nodes are illegal in a conditional body.
+          cache_.map.erase(entry);
+          intact = false;
+          continue;
+        }
+        if (unjoined.count(stream) && data.get()) {
+          check_pool.push_back(reinterpret_cast<uintptr_t>(data.get()));
+        }
+        retained.insert(BlasWorkspace::share(data));
+      }
+      if (stream != exclusive_) {
         cache_.map.erase(entry);
-        intact = false;
       }
     }
     return intact;
@@ -274,8 +315,12 @@ class ScopedWorkspaceCache {
 
   ~ScopedWorkspaceCache() {
     std::unique_lock lock(cache_.mutex);
-    for (auto key : temporary_) {
-      cache_.map.erase(key);
+    for (auto& [key, owner] : temporary_) {
+      auto it = cache_.map.find(key);
+      if (it != cache_.map.end() && it->second.first.get_deleter() == BlasWorkspace::drop &&
+          *static_cast<BlasWorkspace::Owner*>(it->second.first.get_context()) == owner) {
+        cache_.map.erase(it);
+      }
     }
     restore();
   }
@@ -291,12 +336,18 @@ class ScopedWorkspaceCache {
   };
   inline static Parked blas_keys_{}, lt_keys_{};
 
-  static void mark_clear(void* ptr) { *static_cast<std::atomic<bool>*>(ptr) = true; }
+  static bool is_marker(const c10::DataPtr& data) { return data.get_deleter() == mark_clear; }
+  static void mark_clear(void* ptr) {
+    if (ptr) {
+      *static_cast<std::atomic<bool>*>(ptr) = true;
+    }
+  }
 
   void restore() {
-    if (auto marker = cache_.map.find({this, nullptr}); marker != cache_.map.end()) {
-      marker->second.first.release_context();
-      cache_.map.erase(marker);
+    auto it = cache_.map.lower_bound({this, nullptr});
+    while (it != cache_.map.end() && std::get<0>(it->first) == this) {
+      it->second.first.release_context();
+      it = cache_.map.erase(it);
     }
     if (--parked_.scopes == 0) {
       for (auto& [key, token] : parked_.keys) {
@@ -316,13 +367,12 @@ class ScopedWorkspaceCache {
   c10::Device device_;
   cudaStream_t exclusive_;
   Parked& parked_;
-  std::set<Key> temporary_;
+  std::map<Key, BlasWorkspace::Owner> temporary_;
 };
 
 class WorkspaceScope {
  public:
   using Ptr = std::shared_ptr<WorkspaceScope>;
-  using Lane = std::pair<cudaStream_t, std::thread::id>;
 
   explicit WorkspaceScope(std::shared_ptr<ConditionalWorker> worker)
       : worker_(std::move(worker)), capture_(c10::cuda::currentStreamCaptureIdMayInitCtx().value()),
@@ -334,19 +384,19 @@ class WorkspaceScope {
 
   static Ptr open(std::shared_ptr<ConditionalWorker> worker) {
     auto scope = std::make_shared<WorkspaceScope>(std::move(worker));
+    if (!observing_) {
+      scope->callback_ = at::addThreadLocalCallback(
+          at::RecordFunctionCallback(before_op, [](const at::RecordFunction&, at::ObserverContext*) {})
+              .scopes({at::RecordScope::FUNCTION}));
+    }
     std::lock_guard lock(registry_mutex_);
-    TORCH_INTERNAL_ASSERT(registry_.emplace(scope->capture_, scope).second);
+    TORCH_INTERNAL_ASSERT(registry_.emplace(scope->capture_, scope.get()).second);
     scope->registered_ = true;
-    ++active_scopes_;
+    scope->parent_ = std::exchange(observing_, scope.get());
     return scope;
   }
 
   ~WorkspaceScope() { unregister(); }
-
-  static void register_callback() {
-    at::addGlobalCallback(at::RecordFunctionCallback(before_op, [](const at::RecordFunction&, at::ObserverContext*) {})
-                              .scopes({at::RecordScope::FUNCTION}));
-  }
 
   void enter_op(bool may_use_blas) {
     if (may_use_blas && in_capture(c10::cuda::getCurrentCUDAStream(), capture_)) {
@@ -355,22 +405,39 @@ class WorkspaceScope {
     unchecked_ = may_use_blas ? nullptr : this;
   }
 
-  static void check_allocation(c10::CaptureId_t capture, cudaStream_t stream, bool joined) {
-    if (auto scope = find(capture); scope && unchecked_ != scope.get()) {
-      std::lock_guard lock(scope->observations_);
-      if (!joined) {
-        // A later raw hit on this stream could bypass the filter after it joins.
-        scope->eager_streams_.insert(stream);
+  static void check_allocation(c10::CaptureId_t capture, cudaStream_t stream, bool joined,
+                               c10::MempoolId_t pool = {0, 0}) {
+    if (!stream || stream == cudaStreamLegacy) {
+      return;
+    }
+    std::lock_guard lock(registry_mutex_);
+    auto it = registry_.find(capture);
+    if (it == registry_.end() || unchecked_ == it->second || factory_ == it->second) {
+      return;
+    }
+    auto& scope = *it->second;
+    if (joined && observing_ == &scope) {
+      auto prepared = scope.streams_.find(stream);
+      if (prepared != scope.streams_.end()) {
+        prepared->second.check();
         return;
       }
-      Lane lane{stream, std::this_thread::get_id()};
-      auto it = scope->streams_.find(lane);
-      if (it == scope->streams_.end()) {
-        // A factory's allocation cannot have cached a raw workspace, even
-        // when a cache clear happened earlier in this same conditional body.
-        scope->unprepared_streams_[lane] |= factory_ != scope.get();
-      } else {
-        it->second.check();
+    }
+    if (!joined) {
+      scope.unjoined_.insert(stream);
+      scope.pool_ = pool;
+    }
+    auto sizes = std::pair(at::cuda::getChosenWorkspaceSize(), at::cuda::getCUDABlasLtWorkspaceSize());
+    auto [seen, first] = scope.unprepared_.try_emplace(stream, sizes);
+    // Replacing an uncollected entry with a larger one can also retire its address.
+    if (seen->second != sizes) {
+      seen->second.reset();
+    }
+    if (first && scope.native_) {
+      // A stream-specific clear erases its sentinel even on a previously cold
+      // stream. An ordinary tensor allocation leaves this evidence intact.
+      if (!scope.blas_->watch(stream)) {
+        scope.lt_->watch(stream);
       }
     }
   }
@@ -392,44 +459,46 @@ class WorkspaceScope {
       lt_.reset();
       blas_.reset();
     });
-    bool blas_ok = blas_->finish(capture_, !native_);
-    bool lt_ok = lt_->finish(capture_, !native_);
-    std::unique_lock lock(observations_);
+    std::vector<uintptr_t> check_pool;
+    bool blas_ok = blas_->collect(capture_, !native_, worker_->allocations_, unjoined_, check_pool);
+    bool lt_ok = lt_->collect(capture_, !native_, worker_->allocations_, unjoined_, check_pool);
     if (preparation_error_) {
       std::rethrow_exception(preparation_error_);
     }
-    auto pending = std::move(unprepared_streams_);
-    auto eager = std::move(eager_streams_);
-    lock.unlock();
-    for (auto& [lane, raw] : pending) {
-      if (raw) {
-        check_raw_stream(lane.first);
-      }
-    }
-    for (auto stream : eager) {
+    for (const auto& [stream, sizes] : unprepared_) {
       if (in_capture(stream, capture_)) {
-        check_raw_stream(stream);
+        TORCH_CHECK(sizes && !cache_cleared_ && (blas_->watched(stream) || lt_->watched(stream)),
+                    "BLAS workspace cache changed inside a captured operator; retry graph capture");
       }
     }
     TORCH_CHECK(blas_ok && lt_ok && !(cache_cleared_ && !native_),
                 "BLAS workspace cache changed inside a captured operator; retry graph capture");
+    if (!check_pool.empty()) {
+      // A raw eager GEMM between scope entry and the stream joining can warm
+      // the same key. Only accept workspaces allocated in the private pool.
+      const auto snapshot = c10::cuda::CUDACachingAllocator::snapshot(pool_, false);
+      for (auto ptr : check_pool) {
+        bool in_pool = std::any_of(snapshot.segments.begin(), snapshot.segments.end(), [&](const auto& segment) {
+          return segment.device == *worker_->device_ && ptr >= segment.address &&
+              ptr - segment.address < segment.total_size;
+        });
+        TORCH_CHECK(in_pool, "Join the side stream before using it for BLAS inside the conditional body");
+      }
+    }
   }
 
  private:
-  void check_raw_stream(cudaStream_t stream) const {
-    // A raw allocation has no dispatcher boundary. A surviving saved entry
-    // proves that neither a global nor a stream-specific clear hid its lookup.
-    TORCH_CHECK(!cache_cleared_ && (blas_->has_saved_entry(stream) || lt_->has_saved_entry(stream)),
-                "BLAS workspace cache changed inside a captured operator; retry graph capture");
-  }
-
   bool unregister() {
+    if (callback_ != at::INVALID_CALLBACK_HANDLE) {
+      at::removeCallback(callback_);
+      callback_ = at::INVALID_CALLBACK_HANDLE;
+    }
     std::lock_guard lock(registry_mutex_);
     if (!std::exchange(registered_, false)) {
       return false;
     }
+    observing_ = parent_;
     registry_.erase(capture_);
-    --active_scopes_;
     return true;
   }
 
@@ -439,36 +508,23 @@ class WorkspaceScope {
     WorkspaceScope* previous;
   };
 
-  static Ptr find(c10::CaptureId_t capture) {
-    std::lock_guard lock(registry_mutex_);
-    auto it = registry_.find(capture);
-    return it == registry_.end() ? nullptr : it->second.lock();
-  }
-
-  // Dispatcher modes belong to the calling thread. RecordFunction also sees
-  // nested ATen GEMMs submitted by an opaque operator's other host threads.
+  // Observe nested ATen work on the capturing thread. Foreign threads use
+  // their ordinary allocator and workspace lookup, collected at scope close.
   static std::unique_ptr<at::ObserverContext> before_op(const at::RecordFunction& op) {
-    if (!active_scopes_.load(std::memory_order_relaxed)) {
+    auto scope = observing_;
+    if (!scope || unchecked_ == scope) {
       return nullptr;
     }
     auto name = std::string_view(op.name());
-    auto stream = c10::cuda::getCurrentCUDAStream().stream();
-    auto id = stream_capture(stream);
-    if (auto scope = id ? find(*id) : nullptr; scope && unchecked_ != scope.get()) {
-      if (name.substr(0, 11) == "aten::empty" || name.substr(0, 15) == "aten::new_empty") {
-        return std::make_unique<FactoryAllocation>(scope.get());
-      }
-      // Python classifies operators on its body stream. An opaque C++ op can
-      // dispatch arbitrary BLAS-backed operators after switching thread/stream.
-      bool internal = std::this_thread::get_id() != scope->thread_ ||
-                      (stream != scope->child_ && stream != scope->worker_->stream_);
-      if (internal || name == "aten::mm" || name == "aten::bmm" || name == "aten::addmm" || name == "aten::baddbmm") {
-        try {
-          scope->prepare_current_stream();
-        } catch (...) {
-          std::lock_guard lock(scope->observations_);
-          scope->preparation_error_ = std::current_exception();
-        }
+    if (name.substr(0, 11) == "aten::empty" || name.substr(0, 15) == "aten::new_empty") {
+      return std::make_unique<FactoryAllocation>(scope);
+    }
+    if ((name == "aten::mm" || name == "aten::bmm" || name == "aten::addmm" || name == "aten::baddbmm") &&
+        in_capture(c10::cuda::getCurrentCUDAStream(), scope->capture_)) {
+      try {
+        scope->prepare_current_stream();
+      } catch (...) {
+        scope->preparation_error_ = std::current_exception();
       }
     }
     return nullptr;
@@ -480,60 +536,47 @@ class WorkspaceScope {
       return;
     }
     auto stream = c10::cuda::getCurrentCUDAStream().stream();
-    Lane lane{stream, std::this_thread::get_id()};
     auto previous = std::exchange(unchecked_, this);
     auto resume = c10::make_scope_exit([previous] { unchecked_ = previous; });
     c10::cuda::CUDAStreamCaptureModeGuard guard(cudaStreamCaptureModeRelaxed);
     auto handle = at::cuda::getCurrentCUDABlasHandle(false);
     auto lt_handle = at::cuda::getCurrentCUDABlasLtHandle();
-    {
-      std::unique_lock lock(observations_);
-      auto it = streams_.find(lane);
-      if (it != streams_.end() && it->second.ready() && it->second.handle == handle && it->second.lt_handle == lt_handle) {
-        return;
-      }
-      auto pending = unprepared_streams_.find(lane);
-      bool raw = pending != unprepared_streams_.end() && pending->second;
-      lock.unlock();
-      if (raw) {
-        check_raw_stream(stream);
-      }
+    auto it = streams_.find(stream);
+    if (it != streams_.end() && it->second.ready() && it->second.handle == handle && it->second.lt_handle == lt_handle) {
+      return;
     }
     auto& allocator = *c10::cuda::CUDACachingAllocator::get();
     auto bytes = at::cuda::getChosenWorkspaceSize();
     auto lt_bytes = at::cuda::getCUDABlasLtWorkspaceSize();
     auto blas = blas_->install(handle, stream, bytes, worker_->allocations_, allocator);
     auto lt = lt_->install(lt_handle, stream, lt_bytes, worker_->allocations_, allocator);
-    std::lock_guard lock(observations_);
-    streams_.insert_or_assign(lane, WorkspaceUse{blas, lt, bytes, lt_bytes, handle, lt_handle});
-    unprepared_streams_.erase(lane);
+    streams_.insert_or_assign(stream, WorkspaceUse{blas, lt, bytes, lt_bytes, handle, lt_handle});
   }
 
   std::shared_ptr<ConditionalWorker> worker_;
   c10::CaptureId_t capture_;
-  cudaStream_t child_ = c10::cuda::getCurrentCUDAStream().stream();
-  std::thread::id thread_ = std::this_thread::get_id();
   bool native_;
   std::atomic<bool> cache_cleared_{false};
   std::optional<ScopedWorkspaceCache> blas_, lt_;
-  std::mutex observations_;
   bool registered_ = false;
-  std::unordered_set<cudaStream_t> eager_streams_;
-  std::map<Lane, WorkspaceUse> streams_;
-  std::map<Lane, bool> unprepared_streams_;
+  std::map<cudaStream_t, WorkspaceUse> streams_;
+  std::map<cudaStream_t, std::optional<std::pair<size_t, size_t>>> unprepared_;
+  std::unordered_set<cudaStream_t> unjoined_;
+  c10::MempoolId_t pool_{0, 0};
   std::exception_ptr preparation_error_;
   inline static thread_local WorkspaceScope* factory_ = nullptr;
   inline static thread_local WorkspaceScope* unchecked_ = nullptr;
   inline static std::mutex registry_mutex_;
-  inline static std::unordered_map<c10::CaptureId_t, std::weak_ptr<WorkspaceScope>> registry_;
-  inline static std::atomic<unsigned> active_scopes_{0};
+  inline static std::unordered_map<c10::CaptureId_t, WorkspaceScope*> registry_;
+  WorkspaceScope* parent_ = nullptr;
+  at::CallbackHandle callback_ = at::INVALID_CALLBACK_HANDLE;
+  inline static thread_local WorkspaceScope* observing_ = nullptr;
 };
 
 }  // namespace pllm
 
 inline void bind_conditional_worker(pybind11::module_& module) {
   using pllm::ConditionalWorker;
-  pllm::WorkspaceScope::register_callback();
   pybind11::class_<pllm::WorkspaceScope, pllm::WorkspaceScope::Ptr>(module, "WorkspaceScope")
       .def("enter_op", &pllm::WorkspaceScope::enter_op)
       .def("leave_op", &pllm::WorkspaceScope::leave_op)

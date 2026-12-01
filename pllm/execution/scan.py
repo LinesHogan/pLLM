@@ -316,6 +316,7 @@ def prepare_scan(
         context.device.type == "cuda"
         and len(over[0])
         and len(over[0]) % chunk == 0
+        and all(t.layout == torch.strided and not t.is_nested for t in (carry, *over, *invariants))
         and carry.is_contiguous()
         and not (torch.is_grad_enabled() and any(t.requires_grad for t in (carry, *over, *invariants)))
         and len({scan_storage(t) for t in (carry, *over, *invariants)}) == 1 + len(over) + len(invariants)
