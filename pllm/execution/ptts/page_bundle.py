@@ -74,15 +74,23 @@ class DeferredCopies:
             pages[slot] = slot
         return source, slot if writing else -1
 
-    def materialize(self, fill: Callable[[list[_core.PageCopy]], None]) -> None:
+    def materialize(
+        self, fill: Callable[[list[_core.PageCopy]], None], selected: tuple[str, int, Slots] | None = None
+    ) -> None:
         copies: list[_core.PageCopy] = []
         pending: list[tuple[dict[int, int], Slots]] = []
         for (resource, field), pages in self.fields.items():
-            pairs = [(src, dst) for dst, src in pages.items() if src != dst]
+            if selected is None:
+                destinations = pages.keys()
+            elif (resource, field) == selected[:2]:
+                destinations = pages.keys() & selected[2].tolist()
+            else:
+                continue
+            pairs = [(pages[dst], dst) for dst in destinations if pages[dst] != dst]
             if pairs:
-                sources, destinations = np.asarray(pairs, dtype=np.int64).T
-                copies.append((self.resource_ids[resource], field, sources, destinations))
-                pending.append((pages, destinations))
+                sources, targets = np.asarray(pairs, dtype=np.int64).T
+                copies.append((self.resource_ids[resource], field, sources, targets))
+                pending.append((pages, targets))
         if copies:
             fill(copies)
             for pages, destinations in pending:
@@ -186,7 +194,16 @@ class LazyRoots(Sequence[tuple[torch.Tensor, ...]]):
         return self._matrix
 
     def field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
-        """The field pool and selected slots, without walking the refs again."""
+        """Expose initialized slots so subsequent publication preserves writes through the pool."""
+        resource, slots = self.slot_matrix()
+        for index, token in enumerate(self._access):
+            if isinstance(token, PageWrite) and token.deferred is not None:
+                selected = slots[:, field] if len(self._access) == 1 else slots[self._owners == index, field]
+                self._arena.materialize(token, (resource, field, selected))
+        return self.unclaimed_field_slots(field)
+
+    def unclaimed_field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
+        """Overlay writers resolve the source and claim each destination through DeferredCopies."""
         resource, slots = self.slot_matrix()
         pools = self._arena.pools[resource]
         if any(isinstance(token, PageWrite) for token in self._access):
@@ -569,12 +586,12 @@ class PageBundleArena:
             token.stream.synchronize()
         return roots
 
-    def materialize(self, token: PageWrite) -> None:
+    def materialize(self, token: PageWrite, selected: tuple[str, int, Slots] | None = None) -> None:
         """Raw private readers and publication require a value even for unvisited targets."""
         self._issued_write(token)
         if token.deferred is not None:
             with self._scope(token.stream), torch.no_grad():
-                token.deferred.materialize(self.fill_versions)
+                token.deferred.materialize(self.fill_versions, selected)
 
     def publish(self, token: PageWrite) -> PagePublication:
         self.materialize(token)
@@ -698,10 +715,7 @@ class PageBundleArena:
         self, access: tuple[PagePin | PageWrite, ...], refs: StateRefs, field: LayoutFieldId
     ) -> tuple[torch.Tensor, tuple[int, ...]]:
         """The field pool and each selected exact-version slot."""
-        resource, slots = self.slots(access, np.arange(len(access), dtype=np.int64), refs)
-        if any(isinstance(token, PageWrite) for token in access):
-            self.pools[resource].invalidate_tail(field, slots[:, field])
-        return self.pools[resource].leased_tensors[field].detach(), tuple(slots[:, field].tolist())
+        return self.lazy_roots(access, np.arange(len(access), dtype=np.int64), refs).field_slots(field)
 
     def _held_fields(
         self, access: PagePin | PageWrite, refs: StateRefs, fields: tuple[LayoutFieldId, ...]

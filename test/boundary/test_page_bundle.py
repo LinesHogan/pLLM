@@ -75,6 +75,7 @@ class _TailUpdates:
             deferred=write.deferred,
             slot_matrix=roots.slot_matrix,
             field_slots=roots.field_slots,
+            unclaimed_field_slots=roots.unclaimed_field_slots,
             tail_bounds=roots.tail_bounds,
         )
         generations = self.arena.write_generations(write, self.resource)
@@ -312,6 +313,26 @@ def test_multi_resource_update_is_atomic_and_write_handles_are_single_use() -> N
     arena.wait_release(arena.release_pin(pin))
     arena.retire(published.after_refs)
     assert arena.active_states == 0
+
+
+@pytest.mark.parametrize("lazy", (False, True))
+def test_deferred_field_slots_preserve_raw_read_and_write(lazy):
+    arena = page_arena()
+    write = arena.prepare_transition(_admit(arena, 2), copy_fields="defer")
+    if lazy:
+        roots = arena.lazy_roots((write,), np.zeros(2, dtype=np.int64), write.after_refs)
+        pool, slots = roots.field_slots(F0)
+    else:
+        pool, slots = arena.field_slots((write,), write.after_refs, F0)
+    for index, slot in enumerate(slots):
+        torch.testing.assert_close(pool[slot], torch.full_like(pool[slot], index + 1))
+        pool[slot].fill_(23 + index)
+    refs = arena.publish(write).after_refs
+    pin = arena.pin_exact(refs)
+    for index, ref in enumerate(refs):
+        torch.testing.assert_close(arena.snapshot(pin, ref)[0], torch.full_like(pool[slots[index]], 23 + index))
+    arena.wait_release(arena.release_pin(pin))
+    arena.retire(refs)
 
 
 def test_deferred_overwrite_preserves_pins_abort_and_unvisited_fields() -> None:

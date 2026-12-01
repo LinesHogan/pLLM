@@ -6,16 +6,21 @@ the measured region-tuning policy is signed into the backend facts.
 
 import gc
 import multiprocessing
+import subprocess
+import sys
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import pllm
 from pllm.contracts.codec import decode_boundary, encode_boundary
@@ -31,7 +36,12 @@ from pllm.execution.overlay_task import ChunkUpdate
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.scan import ScanContext, ScanTemplate
 from pllm.execution.scan_analysis import analyze
-from pllm.execution.torch_private import conditional_node, cuda_graph_pool_bytes
+from pllm.execution.torch_private import (
+    conditional_node,
+    cuda_graph_bindings,
+    cuda_graph_pool_bytes,
+    load_graph_extension,
+)
 from pllm.testing import RequestIdentity, backend_facts
 from test.dense_update import DenseUpdate, DenseUpdateConfig
 from test.workloads.test_inplace_ttt import projection_input
@@ -49,6 +59,20 @@ def facts_for(device, dtype):
         dtype=dtype,
         targets={TARGET: (7, 5)},
     )
+
+
+class _CarryCopies(TorchDispatchMode):
+    def __init__(self, carry_pool):
+        super().__init__()
+        self.storage = carry_pool.untyped_storage()
+        self.pre_copies = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is torch.ops.aten.copy_.default:
+            dst, src = args[:2]
+            if dst.shape == src.shape == (5, 7) and dst.untyped_storage() == src.untyped_storage() == self.storage:
+                self.pre_copies += 1
+        return func(*args, **(kwargs or {}))
 
 
 @pytest.mark.parametrize(
@@ -101,8 +125,13 @@ def test_bound_scan_matches_original_chunk_math_bitwise(device, dtype, numerics)
         arena = execution.arena
         pin = arena.pin_exact(StateRefs.of((ref,)), stream)
         before = arena.snapshot(pin, ref)
-        with patch.object(arena, "fill_versions", wraps=arena.fill_versions) as fill:
+        pool = arena.field_pool(arena.ref_resource(pin.refs), 0)
+        with (
+            _CarryCopies(pool) as carry_copies,
+            patch.object(arena, "fill_versions", wraps=arena.fill_versions) as fill,
+        ):
             (result,) = execution.step(projection_input((operand,)), stream=stream).entries
+        assert carry_copies.pre_copies == 0
         assert not any(copies for (copies,), _ in fill.call_args_list)
         torch.testing.assert_close(arena.snapshot(pin, ref), before, rtol=0, atol=0)
         arena.wait_release(arena.release_pin(pin))
@@ -317,6 +346,32 @@ def test_counted_inplace_candidate_only_commits_complete_chunks(destination, row
     torch.testing.assert_close(result.output, x + torch.arange(rows).view(-1, 1) // 4, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("contiguous", (False, True))
+def test_incomplete_chunk_preserves_saved_carry_view(contiguous):
+    def step(w, x):
+        return w.add_(1), x + w
+
+    chunk = ChunkUpdate(step, 4, ("w", "x"))
+    leaf = torch.ones(1, requires_grad=True)
+    source = leaf * 2
+    saved = source.square()
+    version = source._version
+    values = {
+        "w": source,
+        "x": torch.ones(1, 1),
+        "_pending_rows_x": torch.zeros(3, 1),
+        "_pending_length": torch.tensor(0),
+    }
+    dest = {**values, "w": source.view_as(source)}
+    plan = chunk.prepare(values)
+    result = (
+        chunk.contiguous(values, plan, 0, dest) if contiguous else chunk.counted(plan, torch.tensor(1), values, dest)
+    )
+    assert not result.changed and source._version == version
+    saved.backward()
+    torch.testing.assert_close(leaf.grad, torch.tensor([8.0]))
+
+
 @pytest.mark.parametrize("read", ("local", "coupled", "broadcast"))
 def test_decode_readout_narrows_only_independent_rows(read):
     """A mean over rows and a row-shaped constant must retain full-chunk execution."""
@@ -522,11 +577,91 @@ def test_overlay_tile_clears_padded_counts_across_staging_rotation():
     assert int(tile.table[-1, 1]) == 0
 
 
+@pytest.fixture(scope="module")
+def native_probe(tmp_path_factory):
+    if torch.version.cuda is None:
+        pytest.skip("needs the CUDA Torch workspace maps")
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path_factory.mktemp("conditional_extensions")))
+        yield load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+
+
+def test_cleanup_worker_allows_normal_process_exit(native_probe):
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import importlib, sys, torch; sys.path.insert(0, sys.argv[1]); importlib.import_module(sys.argv[2]).start_cleanup()",
+            str(Path(native_probe.__file__).parent),
+            native_probe.__name__,
+        ],
+        check=True,
+        timeout=30,
+    )
+
+
+def test_mid_body_clear_keeps_both_blas_workspaces(native_probe):
+    probe = native_probe.Probe()
+    before = native_probe.frees()
+    probe.prepare(2)  # Grow live entries as well as replacing cleared ones.
+    for size in (4, 8):
+        probe.prepare(size)
+        with ThreadPoolExecutor(1) as other:
+            other.submit(torch._C._cuda_clearCublasWorkspaces).result()
+        assert native_probe.frees() == before
+        assert probe.alive()
+    del probe
+    assert native_probe.frees() == before + 6
+
+
+@pytest.mark.parametrize("stage", ("before", "between", "after"))
+def test_native_host_registration_recognizes_a_reopen(native_probe, stage):
+    bindings = cuda_graph_bindings()
+    pool = torch.cuda.graph_pool_handle()
+    native_probe.begin_host(pool)
+    mark = bindings.mark_host(0, pool, 1)
+    if stage != "before":
+        native_probe.end_host(pool)
+    if stage == "after":
+        native_probe.begin_host(pool)
+    reopened = mark.recover(1)
+    assert reopened == (stage == "after")
+    if reopened:
+        bindings.release_host(pool)
+    native_probe.end_host(pool)
+    bindings.release_host(pool)
+
+
+def test_runtime_wheel_supplements_missing_nvcc_headers(tmp_path, monkeypatch):
+    from torch.utils import cpp_extension
+
+    torch_path = tmp_path / "torch" / "__init__.py"
+    wheel = tmp_path / "nvidia" / "cuda_runtime"
+    (wheel / "include").mkdir(parents=True)
+    (wheel / "include" / "cuda_runtime.h").touch()
+    (wheel / "lib").mkdir()
+    runtime = wheel / "lib" / "libcudart.so.12"
+    runtime.touch()
+    toolkit = tmp_path / "cuda"
+    (toolkit / "include" / "crt").mkdir(parents=True)
+    (toolkit / "include" / "crt" / "host_config.h").touch()
+    monkeypatch.setattr(cpp_extension, "CUDA_HOME", str(toolkit))
+    monkeypatch.setattr(torch, "__file__", str(torch_path))
+    monkeypatch.setattr(torch.version, "cuda", "12.9")
+    build = Mock()
+    monkeypatch.setattr(cpp_extension, "load", build)
+    load_graph_extension(tmp_path / "probe.cpp", "probe")
+    flags = build.call_args.kwargs
+    assert str(toolkit / "include") in flags["extra_include_paths"]
+    assert str(runtime) in flags["extra_ldflags"]
+
+
 class _BranchMatmul:
     """Keep a graph and all its replay operands live until the pool is retired."""
 
-    def __init__(self, lanes, device):
+    def __init__(self, lanes, device, *, probe=None):
         self.device = device
+        self.scratch = set()
         rng = torch.Generator(device=device).manual_seed(lanes)
         self.left, self.right, self.weights = (
             torch.randint(-3, 4, shape, dtype=torch.float32, device=device, generator=rng)
@@ -547,7 +682,18 @@ class _BranchMatmul:
                 with device_branch(self.pred[i], share_stream=True):
                     self.workers.add(torch.cuda.current_stream(device).cuda_stream)
                     self.calls.add_(1)
-                    self.out[i].copy_(self.weights[i] + self.left @ self.right)
+                    product = self.left @ self.right
+                    if probe is not None:
+                        self.scratch.update(probe.workspace_addresses())
+                        torch._C._cuda_clearCublasWorkspaces()
+                        # Even a raw C++ lookup bypassing ATen cannot allocate
+                        # unowned scratch before the next dispatcher boundary.
+                        with pytest.raises(RuntimeError, match="BLAS workspace cache changed"):
+                            probe.open_blas_workspace()
+                        product = (self.left @ self.right + product) * 0.5
+                        self.scratch.update(probe.workspace_addresses())
+                        torch._C._cuda_clearCublasWorkspaces()
+                    self.out[i].copy_(self.weights[i] + product)
         self.reserved = torch.cuda.memory_reserved(device) - reserved
         self.pool_bytes = cuda_graph_pool_bytes(self.pool, device.index)
 
@@ -579,6 +725,20 @@ def _wait_for_pool_release(pool, device):
         torch.cuda.empty_cache()
         assert time.monotonic() < deadline, torch.cuda.memory_snapshot(pool, False)
         time.sleep(0.02)
+
+
+def _check_mid_body_blas_eviction(device):
+    torch.backends.cuda.cublas_workspace_size(4 << 20)
+    probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+    case = _BranchMatmul(1, device, probe=probe)
+    torch._C._cuda_clearCublasWorkspaces()
+    assert case.scratch and case.scratch <= case.worker_allocations().keys()
+    for take in (True, False, True):
+        mask = torch.tensor([take], device=device)
+        case.replay(mask)
+        case.check(mask)
+    case.graph.reset()
+    _wait_for_pool_release(case.pool, device)
 
 
 def _check_live_matmul_pools(device):
@@ -630,6 +790,27 @@ def _check_live_matmul_pools(device):
         assert torch.all(tensor == 111.0).item()
     eight.graph.reset()
     _wait_for_pool_release(eight.pool, device)
+
+
+def _check_cold_unpooled_matmul(device):
+    # The spawned process first needs a BLAS handle inside this conditional.
+    pred = torch.ones((), dtype=torch.bool, device=device)
+    left = torch.full((64, 32), 2.0, device=device)
+    right = torch.ones((32, 48), device=device)
+    out = torch.empty((64, 48), device=device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph), device_branch(pred):
+        torch.mm(left, right, out=out)
+
+    torch._C._cuda_clearCublasWorkspaces()
+    for take in (False, True):
+        pred.fill_(take)
+        out.fill_(-1)
+        graph.replay()
+        assert (out == (64 if take else -1)).all().item()
+    pool = graph.pool()
+    graph.reset()
+    _wait_for_pool_release(pool, device)
 
 
 def _check_branch_pool_reclamation(device):
@@ -706,6 +887,9 @@ def _check_failed_conditional_capture(device):
     parent = torch.cuda.current_stream(device)
     real_end = torch._C._CUDAGraph.end_capture_to_conditional_node
 
+    def fail_before_switch(graph):
+        raise RuntimeError("child stream still active")
+
     def fail_after_switch(graph):
         real_end(graph)
         raise RuntimeError("failed after restoring parent")
@@ -713,17 +897,20 @@ def _check_failed_conditional_capture(device):
     for failure, message in (
         ("body", "authored step failed"),
         ("rng", "(?i)rng|generator"),
+        ("early_end", "child stream still active"),
+        ("body_and_early_end", "authored step failed"),
         ("end", "failed after restoring parent"),
         ("body_and_end", "authored step failed"),
     ):
         graph, pool = torch.cuda.CUDAGraph(), torch.cuda.graph_pool_handle()
         # Some Torch builds reject the RNG op at dispatch. Force a separate
         # error after a real end switch to exercise both exception timings.
-        fault = (
-            patch.object(torch._C._CUDAGraph, "end_capture_to_conditional_node", fail_after_switch)
-            if failure in ("end", "body_and_end")
-            else nullcontext()
-        )
+        if failure in ("early_end", "body_and_early_end"):
+            fault = patch.object(torch._C._CUDAGraph, "end_capture_to_conditional_node", fail_before_switch)
+        elif failure in ("end", "body_and_end"):
+            fault = patch.object(torch._C._CUDAGraph, "end_capture_to_conditional_node", fail_after_switch)
+        else:
+            fault = nullcontext()
         with (
             pytest.raises(RuntimeError, match=message),
             fault,
@@ -734,10 +921,15 @@ def _check_failed_conditional_capture(device):
                 value.add_(1)
                 if failure == "rng":
                     value.copy_(torch.rand_like(value))
-                if failure in ("body", "body_and_end"):
+                if failure in ("body", "body_and_end", "body_and_early_end"):
                     raise RuntimeError("authored step failed")
         graph.reset()
         assert torch.cuda.current_stream(device) == parent
+        other = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(other):
+            del graph
+            gc.collect()
+            assert torch.cuda.current_stream(device) == other
         fresh, pool = torch.cuda.CUDAGraph(), torch.cuda.graph_pool_handle()
         with conditional_graph_pool(pool), torch.cuda.graph(fresh, pool=pool), device_branch(pred, share_stream=True):
             value.fill_(9)
@@ -780,6 +972,8 @@ def _run_on_device(probe, index):
     "probe",
     (
         _check_live_matmul_pools,
+        _check_mid_body_blas_eviction,
+        _check_cold_unpooled_matmul,
         _check_branch_pool_reclamation,
         _check_nested_branches,
         _check_failed_conditional_capture,
@@ -813,20 +1007,31 @@ _RNG_END_ERROR = "RNG within data-dependent conditional nodes is not supported y
     ("failures", "primary", "ended"),
     (
         ({"before begin"}, "before begin", False),
-        ({"after begin"}, "after begin", False),
+        ({"between begin reopens"}, "between begin reopens", False),
+        ({"after begin"}, "after begin", True),
         ({"device release"}, "device release", True),
         ({"host release"}, "host release", True),
         ({"body"}, "body", True),
         ({"before end"}, "before end", True),
+        ({"between end reopens"}, "between end reopens", True),
+        ({"sibling reset"}, "sibling reset", True),
+        ({"body", "before end"}, "body", True),
+        ({"body", "invalidated end"}, "body", True),
         ({"after end"}, "after end", True),
         ({_RNG_END_ERROR}, _RNG_END_ERROR, True),
         ({"body", "after end"}, "body", True),
     ),
 )
-def test_conditional_node_balances_completed_switches(failures, primary, ended, monkeypatch):
+@pytest.mark.parametrize("async_allocator", (False, True))
+def test_conditional_node_balances_completed_switches(failures, primary, ended, async_allocator, monkeypatch):
     # Bare Torch graph capture (no named pLLM pool), on a nonzero device.
     device, pool = 3, (17, 0)
-    device_users = host_users = 2
+    if async_allocator and "device release" in failures:
+        pytest.skip("cudaMallocAsync does not release device references")
+    device_users, host_users = (0 if async_allocator else 2), 2
+    parent, child = 91, 92
+    stream = parent
+    active = {"device": object(), "host": object()}
     pending = failures.copy()
     bindings, graph = Mock(), Mock()
 
@@ -835,13 +1040,20 @@ def test_conditional_node_balances_completed_switches(failures, primary, ended, 
             pending.remove(point)
             raise RuntimeError(point)
 
-    def use_count(device_index, handle):
-        assert (device_index, handle) == (device, pool)
-        return device_users
+    def mark(kind, device_index, handle, capture):
+        assert (device_index, handle, capture) == (device, pool, stream)
+        if kind == "device" and async_allocator:
+            return None
+        incoming = active[kind]
+        registration = Mock()
+        registration.recover.side_effect = lambda parent_capture: (
+            active[kind] is not None and active[kind] is not incoming and parent_capture == parent
+        )
+        return registration
 
     def release_device(device_index, handle):
         nonlocal device_users
-        assert use_count(device_index, handle) > 1
+        assert (device_index, handle) == (device, pool) and device_users > 1
         fail("device release")
         device_users -= 1
 
@@ -852,19 +1064,38 @@ def test_conditional_node_balances_completed_switches(failures, primary, ended, 
         host_users -= 1
 
     def switch(phase):
-        nonlocal device_users, host_users
+        nonlocal device_users, host_users, stream
         fail(f"before {phase}")
-        device_users += 1
+        if phase == "end":
+            fail("invalidated end")
+            stream = parent
+        active.update(device=None, host=None)
+        device_users += int(not async_allocator)
+        active["device"] = object()
+        fail(f"between {phase} reopens")
         host_users += 1
-        if phase == "end" and _RNG_END_ERROR in pending:
-            # A sibling graph's reset exactly offsets the parent's reopen.
-            device_users -= 1
+        active["host"] = object()
+        stream = child if phase == "begin" else parent
+        if phase == "end" and ("sibling reset" in pending or _RNG_END_ERROR in pending):
+            device_users -= int(not async_allocator)
             host_users -= 1
+            fail("sibling reset")
             fail(_RNG_END_ERROR)
         fail(f"after {phase}")
 
+    def set_stream(selected):
+        nonlocal stream
+        stream = selected
+
     bindings.capture_pool.return_value = pool
-    bindings.use_count.side_effect = use_count
+    bindings.capture_id.side_effect = lambda: stream
+    native_child = bindings.child_capture.return_value
+    native_child.child_id.side_effect = lambda: child if stream == child else None
+    native_child.unwind.side_effect = lambda: (
+        switch("end") if stream == child and active["host"] is not None and "invalidated end" not in failures else None
+    )
+    bindings.mark_device.side_effect = lambda *args: mark("device", *args)
+    bindings.mark_host.side_effect = lambda *args: mark("host", *args)
     bindings.release_device.side_effect = release_device
     bindings.release_host.side_effect = release_host
     graph.begin_capture_to_if_node.side_effect = lambda _predicate: switch("begin")
@@ -872,26 +1103,16 @@ def test_conditional_node_balances_completed_switches(failures, primary, ended, 
     monkeypatch.setattr("pllm.execution.torch_private.cuda_graph_bindings", lambda: bindings)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: device)
 
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _device: stream)
+    monkeypatch.setattr(torch.cuda, "device", lambda _device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "set_stream", set_stream)
+
     with pytest.raises(RuntimeError) as raised, conditional_node(graph, torch.tensor(True), None):
         fail("body")
     assert str(raised.value) == primary
     assert not pending
     assert graph.end_capture_to_conditional_node.call_count == int(ended)
-    assert device_users == host_users == 2 - int(_RNG_END_ERROR in failures)
+    expected = 2 - int("sibling reset" in failures or _RNG_END_ERROR in failures)
+    assert (device_users, host_users, stream) == (0 if async_allocator else expected, expected, parent)
     if len(failures) > 1:
-        assert any("after end" in note for note in raised.value.__notes__)
-
-
-def test_conditional_node_balances_pinned_pool_with_cuda_malloc_async(monkeypatch):
-    pool = (17, 0)
-    bindings, graph = Mock(), Mock()
-    bindings.capture_pool.return_value = pool
-    bindings.use_count.return_value = None
-    graph.end_capture_to_conditional_node.side_effect = RuntimeError(_RNG_END_ERROR)
-    monkeypatch.setattr("pllm.execution.torch_private.cuda_graph_bindings", lambda: bindings)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-
-    with pytest.raises(RuntimeError, match="RNG"), conditional_node(graph, torch.tensor(True), pool):
-        pass
-    assert bindings.release_host.call_count == 2
-    bindings.release_host.assert_called_with(pool)
+        assert any(next(iter(failures - {"body"})) in note for note in raised.value.__notes__)

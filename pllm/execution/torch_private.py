@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import linecache
+import re
 import sys
 import weakref
 from collections.abc import Callable, Generator
@@ -12,13 +13,14 @@ from dataclasses import dataclass
 from functools import cache, partial
 from inspect import getclosurevars, unwrap
 from pathlib import Path
-from types import FunctionType
-from typing import TYPE_CHECKING, ParamSpec, Protocol, TypedDict, TypeVar
+from types import FunctionType, ModuleType
+from typing import TYPE_CHECKING, ParamSpec, Protocol, TypedDict, TypeVar, cast
 from uuid import UUID
 
 import torch
 import triton
 from torch import _decomp
+from torch._C._functorch import is_functorch_wrapped_tensor
 from torch._dynamo.convert_frame import _bytecode_hooks  # pyright: ignore[reportPrivateUsage]
 from torch._dynamo.utils import CleanupManager
 from torch._functorch import compile_utils
@@ -105,18 +107,83 @@ def release_compilation(cleanups: tuple[int, ...]) -> None:
             CleanupManager.instance._remove_id(key)  # pyright: ignore[reportPrivateUsage]
 
 
+def eager_carry_count(value: torch.Tensor, *, cuda: bool) -> bool:
+    """A concrete count may guard a version-sensitive eager write outside mapped or captured math."""
+    if isinstance(value, FakeTensor) or is_functorch_wrapped_tensor(value) or torch.compiler.is_compiling():
+        return False
+    if cuda and value.is_cuda:
+        with torch.cuda.device(value.device):
+            return not torch.cuda.is_current_stream_capturing()
+    return value.device.type == "cpu"
+
+
+class _WorkspaceScope(Protocol):
+    def refresh(self) -> None: ...
+    def check(self) -> None: ...
+    def close(self) -> None: ...
+
+
 class ConditionalWorker(Protocol):
     """An exclusive CUDA stream and its captured cuBLAS workspaces."""
 
     def stream(self) -> int: ...
     def retain_graph(self) -> None: ...
+    def workspaces(self) -> _WorkspaceScope: ...
     def collect_workspaces(self, stream: int) -> None: ...
+
+
+class _CapturedBlas(TorchDispatchMode):
+    """Reclaim both workspace entries before each operator if an intervening flush erased them."""
+
+    supports_higher_order_operators = True
+
+    @classmethod
+    def ignore_compile_internals(cls) -> bool:
+        # Keep the warmed executable selected during capture. Its runtime ATen
+        # calls still pass through this mode.
+        return True
+
+    def __init__(self, scope: _WorkspaceScope) -> None:
+        super().__init__()  # pyright: ignore[reportUnknownMemberType]
+        self.scope = scope
+
+    def __torch_dispatch__(
+        self,
+        func: Callable[..., object],
+        types: tuple[type, ...],
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+    ) -> object:
+        self.scope.refresh()
+        result = func(*args, **(kwargs or {}))
+        self.scope.check()
+        return result
+
+
+@contextmanager
+def captured_blas(worker: ConditionalWorker) -> Generator[None]:
+    """Keep scratch owned from the first allocation through the last graph launch."""
+    scope = worker.workspaces()
+    with capture_cleanup(scope.close), _CapturedBlas(scope):
+        yield
+
+
+class _ChildCapture(Protocol):
+    def child_id(self) -> int | None: ...
+    def unwind(self) -> None: ...
+
+
+class _PoolRegistration(Protocol):
+    def recover(self, parent_capture: int) -> bool: ...
 
 
 class _CudaGraphBindings(Protocol):
     def Worker(self) -> ConditionalWorker: ...
+    def child_capture(self) -> _ChildCapture: ...
+    def capture_id(self) -> int: ...
     def capture_pool(self) -> CudaPoolHandle: ...
-    def use_count(self, device: int, pool: CudaPoolHandle) -> int | None: ...
+    def mark_device(self, device: int, pool: CudaPoolHandle, capture: int) -> _PoolRegistration | None: ...
+    def mark_host(self, device: int, pool: CudaPoolHandle, capture: int) -> _PoolRegistration: ...
     def release_device(self, device: int, pool: CudaPoolHandle) -> None: ...
     def release_host(self, pool: CudaPoolHandle) -> None: ...
 
@@ -124,9 +191,20 @@ class _CudaGraphBindings(Protocol):
 @cache
 def cuda_graph_bindings() -> _CudaGraphBindings:
     """Load the small C++ adapter against this installation's allocator and workspace interfaces."""
+    module = load_graph_extension(Path(__file__).with_name("conditional_graph.cpp"), "pllm_conditional_graph")
+    return cast(_CudaGraphBindings, module)
+
+
+def _has_cuda_headers(includes: list[str]) -> bool:
+    return all(
+        any((Path(path) / name).is_file() for path in includes) for name in ("cuda_runtime.h", "crt/host_config.h")
+    )
+
+
+def load_graph_extension(source: Path, name: str) -> ModuleType:
+    """Build a binding against the installed Torch and its matching CUDA runtime."""
     from torch.utils import cpp_extension
 
-    source = Path(__file__).with_name("conditional_graph.cpp")
     nvidia = Path(torch.__file__).resolve().parent.parent / "nvidia"
     cuda = torch.version.cuda
     if cuda is None:
@@ -144,15 +222,29 @@ def cuda_graph_bindings() -> _CudaGraphBindings:
         includes = [str(nvidia / component / "include") for component in components]
         runtime = nvidia / "cuda_runtime" / "lib" / runtime_name
     try:
+        if not runtime.is_file() or not _has_cuda_headers(includes):
+            toolkit_includes = cpp_extension.include_paths("cuda", False)  # pyright: ignore[reportUnknownMemberType]
+            # Torch omits the compiler's implicit include directory on Debian.
+            if cpp_extension.CUDA_HOME == "/usr":
+                toolkit_includes.append("/usr/include")
+            for path in toolkit_includes:
+                header = Path(path) / "cuda.h"
+                if header.is_file():
+                    version = re.search(r"^#define CUDA_VERSION\s+(\d+)", header.read_text(), re.MULTILINE)
+                    if version and int(version[1]) // 1000 != int(major):
+                        raise RuntimeError(f"Set CUDA_HOME to a CUDA {major} toolkit.")
+                    break
+            includes = [*includes, *toolkit_includes] if runtime.is_file() else toolkit_includes
+            if not _has_cuda_headers(includes):
+                raise RuntimeError("CUDA headers must include cuda_runtime.h and crt/host_config.h.")
         if runtime.is_file():
             cuda_libraries = [str(runtime), f"-Wl,-rpath,{runtime.parent}"]
         else:
-            includes = cpp_extension.include_paths("cuda", False)  # pyright: ignore[reportUnknownMemberType]
             lib_dirs = cpp_extension.library_paths("cuda", False)
             cuda_libraries = [flag for path in lib_dirs for flag in (f"-L{path}", f"-Wl,-rpath,{path}")]
             cuda_libraries.append(f"-l:{runtime_name}")
         return cpp_extension.load(  # pyright: ignore[reportUnknownMemberType,reportReturnType]
-            name=f"pllm_conditional_graph_{torch.version.git_version}_cu{cuda.replace('.', '')}",
+            name=f"{name}_{torch.version.git_version}_cu{cuda.replace('.', '')}",
             sources=[str(source)],
             extra_include_paths=includes,
             extra_ldflags=["-ltorch_cuda", "-lc10_cuda", *cuda_libraries],
@@ -197,30 +289,28 @@ class _ConditionalPool:
     handle: CudaPoolHandle
     bindings: _CudaGraphBindings
 
-    def release(self) -> None:
-        device = partial(self.bindings.release_device, self.device, self.handle)
-        host = partial(self.bindings.release_host, self.handle)
-        with capture_cleanup(partial(_release_reference, host)):
-            _release_reference(device)
-
     @contextmanager
-    def switch(self) -> Generator[None]:
-        users = self.bindings.use_count(self.device, self.handle)
+    def switch(self, capture: int, parent_capture: int) -> Generator[None]:
+        device = self.bindings.mark_device(self.device, self.handle, capture)
+        host = self.bindings.mark_host(self.device, self.handle, capture)
 
-        def recover(error: BaseException) -> None:
-            # Torch 2.13 checks RNG after reopening both pools. This reference
-            # belongs to the switch even if a sibling graph reset concurrently.
-            if str(error).startswith("RNG within data-dependent conditional nodes is not supported yet."):
-                self.release()
-            elif users is not None:
-                current = self.bindings.use_count(self.device, self.handle)
-                assert current is not None
-                if current > users:
-                    self.release()
+        def settle(registration: _PoolRegistration, release: Callable[[], None], failed: bool) -> None:
+            if not failed or registration.recover(parent_capture):
+                _release_reference(release)
 
-        with _on_capture_failure(recover):
+        def finish(failed: bool) -> None:
+            release_host = partial(self.bindings.release_host, self.handle)
+            with capture_cleanup(partial(settle, host, release_host, failed)):
+                if device is not None:
+                    settle(device, partial(self.bindings.release_device, self.device, self.handle), failed)
+
+        with _on_capture_failure(lambda _: finish(True)):
             yield
-        self.release()
+        finish(False)
+        # Torch just installed its stock filter on the child (or restored parent).
+        # Route native allocations through the workspace guard between switches.
+        if device is not None:
+            self.bindings.mark_device(self.device, self.handle, self.bindings.capture_id())
 
 
 @contextmanager
@@ -232,14 +322,33 @@ def conditional_node(
     pool = _ConditionalPool(torch.cuda.current_device(), bindings.capture_pool(), bindings)
     assert expected_pool is None or expected_pool == pool.handle
 
-    def finish() -> None:
-        with pool.switch():
-            graph.end_capture_to_conditional_node()  # pyright: ignore[reportUnknownMemberType]
+    parent = torch.cuda.current_stream(pool.device)
+    parent_capture = bindings.capture_id()
+    child = bindings.child_capture()
+
+    def restore() -> None:
+        with torch.cuda.device(pool.device):
+            torch.cuda.set_stream(parent)
+
+    def finish(child_capture: int) -> None:
+        with torch.cuda.device(pool.device), ExitStack() as cleanup:
+            with _on_capture_failure(lambda _: restore()):
+                cleanup.enter_context(pool.switch(child_capture, parent_capture))
+            with capture_cleanup(restore), _on_capture_failure(lambda _: child.unwind()):
+                graph.end_capture_to_conditional_node()  # pyright: ignore[reportUnknownMemberType]
 
     with ExitStack() as node:
-        with pool.switch():
+
+        def entered() -> None:
+            capture = child.child_id()
+            if capture is None:
+                with capture_cleanup(restore):
+                    child.unwind()
+            else:
+                node.enter_context(capture_cleanup(partial(finish, capture)))
+
+        with pool.switch(parent_capture, parent_capture), capture_cleanup(entered):
             graph.begin_capture_to_if_node(predicate)  # pyright: ignore[reportUnknownMemberType]
-            node.enter_context(capture_cleanup(finish))
         yield
 
 

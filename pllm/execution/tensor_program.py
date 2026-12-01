@@ -71,6 +71,7 @@ class TensorBatch:
     observing: bool = False
     # Field pool and the slot of every selected state's page, in selection order.
     field_slots: Callable[[int], tuple[torch.Tensor, tuple[int, ...]]] = _unwired
+    unclaimed_field_slots: Callable[[int], tuple[torch.Tensor, tuple[int, ...]]] = _unwired
     slot_matrix: Callable[[], tuple[str, Slots]] = _unwired
     results: dict[tuple[TaskSymbol, str], torch.Tensor] = field(
         default_factory=lambda: dict[tuple[TaskSymbol, str], torch.Tensor]()
@@ -255,6 +256,7 @@ def read_batch(
         local_pin=context.pin,
         deferred=deferred,
         field_slots=roots.field_slots,
+        unclaimed_field_slots=roots.unclaimed_field_slots,
         slot_matrix=roots.slot_matrix,
         tail_bounds=roots.tail_bounds,
         retain_gradients=context.retain_gradients or context.trace.observing,
@@ -273,6 +275,7 @@ def read_batch(
             deferred=deferred if group.resource == resource else None,
             after_refs=refs.take(indices),
             field_slots=selected.field_slots,
+            unclaimed_field_slots=selected.unclaimed_field_slots,
             slot_matrix=selected.slot_matrix,
             tail_bounds=selected.tail_bounds,
         )

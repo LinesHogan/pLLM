@@ -91,7 +91,8 @@ class OverlayBatch:
             groups[next((size for size in self.capacities() if rows <= size), rows)].append(i)
         results: dict[int, UpdateOutput] = {}
         width = len(self.math.buffers)
-        fields = tuple(batch.field_slots(target * width + i) for i in range(width))
+        field_slots = batch.field_slots if batch.deferred is None else batch.unclaimed_field_slots
+        fields = tuple(field_slots(target * width + i) for i in range(width))
         pools = tuple(pool for pool, _ in fields)
         slots = np.array(tuple(slots for _, slots in fields), dtype=np.int64)
         invariants = self.math.invariant_values(target, batch)
@@ -150,11 +151,6 @@ class OverlayBatch:
                 for name, pool, src, dst in zip(math.buffers, pools, reads[:, 0], writes[:, 0], strict=True)
                 if dst >= 0
             }
-            carry = math.arguments[chunk.arguments[0]]
-            if carry in dest and dest[carry] is not values[carry]:
-                # Keep an in-place chunk step from mutating a shared or pinned source carry.
-                dest[carry].copy_(values[carry])
-                values[carry] = dest[carry]
             destinations = {key: dest[name] for key, name in math.arguments.items() if name in dest}
             arguments = math.inputs(operand, values)
             row = rows[operand.identity]

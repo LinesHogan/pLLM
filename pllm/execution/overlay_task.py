@@ -37,7 +37,7 @@ from pllm.execution.scan_analysis import chunk_readout
 from pllm.execution.scan_execution import PreparedScan, Step
 from pllm.execution.tensor_frame import OverlayEntry, OverlayTargetResult, TensorFrame, Tensors, UpdateOutput
 from pllm.execution.tensor_program import PoolSGD, TaskOutput, TensorBatch, read_batch
-from pllm.execution.torch_private import MemoryTrace
+from pllm.execution.torch_private import MemoryTrace, eager_carry_count
 from pllm.kernels.page_copy import chunk_capacity, prepend_rows
 
 if TYPE_CHECKING:
@@ -107,7 +107,13 @@ class ChunkUpdate:
         )
 
     def counted(
-        self, plan: PreparedScan, count: torch.Tensor, values: Tensors, destinations: Tensors | None = None
+        self,
+        plan: PreparedScan,
+        count: torch.Tensor,
+        values: Tensors,
+        destinations: Tensors | None = None,
+        *,
+        complete: bool | None = None,
     ) -> UpdateOutput:
         """Publish only complete chunks, even when an authored step updates its carry in place."""
         carry, *columns = self.arguments
@@ -123,7 +129,17 @@ class ChunkUpdate:
         )
         dest = values if destinations is None else destinations
         if carry in dest:
-            dest[carry].copy_(updated)
+            source, target = values[carry], dest[carry]
+            # A fresh page must inherit even an unchanged carry. An identical view
+            # already has that value and a copy would invalidate saved autograd inputs.
+            write = True
+            if complete is False or (
+                complete is None and eager_carry_count(trained, cuda=destinations is not None or source.requires_grad)
+            ):
+                if target is source or (not source.is_meta and target.is_set_to(source)):
+                    write = bool(trained) if complete is None else complete
+            if write:
+                target.copy_(updated)
         remaining = save_tail(
             tuple(dest[f"_pending_rows_{name}"] for name in columns), joined, dest["_pending_length"], valid, trained
         )
@@ -161,7 +177,7 @@ class ChunkUpdate:
         # A selected (non-serial) scan is specialized for a device-counted capacity shape.
         if readout is None or (full and plan.analysis is not None):
             count = values["_pending_length"].new_full((), len(values[columns[0]]))
-            return self.counted(self.prepare(values), count, values, destinations)
+            return self.counted(self.prepare(values), count, values, destinations, complete=bool(full))
         tails = tuple(values[f"_pending_rows_{name}"] for name in columns)
         rows = tuple(
             torch.cat((tail[:pending], values[name])) if pending else values[name]
@@ -174,7 +190,11 @@ class ChunkUpdate:
         if full:
             updated, scanned = execute_scan(plan, values[carry], tuple(row[:full] for row in rows), invariants, None)
             outputs.extend(scanned)
-        if carry in dest and dest[carry] is not updated:
+        if (
+            carry in dest
+            and dest[carry] is not updated
+            and (full or updated.is_meta or not dest[carry].is_set_to(updated))
+        ):
             dest[carry].copy_(updated)
         length = dest["_pending_length"]
         trained = length.new_full((), full)

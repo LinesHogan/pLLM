@@ -11,6 +11,7 @@ from pllm.execution.torch_private import (
     ConditionalWorker,
     CudaPoolHandle,
     capture_cleanup,
+    captured_blas,
     conditional_node,
     cuda_graph_bindings,
 )
@@ -55,10 +56,11 @@ def _branch_body(owner: ConditionalWorker, device: torch.device, shared: bool) -
     stream = torch.cuda.ExternalStream(owner.stream(), device=device) if shared else child
     with capture_cleanup(lambda: owner.collect_workspaces(stream.cuda_stream)):
         if not shared:
-            yield
+            with captured_blas(owner):
+                yield
             return
         stream.wait_stream(child)
-        with capture_cleanup(lambda: child.wait_stream(stream)), torch.cuda.stream(stream):
+        with capture_cleanup(lambda: child.wait_stream(stream)), torch.cuda.stream(stream), captured_blas(owner):
             yield
 
 
