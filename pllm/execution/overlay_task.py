@@ -129,7 +129,7 @@ class ChunkUpdate:
             plan, values[carry], joined, tuple(values[name] for name in self.invariants), trained, preserve_source=True
         )
         dest = values if destinations is None else destinations
-        # The serial writer owns its private page, so a masked no-grad write
+        # A writer owns its private carry, so a masked no-grad write
         # there can reuse the device result without inspecting the count.
         if carry in dest and (
             (private_page and not torch.is_grad_enabled())

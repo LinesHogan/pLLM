@@ -324,6 +324,24 @@ def test_counted_active_scan_keeps_row_view_of_carry():
     torch.testing.assert_close(readout, torch.tensor([[2.0]]), atol=0, rtol=0)
 
 
+def test_mapped_counted_active_scan_keeps_row_view_of_carry(device_name):
+    if device_name.startswith("cuda") and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    def step(carry, row):
+        carry.add_(1)
+        return carry + row[0], row.clone()
+
+    def one(carry, count):
+        return pllm.scan(step, carry=carry, over=(carry.view(1, 1),), chunk=1, valid_rows=count)
+
+    carry, (readout,) = torch.vmap(one)(
+        torch.ones(2, 1, device=device_name), torch.ones(2, dtype=torch.long, device=device_name)
+    )
+    torch.testing.assert_close(carry, carry.new_full((2, 1), 4.0), rtol=0, atol=0)
+    torch.testing.assert_close(readout, carry.new_full((2, 1, 1), 2.0), rtol=0, atol=0)
+
+
 def test_counted_active_scan_separates_consecutive_readout_views():
     def step(carry, row):
         carry.add_(row[0])
@@ -708,6 +726,25 @@ def test_mid_body_clear_keeps_both_blas_workspaces(native_probe):
     assert native_probe.frees() == before + 6
 
 
+def test_scoped_workspace_restores_only_live_eager_entries(native_probe):
+    probe = native_probe.Probe()
+    cold = probe.scoped_address(False, False)
+    assert cold and not probe.cached_address()
+    probe.prepare(8)
+    warm = probe.cached_address()
+    first = probe.scoped_address(False, False)
+    second = probe.scoped_address(False, False)
+    assert len({cold, warm, first, second}) == 4
+    assert probe.cached_address() == warm
+    with pytest.raises(RuntimeError, match="body failed"):
+        probe.scoped_address(False, True)
+    assert probe.cached_address() == warm
+    with pytest.raises(RuntimeError, match="body failed"):
+        probe.scoped_address(True, True)
+    assert not probe.cached_address()
+    assert probe.alive()
+
+
 def test_captured_blas_only_prepares_compute():
     from pllm.kernels.page_copy import copy_pages
 
@@ -747,7 +784,9 @@ def test_native_host_registration_recognizes_a_reopen(native_probe, stage):
     bindings.release_host(pool)
 
 
-@pytest.mark.parametrize("missing", (("crt/host_config.h",), ("cublas_v2.h", "cusparse.h"), ("cublasLt.h",)))
+@pytest.mark.parametrize(
+    "missing", (("crt/host_config.h",), ("cublas_v2.h", "cusparse.h"), ("cublasLt.h",), ("nv/target",))
+)
 def test_runtime_wheel_supplements_missing_development_headers(tmp_path, monkeypatch, missing):
     from torch.utils import cpp_extension
 
@@ -761,6 +800,7 @@ def test_runtime_wheel_supplements_missing_development_headers(tmp_path, monkeyp
         ("cuda_runtime", "cuda_runtime.h"),
         ("cuda_runtime", "cuda_runtime_api.h"),
         ("cuda_nvcc", "crt/host_config.h"),
+        ("cuda_cccl", "nv/target"),
         ("cublas", "cublas_v2.h"),
         ("cublas", "cublasLt.h"),
         ("cusparse", "cusparse.h"),
@@ -868,62 +908,128 @@ def _check_mid_body_blas_eviction(device):
 
 def _check_joined_stream_matmul(device):
     probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+    torch.backends.cuda.cublas_workspace_size(4 << 20)
     side = torch.cuda.Stream(device=device)
     pred = torch.ones((), dtype=torch.bool, device=device)
-    left = torch.arange(64 * 32, device=device, dtype=torch.float32).view(64, 32) % 7
-    right = torch.arange(32 * 48, device=device, dtype=torch.float32).view(32, 48) % 3
+    rng = torch.Generator(device=device).manual_seed(73)
+    left, right = [torch.randint(-3, 4, (512, 512), device=device, generator=rng).float() for _ in range(2)]
     expected = left @ right
-    out = torch.empty_like(expected)
-    workspace = torch.backends.cuda.cublas_workspace_size(4 << 20)
 
-    def active_addresses():
-        return {
+    def capture(left, right, *, opaque=False):
+        out = torch.zeros_like(expected)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph), device_branch(pred):
+            if opaque:
+                with torch._C._DisableTorchDispatch():
+                    scratch = set(probe.joined_mm(side.cuda_stream, left, right, out, False))
+            else:
+                body = torch.cuda.current_stream(device)
+                side.wait_stream(body)
+                with torch.cuda.stream(side):
+                    torch.mm(left, right, out=out)
+                    scratch = set(probe.workspace_addresses())
+                body.wait_stream(side)
+        assert scratch
+        live = {
             block["address"]
-            for segment in torch.cuda.memory_snapshot(include_traces=False)
-            if segment["device"] == device.index
+            for segment in torch.cuda.memory_snapshot(graph.pool(), False)
             for block in segment["blocks"]
             if block["state"] == "active_allocated"
         }
+        assert scratch <= live
+        return graph, out, scratch
 
-    for opaque, clear_in_body in ((False, False), (True, False), (True, True)):
-        side.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(side):
+        eager_out = torch.empty_like(expected)
+        assert not probe.workspace_addresses()
+    # A cold Python-dispatched stream must shed every graph-pool allocation.
+    cold = capture(left, right)[0]
+    with torch.cuda.stream(side):
+        assert not probe.workspace_addresses()
+    pool = cold.pool()
+    cold.reset()
+    _wait_for_pool_release(pool, device)
+
+    # The C++ operator itself joins the cold stream, calls ATen, clears the
+    # process-wide cache, then returns. The graph must still own both pointers.
+    opaque, out, _ = capture(left, right, opaque=True)
+    pool = opaque.pool()
+    with torch.cuda.stream(side):
+        assert not probe.workspace_addresses()
+    for take in (False, True):
+        pred.fill_(take)
+        out.zero_()
+        opaque.replay()
+        torch.testing.assert_close(out, expected if take else torch.zeros_like(out), atol=0, rtol=0)
+    opaque.reset()
+    _wait_for_pool_release(pool, device)
+
+    # With no ATen dispatch or prepared workspace, reject a raw handle lookup
+    # before Torch can insert a cache entry beyond the graph owner's reach.
+    raw = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(raw), device_branch(pred):
+        with pytest.raises(RuntimeError, match="Prepare the joined stream"):
+            probe.joined_mm(side.cuda_stream, left, right, eager_out, True)
+        torch._C._cuda_clearCublasWorkspaces()
+        eager_out.zero_()
+    raw.reset()
+
+    eager_left = left + 2
+    eager_expected = eager_left @ right
+    second_right = right - 1
+    second_expected = left @ second_right
+    side.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(side):
+        torch.mm(eager_left, right, out=eager_out)
+        warm = set(probe.workspace_addresses())
+    assert warm
+    first, first_out, first_scratch = capture(left, right)
+    second, second_out, second_scratch = capture(left, second_right)
+    assert first_scratch.isdisjoint(second_scratch)
+    assert warm.isdisjoint(first_scratch | second_scratch)
+
+    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
+    for _ in range(3):
+        first_out.zero_()
+        second_out.zero_()
+        eager_out.zero_()
+        # Queue all three launches behind the same pending event.
+        torch.cuda._sleep(50_000_000)
+        gate = torch.cuda.current_stream(device).record_event()
+        for stream in (*streams, side):
+            stream.wait_event(gate)
+        for stream, graph in zip(streams, (first, second), strict=True):
+            with torch.cuda.stream(stream):
+                graph.replay()
         with torch.cuda.stream(side):
-            probe.open_blas_workspace()
-            torch.mm(left, right, out=out)
-            warm = set(probe.workspace_addresses())
-        assert warm
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph), device_branch(pred):
+            assert set(probe.workspace_addresses()) == warm
+            torch.mm(eager_left, right, out=eager_out)
+        torch.cuda.synchronize(device)
+        for actual, wanted in ((first_out, expected), (second_out, second_expected), (eager_out, eager_expected)):
+            torch.testing.assert_close(actual, wanted, atol=0, rtol=0)
+
+    for graph in (first, second):
+        pool = graph.pool()
+        graph.reset()
+        _wait_for_pool_release(pool, device)
+
+    # Unwind a live swap, both with and without eviction of the saved entry.
+    for clear in (False, True):
+        failed = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(failed), pytest.raises(ValueError, match="body failed"), device_branch(pred):
             body = torch.cuda.current_stream(device)
             side.wait_stream(body)
             with torch.cuda.stream(side):
-                # Exercise the same GEMM below Python dispatch as well.
-                with torch._C._DisableTorchDispatch() if opaque else nullcontext():
-                    torch.mm(left, right, out=out)
-                scratch = set(probe.workspace_addresses())
-                if clear_in_body:
+                torch.mm(left, right, out=eager_out)
+                if clear:
                     torch._C._cuda_clearCublasWorkspaces()
             body.wait_stream(side)
-        assert warm <= scratch
-        if not clear_in_body:
-            with torch.cuda.stream(side):
-                assert scratch == set(probe.workspace_addresses())
-        torch._C._cuda_clearCublasWorkspaces()
-        assert scratch <= active_addresses()
+            raise ValueError("body failed")
         with torch.cuda.stream(side):
-            churn = [torch.full((workspace,), 71, dtype=torch.uint8, device=device) for _ in range(4)]
-        torch.cuda.current_stream(device).wait_stream(side)
-        for take in (False, True):
-            pred.fill_(take)
-            out.zero_()
-            graph.replay()
-            torch.testing.assert_close(out, expected if take else torch.zeros_like(out), atol=0, rtol=0)
-        assert all(tensor.eq(71).all().item() for tensor in churn)
-        graph.reset()
-        deadline = time.monotonic() + 10
-        while scratch & active_addresses():
-            assert time.monotonic() < deadline, scratch
-            time.sleep(0.02)
+            assert set(probe.workspace_addresses()) == (set() if clear else warm)
+        pool = failed.pool()
+        failed.reset()
+        _wait_for_pool_release(pool, device)
 
 
 def _check_copy_only_decode_lanes(device):

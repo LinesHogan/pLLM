@@ -282,6 +282,7 @@ class OverlayTile:
                 self.plan,
                 count,
                 self.math.bind({**values, **self.invariants}, hidden, desired, embedding, base, self.prompt_end),
+                private_page=True,  # body() gathered these lanes into invocation-owned storage.
             )
         else:
             result = UpdateOutput.unchanged(self.math.apply(hidden, values))

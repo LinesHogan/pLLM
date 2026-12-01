@@ -173,6 +173,37 @@ def _admit(arena, count: int = 2):
     return receipt.after_refs
 
 
+def test_no_grad_overlay_tile_never_reads_mapped_count(device_name, monkeypatch):
+    device = torch.device(device_name)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    updates = _TailUpdates(device, monkeypatch)
+    operand = ProjectionOperands(
+        updates.identity,
+        updates.math.targets[0],
+        HiddenPhase.DECODE,
+        updates.row,
+        updates.row,
+        updates.row,
+        updates.length.new_zeros((), dtype=torch.bool),
+        updates.row,
+    )
+    monkeypatch.setattr(OverlayTile, "batchable", True)
+    tile = OverlayTile(updates.math, updates.pools, operand, 2, 1, True, {})
+    tile.table[-1].fill_(1)
+    updates.pools[-1][:2] = updates.length.new_tensor([0, 3])
+    tile.table[:-1, 1] = 1
+
+    def forbid_read(*_):
+        pytest.fail("OverlayTile.one read a scalar from a mapped lane")
+
+    with torch.no_grad(), monkeypatch.context() as guard:
+        for method in ("item", "__bool__", "__int__", "__index__", "__float__"):
+            guard.setattr(torch.Tensor, method, forbid_read)
+        tile.body(operand.base_weight)
+    assert tile.output[3].tolist() == [0, 4]
+
+
 def test_repeated_private_serial_update_never_reads_device_count(device_name, monkeypatch):
     device = torch.device(device_name)
     if device.type == "cuda" and not torch.cuda.is_available():

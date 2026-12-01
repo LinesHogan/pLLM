@@ -21,7 +21,7 @@ import torch
 import triton
 from torch import _decomp
 from torch._C._dynamo.guards import compute_overlapping_tensors
-from torch._C._functorch import get_unwrapped, is_functorch_wrapped_tensor
+from torch._C._functorch import get_unwrapped, is_batchedtensor, is_functorch_wrapped_tensor
 from torch._dynamo.convert_frame import _bytecode_hooks  # pyright: ignore[reportPrivateUsage]
 from torch._dynamo.utils import CleanupManager
 from torch._functorch import compile_utils
@@ -122,6 +122,24 @@ def _unwrapped(value: torch.Tensor) -> torch.Tensor:
     while is_functorch_wrapped_tensor(value):
         value = get_unwrapped(value)
     return value
+
+
+def scan_storage(value: torch.Tensor) -> torch.UntypedStorage:
+    """A mapped lane shares storage with its underlying tensor."""
+    return _unwrapped(value).untyped_storage()
+
+
+def active_scan_rows(count: torch.Tensor, carry: torch.Tensor, inputs: tuple[torch.Tensor, ...]) -> int:
+    """Chunks below the smallest concrete lane count may update the authored carry in place."""
+    if torch.compiler.is_compiling():
+        return 0
+    while is_batchedtensor(count):
+        count = get_unwrapped(count)
+    if not eager_carry_count(count) or not count.numel():
+        return 0
+    if count.is_cuda and all(scan_storage(carry) != scan_storage(value) for value in inputs):
+        return 0
+    return int(count.min() if count.ndim else count)
 
 
 def counted_carry_write(
@@ -263,6 +281,7 @@ def _has_cuda_headers(includes: list[str]) -> bool:
         "cuda_runtime.h",
         "cuda_runtime_api.h",
         "crt/host_config.h",
+        "nv/target",
         "cublas_v2.h",
         "cublasLt.h",
         "cusparse.h",
@@ -306,7 +325,7 @@ def load_graph_extension(source: Path, name: str) -> ModuleType:
                     break
             includes = [*includes, *toolkit_includes] if runtime.is_file() else toolkit_includes
             if not _has_cuda_headers(includes):
-                raise RuntimeError("Install the CUDA runtime, compiler, cuBLAS, cuSPARSE and cuSOLVER headers.")
+                raise RuntimeError("Install the CUDA runtime, compiler, CCCL, cuBLAS, cuSPARSE and cuSOLVER headers.")
         if runtime.is_file():
             cuda_libraries = [str(runtime), f"-Wl,-rpath,{runtime.parent}"]
         else:

@@ -1,7 +1,9 @@
-// Exercise the production ownership code with host sentinels in Torch's real
-// process-wide cuBLAS maps. Neither a CUDA device nor a fake cache is involved.
+// Exercise Torch's real workspace maps with host sentinels and captured CUDA GEMMs.
 #include "../../pllm/execution/conditional_worker.h"
 #include <ATen/core/CachingHostAllocator.h>
+#include <ATen/ops/mm.h>
+#include <c10/cuda/CUDAEvent.h>
+#include <torch/csrc/utils/pybind.h>
 #include <atomic>
 #include <pybind11/stl.h>
 
@@ -32,6 +34,26 @@ class Probe {
     }
   }
 
+  uintptr_t cached_address() {
+    auto& cache = at::cuda::cublas_handle_stream_to_workspace();
+    std::shared_lock lock(cache.mutex);
+    auto it = cache.map.find({this, this});
+    return it == cache.map.end() ? 0 : reinterpret_cast<uintptr_t>(it->second.first.get());
+  }
+
+  uintptr_t scoped_address(bool clear, bool fail) {
+    auto& cache = at::cuda::cublas_handle_stream_to_workspace();
+    pllm::ScopedWorkspaceCache scope(cache, c10::DeviceType::CPU, nullptr, [this] { return this; });
+    auto owner = scope.install(reinterpret_cast<cudaStream_t>(this), 8, retained_, allocator_);
+    if (clear) {
+      at::cuda::clearCublasWorkspaces();
+      // Reinstallation during the same scope must never resurrect a cleared eager entry.
+      owner = scope.install(reinterpret_cast<cudaStream_t>(this), 8, retained_, allocator_);
+    }
+    TORCH_CHECK(!fail, "body failed");
+    return reinterpret_cast<uintptr_t>(owner->data.get());
+  }
+
   bool alive() {
     return std::all_of(retained_.begin(), retained_.end(), [](const auto& allocation) {
       return *static_cast<uint8_t*>(allocation->data.get()) == 71;
@@ -42,29 +64,55 @@ class Probe {
   HostSentinels allocator_;
   pllm::BlasWorkspace::Retained retained_;
 };
+
+std::vector<uintptr_t> workspace_addresses() {
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  std::vector<uintptr_t> addresses;
+  auto lookup = [&](at::cuda::WorkspaceMapWithMutex& cache, void* handle) {
+    std::shared_lock lock(cache.mutex);
+    auto it = cache.map.find({handle, stream});
+    if (it != cache.map.end() && it->second.second) {
+      addresses.push_back(reinterpret_cast<uintptr_t>(it->second.first.get()));
+    }
+  };
+  lookup(at::cuda::cublas_handle_stream_to_workspace(), at::cuda::getCurrentCUDABlasHandle(false));
+  lookup(at::cuda::cublaslt_handle_stream_to_workspace(), at::cuda::getCurrentCUDABlasLtHandle());
+  return addresses;
+}
+
+std::vector<uintptr_t> joined_mm(uintptr_t side, const at::Tensor& left,
+                                 const at::Tensor& right, at::Tensor out, bool raw) {
+  auto body = c10::cuda::getCurrentCUDAStream();
+  auto stream = c10::cuda::getStreamFromExternal(reinterpret_cast<cudaStream_t>(side), body.device_index());
+  c10::cuda::CUDAEvent fork, join;
+  fork.record(body);
+  fork.block(stream);
+  c10::cuda::CUDAStreamGuard guard(stream);
+  auto rejoin = c10::make_scope_exit([&] {
+    join.record(stream);
+    join.block(body);
+  });
+  if (raw) {
+    (void)at::cuda::getCurrentCUDABlasHandle();
+  }
+  at::mm_out(out, left, right);
+  auto addresses = workspace_addresses();
+  at::cuda::clearCublasWorkspaces();
+  return addresses;
+}
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   pybind11::class_<Probe>(module, "Probe")
       .def(pybind11::init<>())
       .def("prepare", &Probe::prepare)
-      .def("alive", &Probe::alive);
+      .def("alive", &Probe::alive)
+      .def("cached_address", &Probe::cached_address)
+      .def("scoped_address", &Probe::scoped_address);
   module.def("start_cleanup", [] { pllm::graph_cleanup_thread().run([] {}); });
   module.def("open_blas_workspace", [] { (void)at::cuda::getCurrentCUDABlasHandle(); });
-  module.def("workspace_addresses", [] {
-    auto stream = c10::cuda::getCurrentCUDAStream().stream();
-    std::vector<uintptr_t> addresses;
-    for (auto* cache : {&at::cuda::cublas_handle_stream_to_workspace(),
-                        &at::cuda::cublaslt_handle_stream_to_workspace()}) {
-      std::shared_lock lock(cache->mutex);
-      for (const auto& [key, workspace] : cache->map) {
-        if (std::get<1>(key) == stream && workspace.second) {
-          addresses.push_back(reinterpret_cast<uintptr_t>(workspace.first.get()));
-        }
-      }
-    }
-    return addresses;
-  });
+  module.def("workspace_addresses", &workspace_addresses);
+  module.def("joined_mm", &joined_mm);
   module.def("frees", [] { return frees.load(); });
   // Host pool bookkeeping can also run without allocating any pinned memory.
   module.def("begin_host", [](c10::MempoolId_t pool) {

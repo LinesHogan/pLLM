@@ -8,7 +8,7 @@ from torch._higher_order_ops.associative_scan import associative_scan
 
 from pllm.contracts.tensor_policy import ScanForm
 from pllm.execution.scan_analysis import ScanAnalysis, stage
-from pllm.execution.torch_private import eager_carry_count
+from pllm.execution.torch_private import active_scan_rows
 from pllm.kernels.additive_scan import prefix as additive_prefix
 from pllm.kernels.right_matrix_scan import MatrixPrefixBuffers, launch_prefix as matrix_prefix
 
@@ -74,17 +74,11 @@ class PreparedScan:
             # Eager active chunks run on the authored carry, preserving row and invariant views.
             # CUDA only needs a host decision for an alias. Overlay publication owns its source
             # separately and always computes speculative updates in private storage.
-            active_rows = 0
-            if (
-                valid_rows is not None
-                and not preserve_source
-                and eager_carry_count(valid_rows)
-                and (
-                    valid_rows.device.type == "cpu"
-                    or any(carry.untyped_storage() == value.untyped_storage() for value in (*over, *invariants))
-                )
-            ):
-                active_rows = int(valid_rows)
+            active_rows = (
+                active_scan_rows(valid_rows, carry, (*over, *invariants))
+                if valid_rows is not None and not preserve_source
+                else 0
+            )
             outputs: list[torch.Tensor] = []
             for start in range(0, len(over[0]), self.chunk):
                 # A counted step can mutate its argument even on an inactive chunk.
