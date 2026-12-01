@@ -294,7 +294,9 @@ def execute_scan(
     """Execute a selected plan, funding opaque workspace at the prepared input frontier."""
     if carry.is_meta:
         MemoryTrace.reserve(prepared.workspace)
-        state, outputs = PreparedScan(prepared.step, prepared.chunk)(carry, over, invariants, valid_rows)
+        state, outputs = PreparedScan(prepared.step, prepared.chunk)(
+            carry, over, invariants, valid_rows, preserve_source=preserve_source
+        )
         if prepared.analysis is not None:
             return state.clone(), tuple(output.clone() for output in outputs)
         return state, outputs
@@ -310,8 +312,11 @@ def prepare_scan(
     valid_rows: torch.Tensor | None = None,
 ) -> PreparedScan:
     """Select the scan using ordinary tensors before entering vmap or CUDA capture."""
-    context = ScanContext.active.get() or _context(TensorPolicy(), over[0].shape[0], carry.device)
     source = PreparedScan(step, chunk)
+    # Cold CUDA plan selection runs outside compiled tensor math.
+    if torch.compiler.is_compiling():
+        return source
+    context = ScanContext.active.get() or _context(TensorPolicy(), over[0].shape[0], carry.device)
     if (
         context.device.type == "cuda"
         and len(over[0])

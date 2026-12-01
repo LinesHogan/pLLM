@@ -83,6 +83,34 @@ std::vector<uintptr_t> workspace_addresses() {
   return addresses;
 }
 
+// Exercise the default-stream keys without a CUDA device. The scope may have no exclusive stream.
+bool collects_default_workspace(uintptr_t handle) {
+  HostSentinels allocator;
+  at::cuda::WorkspaceMapWithMutex cache;
+  auto stream = reinterpret_cast<cudaStream_t>(handle);
+  pllm::BlasWorkspace::Key key{&allocator, stream};
+  auto insert = [&] { return cache.map.try_emplace(key, allocator.allocate(8), 8).first->second.first.get(); };
+  auto eager = insert();
+  std::atomic<bool> cleared{false};
+  pllm::BlasWorkspace::Retained retained;
+  std::vector<uintptr_t> check_pool;
+  {
+    pllm::ScopedWorkspaceCache scope(cache, c10::DeviceType::CPU, nullptr, cleared);
+    auto captured = insert();
+    {
+      pllm::ScopedWorkspaceCache nested(cache, c10::DeviceType::CPU, nullptr, cleared, 2, true);
+      if (cache.map.count(key)) {
+        return false;
+      }
+    }
+    if (captured == eager || !scope.collect(1, false, retained, {}, check_pool) || cache.map.count(key) ||
+        retained.size() != 1 || (*retained.begin())->data.get() != captured) {
+      return false;
+    }
+  }
+  return cache.map.at(key).first.get() == eager;
+}
+
 std::vector<uintptr_t> joined_mm(uintptr_t side, const at::Tensor& left,
                                  const at::Tensor& right, at::Tensor out, bool raw, bool stream_clear) {
   auto body = c10::cuda::getCurrentCUDAStream();
@@ -190,6 +218,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   module.def("start_cleanup", [] { pllm::graph_cleanup_thread().run([] {}); });
   module.def("open_blas_workspace", [] { (void)at::cuda::getCurrentCUDABlasHandle(); });
   module.def("workspace_addresses", &workspace_addresses);
+  module.def("collects_default_workspace", &collects_default_workspace);
+  module.attr("per_thread_stream") = reinterpret_cast<uintptr_t>(cudaStreamPerThread);
   module.def("joined_mm", &joined_mm);
   pybind11::class_<ThreadMatmul>(module, "ThreadMatmul")
       .def(pybind11::init<>())

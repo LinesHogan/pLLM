@@ -37,6 +37,7 @@ from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.scan import ScanContext, ScanTemplate
 from pllm.execution.scan_analysis import analyze
 from pllm.execution.torch_private import (
+    MemoryTrace,
     captured_blas,
     conditional_node,
     cuda_graph_bindings,
@@ -342,8 +343,8 @@ def test_mapped_counted_active_scan_keeps_row_view_of_carry(device_name):
     torch.testing.assert_close(readout, carry.new_full((2, 1, 1), 2.0), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("mapped", (False, True), ids=("compile", "mixed_vmap"))
-def test_speculative_scan_keeps_input_views(mapped):
+@pytest.mark.parametrize("backend", ("eager", "aot_eager"))
+def test_compiled_scan_keeps_inplace_row_alias(backend):
     def step(carry, row):
         carry.add_(1)
         return carry + row[0], row.clone()
@@ -351,14 +352,44 @@ def test_speculative_scan_keeps_input_views(mapped):
     def one(carry, count):
         return pllm.scan(step, carry=carry, over=(carry.view(1, 1),), chunk=1, valid_rows=count)
 
-    if mapped:
-        updated, (output,) = torch.vmap(one)(torch.ones(2, 1), torch.tensor([0, 1]))
-        torch.testing.assert_close(updated, torch.tensor([[1.0], [4.0]]), rtol=0, atol=0)
-        torch.testing.assert_close(output[1], torch.tensor([[2.0]]), rtol=0, atol=0)
+    updated, (output,) = torch.compile(one, backend=backend, fullgraph=True)(torch.tensor([2.0]), torch.tensor(1))
+    assert (updated.item(), output.item()) == (6, 3)
+
+
+@pytest.mark.parametrize("alias", ("detached", "independent_grad", "sparse", "numpy"))
+def test_active_scan_reads_updated_alias(alias):
+    array = np.array([2.0], dtype=np.float32)
+    carry = torch.from_numpy(array)
+    if alias == "numpy":
+        other = torch.from_numpy(array[:])
+    elif alias == "sparse":
+        other = torch.sparse_coo_tensor([[0]], carry, (1,), is_coalesced=True, check_invariants=True)
     else:
-        updated, (output,) = torch.compile(one, backend="eager")(torch.ones(1), torch.tensor(1))
-        torch.testing.assert_close(updated, torch.tensor([4.0]), rtol=0, atol=0)
-        torch.testing.assert_close(output, torch.tensor([[2.0]]), rtol=0, atol=0)
+        carry = carry.requires_grad_().clone()
+        other = carry.detach().requires_grad_(alias == "independent_grad")
+
+    def step(c, row, weight):
+        c.add_(1)
+        value = weight.values() if alias == "sparse" else weight
+        return c + value, value.clone()
+
+    def one(count):
+        return pllm.scan(step, carry=carry, over=(torch.zeros(1),), invariants=(other,), chunk=1, valid_rows=count)
+
+    state, (readout,) = torch.vmap(one)(torch.tensor([1]))
+    assert (state.item(), readout.item()) == (6, 3)
+
+
+def test_scan_keeps_expanded_carry_strides():
+    def step(carry, row):
+        carry[0].add_(1)
+        return carry, carry.clone()
+
+    def one(value, count):
+        return pllm.scan(step, carry=value.expand(2), over=(torch.zeros(1),), chunk=1, valid_rows=count)
+
+    state, (readout,) = torch.vmap(one)(torch.tensor([4.0]), torch.tensor([1]))
+    assert state.tolist() == readout.tolist() == [[5, 5]]
 
 
 def _aliased_readout(carry, row):
@@ -390,49 +421,81 @@ def test_zero_count_preserves_independent_gradient_of_overlapping_row():
     torch.testing.assert_close(grads, (torch.ones_like(carry), torch.full_like(row, 5)), rtol=0, atol=0)
 
 
-def test_disjoint_mapped_carries_allocate_only_their_own_span():
-    class CloneSizes(TorchDispatchMode):
-        def __init__(self):
-            super().__init__()
-            self.sizes = []
+def test_scan_preserves_alias_gradient_edges_and_tangents():
+    class DoubleBackward(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value):
+            return value.view_as(value)
 
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            if func is torch.ops.aten.clone.default:
-                self.sizes.append(args[0].nbytes)
-            return func(*args, **(kwargs or {}))
+        @staticmethod
+        def backward(ctx, grad):
+            return 2 * grad
 
-    bank = torch.arange(513.0).view(-1, 1)
+    def scan(carry, alias):
+        def one(count):
+            return pllm.scan(
+                lambda c, r, a: (c + 5 * a, r),
+                carry=carry,
+                over=(torch.zeros(1),),
+                invariants=(alias,),
+                chunk=1,
+                valid_rows=count,
+            )[0]
+
+        return torch.vmap(one)(torch.tensor([1]))
+
+    carry = torch.tensor([2.0], requires_grad=True)
+    alias = DoubleBackward.apply(carry)
+    grad, alias_grad = torch.autograd.grad(scan(carry, alias).sum(), (carry, alias))
+    assert (grad.item(), alias_grad.item()) == (11, 5)
+    with torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(carry, torch.tensor([5.0]))
+        alias_dual = torch.autograd.forward_ad.make_dual(carry.view_as(carry), torch.tensor([10.0]))
+        primal, tangent = torch.autograd.forward_ad.unpack_dual(scan(dual, alias_dual))
+        assert (primal.item(), tangent.item()) == (12, 55)
+
+
+def test_disjoint_strided_scan_workspace_scales_with_carry_size():
+    bank = torch.arange(512 * 512.0).view(512, 512)
+    carries = bank[:, :1]
     rows = torch.ones(1, 1)
 
     def one(carry, count):
         return pllm.scan(
-            lambda c, r, bias: (c + r[0], c + bias),
+            lambda c, r, bias: (c + r[0], c + bias[:1]),
             carry=carry,
             over=(rows,),
-            invariants=(bank[0],),
+            invariants=(bank[0, 1:],),
             chunk=1,
             valid_rows=count,
         )
 
     counts = torch.arange(512) % 2
-    with CloneSizes() as clones:
-        state, _ = torch.vmap(one)(bank[1:], counts)
-    torch.testing.assert_close(state, bank[1:] + counts[:, None], rtol=0, atol=0)
-    assert sum(clones.sizes) == bank[1:].nbytes
+    with MemoryTrace() as usage:
+        state, _ = torch.vmap(one)(carries, counts)
+    torch.testing.assert_close(state, carries + counts[:, None], rtol=0, atol=0)
+    assert usage.peak <= 4 * carries.nbytes
 
 
 @pytest.mark.parametrize("count", (0, 1, 2))
-def test_counted_scan_accepts_sparse_invariant(count):
-    matrix = torch.tensor([[0.0, 3.0], [2.0, 0.0]]).to_sparse()
-    rows = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
-    carry = torch.tensor([2.0, 5.0])
+def test_counted_scan_accepts_sparse_invariant(count, device_name):
+    if device_name.startswith("cuda") and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    matrix = torch.tensor([[0.0, 3.0], [2.0, 0.0]], device=device_name).to_sparse()
+    rows = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=device_name)
+    carry = torch.tensor([2.0, 5.0], device=device_name)
 
     def step(c, row, weight):
         readout = c + torch.sparse.mm(weight, row.T).flatten()
         return readout, readout
 
     state, readouts = pllm.scan(
-        step, carry=carry, over=(rows,), invariants=(matrix,), chunk=1, valid_rows=torch.tensor(count)
+        step,
+        carry=carry,
+        over=(rows,),
+        invariants=(matrix,),
+        chunk=1,
+        valid_rows=torch.tensor(count, device=device_name),
     )
     expected = carry
     for i, row in enumerate(rows):
@@ -466,7 +529,7 @@ def test_mixed_counts_keep_sliced_invariant_across_chunks():
 
     bases = torch.arange(8.0).reshape(2, 4)
     state, reads = torch.vmap(one)(bases, torch.tensor([0, 2]))
-    torch.testing.assert_close(state, torch.tensor([[1.0, 2.0], [21.0, 22.0]]), atol=0, rtol=0)
+    torch.testing.assert_close(state, torch.tensor([[3.0, 4.0], [21.0, 22.0]]), atol=0, rtol=0)
     for read in reads:
         torch.testing.assert_close(read[1], torch.tensor([4.0, 6.0, 7.0, 7.0]), atol=0, rtol=0)
 
@@ -589,6 +652,50 @@ def test_incomplete_implicit_carry_saved_for_another_gradient(device_name):
     assert not result.changed and source._version == 0
     saved.backward()
     torch.testing.assert_close(leaf.grad, source)
+
+
+@pytest.mark.parametrize("fullgraph,private_page", ((True, False), (False, False), (True, True)))
+def test_compiled_counted_chunk_with_implicit_destination(fullgraph, private_page):
+    from torch._dynamo.exc import Unsupported, UserError
+
+    from pllm.execution.scan_execution import PreparedScan
+
+    def step(w, x):
+        return w.add_(1), x + w
+
+    chunk = ChunkUpdate(step, 2, ("w", "x"))
+    plan = PreparedScan(step, 2)
+
+    def run(source, count):
+        values = {
+            "w": source,
+            "x": source.new_ones((2, 1)),
+            "_pending_rows_x": source.new_zeros((1, 1)),
+            "_pending_length": count.new_zeros(()),
+        }
+        return chunk.counted(plan, count, values, private_page=private_page).trained_rows
+
+    compiled = torch.compile(run, backend="eager", fullgraph=fullgraph)
+    source = torch.ones(1)
+    if private_page:
+        with torch.no_grad():
+            for count, expected in ((1, 1), (2, 2)):
+                assert compiled(source, torch.tensor(count)).item() == count // 2 * 2
+                assert source.item() == expected
+    else:
+        leaf = torch.ones(1, requires_grad=True)
+        saved = (leaf * source).sum()
+        if fullgraph:
+            with pytest.raises((Unsupported, UserError), match=r"(?i)data.dependent|Tensor.item"):
+                compiled(source, torch.tensor(1))
+        else:
+            assert compiled(source, torch.tensor(1)).item() == 0
+        assert source.item() == 1 and source._version == 0
+        saved.backward()
+        assert leaf.grad.item() == 1
+        if not fullgraph:
+            assert compiled(source, torch.tensor(2)).item() == 2
+            assert source.item() == 2
 
 
 @pytest.mark.parametrize("overlapping", (True, False))
@@ -922,6 +1029,11 @@ def test_mid_body_clear_keeps_both_blas_workspaces(native_probe):
     assert native_probe.frees() == before + 6
 
 
+@pytest.mark.parametrize("handle", (0, 1, 2), ids=("null", "legacy", "per_thread"))
+def test_scope_collects_new_default_stream_workspace(native_probe, handle):
+    assert native_probe.collects_default_workspace(handle)
+
+
 def test_scoped_workspace_restores_only_live_eager_entries(native_probe):
     probe = native_probe.Probe()
     cold = probe.scoped_address(False, False)
@@ -1232,10 +1344,11 @@ def _check_joined_stream_matmul(device):
         _wait_for_pool_release(pool, device)
 
 
-def _check_threaded_stream_matmul(device):
+def _check_threaded_stream_matmul(device, *, per_thread=False):
     probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
     torch.backends.cuda.cublas_workspace_size(4 << 20)
     side = torch.cuda.Stream(device=device)
+    handle = probe.per_thread_stream if per_thread else side.cuda_stream
     pred = torch.ones((), dtype=torch.bool, device=device)
     rng = torch.Generator(device=device).manual_seed(87)
     left, right = [torch.randint(-3, 4, (512, 512), device=device, generator=rng).float() for _ in range(2)]
@@ -1243,8 +1356,8 @@ def _check_threaded_stream_matmul(device):
     worker = probe.ThreadMatmul()
     threaded = torch.cuda.CUDAGraph()
     out = torch.empty_like(expected)
-    side.wait_stream(torch.cuda.current_stream(device))
-    assert worker.run(side.cuda_stream, left, right, out, False)
+    torch.cuda.synchronize(device)
+    assert worker.run(handle, left, right, out, False)
     # A foreign raw workspace erased before collection must invalidate the capture.
     evicted = torch.cuda.CUDAGraph()
     with (
@@ -1252,14 +1365,14 @@ def _check_threaded_stream_matmul(device):
         pytest.raises(RuntimeError, match="BLAS workspace cache changed"),
         device_branch(pred),
     ):
-        worker.run(side.cuda_stream, left, right, out, True, clear=True)
+        worker.run(handle, left, right, out, True, clear=True)
     pool = evicted.pool()
     evicted.reset()
     _wait_for_pool_release(pool, device)
 
     cold = torch.cuda.CUDAGraph()
     with torch.cuda.graph(cold, capture_error_mode="thread_local"), device_branch(pred):
-        assert worker.run(side.cuda_stream, left, right, out, True, empty_before_join=True)
+        assert worker.run(handle, left, right, out, True, empty_before_join=True)
     cold.replay()
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
     pool = cold.pool()
@@ -1268,10 +1381,13 @@ def _check_threaded_stream_matmul(device):
 
     with torch.cuda.graph(threaded, capture_error_mode="thread_local"):
         # Re-establish the eager entry if Torch flushed it on entering the root graph.
-        warm_worker = set(worker.run(side.cuda_stream, left, right, out, False))
+        warm_worker = set(worker.run(handle, left, right, out, False))
         with device_branch(pred):
-            captured = set(worker.run(side.cuda_stream, left, right, out, True))
+            captured = set(worker.run(handle, left, right, out, True))
     pool = threaded.pool()
+    assert set(worker.run(handle, left, right, out, False)) == warm_worker
+    torch.cuda.synchronize(device)
+    torch._C._cuda_clearCublasWorkspaces()
     live = {
         block["address"]
         for segment in torch.cuda.memory_snapshot(pool, False)
@@ -1279,7 +1395,6 @@ def _check_threaded_stream_matmul(device):
         if block["state"] == "active_allocated"
     }
     assert warm_worker and captured and warm_worker.isdisjoint(captured) and captured <= live
-    assert set(worker.run(side.cuda_stream, left, right, out, False)) == warm_worker
     with torch.cuda.stream(side):
         churn = [torch.full((4 << 20,), i, dtype=torch.uint8, device=device) for i in range(8)]
     torch.cuda.current_stream(device).wait_stream(side)
@@ -1292,6 +1407,10 @@ def _check_threaded_stream_matmul(device):
         assert (buffer == i).all()
     threaded.reset()
     _wait_for_pool_release(pool, device)
+
+
+def _check_threaded_per_thread_stream_matmul(device):
+    _check_threaded_stream_matmul(device, per_thread=True)
 
 
 def _check_threaded_copy(device):
@@ -1615,6 +1734,7 @@ def _run_on_device(probe, index):
         _check_mid_body_blas_eviction,
         _check_joined_stream_matmul,
         _check_threaded_stream_matmul,
+        _check_threaded_per_thread_stream_matmul,
         _check_threaded_copy,
         _check_copy_only_decode_lanes,
         _check_async_copy_only,

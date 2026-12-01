@@ -21,14 +21,7 @@ import torch
 import triton
 from torch import _decomp
 from torch._C._dynamo.guards import compute_overlapping_tensors
-from torch._C._functorch import (
-    _add_batch_dim,  # pyright: ignore[reportPrivateUsage]
-    get_unwrapped,
-    is_batchedtensor,
-    is_functorch_wrapped_tensor,
-    maybe_get_bdim,
-    maybe_get_level,
-)
+from torch._C._functorch import get_unwrapped, is_functorch_wrapped_tensor
 from torch._dynamo.convert_frame import _bytecode_hooks  # pyright: ignore[reportPrivateUsage]
 from torch._dynamo.utils import CleanupManager
 from torch._functorch import compile_utils
@@ -115,16 +108,6 @@ def release_compilation(cleanups: tuple[int, ...]) -> None:
             CleanupManager.instance._remove_id(key)  # pyright: ignore[reportPrivateUsage]
 
 
-def eager_carry_count(value: torch.Tensor) -> bool:
-    """A concrete count may guard a version-sensitive eager write outside mapped or captured math."""
-    if torch.compiler.is_compiling() or isinstance(value, FakeTensor) or is_functorch_wrapped_tensor(value):
-        return False
-    if value.is_cuda:
-        with torch.cuda.device(value.device):
-            return not torch.cuda.is_current_stream_capturing()
-    return value.device.type == "cpu"
-
-
 def _unwrapped(value: torch.Tensor) -> torch.Tensor:
     while is_functorch_wrapped_tensor(value):
         value = get_unwrapped(value)
@@ -136,154 +119,22 @@ def scan_storage(value: torch.Tensor) -> torch.UntypedStorage:
     return _unwrapped(value).untyped_storage()
 
 
-def _byte_span(value: torch.Tensor) -> tuple[int, int]:
-    """Half-open byte interval touched by a strided tensor."""
-    unit = value.element_size()
-    first = stop = int(value.storage_offset()) * unit
-    if value.numel():
-        stop += unit
-        for size, stride in zip(value.shape, value.stride(), strict=True):
-            extent = (size - 1) * stride * unit
-            first += min(0, extent)
-            stop += max(0, extent)
-    return first, stop
-
-
-def _unbatch(value: torch.Tensor) -> torch.Tensor:
-    while is_batchedtensor(value):
-        value = get_unwrapped(value)
-    return value
-
-
-def _grad_root(value: torch.Tensor) -> torch.Tensor:
-    value = _unbatch(value)
-    base = value._base
-    return base if base is not None and base.dtype == value.dtype and not value.is_leaf else value
-
-
-def _rebase_scan_input(
-    value: torch.Tensor, storage: torch.UntypedStorage, span: tuple[int, int], root: torch.Tensor
-) -> bool:
-    physical = _unwrapped(value)
-    if physical.layout != torch.strided or physical.is_nested or physical.untyped_storage() != storage:
-        return False
-    first, stop = _byte_span(physical)
-    if max(first, span[0]) >= min(stop, span[1]):
-        return False
-    # Storage identity alone says nothing about a detached, independently trained view.
-    other = _grad_root(value)
-    return not torch.is_grad_enabled() or not (root.requires_grad or other.requires_grad) or root is other
-
-
-def _batch_strides(value: torch.Tensor) -> dict[int, tuple[int, int]]:
-    """Size and byte stride of each hidden vmap dimension."""
-    dims: dict[int, tuple[int, int]] = {}
-    while is_batchedtensor(value):
-        level, dim = maybe_get_level(value), maybe_get_bdim(value)
-        value = get_unwrapped(value)
-        dims[level] = value.size(dim), value.stride(dim) * value.element_size()
-    return dims
-
-
-def _through_view(value: torch.Tensor, source: torch.Tensor, root: torch.Tensor) -> bool:
-    node, target, base = _unbatch(value).grad_fn, source.grad_fn, root.grad_fn
-    while node is not None and node is not target and node is not base and len(node.next_functions) == 1:
-        node = node.next_functions[0][0]
-    return node is target
-
-
-def _scan_base(views: list[torch.Tensor]) -> torch.Tensor:
-    """Use the carry's own gradient edge for its views, or the common base for siblings."""
-    source = _unbatch(min(views, key=torch.Tensor.element_size))
-    root = _grad_root(source)
-    if root is not source and not all(_through_view(value, source, root) for value in views):
-        source = root
-    if source.is_conj():
-        source = source.conj()
-    if source.is_neg():
-        source = source._neg_view()  # pyright: ignore[reportPrivateUsage]
-    return source
-
-
-def _clone_scan_span(
-    views: list[torch.Tensor], shape: tuple[int, ...], common: tuple[int, ...], first: int, stop: int, alignment: int
-) -> torch.Tensor:
-    source = _scan_base(views)
-    unit = source.element_size()
-    width = (stop - first) // unit
-    backing = source.as_strided((*shape, width), (*tuple(s // unit for s in common), 1), first // unit)
-    padded = (stop - first + alignment - 1) // alignment * alignment
-    if width * unit == padded:
-        return backing.clone(memory_format=torch.contiguous_format)
-    return torch.nn.functional.pad(backing, (0, padded // unit - width))
-
-
-@torch.compiler.allow_in_graph  # pyright: ignore[reportUnknownMemberType]
-def private_scan_inputs(carry: torch.Tensor, inputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
-    """Clone the carry and rebase its input views onto the same private storage."""
-    physical = _unwrapped(carry)
-    if physical.layout != torch.strided or physical.is_nested:
-        return (carry.clone(), *inputs)
-    storage, span, root = physical.untyped_storage(), _byte_span(physical), _grad_root(carry)
-    group = (carry, *inputs)
-    aliases = [i for i, t in enumerate(inputs, start=1) if _rebase_scan_input(t, storage, span, root)]
-    if not aliases:
-        return (carry.clone(), *inputs)
-
-    aliases.insert(0, 0)
-    views = [group[i] for i in aliases]
-    # Express view extents in bytes so dtype views retain their own offsets.
-    # Common batch strides advance all views together. Different strides
-    # (including a broadcast lane) need room for the relative displacement.
-    dims = [_batch_strides(t) for t in views]
-    sizes = {level: size for layout in dims for level, (size, _) in layout.items()}
-    levels = sorted(sizes)
-    shape = tuple(sizes[level] for level in levels)
-    strides = [tuple(layout.get(level, (0, 0))[1] for level in levels) for layout in dims]
-    alignment = max(t.element_size() for t in views)
-    common = tuple(min(axis) // alignment * alignment for axis in zip(*strides, strict=True))
-    offsets = [int(t.storage_offset()) * t.element_size() for t in views]
-    spans = [_byte_span(t) for t in views]
-    first = min(start for start, _ in spans) // alignment * alignment
-    stop = max(
-        end + sum((size - 1) * (stride - base) for size, stride, base in zip(shape, layout, common, strict=True))
-        for (_, end), layout in zip(spans, strides, strict=True)
-    )
-    private = _clone_scan_span(views, shape, common, first, stop, alignment)
-    result = list(group)
-    for i, t, offset, layout in zip(aliases, views, offsets, strides, strict=True):
-        size = t.element_size()
-        typed = private if private.dtype == t.dtype else private.view(t.dtype)
-        batch = tuple(s + (a - b) // size for s, a, b in zip(typed.stride(), layout, common))
-        view = typed.as_strided((*shape, *t.shape), (*batch, *t.stride()), (offset - first) // size)
-        if t.is_conj():
-            view = view.conj()
-        if t.is_neg():
-            view = view._neg_view()  # pyright: ignore[reportPrivateUsage]
-        for level in levels:
-            view = _add_batch_dim(view, 0, level)
-        result[i] = view
-    return tuple(result)
-
-
-@torch.compiler.allow_in_graph  # pyright: ignore[reportUnknownMemberType]
-def next_scan_inputs(
-    active: torch.Tensor, inputs: tuple[torch.Tensor, ...], private: tuple[torch.Tensor, ...]
-) -> tuple[torch.Tensor, ...]:
-    """Later rows observe an accepted in-place update to their shared backing."""
-    return tuple(t if p is t else torch.where(active, p, t) for t, p in zip(inputs, private, strict=True))
-
-
 def counted_carry_write(
     source: torch.Tensor, target: torch.Tensor, trained: torch.Tensor, complete: bool | None
 ) -> bool:
     """A fresh destination always inherits. Skip empty updates to a saved view's version counter."""
-    if complete is True or torch.compiler.is_compiling():
+    if complete is True:
         return True
-    trained = _unwrapped(trained)
-    if complete is None and not eager_carry_count(trained):
-        return True
-    source, target = _unwrapped(source), _unwrapped(target)
+    if not torch.compiler.is_compiling():
+        trained = _unwrapped(trained)
+        if complete is None:
+            if isinstance(trained, FakeTensor) or trained.is_meta:
+                return True
+            if trained.is_cuda:
+                with torch.cuda.device(trained.device):
+                    if torch.cuda.is_current_stream_capturing():
+                        return True
+        source, target = _unwrapped(source), _unwrapped(target)
     if target is not source and (
         target.untyped_storage() != source.untyped_storage()
         or not compute_overlapping_tensors([source, target], symbolic=False)
@@ -293,7 +144,7 @@ def counted_carry_write(
         return complete
     # Outside vmap this is already a scalar. A mapped copy writes the version
     # counter shared by every lane, so skip it when every lane is inactive.
-    return bool(trained if trained.ndim == 0 else trained.any())
+    return bool(trained.any())
 
 
 class _WorkspaceScope(Protocol):
