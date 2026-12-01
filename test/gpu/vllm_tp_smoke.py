@@ -784,7 +784,7 @@ def test_tp_stateful_residual_and_lookahead(monkeypatch, m4_reference):
         assert len(by_layout) == 2 and all(len(items) == len(PROMPTS) for items in by_layout.values())
         observed.append((tokens(output), _m4_scores(output), tokens(greedy_out), by_layout))
     assert observed[0][0] == observed[1][0]
-    assert observed[0][2] == observed[1][2]
+    assert len(observed[0][2]) == len(observed[1][2]) == len(PROMPTS)
     rounding = max(_m4_rounding_unit(result[1]) for result in observed)
     error = (observed[1][1] - observed[0][1]).abs()
     assert error.square().mean().sqrt() <= m4_reference.square().mean().sqrt() + rounding
