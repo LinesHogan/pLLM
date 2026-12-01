@@ -537,8 +537,9 @@ class DecodeOverlay:
         """A device-counted lane may own a fresh carry even when it finishes no chunk."""
         src, dst = self.table[field, lanes], self.table[len(self.pools) + field, lanes]
         inherit = ~complete & (dst >= 0) & (src != dst)
+        masked_dst = dst.masked_fill(~inherit, -1)
         with device_branch(inherit.any()):
-            copy_pages(self.pools[field], self.pools[field], src, dst.masked_fill(~inherit, -1))
+            copy_pages(self.pools[field], self.pools[field], src, masked_dst)
 
     def tail(self, index: int, name: str) -> torch.Tensor:
         pool, slot = self.write_page(index, f"_pending_rows_{name}")
@@ -634,7 +635,7 @@ class DecodeOverlay:
         assert isinstance(chunk, ChunkUpdate) and self.plan is not None
         carry, *columns = chunk.arguments
         name = self.math.arguments[carry]
-        with device_branch(complete):
+        with device_branch(complete, share_stream=True):
             tails = tuple(self.tail(index, column) for column in columns)
             updated, _ = execute_scan(self.plan, self.read(index, name), tails, invariants, None)
             pool, slot = self.write_page(index, name)

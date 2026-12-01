@@ -348,7 +348,7 @@ def test_decode_graph_only_scans_completing_lanes(device_name, dense):
 
     if device.type == "cuda":
         graph, output, _ = capture_graph(device, body)
-    for i, pending in enumerate(((2, 0), (1, 2), (0, 0))):
+    for i, pending in enumerate(((2, 0), (1, 2), (2, 2), (0, 0))):
         decode.table[8:10].fill_(10 + i)
         if i == 0:
             for pool in pools:
@@ -475,3 +475,65 @@ def test_overlay_tile_clears_padded_counts_across_staging_rotation():
     out = tile.run((item("a", 0),), np.zeros((3, 1), dtype=np.int64), np.full((3, 1), 4, dtype=np.int64), pools, None)
     assert len(out) == 1
     assert int(tile.table[-1, 1]) == 0
+
+
+def test_shared_device_branch_reuses_graph_pool_across_lanes():
+    """Serialized CUDA IF nodes with share_stream=True must stay O(1) in graph pool bytes across lanes."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA conditional graphs")
+    from pllm.execution.cuda_graph import conditional_graph_pool, device_branch
+    from pllm.execution.torch_private import clear_blas_workspaces, cuda_graph_pool_bytes
+
+    device = torch.device("cuda")
+    a = torch.randn(2048, 16, dtype=torch.float32, device=device)
+    b = torch.randn(16, 896, dtype=torch.float32, device=device)
+    w = torch.randn(8, 2048, 896, dtype=torch.float32, device=device)
+    expected = w + (a @ b).unsqueeze(0)
+    torch.cuda.synchronize()
+
+    def capture_lanes(lanes: int) -> tuple[int, int]:
+        clear_blas_workspaces()
+        torch.cuda.empty_cache()
+        pool = torch.cuda.graph_pool_handle()
+        pred = torch.ones(lanes, dtype=torch.bool, device=device)
+        out = torch.zeros(lanes, 2048, 896, dtype=torch.float32, device=device)
+        calls = torch.zeros((), dtype=torch.int64, device=device)
+        graph = torch.cuda.CUDAGraph()
+        before_pool = cuda_graph_pool_bytes(pool, 0)
+        before_reserved = torch.cuda.memory_reserved()
+        with conditional_graph_pool(pool), torch.cuda.graph(graph, pool=pool):
+            for lane in range(lanes):
+                with device_branch(pred[lane], share_stream=True):
+                    calls.add_(1)
+                    out[lane].copy_(w[lane] + a @ b)
+        pool_delta = cuda_graph_pool_bytes(pool, 0) - before_pool
+        reserved_delta = torch.cuda.memory_reserved() - before_reserved
+        try:
+            masks = (
+                [False] * lanes,
+                [i == 0 for i in range(lanes)],
+                [i % 2 == 1 for i in range(lanes)],
+                [True] * lanes,
+            )
+            for mask in masks:
+                pred.copy_(torch.tensor(mask, dtype=torch.bool, device=device))
+                calls.zero_()
+                out.zero_()
+                graph.replay()
+                torch.cuda.synchronize()
+                assert int(calls) == sum(mask)
+                for lane, active in enumerate(mask):
+                    if active:
+                        torch.testing.assert_close(out[lane], expected[lane])
+                    else:
+                        assert float(out[lane].abs().max()) == 0.0
+        finally:
+            graph.reset()
+            clear_blas_workspaces()
+            torch.cuda.empty_cache()
+        return pool_delta, reserved_delta
+
+    one_pool, one_reserved = capture_lanes(1)
+    eight_pool, eight_reserved = capture_lanes(8)
+    assert eight_pool <= one_pool + (4 << 20), (one_pool, eight_pool)
+    assert eight_reserved <= one_reserved + (8 << 20), (one_reserved, eight_reserved)
