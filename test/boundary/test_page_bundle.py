@@ -1,14 +1,164 @@
 """PTTS evidence 9/10/12: copy-on-write versions, exact pins, atomic failure and reclamation."""
 
+from functools import partial
+
 import numpy as np
 import pytest
 import torch
 
+from pllm import testing
+from pllm.config import ExecutionOptions
+from pllm.contracts.hidden_locator import HiddenPhase
+from pllm.contracts.parameter_overlay import Projection, ProjectionOperands
 from pllm.contracts.tensor_layout import LayoutFieldId
+from pllm.execution.cuda_stream import PinnedStaging
+from pllm.execution.overlay_batch import DecodeOverlay, OverlayBatch, OverlayTile
+from pllm.execution.ptts.page_bundle import PageBundleArena
+from pllm.execution.ptts.request_state import RequestStateSelection, ResourceSelection
 from pllm.execution.ptts.state_refs import StateRefs
+from pllm.execution.tensor_program import TensorBatch
+from test.dense_update import DenseUpdate, DenseUpdateConfig
 from test.state_fixtures import page_arena
 
 F0 = LayoutFieldId(0)
+
+
+class _TailUpdates:
+    """A decode reader and the private pages shared with the other overlay writers."""
+
+    def __init__(self, device, monkeypatch):
+        self.stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
+        target = Projection("down_proj", 0)
+        workload = DenseUpdate(DenseUpdateConfig((target,), tokens="all", chunk_size=4))
+        facts = testing.backend_facts(1, pages=3, memory_bytes=65536, max_rows=8, targets={target: (1, 1)})
+        plan = workload.plan_backend(*workload.specialize(facts, ExecutionOptions())).plan
+        self.arena = PageBundleArena(plan, device=device)
+        self.math = workload.build(facts).overlay_math
+        self.resource = str(self.math.resource)
+        self.field = LayoutFieldId(self.math.buffers.index("_pending_rows_inputs"))
+        self.identity = testing.RequestIdentity("tail", 0, 0)
+        self.row = torch.ones((1, 1), device=device)
+        self.length = self.row.new_zeros((1,), dtype=torch.long)
+        self.indices = np.array([0], dtype=np.int64)
+        rows = testing.step_input((self.identity,), tokens=(HiddenPhase.DECODE,), sampler_order=()).rows.rows
+        if device.type == "cpu":
+            # vLLM stages decode tables in pinned memory. Use the table directly in the CPU oracle.
+            monkeypatch.setattr("pllm.execution.overlay_batch.PinnedStaging", lambda **_: PinnedStaging())
+        self.pools = self.arena.pools[self.resource].leased_tensors
+        self.decode = DecodeOverlay(
+            self.math,
+            0,
+            self.pools,
+            {},
+            1,
+            plan.timeline.tensor_policy,
+            self.math.keys,
+            track_tail=partial(self.arena.track_tail, self.resource),
+        )
+        if device.type == "cpu":
+            self.decode.host = self.decode.table.numpy()
+            monkeypatch.setattr(self.decode.staging, "copy_to", lambda _: None)
+        self.refs = self.arena.publish(self.arena.prepare_admission((self.resource,), self.stream)).after_refs
+        group = ResourceSelection(self.math.resource, {}, self.refs, self.indices)
+        self.selection = RequestStateSelection(rows, (group,))
+
+    def transition(self):
+        return self.arena.prepare_transition(self.refs, self.stream, copy_fields="defer")
+
+    def append_first_row(self, write, value, *, known_generation=True):
+        roots = self.arena.lazy_roots((write,), self.indices, write.after_refs)
+        batch = TensorBatch(
+            self.selection,
+            roots,
+            write.after_refs,
+            self.stream,
+            deferred=write.deferred,
+            slot_matrix=roots.slot_matrix,
+            field_slots=roots.field_slots,
+            tail_bounds=roots.tail_bounds,
+        )
+        generations = self.arena.write_generations(write, self.resource)
+        if self.row.is_cuda:
+            self.decode.reserve()
+        self.decode.prepare(batch, (self.identity,), generations if known_generation else None)
+        for field in self.decode.tail_fields:
+            self.decode.append(field, slice(0, 1), self.row * value, self.length)
+        slots = roots.slot_matrix()[1][0]
+        self.pools[-1][slots[-1]] = 1
+        return batch, int(slots[self.field]), generations[0, self.field]
+
+    def extend(self, writer, write, batch, slot, monkeypatch):
+        if writer in ("serial", "tile"):
+            operand = ProjectionOperands(
+                self.identity,
+                self.math.targets[0],
+                HiddenPhase.DECODE,
+                self.row * 2,
+                self.row * 2,
+                self.row,
+                self.length.new_zeros((), dtype=torch.bool),
+                self.row,
+            )
+            monkeypatch.setattr(OverlayTile, "batchable", writer == "tile")
+            # Invoke the writers on the already leased pools. Neither gets a fresh field_slots borrow.
+            executor = OverlayBatch(self.math)
+            slots = batch.slot_matrix()[1].T
+            tile = OverlayTile(self.math, self.pools, operand, 1, 1, True, {})
+            if writer == "tile":
+                reads, writes = executor.page_slots(0, slots, batch, True)
+                tile.run((operand,), reads, writes, self.pools, self.stream, batch.overlay_tails(0, len(self.pools)))
+            else:
+                executor.serial((operand,), 0, slots, self.pools, batch, tile.plan)
+        elif writer in ("write_field", "unknown_generation"):
+            self.arena.write_field(write, 0, self.field)[1] = 2
+        elif writer == "fill_versions":
+            source = self.arena.prepare_admission((self.resource,), self.stream)
+            self.arena.write_field(source, 0, self.field)[:2, 0] = self.row.new_tensor([1, 2])
+            _, slots = self.arena.slot_matrix(source, source.after_refs)
+            self.arena.fill_versions([(0, self.field, slots[:, self.field], np.array([slot]))])
+            self.arena.abort(source)
+        elif writer == "pool_tensors":
+            self.arena.pools[self.resource].tensors[self.field][slot, 1] = 2
+        elif writer == "pool_views":
+            _, slots = batch.slot_matrix()
+            gens = self.arena.write_generations(write, self.resource)
+            self.arena.pools[self.resource].views(slots[0], gens[0])[self.field][1] = 2
+        else:
+            self.arena.field_pool(self.resource, self.field)[slot, 1] = 2
+
+
+@pytest.mark.parametrize(
+    "writer",
+    ("serial", "tile", "write_field", "fill_versions", "raw_pool", "pool_tensors", "pool_views", "unknown_generation"),
+)
+def test_decode_recycles_tail_after_another_writer_extends_it(device_name, writer, monkeypatch):
+    device = torch.device(device_name)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    updates = _TailUpdates(device, monkeypatch)
+    pool = updates.pools[updates.field]
+    write = updates.transition()
+    batch, slot, generation = updates.append_first_row(write, 1)
+    assert updates.decode.tail_bounds[updates.field].values[slot].tolist() == [generation, 1]
+    updates.extend(writer, write, batch, slot, monkeypatch)
+    torch.testing.assert_close(pool[slot, :, 0], pool.new_tensor([1, 2, 0, 0]), rtol=0, atol=0)
+    updates.arena.abort(write)
+
+    # Cycle the allocator without writing any intervening pages.
+    for _ in range(len(pool)):
+        if updates.stream is not None:
+            updates.stream.synchronize()
+        write = updates.transition()
+        if updates.arena.slot_matrix(write, write.after_refs)[1][0, updates.field] == slot:
+            break
+        updates.arena.abort(write)
+    else:
+        pytest.fail("the physical tail slot was never recycled")
+    _, _, recycled = updates.append_first_row(write, 9, known_generation=writer != "unknown_generation")
+    assert recycled == generation + 1
+    torch.testing.assert_close(pool[slot, :, 0], pool.new_tensor([9, 0, 0, 0]), rtol=0, atol=0)
+    updates.arena.abort(write)
+    updates.arena.retire(updates.refs)
 
 
 def _admit(arena, count: int = 2):

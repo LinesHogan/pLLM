@@ -1,6 +1,7 @@
 """One strict typing gate for the complete maintained Python implementation."""
 
 import ast
+import json
 import re
 import subprocess
 import sys
@@ -74,17 +75,14 @@ def main() -> int:
     if violations:
         print("\n".join(violations))
         return 1
+    # Named environments live beside the main checkout, including when checking a worktree.
+    environment = Path(sys.prefix)
+    named_env = json.loads((ROOT / PROJECT).read_text()).get("venv")
+    interpreter = (
+        ["--venvpath", str(environment.parent)] if named_env == environment.name else ["--pythonpath", sys.executable]
+    )
     return subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pyright",
-            "--pythonpath",
-            sys.executable,
-            "--warnings",
-            "--project",
-            PROJECT,
-        ],
+        [sys.executable, "-m", "pyright", *interpreter, "--warnings", "--project", PROJECT],
         cwd=ROOT,
     ).returncode
 

@@ -109,7 +109,7 @@ class ChunkUpdate:
     def counted(
         self, plan: PreparedScan, count: torch.Tensor, values: Tensors, destinations: Tensors | None = None
     ) -> UpdateOutput:
-        """Advance complete chunks only; padded requests and rows contribute no updates."""
+        """Publish only complete chunks, even when an authored step updates its carry in place."""
         carry, *columns = self.arguments
         rows = tuple(values[name] for name in columns)
         tails = tuple(values[f"_pending_rows_{name}"] for name in columns)

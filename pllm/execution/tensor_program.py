@@ -32,7 +32,7 @@ from pllm.execution.cuda_stream import CudaStreamReadiness, upload
 from pllm.execution.ptts.page_borrow import BorrowedStateRoot, borrowed_root
 from pllm.execution.ptts.page_bundle import CopyFields, DeferredCopies, PagePin, PagePublication, PageWrite
 from pllm.execution.ptts.request_state import RequestStateSelection, StateAddress
-from pllm.execution.ptts.slot_pools import Slots
+from pllm.execution.ptts.slot_pools import Slots, TailBounds
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.state_execution import ProjectionResiduals, StateTaskContext
 from pllm.execution.step_input import StepInput
@@ -80,6 +80,12 @@ class TensorBatch:
     resources: Mapping[StateResource, TensorBatch] = field(default_factory=lambda: dict[StateResource, TensorBatch]())
     retain_gradients: bool = True
     deferred: DeferredCopies | None = None
+    tail_bounds: Callable[[], Mapping[int, TailBounds]] = dict[int, TailBounds]
+
+    def overlay_tails(self, target: int, width: int) -> dict[int, TailBounds]:
+        """Watermarks in this projection's field order for writes into its physical pages."""
+        start = target * width
+        return {i - start: bounds for i, bounds in self.tail_bounds().items() if start <= i < start + width}
 
     def overlay_slots(self, field: int, slot: int, writing: bool) -> tuple[int, int]:
         """Later encounters read the private result of an earlier overwrite."""
@@ -250,6 +256,7 @@ def read_batch(
         deferred=deferred,
         field_slots=roots.field_slots,
         slot_matrix=roots.slot_matrix,
+        tail_bounds=roots.tail_bounds,
         retain_gradients=context.retain_gradients or context.trace.observing,
     )
     if len(context.selection.groups) <= 1:
@@ -267,6 +274,7 @@ def read_batch(
             after_refs=refs.take(indices),
             field_slots=selected.field_slots,
             slot_matrix=selected.slot_matrix,
+            tail_bounds=selected.tail_bounds,
         )
     return replace(batch, resources=resources)
 

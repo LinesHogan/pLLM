@@ -71,7 +71,10 @@ class PreparedScan:
         if self.analysis is None:
             outputs: list[torch.Tensor] = []
             for start in range(0, len(over[0]), self.chunk):
-                updated, output = self.step(carry, *(t[start : start + self.chunk] for t in over), *invariants)
+                # A counted step can mutate its argument even on an inactive chunk.
+                # Keep the incoming state intact until the device selects the update.
+                candidate = carry if valid_rows is None else carry.clone()
+                updated, output = self.step(candidate, *(t[start : start + self.chunk] for t in over), *invariants)
                 carry = updated if valid_rows is None else torch.where(start + self.chunk <= valid_rows, updated, carry)
                 outputs.append(output)
             return carry, tuple(outputs)

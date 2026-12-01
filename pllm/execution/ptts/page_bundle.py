@@ -26,7 +26,7 @@ from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.execution.admission import WindowBackpressure
 from pllm.execution.cuda_stream import upload
 from pllm.execution.ptts.page_borrow import PageFieldTransfer
-from pllm.execution.ptts.slot_pools import PageEvents, PageSlot, SlotPools, Slots
+from pllm.execution.ptts.slot_pools import PageEvents, PageSlot, SlotPools, Slots, TailBounds
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.shared_tensor import CudaIpcStorage, RemoteCompletion
 
@@ -188,7 +188,15 @@ class LazyRoots(Sequence[tuple[torch.Tensor, ...]]):
     def field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
         """The field pool and selected slots, without walking the refs again."""
         resource, slots = self.slot_matrix()
-        return self._arena.field_pool(resource, LayoutFieldId(field)), tuple(slots[:, field].tolist())
+        pools = self._arena.pools[resource]
+        if any(isinstance(token, PageWrite) for token in self._access):
+            pools.invalidate_tail(field, slots[:, field])
+        return pools.leased_tensors[field].detach(), tuple(slots[:, field].tolist())
+
+    def tail_bounds(self) -> Mapping[int, TailBounds]:
+        """Resolve shared write tracking for a resource-selected mathematical batch."""
+        resource, _ = self.slot_matrix()
+        return self._arena.pools[resource].tail_bounds
 
     @overload
     def __getitem__(self, index: int) -> tuple[torch.Tensor, ...]: ...
@@ -309,7 +317,8 @@ class PageBundleArena:
             dtype=np.int64,
         ).reshape(-1, 3)
         pinned = [
-            [field not in pools.writer_fields for field in range(len(pools.tensors))] for pools in self.pools.values()
+            [field not in pools.writer_fields for field in range(len(pools.leased_tensors))]
+            for pools in self.pools.values()
         ]
         self._ledger = _core.PageLedger([pool.ledger for pool in self.pools.values()], specs, pinned)
         self._events = PageEvents()
@@ -335,7 +344,7 @@ class PageBundleArena:
     @property
     def free_pages(self) -> int:
         self.collect_completed()
-        return sum(min(map(pools.free_count, range(len(pools.tensors)))) for pools in self.pools.values())
+        return sum(min(map(pools.free_count, range(len(pools.leased_tensors)))) for pools in self.pools.values())
 
     @property
     def pending_pin_releases(self) -> int:
@@ -347,7 +356,7 @@ class PageBundleArena:
         return tuple(
             (str(tensor.device), tensor.untyped_storage().data_ptr(), tensor.untyped_storage().nbytes())
             for pools in self.pools.values()
-            for tensor in pools.tensors
+            for tensor in pools.leased_tensors
         )
 
     def usage(self) -> PageBundleUsage:
@@ -395,7 +404,7 @@ class PageBundleArena:
                 for resource, selected in self._plans.items()
                 for field in self.pools[resource].layout.fields
             ),
-            sum(pool.free_count(field) for pool in self.pools.values() for field in range(len(pool.tensors))),
+            sum(pool.free_count(field) for pool in self.pools.values() for field in range(len(pool.leased_tensors))),
             len(live_pages),
             len(private_pages),
             len(retiring_pages),
@@ -516,14 +525,27 @@ class PageBundleArena:
         for resource, field, source, destination in copies:
             pools = self.pools[self.resource_names[resource]]
             if not len(source):
-                pools.tensors[field].index_fill_(0, upload(destination, self.device), 0)
+                pools.leased_tensors[field].index_fill_(0, upload(destination, self.device), 0)
             else:
                 pairs = upload(np.stack((source, destination)), self.device)
-                pools.copy_from(field, pools.tensors[field], pairs[0], pairs[1])
+                pools.copy_from(field, pools.leased_tensors[field], pairs[0], pairs[1])
 
     def write_generations(self, token: PageWrite, resource: str) -> Slots:
         """Return allocation generations of `resource`'s target slots to validate cached page bounds."""
         return next(pages.generations for pages in self._access_pages(token) if pages.resource == resource)
+
+    def track_tail(self, resource: str, field: int) -> TailBounds:
+        """Attach a watermark to stable field storage and order its initialization before arena writes."""
+        pools = self.pools[resource]
+        if field in pools.tail_bounds:
+            return pools.tail_bounds[field]
+        stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
+        self._order(self._initialization, stream)
+        bounds = pools.track_tail(field)
+        for consumer in self._storage_streams.values():
+            bounds.values.record_stream(consumer)
+        self._initialization = self._record(stream)
+        return bounds
 
     def write_field(self, token: PageWrite, root_index: int, field: LayoutFieldId) -> torch.Tensor:
         (root,) = self._held_fields(token, token.after_refs.take((root_index,)), (field,))
@@ -594,7 +616,7 @@ class PageBundleArena:
         owned exports use snapshot. The original pin owns completion and reclamation.
         """
         (root,) = self._held_fields(pin, StateRefs.of((ref,)), (field,))
-        return self.pools[root.resource].tensor(field, root.pages[field]).detach()
+        return self.pools[root.resource].tensor(field, root.pages[field], writable=False).detach()
 
     def _access_pages(self, access: PagePin | PageWrite) -> tuple[_Pages, ...]:
         if isinstance(access, PagePin):
@@ -655,7 +677,7 @@ class PageBundleArena:
         pools = self.pools[root.resource]
         assert writable is None or len(writable) == len(root.slots)
         if writable is None:
-            return tuple(view.detach() for view in pools.views(root.slots, root.generations))
+            return tuple(view.detach() for view in pools.views(root.slots, root.generations, writable=False))
         return pools.views(root.slots, root.generations)
 
     def borrow_roots(
@@ -670,14 +692,16 @@ class PageBundleArena:
 
     def field_pool(self, resource: str, field: LayoutFieldId) -> torch.Tensor:
         """Bind stable graph storage; each invocation still supplies pin-authorized read slots."""
-        return self.pools[resource].tensors[field].detach()
+        return self.pools[resource].raw_pool(field)
 
     def field_slots(
         self, access: tuple[PagePin | PageWrite, ...], refs: StateRefs, field: LayoutFieldId
     ) -> tuple[torch.Tensor, tuple[int, ...]]:
         """The field pool and each selected exact-version slot."""
         resource, slots = self.slots(access, np.arange(len(access), dtype=np.int64), refs)
-        return self.pools[resource].tensors[field].detach(), tuple(slots[:, field].tolist())
+        if any(isinstance(token, PageWrite) for token in access):
+            self.pools[resource].invalidate_tail(field, slots[:, field])
+        return self.pools[resource].leased_tensors[field].detach(), tuple(slots[:, field].tolist())
 
     def _held_fields(
         self, access: PagePin | PageWrite, refs: StateRefs, fields: tuple[LayoutFieldId, ...]
@@ -726,7 +750,9 @@ class PageBundleArena:
         ((root, _),) = self._held_roots((pin,), StateRefs.of((ref,)))
         pools = self.pools[root.resource]
         with self._scope(pin.stream):
-            copies = tuple(value.detach().clone() for value in pools.views(root.slots, root.generations, host=True))
+            copies = tuple(
+                value.detach().clone() for value in pools.views(root.slots, root.generations, host=True, writable=False)
+            )
         if self.device.type == "cuda":
             assert pin.stream is not None
             consumer = torch.cuda.current_stream(self.device)
@@ -826,8 +852,10 @@ class PageBundleArena:
             # The arena may be destroyed after asynchronous cancellation. CUDA's
             # allocator must retain its backing on every declared reader/writer lane.
             for pools in self.pools.values():
-                for tensor in pools.tensors:
+                for tensor in pools.leased_tensors:
                     tensor.record_stream(stream)
+                for bounds in pools.tail_bounds.values():
+                    bounds.values.record_stream(stream)
             self._storage_streams[stream.cuda_stream] = stream
 
     def _record(self, stream: torch.cuda.Stream | None) -> torch.cuda.Event | None:

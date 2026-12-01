@@ -6,7 +6,7 @@ PageBundleArena and vLLM hidden-row capture share the same numeric pool implemen
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from math import prod
 
@@ -28,6 +28,30 @@ class PageSlot:
 
 
 Slots = npt.NDArray[np.int64]
+
+
+class TailBounds:
+    """A physical tail pool's device watermarks and host-side invalidations by other writers."""
+
+    def __init__(self, pool: torch.Tensor, *, leased: bool = False) -> None:
+        self.values = torch.full((len(pool), 2), -2, dtype=torch.long, device=pool.device)
+        # Views borrowed before tracking was installed may still be writable.
+        self._untrusted_through = np.full(len(pool), -2 if leased else -1, dtype=np.int64)
+        self.raw_alias = False
+
+    def invalidate(self, slots: int | Slots) -> None:
+        self._untrusted_through[slots] = -2
+
+    def generations(self, slots: Slots, generations: Slots) -> Slots:
+        """A negative generation tells append to clear the whole remaining suffix."""
+        if self.raw_alias:
+            return np.full_like(generations, -1)
+        until = self._untrusted_through[slots]
+        # A borrowed page remains writable for its allocation. The following generation
+        # could still see its old bound if the current append is skipped or aborted.
+        until = np.where(until == -2, generations + 1, until)
+        self._untrusted_through[slots] = until
+        return np.where(generations <= until, -1, generations)
 
 
 class PageEvents:
@@ -89,7 +113,7 @@ class SlotPools:
     ) -> None:
         self.layout = layout
         self.writer_fields = writer_fields
-        self.host_tensors: list[torch.Tensor] = []
+        self._host_tensors: list[torch.Tensor] = []
         tensors: list[torch.Tensor] = []
         for field, capacity in zip(layout.fields, capacities, strict=True):
             size = field.dtype.itemsize
@@ -109,7 +133,7 @@ class SlotPools:
                 )
                 if mapped:
                     assert map_host is not None
-                    self.host_tensors.append(pool)
+                    self._host_tensors.append(pool)
                     pool = map_host(pool)
             except RuntimeError as error:
                 if not mapped:
@@ -119,9 +143,50 @@ class SlotPools:
                     'reduce the table or use placement="device"'
                 ) from error
             tensors.append(pool)
-        self.tensors = tuple(tensors)
+        self.leased_tensors = tuple(tensors)
+        self.tail_bounds: dict[int, TailBounds] = {}
+        self._raw_fields: set[int] = set()
         self.ledger = _core.SlotLedger(list(capacities))
         self._events = PageEvents()
+
+    @property
+    def tensors(self) -> tuple[torch.Tensor, ...]:
+        """Unrestricted physical storage. Slot-aware kernels use leased_tensors and maintain the watermarks."""
+        self._expose_storage()
+        return self.leased_tensors
+
+    @property
+    def host_tensors(self) -> Sequence[torch.Tensor]:
+        """Unrestricted CPU aliases of UVA-mapped storage."""
+        if self._host_tensors:
+            self._expose_storage()
+        return self._host_tensors
+
+    def _expose_storage(self) -> None:
+        if len(self._raw_fields) < len(self.leased_tensors):
+            self._raw_fields.update(range(len(self.leased_tensors)))
+            for bounds in self.tail_bounds.values():
+                bounds.raw_alias = True
+
+    def track_tail(self, field: int) -> TailBounds:
+        """Bind all decode readers of this field to the same physical-page watermarks."""
+        if field not in self.tail_bounds:
+            pool = self.leased_tensors[field]
+            self.tail_bounds[field] = TailBounds(pool, leased=self.free_count(field) < len(pool))
+            self.tail_bounds[field].raw_alias = field in self._raw_fields
+        return self.tail_bounds[field]
+
+    def raw_pool(self, field: int) -> torch.Tensor:
+        """Unrestricted pool aliases can outlive a write, so their tail suffix must be checked on every decode."""
+        self._raw_fields.add(field)
+        if field in self.tail_bounds:
+            self.tail_bounds[field].raw_alias = True
+        return self.leased_tensors[field].detach()
+
+    def invalidate_tail(self, field: int, slots: int | Slots) -> None:
+        """A writer borrowing these pages may overwrite any row of their tails."""
+        if field in self.tail_bounds:
+            self.tail_bounds[field].invalidate(slots)
 
     def free_count(self, field: int) -> int:
         """Slots available for allocation, possibly still awaiting GPU completion."""
@@ -137,16 +202,21 @@ class SlotPools:
         self._events.retain(retained)
         return slots, generations
 
-    def tensor(self, field: int, page: PageSlot) -> torch.Tensor:
+    def tensor(self, field: int, page: PageSlot, *, writable: bool = True) -> torch.Tensor:
         """Borrow one live allocation; the caller retains its hold while using the view."""
         self.ledger.check_page(field, page.slot_id, page.generation)
-        return self.tensors[field][page.slot_id]
+        if writable:
+            self.invalidate_tail(field, page.slot_id)
+        return self.leased_tensors[field][page.slot_id]
 
     def copy_from(self, field: int, source: torch.Tensor, rows: torch.Tensor, slots: torch.Tensor) -> None:
         """Copy selected source rows into leased slots; negative destinations disable padded entries."""
-        copy_pages(source, self.tensors[field], rows, slots)
+        bounds = self.tail_bounds.get(field)
+        copy_pages(source, self.leased_tensors[field], rows, slots, None if bounds is None else bounds.values)
 
-    def views(self, slots: Slots, generations: Slots, *, host: bool = False) -> tuple[torch.Tensor, ...]:
+    def views(
+        self, slots: Slots, generations: Slots, *, host: bool = False, writable: bool = True
+    ) -> tuple[torch.Tensor, ...]:
         """One tensor view per field of a version, after checking none of its pages was reclaimed.
 
         An older version keeps no pages for its writer fields (AdamW's step and moments); their views are meta
@@ -154,7 +224,10 @@ class SlotPools:
         """
         live = self.ledger.live(slots, generations)
         assert all(alive or field in self.writer_fields for field, alive in enumerate(live))
-        tensors = self.host_tensors if host and self.host_tensors else self.tensors
+        if writable:
+            for field, bounds in self.tail_bounds.items():
+                bounds.invalidate(int(slots[field]))
+        tensors = self._host_tensors if host and self._host_tensors else self.leased_tensors
         return tuple(
             tensor[slot] if alive else torch.empty(tensor.shape[1:], dtype=tensor.dtype, device="meta")
             for tensor, slot, alive in zip(tensors, slots.tolist(), live, strict=True)

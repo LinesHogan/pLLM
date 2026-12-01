@@ -71,7 +71,6 @@ from pllm.execution.step_driver import TrainStep
 from pllm.execution.torch_private import (
     blas_workspace_bytes,
     bytecode_hooks,
-    clear_blas_workspaces,
     remove_bytecode_hooks,
 )
 from pllm.execution.trace import TraceSelection, TraceSnapshot
@@ -667,7 +666,6 @@ def free_cuda_garbage() -> None:
     while gc.collect():
         pass
     if torch.cuda.is_initialized():
-        clear_blas_workspaces()
         torch.cuda.empty_cache()
 
 

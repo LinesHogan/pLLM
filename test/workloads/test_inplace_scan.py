@@ -4,9 +4,13 @@ Its outputs match the workload's own chunk transition bitwise on CPU and CUDA, a
 the measured region-tuning policy is signed into the backend facts.
 """
 
+import gc
+import multiprocessing
+import time
 import warnings
+from contextlib import nullcontext
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -22,10 +26,12 @@ from pllm.contracts.parameter_overlay import (
 )
 from pllm.contracts.tensor_policy import TensorPolicy
 from pllm.execution.compile_facts import BackendCompileFacts
+from pllm.execution.cuda_graph import conditional_graph_pool, device_branch
 from pllm.execution.overlay_task import ChunkUpdate
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.scan import ScanContext, ScanTemplate
 from pllm.execution.scan_analysis import analyze
+from pllm.execution.torch_private import conditional_node, cuda_graph_pool_bytes
 from pllm.testing import RequestIdentity, backend_facts
 from test.dense_update import DenseUpdate, DenseUpdateConfig
 from test.workloads.test_inplace_ttt import projection_input
@@ -277,6 +283,40 @@ def test_counted_gated_tail_keeps_inactive_chunks_and_never_reads_device_counts(
         run(state=weights, hidden=hidden, _pending_rows_hidden=tail, _pending_length=length)
 
 
+@pytest.mark.parametrize("destination", ("implicit", "tail_only", "carry_view", "private"))
+@pytest.mark.parametrize("rows", (1, 5))
+def test_counted_inplace_candidate_only_commits_complete_chunks(destination, rows):
+    def step(w, x):
+        output = x + w
+        return w.add_(1), output
+
+    chunk = ChunkUpdate(step, 4, ("w", "x"))
+    source = torch.zeros(1)
+    x = torch.arange(rows).float().view(-1, 1)
+    values = {"w": source, "x": x, "_pending_rows_x": torch.zeros(3, 1), "_pending_length": torch.tensor(0)}
+    dest = None
+    if destination != "implicit":
+        dest = {key: values[key].clone() for key in ("_pending_rows_x", "_pending_length")}
+        if destination == "carry_view":
+            dest["w"] = source.view_as(source)
+        if destination == "private":
+            dest["w"] = torch.full_like(source, -9)
+
+    assert chunk.readout(values) is None
+    result = chunk.contiguous(values, chunk.prepare(values), 0, dest)
+    expected_updates = rows // chunk.chunk
+    assert bool(result.changed) == bool(expected_updates)
+    assert int(result.update_count) == expected_updates
+    assert int(result.trained_rows) == expected_updates * chunk.chunk
+    assert source.item() == (expected_updates if destination in ("implicit", "carry_view") else 0)
+    written = values if dest is None else dest
+    if "w" in written:
+        assert written["w"].item() == expected_updates
+    assert int(written["_pending_length"]) == 1
+    torch.testing.assert_close(written["_pending_rows_x"], torch.tensor([[rows - 1.0], [0.0], [0.0]]), atol=0, rtol=0)
+    torch.testing.assert_close(result.output, x + torch.arange(rows).view(-1, 1) // 4, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("read", ("local", "coupled", "broadcast"))
 def test_decode_readout_narrows_only_independent_rows(read):
     """A mean over rows and a row-shaped constant must retain full-chunk execution."""
@@ -303,6 +343,7 @@ def test_decode_graph_only_scans_completing_lanes(device_name, dense):
     """A fresh carry can inherit on one replay and be overwritten on the next."""
     from pllm.execution.cuda_stream import PinnedStaging
     from pllm.execution.overlay_batch import DecodeOverlay
+    from pllm.execution.ptts.slot_pools import TailBounds
     from pllm.execution.scan_analysis import DenseReadout
     from pllm.execution.scan_execution import PreparedScan
     from pllm.execution.step_capture import capture_graph
@@ -330,7 +371,9 @@ def test_decode_graph_only_scans_completing_lanes(device_name, dense):
 
     # This test supplies the device slot table directly, including a padded third lane.
     with patch("pllm.execution.overlay_batch.PinnedStaging", return_value=PinnedStaging()):
-        decode = DecodeOverlay(math, 0, pools, {}, 3, TensorPolicy(), math.keys)
+        decode = DecodeOverlay(
+            math, 0, pools, {}, 3, TensorPolicy(), math.keys, track_tail=lambda i: TailBounds(pools[i])
+        )
     decode.plan = PreparedScan(step, 3)
     decode.read_full = lambda state, x, y: x @ state.T
     if dense:
@@ -469,71 +512,386 @@ def test_overlay_tile_clears_padded_counts_across_staging_rotation():
     for _ in range(2):
         reads = np.array([[0, 1], [0, 1], [0, 1]], dtype=np.int64)
         writes = np.array([[2, 3], [2, 3], [2, 3]], dtype=np.int64)
-        tile.run((item("a", 0), item("b", 1)), reads, writes, pools, None)
+        tile.run((item("a", 0), item("b", 1)), reads, writes, pools, None, {})
     # Third call reuses staging slot 0 with only 1 active request; lane 1 must have count 0.
     pools[2][1] = 2
-    out = tile.run((item("a", 0),), np.zeros((3, 1), dtype=np.int64), np.full((3, 1), 4, dtype=np.int64), pools, None)
+    out = tile.run(
+        (item("a", 0),), np.zeros((3, 1), dtype=np.int64), np.full((3, 1), 4, dtype=np.int64), pools, None, {}
+    )
     assert len(out) == 1
     assert int(tile.table[-1, 1]) == 0
 
 
-def test_shared_device_branch_reuses_graph_pool_across_lanes():
-    """Serialized CUDA IF nodes with share_stream=True must stay O(1) in graph pool bytes across lanes."""
+class _BranchMatmul:
+    """Keep a graph and all its replay operands live until the pool is retired."""
+
+    def __init__(self, lanes, device):
+        self.device = device
+        rng = torch.Generator(device=device).manual_seed(lanes)
+        self.left, self.right, self.weights = (
+            torch.randint(-3, 4, shape, dtype=torch.float32, device=device, generator=rng)
+            for shape in ((2048, 16), (16, 896), (lanes, 2048, 896))
+        )
+        self.expected = self.weights + (self.left @ self.right)
+        self.out = torch.zeros_like(self.expected)
+        self.pred = torch.ones(lanes, dtype=torch.bool, device=device)
+        self.calls = torch.zeros((), dtype=torch.int64, device=device)
+        self.graph = torch.cuda.CUDAGraph()
+        self.pool = torch.cuda.graph_pool_handle()
+        self.workers = set()
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
+        reserved = torch.cuda.memory_reserved(device)
+        with conditional_graph_pool(self.pool), torch.cuda.graph(self.graph, pool=self.pool):
+            for i in range(lanes):
+                with device_branch(self.pred[i], share_stream=True):
+                    self.workers.add(torch.cuda.current_stream(device).cuda_stream)
+                    self.calls.add_(1)
+                    self.out[i].copy_(self.weights[i] + self.left @ self.right)
+        self.reserved = torch.cuda.memory_reserved(device) - reserved
+        self.pool_bytes = cuda_graph_pool_bytes(self.pool, device.index)
+
+    def replay(self, mask):
+        self.pred.copy_(mask)
+        self.calls.zero_()
+        self.out.zero_()
+        self.graph.replay()
+
+    def check(self, mask):
+        assert self.calls.item() == mask.sum().item()
+        torch.testing.assert_close(self.out, self.expected.masked_fill(~mask[:, None, None], 0), atol=0, rtol=0)
+
+    def worker_allocations(self):
+        # The GEMM inputs/output live outside the pool. Only scratch stays
+        # allocated on the worker after the captured arithmetic releases its temps.
+        return {
+            block["address"]: block["size"]
+            for segment in torch.cuda.memory_snapshot(self.pool, False)
+            if segment["device"] == self.device.index and segment["stream"] in self.workers
+            for block in segment["blocks"]
+            if block["state"] == "active_allocated"
+        }
+
+
+def _wait_for_pool_release(pool, device):
+    deadline = time.monotonic() + 10
+    while cuda_graph_pool_bytes(pool, device.index):
+        torch.cuda.empty_cache()
+        assert time.monotonic() < deadline, torch.cuda.memory_snapshot(pool, False)
+        time.sleep(0.02)
+
+
+def _check_live_matmul_pools(device):
+    workspace = torch.backends.cuda.cublas_workspace_size(4 << 20)
+    one = _BranchMatmul(1, device)
+    # PyTorch cycles normal-priority streams every 32 requests on this build.
+    streams = [torch.cuda.Stream(device=device) for _ in range(64)]
+    raw = {stream.cuda_stream for stream in streams}
+    assert len(raw) < len(streams)
+    eight = _BranchMatmul(8, device)
+    assert one.pool != eight.pool
+    assert len(one.workers) == len(eight.workers) == 1
+    assert one.workers.isdisjoint(eight.workers | raw) and eight.workers.isdisjoint(raw)
+    assert eight.pool_bytes <= one.pool_bytes + (4 << 20), (one.pool_bytes, eight.pool_bytes)
+    assert eight.reserved <= one.reserved + (8 << 20), (one.reserved, eight.reserved)
+    first_scratch, scratch = one.worker_allocations(), eight.worker_allocations()
+    assert min(sum(first_scratch.values()), sum(scratch.values())) >= workspace > 0
+    assert scratch.keys().isdisjoint(first_scratch)
+
+    left, right = streams[:2]
+    assert left.cuda_stream != right.cuda_stream
+    lanes = torch.arange(8, device=device)
+    for mask in (lanes < 0, lanes == 0, lanes % 2 == 1, lanes >= 0):
+        for case, selection, stream in ((one, mask[:1], left), (eight, mask, right)):
+            stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(stream):
+                case.replay(selection)
+        torch.cuda.synchronize(device)
+        one.check(mask[:1])
+        eight.check(mask)
+
+    first_pool = one.pool
+    one.graph.reset()
+    del one
+    gc.collect()
+    # Model the process-wide eviction performed by a separate Torch client.
+    torch._C._cuda_clearCublasWorkspaces()
+    _wait_for_pool_release(first_pool, device)
+    assert eight.worker_allocations() == scratch
+    churn = [torch.full((2 << 20,), 111.0, device=device) for _ in range(8)]
+    mask = lanes >= 0
+    right.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(right):
+        eight.replay(mask)
+    right.synchronize()
+    eight.check(mask)
+    # A stale captured workspace can also silently overwrite its new occupant.
+    for tensor in churn:
+        assert torch.all(tensor == 111.0).item()
+    eight.graph.reset()
+    _wait_for_pool_release(eight.pool, device)
+
+
+def _check_branch_pool_reclamation(device):
+    pred = torch.ones((), dtype=torch.bool, device=device)
+    value = torch.zeros(1024 * 1024, device=device)
+    torch.cuda.synchronize(device)
+    torch._C._host_emptyCache()
+    torch.cuda.empty_cache()
+    host_baseline = torch.cuda.host_memory_stats()["allocated_bytes.current"]
+    device_baseline = torch.cuda.memory_reserved(device)
+    for _ in range(4):
+        graph, pool = torch.cuda.CUDAGraph(), torch.cuda.graph_pool_handle()
+        with conditional_graph_pool(pool), torch.cuda.graph(graph, pool=pool):
+            with device_branch(pred, share_stream=True):
+                child_pinned = torch.empty(1 << 20, dtype=torch.uint8, pin_memory=True)
+                value.copy_(value + 1)
+            root_pinned = torch.empty_like(child_pinned, pin_memory=True)
+        graph.replay()
+        torch.cuda.synchronize(device)
+        del child_pinned, root_pinned
+        torch._C._host_emptyCache()
+        assert torch.cuda.host_memory_stats()["allocated_bytes.current"] >= host_baseline + (2 << 20)
+        assert cuda_graph_pool_bytes(pool, device.index) >= value.nbytes
+        graph.reset()
+
+        # CUDA may run graph user-object destructors after reset returns.
+        deadline = time.monotonic() + 10
+        while True:
+            torch._C._host_emptyCache()
+            torch.cuda.empty_cache()
+            host = torch.cuda.host_memory_stats()["allocated_bytes.current"]
+            reserved = torch.cuda.memory_reserved(device)
+            pool_bytes = cuda_graph_pool_bytes(pool, device.index)
+            if host <= host_baseline and reserved <= device_baseline and pool_bytes == 0:
+                break
+            assert time.monotonic() < deadline, (host, host_baseline, reserved, device_baseline, pool_bytes)
+            time.sleep(0.02)
+
+
+def _check_nested_branches(device):
+    outer, inner = torch.ones(2, dtype=torch.bool, device=device)
+    value = torch.zeros((), dtype=torch.int64, device=device)
+    for outer_shared in (True, False):
+        graph, pool = torch.cuda.CUDAGraph(), torch.cuda.graph_pool_handle()
+        with conditional_graph_pool(pool), torch.cuda.graph(graph, pool=pool):
+            root = torch.cuda.current_stream(device)
+            with device_branch(outer, share_stream=outer_shared):
+                enclosing = torch.cuda.current_stream(device)
+                value.add_(1)
+                with device_branch(inner, share_stream=True):
+                    nested = torch.cuda.current_stream(device)
+                    assert nested.cuda_stream not in (root.cuda_stream, enclosing.cuda_stream)
+                    value.add_(10)
+                assert torch.cuda.current_stream(device) == enclosing
+                value.add_(100)
+            assert torch.cuda.current_stream(device) == root
+            with device_branch(inner, share_stream=True):
+                if outer_shared:
+                    assert torch.cuda.current_stream(device) == enclosing
+                value.add_(1000)
+        for first in (True, False):
+            for second in (True, False):
+                outer.fill_(first)
+                inner.fill_(second)
+                value.zero_()
+                graph.replay()
+                assert value.item() == first * 101 + (first and second) * 10 + second * 1000
+        graph.reset()
+
+
+def _check_failed_conditional_capture(device):
+    pred = torch.ones((), dtype=torch.bool, device=device)
+    value = torch.zeros((), device=device)
+    parent = torch.cuda.current_stream(device)
+    real_end = torch._C._CUDAGraph.end_capture_to_conditional_node
+
+    def fail_after_switch(graph):
+        real_end(graph)
+        raise RuntimeError("failed after restoring parent")
+
+    for failure, message in (
+        ("body", "authored step failed"),
+        ("rng", "(?i)rng|generator"),
+        ("end", "failed after restoring parent"),
+        ("body_and_end", "authored step failed"),
+    ):
+        graph, pool = torch.cuda.CUDAGraph(), torch.cuda.graph_pool_handle()
+        # Some Torch builds reject the RNG op at dispatch. Force a separate
+        # error after a real end switch to exercise both exception timings.
+        fault = (
+            patch.object(torch._C._CUDAGraph, "end_capture_to_conditional_node", fail_after_switch)
+            if failure in ("end", "body_and_end")
+            else nullcontext()
+        )
+        with (
+            pytest.raises(RuntimeError, match=message),
+            fault,
+            conditional_graph_pool(pool),
+            torch.cuda.graph(graph, pool=pool),
+        ):
+            with device_branch(pred, share_stream=True):
+                value.add_(1)
+                if failure == "rng":
+                    value.copy_(torch.rand_like(value))
+                if failure in ("body", "body_and_end"):
+                    raise RuntimeError("authored step failed")
+        graph.reset()
+        assert torch.cuda.current_stream(device) == parent
+        fresh, pool = torch.cuda.CUDAGraph(), torch.cuda.graph_pool_handle()
+        with conditional_graph_pool(pool), torch.cuda.graph(fresh, pool=pool), device_branch(pred, share_stream=True):
+            value.fill_(9)
+        for take in (False, True):
+            pred.fill_(take)
+            value.zero_()
+            fresh.replay()
+            assert value.item() == (9 if take else 0)
+        fresh.reset()
+
+
+def _check_predicate_device(device):
+    other = (device.index + 1) % torch.cuda.device_count()
+    with torch.cuda.device(other):
+        torch.cuda.current_stream()
+    pred = torch.zeros((), dtype=torch.bool, device=device)
+    value = torch.zeros((), device=device)
+    graph, pool = torch.cuda.CUDAGraph(), torch.cuda.graph_pool_handle()
+    with conditional_graph_pool(pool), torch.cuda.graph(graph, pool=pool):
+        with torch.cuda.device(other):
+            with device_branch(pred, share_stream=True):
+                assert torch.cuda.current_device() == device.index
+                value.add_(1)
+            assert torch.cuda.current_device() == other
+    graph.replay()
+    assert value.item() == 0
+    pred.fill_(True)
+    graph.replay()
+    assert value.item() == 1
+    graph.reset()
+
+
+def _run_on_device(probe, index):
+    with torch.cuda.device(index):
+        probe(torch.device("cuda", index))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "probe",
+    (
+        _check_live_matmul_pools,
+        _check_branch_pool_reclamation,
+        _check_nested_branches,
+        _check_failed_conditional_capture,
+        _check_predicate_device,
+    ),
+)
+def test_conditional_cuda_graph(probe):
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA conditional graphs")
-    from pllm.execution.cuda_graph import conditional_graph_pool, device_branch
-    from pllm.execution.torch_private import clear_blas_workspaces, cuda_graph_pool_bytes
+    if probe is _check_predicate_device and torch.cuda.device_count() < 2:
+        pytest.skip("needs two CUDA devices")
+    # Torch graph capture itself flushes process-wide caches. Isolate every probe.
+    child = multiprocessing.get_context("spawn").Process(
+        target=_run_on_device, args=(probe, torch.cuda.current_device())
+    )
+    child.start()
+    try:
+        child.join(timeout=120)
+        assert child.exitcode == 0
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join()
+        child.close()
 
-    device = torch.device("cuda")
-    a = torch.randn(2048, 16, dtype=torch.float32, device=device)
-    b = torch.randn(16, 896, dtype=torch.float32, device=device)
-    w = torch.randn(8, 2048, 896, dtype=torch.float32, device=device)
-    expected = w + (a @ b).unsqueeze(0)
-    torch.cuda.synchronize()
 
-    def capture_lanes(lanes: int) -> tuple[int, int]:
-        clear_blas_workspaces()
-        torch.cuda.empty_cache()
-        pool = torch.cuda.graph_pool_handle()
-        pred = torch.ones(lanes, dtype=torch.bool, device=device)
-        out = torch.zeros(lanes, 2048, 896, dtype=torch.float32, device=device)
-        calls = torch.zeros((), dtype=torch.int64, device=device)
-        graph = torch.cuda.CUDAGraph()
-        before_pool = cuda_graph_pool_bytes(pool, 0)
-        before_reserved = torch.cuda.memory_reserved()
-        with conditional_graph_pool(pool), torch.cuda.graph(graph, pool=pool):
-            for lane in range(lanes):
-                with device_branch(pred[lane], share_stream=True):
-                    calls.add_(1)
-                    out[lane].copy_(w[lane] + a @ b)
-        pool_delta = cuda_graph_pool_bytes(pool, 0) - before_pool
-        reserved_delta = torch.cuda.memory_reserved() - before_reserved
-        try:
-            masks = (
-                [False] * lanes,
-                [i == 0 for i in range(lanes)],
-                [i % 2 == 1 for i in range(lanes)],
-                [True] * lanes,
-            )
-            for mask in masks:
-                pred.copy_(torch.tensor(mask, dtype=torch.bool, device=device))
-                calls.zero_()
-                out.zero_()
-                graph.replay()
-                torch.cuda.synchronize()
-                assert int(calls) == sum(mask)
-                for lane, active in enumerate(mask):
-                    if active:
-                        torch.testing.assert_close(out[lane], expected[lane])
-                    else:
-                        assert float(out[lane].abs().max()) == 0.0
-        finally:
-            graph.reset()
-            clear_blas_workspaces()
-            torch.cuda.empty_cache()
-        return pool_delta, reserved_delta
+_RNG_END_ERROR = "RNG within data-dependent conditional nodes is not supported yet."
 
-    one_pool, one_reserved = capture_lanes(1)
-    eight_pool, eight_reserved = capture_lanes(8)
-    assert eight_pool <= one_pool + (4 << 20), (one_pool, eight_pool)
-    assert eight_reserved <= one_reserved + (8 << 20), (one_reserved, eight_reserved)
+
+@pytest.mark.parametrize(
+    ("failures", "primary", "ended"),
+    (
+        ({"before begin"}, "before begin", False),
+        ({"after begin"}, "after begin", False),
+        ({"device release"}, "device release", True),
+        ({"host release"}, "host release", True),
+        ({"body"}, "body", True),
+        ({"before end"}, "before end", True),
+        ({"after end"}, "after end", True),
+        ({_RNG_END_ERROR}, _RNG_END_ERROR, True),
+        ({"body", "after end"}, "body", True),
+    ),
+)
+def test_conditional_node_balances_completed_switches(failures, primary, ended, monkeypatch):
+    # Bare Torch graph capture (no named pLLM pool), on a nonzero device.
+    device, pool = 3, (17, 0)
+    device_users = host_users = 2
+    pending = failures.copy()
+    bindings, graph = Mock(), Mock()
+
+    def fail(point):
+        if point in pending:
+            pending.remove(point)
+            raise RuntimeError(point)
+
+    def use_count(device_index, handle):
+        assert (device_index, handle) == (device, pool)
+        return device_users
+
+    def release_device(device_index, handle):
+        nonlocal device_users
+        assert use_count(device_index, handle) > 1
+        fail("device release")
+        device_users -= 1
+
+    def release_host(handle):
+        nonlocal host_users
+        assert handle == pool and host_users > 1
+        fail("host release")
+        host_users -= 1
+
+    def switch(phase):
+        nonlocal device_users, host_users
+        fail(f"before {phase}")
+        device_users += 1
+        host_users += 1
+        if phase == "end" and _RNG_END_ERROR in pending:
+            # A sibling graph's reset exactly offsets the parent's reopen.
+            device_users -= 1
+            host_users -= 1
+            fail(_RNG_END_ERROR)
+        fail(f"after {phase}")
+
+    bindings.capture_pool.return_value = pool
+    bindings.use_count.side_effect = use_count
+    bindings.release_device.side_effect = release_device
+    bindings.release_host.side_effect = release_host
+    graph.begin_capture_to_if_node.side_effect = lambda _predicate: switch("begin")
+    graph.end_capture_to_conditional_node.side_effect = lambda: switch("end")
+    monkeypatch.setattr("pllm.execution.torch_private.cuda_graph_bindings", lambda: bindings)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: device)
+
+    with pytest.raises(RuntimeError) as raised, conditional_node(graph, torch.tensor(True), None):
+        fail("body")
+    assert str(raised.value) == primary
+    assert not pending
+    assert graph.end_capture_to_conditional_node.call_count == int(ended)
+    assert device_users == host_users == 2 - int(_RNG_END_ERROR in failures)
+    if len(failures) > 1:
+        assert any("after end" in note for note in raised.value.__notes__)
+
+
+def test_conditional_node_balances_pinned_pool_with_cuda_malloc_async(monkeypatch):
+    pool = (17, 0)
+    bindings, graph = Mock(), Mock()
+    bindings.capture_pool.return_value = pool
+    bindings.use_count.return_value = None
+    graph.end_capture_to_conditional_node.side_effect = RuntimeError(_RNG_END_ERROR)
+    monkeypatch.setattr("pllm.execution.torch_private.cuda_graph_bindings", lambda: bindings)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    with pytest.raises(RuntimeError, match="RNG"), conditional_node(graph, torch.tensor(True), pool):
+        pass
+    assert bindings.release_host.call_count == 2
+    bindings.release_host.assert_called_with(pool)

@@ -19,7 +19,7 @@ from pllm.contracts.tensor_policy import TensorPolicy
 from pllm.execution.cuda_graph import device_branch
 from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate
-from pllm.execution.ptts.slot_pools import Slots
+from pllm.execution.ptts.slot_pools import Slots, TailBounds
 from pllm.execution.scan import execute_scan
 from pllm.execution.scan_analysis import DenseReadout, chunk_step, dense_readout, row_readout
 from pllm.execution.scan_execution import PreparedScan
@@ -40,10 +40,12 @@ def store_fields(
     values: Tensors,
     sources: torch.Tensor,
     destinations: torch.Tensor,
+    tail_bounds: dict[int, TailBounds] | None = None,
 ) -> None:
     """Copy each field's `sources` rows to its row of page `destinations`; a negative destination is skipped."""
-    for name, pool, destination in zip(names, pools, destinations, strict=True):
-        copy_pages(values[name], pool, sources, destination)
+    for i, (name, pool, destination) in enumerate(zip(names, pools, destinations, strict=True)):
+        bounds = tail_bounds.get(i) if tail_bounds is not None else None
+        copy_pages(values[name], pool, sources, destination, None if bounds is None else bounds.values)
 
 
 class OverlayBatch:
@@ -101,7 +103,7 @@ class OverlayBatch:
                 states = tuple(indices[i] for i in selected)
                 if tile.batchable:
                     reads, writes = self.page_slots(target, slots[:, states], batch, train)
-                    values = tile.run(items, reads, writes, pools, batch.stream)
+                    values = tile.run(items, reads, writes, pools, batch.stream, batch.overlay_tails(target, width))
                 else:
                     values = self.serial(items, target, slots[:, states], pools, batch, tile.plan)
                 results.update(zip(selected, values, strict=True))
@@ -128,10 +130,15 @@ class OverlayBatch:
         math, chunk = self.math, self.math.chunk
         rows = {row.identity: row for row in batch.selection.rows}
         invariants = math.invariant_values(target, batch)
+        tails = batch.overlay_tails(target, len(pools))
         results: list[UpdateOutput] = []
         for i, operand in enumerate(operands):
             train = operand.phase in math.phases
             reads, writes = self.page_slots(target, slots[:, i : i + 1], batch, train)
+            for field, bounds in tails.items():
+                dst = int(writes[field, 0])
+                if dst >= 0:
+                    bounds.invalidate(dst)
             values = {name: pool[src] for name, pool, src in zip(math.buffers, pools, reads[:, 0], strict=True)}
             values.update(invariants)
             if not train or not isinstance(chunk, ChunkUpdate):
@@ -220,6 +227,7 @@ class OverlayTile:
         invariants: Tensors,
     ) -> None:
         self.math, self.pools, self.train = math, pools, train
+        self.tail_bounds: dict[int, TailBounds] = {}
         self.invariants = invariants
         chunk = math.chunk
         assert chunk is not None
@@ -312,7 +320,9 @@ class OverlayTile:
             )
         self.output = output, changed, updates, trained, fields["_pending_length"]
         if self.train:
-            store_fields(self.math.buffers, self.pools, fields, self.sources, self.table[width : 2 * width])
+            store_fields(
+                self.math.buffers, self.pools, fields, self.sources, self.table[width : 2 * width], self.tail_bounds
+            )
 
     def run(
         self,
@@ -321,9 +331,11 @@ class OverlayTile:
         writes: Slots,
         pools: tuple[torch.Tensor, ...],
         stream: torch.cuda.Stream | None,
+        tail_bounds: dict[int, TailBounds],
     ) -> tuple[UpdateOutput, ...]:
         """Fence staging through PinnedStaging and detach outputs before the next tile replay."""
         self.pools = pools
+        self.tail_bounds = tail_bounds
         base = operands[0].base_weight
         if self.capture is not None:
             self.capture.order(stream)
@@ -354,6 +366,7 @@ class OverlayTile:
                 self.table[width : 2 * width],
                 (
                     *tuple(pool.data_ptr() for pool in pools),
+                    *(bounds.values.data_ptr() for bounds in tail_bounds.values()),
                     base.data_ptr(),
                     *(value.data_ptr() for value in self.invariants.values()),
                 ),
@@ -386,6 +399,7 @@ class DecodeOverlay:
         policy: TensorPolicy,
         key_fields: tuple[RequestKeyField, ...],
         *,
+        track_tail: Callable[[int], TailBounds],
         mutable_invariants: frozenset[str] | None = None,
         batch_invariant: bool = False,
     ) -> None:
@@ -400,11 +414,7 @@ class DecodeOverlay:
             if isinstance(math.chunk, ChunkUpdate)
             else ()
         )
-        self.tail_bounds = {
-            i: torch.zeros((len(pools[i]), 2), device=pools[i].device, dtype=torch.long) for i in self.tail_fields
-        }
-        for bounds in self.tail_bounds.values():
-            bounds[:, 0].fill_(-1)
+        self.tail_bounds = {i: track_tail(target * width + i) for i in self.tail_fields}
         self.table = torch.zeros(
             (2 * width + len(self.tail_fields) + 1, requests), device=pools[0].device, dtype=torch.long
         )
@@ -426,7 +436,7 @@ class DecodeOverlay:
         return [
             *self.pools,
             self.table,
-            *self.tail_bounds.values(),
+            *(bounds.values for bounds in self.tail_bounds.values()),
             *(self.invariants[name] for name in self.mutable_invariants),
         ]
 
@@ -447,18 +457,25 @@ class DecodeOverlay:
             row.identity: int(index)
             for row, index in zip(batch.selection.rows, batch.selection.state_indices, strict=True)
         }
-        fields = tuple(batch.field_slots(self.target * width + i) for i in range(width))
+        _, slots = batch.slot_matrix()
         self.host[width : 2 * width] = -1
         self.host[-1, : len(identities)] = 1
-        for i, (_, slots) in enumerate(fields):
+        for i in range(width):
             field_id = self.target * width + i
             for lane, identity in enumerate(identities):
                 index = indices[identity]
-                self.host[i, lane], self.host[width + i, lane] = batch.overlay_slots(field_id, slots[index], True)
-        if generations is not None:
+                self.host[i, lane], self.host[width + i, lane] = batch.overlay_slots(
+                    field_id, int(slots[index, field_id]), True
+                )
+        if generations is None:
+            self.host[2 * width : -1] = -1
+        else:
             states = [indices[identity] for identity in identities]
             for j, field in enumerate(self.tail_fields):
-                self.host[2 * width + j, : len(states)] = generations[states, self.target * width + field]
+                field_id = self.target * width + field
+                self.host[2 * width + j, : len(states)] = self.tail_bounds[field].generations(
+                    slots[states, field_id], generations[states, field_id]
+                )
         self.staging.copy_to(self.table)
         if self.mutable_invariants:
             values = self.math.invariant_values(self.target, batch)
@@ -511,12 +528,14 @@ class DecodeOverlay:
     def store(self, index: int, values: Tensors, active: torch.Tensor) -> None:
         """Write only issued destinations, leaving shared carries and padding untouched."""
         width = len(self.pools)
+        destinations = self.table[width : 2 * width, index : index + 1].masked_fill(~active, -1)
         store_fields(
             self.math.buffers,
             self.pools,
             {name: value.unsqueeze(0) for name, value in values.items()},
             self.source,
-            self.table[width : 2 * width, index : index + 1].masked_fill(~active, -1),
+            destinations,
+            self.tail_bounds,
         )
 
     def append(self, field: int, lanes: slice, rows: torch.Tensor, lengths: torch.Tensor) -> None:
@@ -526,7 +545,7 @@ class DecodeOverlay:
         append_tail(
             self.pools[field],
             rows,
-            self.tail_bounds[field],
+            self.tail_bounds[field].values,
             self.table[field, lanes],
             self.table[width + field, lanes],
             lengths,
@@ -642,7 +661,7 @@ class DecodeOverlay:
             copy_pages(updated.unsqueeze(0), pool, self.source, slot.masked_fill(~complete, -1))
             for field in self.tail_fields:
                 slot = self.table[len(self.pools) + field, index : index + 1].masked_fill(~complete, -1)
-                clear_tail(self.pools[field], self.tail_bounds[field], slot)
+                clear_tail(self.pools[field], self.tail_bounds[field].values, slot)
 
     def decode_row(
         self, index: int, hidden: torch.Tensor, desired: torch.Tensor, embedding: torch.Tensor, base: torch.Tensor

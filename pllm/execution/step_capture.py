@@ -61,7 +61,7 @@ def capture_graph(
         if collecting:
             gc.enable()
     current.wait_stream(stream)
-    return graph, result, cuda_graph_pool_bytes(graph.pool(), device.index or 0)
+    return graph, result, cuda_graph_pool_bytes(graph.pool(), stream.device_index)
 
 
 @dataclass

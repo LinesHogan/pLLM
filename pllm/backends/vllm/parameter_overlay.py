@@ -29,7 +29,6 @@ from pllm.contracts.parameter_overlay import (
 )
 from pllm.contracts.request_identity import RequestIdentity
 from pllm.contracts.semantic_graph import StateResource, StateScope
-from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.execution.cuda_stream import CudaStreamReadiness, PinnedStaging
 from pllm.execution.layer_route import RouteSlotGather, gate_owners_by_layer, gated_dense_add, gated_low_rank_add
 from pllm.execution.overlay_batch import DecodeOverlay
@@ -824,7 +823,8 @@ class ParameterOverlay:
         batch_invariant = compat.batch_invariant_enabled()
         for reader in self.readers:
             target = math.targets.index(reader.binding.target)
-            pools = tuple(arena.field_pool(str(math.resource), LayoutFieldId(target * width + i)) for i in range(width))
+            storage = arena.pools[str(math.resource)]
+            pools = storage.leased_tensors[target * width : (target + 1) * width]
             invariants = {
                 name: (
                     view := views[target].read(arena.field_pool(resource, views[target].field), pooled=True)[0],
@@ -840,6 +840,7 @@ class ParameterOverlay:
                 requests,
                 arena.plan.timeline.tensor_policy,
                 key_fields,
+                track_tail=partial(arena.track_tail, str(math.resource)),
                 mutable_invariants=mutable,
                 batch_invariant=batch_invariant,
             )

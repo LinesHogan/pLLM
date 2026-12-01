@@ -45,7 +45,7 @@ manifest-path = "rust/pllm_core/Cargo.toml"
 python-source = "."
 module-name = "pllm._core"
 features = ["pyo3/extension-module"]
-include = ["pllm/_skill/*.md"]
+include = ["pllm/_skill/*.md", "pllm/execution/conditional_graph.cpp", "pllm/execution/conditional_worker.h"]
 exclude = ["blog/**", "doc/**", "doc_en/**", "test/**", "tools/**", "examples/**"]
 
 [tool.ruff]

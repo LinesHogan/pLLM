@@ -12,6 +12,7 @@ def _copy_pages(
     destination: torch.Tensor,
     sources: torch.Tensor,
     destinations: torch.Tensor,
+    bounds: torch.Tensor | None,
     source_stride: tl.constexpr,
     destination_stride: tl.constexpr,
     width: tl.constexpr,
@@ -24,15 +25,24 @@ def _copy_pages(
     valid = (dst >= 0) & (column < width)
     value = tl.load(source + src * source_stride + column, valid, 0)
     tl.store(destination + dst * destination_stride + column, value, valid)
+    if bounds is not None:
+        if (dst >= 0) & (tl.program_id(0) % tl.cdiv(width, block) == 0):
+            tl.store(bounds + dst * 2, tl.full((), -2, tl.int64))
 
 
-@torch.library.custom_op("pllm::copy_pages", mutates_args={"destination"})
+@torch.library.custom_op("pllm::copy_pages", mutates_args={"destination", "bounds"})
 def copy_pages(
-    source: torch.Tensor, destination: torch.Tensor, sources: torch.Tensor, destinations: torch.Tensor
+    source: torch.Tensor,
+    destination: torch.Tensor,
+    sources: torch.Tensor,
+    destinations: torch.Tensor,
+    bounds: torch.Tensor | None = None,
 ) -> None:
     """Copy the table's active rows, leaving every other destination byte untouched."""
     if not source.is_cuda:
         active = destinations >= 0
+        if bounds is not None:
+            bounds[destinations[active], 0] = -2
         destination.index_copy_(0, destinations[active], source.index_select(0, sources[active]))
         return
     width = source[0].numel()
@@ -40,7 +50,7 @@ def copy_pages(
         # Larger tiles avoid thousands of idle blocks in masked optimizer fallback copies.
         block = 2048
         _copy_pages[(len(destinations) * ((width + block - 1) // block),)](
-            source, destination, sources, destinations, source.stride(0), destination.stride(0), width, block
+            source, destination, sources, destinations, bounds, source.stride(0), destination.stride(0), width, block
         )
 
 
@@ -68,7 +78,7 @@ def _append_tail(
         gen = tl.load(generations + lane)
         prev_gen = tl.load(bounds + dst * 2)
         prev_dirty = tl.load(bounds + dst * 2 + 1)
-        dirty = tl.where((prev_gen == gen - 1) | (prev_gen == gen), prev_dirty, capacity)
+        dirty = tl.where((gen >= 0) & ((prev_gen == gen - 1) | (prev_gen == gen)), prev_dirty, capacity)
         first = tl.where(src == dst, length, 0) * width
         end = tl.maximum(length + 1, dirty) * width
         for tile in tl.range(tl.program_id(0), tl.cdiv(end - first, block), tl.num_programs(0)):
@@ -143,7 +153,7 @@ def append_tail(
         src, dst = sources[active], destinations[active]
         gen, length = generations[active], lengths[active]
         prev_gen, prev_dirty = bounds[dst, 0], bounds[dst, 1]
-        dirty = torch.where((prev_gen == gen - 1) | (prev_gen == gen), prev_dirty, capacity)
+        dirty = torch.where((gen >= 0) & ((prev_gen == gen - 1) | (prev_gen == gen)), prev_dirty, capacity)
         # Invalidate before mutating so an interrupted append forces a full-page clear on reuse.
         bounds[dst, 0] = -2
         _write_tail_cpu(pool, rows[active], src, dst, length, dirty)

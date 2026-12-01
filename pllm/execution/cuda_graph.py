@@ -3,86 +3,93 @@
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 
 import torch
 
-from pllm.execution.torch_private import CudaPoolHandle, release_graph_pool_scope
+from pllm.execution.torch_private import (
+    ConditionalWorker,
+    CudaPoolHandle,
+    capture_cleanup,
+    conditional_node,
+    cuda_graph_bindings,
+)
 
-_pool: ContextVar[CudaPoolHandle | None] = ContextVar("conditional_graph_pool", default=None)
-_branch_stream: ContextVar[dict[int, torch.cuda.Stream] | None] = ContextVar("conditional_branch_stream", default=None)
+
+@dataclass
+class _BranchPool:
+    handle: CudaPoolHandle
+    workers: dict[torch.device, ConditionalWorker] = field(default_factory=dict[torch.device, ConditionalWorker])
+
+    def worker(self, device: torch.device) -> ConditionalWorker:
+        if device not in self.workers:
+            self.workers[device] = cuda_graph_bindings().Worker()
+        return self.workers[device]
+
+
+@dataclass(frozen=True)
+class _BranchCapture:
+    device: torch.device
+    owner: ConditionalWorker
+    worker_leased: bool
+
+
+_pool: ContextVar[_BranchPool | None] = ContextVar("conditional_graph_pool", default=None)
+# Nested branches inherit the root graph's lifetime and the lease on its worker.
+_active: ContextVar[_BranchCapture | None] = ContextVar("conditional_branch", default=None)
 
 
 @contextmanager
 def conditional_graph_pool(pool: CudaPoolHandle) -> Generator[None]:
-    """Name the owning pool and serialized branch stream while Torch switches scopes for conditional nodes."""
-    streams: dict[int, torch.cuda.Stream] = {}
-    if torch.cuda.is_available() and torch.cuda.is_initialized():
-        device = torch.cuda.current_device()
-        streams[device] = torch.cuda.Stream(device=device)
-    pool_token = _pool.set(pool)
-    stream_token = _branch_stream.set(streams)
+    """Share a worker across ordered conditional branches captured into this pool."""
+    token = _pool.set(_BranchPool(pool))
     try:
         yield
     finally:
-        _branch_stream.reset(stream_token)
-        _pool.reset(pool_token)
+        _pool.reset(token)
 
 
-def _release_scope() -> None:
-    # Torch's conditional begin/end each reopen the same pool, incrementing its
-    # use count, but CUDAGraph.reset releases only the capture's first reference.
-    # Balance those extra references; the live graph still owns the pool.
-    pool = _pool.get()
-    if pool is not None:
-        release_graph_pool_scope(pool)
-
-
-def _shared_branch_stream(device: torch.device, parent: torch.cuda.Stream) -> torch.cuda.Stream | None:
-    """Return one capture-scoped non-parent stream so serialized IF nodes share allocator and BLAS scratch."""
-    streams = _branch_stream.get()
-    if streams is None:
-        return None
-    index = parent.device_index
-    worker = streams.get(index)
-    if worker is None or worker.cuda_stream == parent.cuda_stream:
-        worker = torch.cuda.Stream(device=device)
-        if worker.cuda_stream == parent.cuda_stream:
-            worker = torch.cuda.Stream(device=device)
-        streams[index] = worker
-    return worker
+@contextmanager
+def _branch_body(owner: ConditionalWorker, device: torch.device, shared: bool) -> Generator[None]:
+    child = torch.cuda.current_stream(device)
+    stream = torch.cuda.ExternalStream(owner.stream(), device=device) if shared else child
+    with capture_cleanup(lambda: owner.collect_workspaces(stream.cuda_stream)):
+        if not shared:
+            yield
+            return
+        stream.wait_stream(child)
+        with capture_cleanup(lambda: child.wait_stream(stream)), torch.cuda.stream(stream):
+            yield
 
 
 @contextmanager
 def device_branch(predicate: torch.Tensor, *, share_stream: bool = False) -> Generator[None]:
-    """Capture a CUDA IF node; cold warmup runs every branch without reading its predicate.
+    """Capture a CUDA IF node. Eager warmup runs every branch without reading its predicate.
 
-    When `share_stream=True` inside `conditional_graph_pool`, the branch body runs on one
-    capture-scoped worker stream joined into the conditional child capture, letting ordered
-    IF nodes reuse a single allocator cache and cuBLAS workspace across lanes and targets.
+    Serialized shared bodies join one exclusive worker into each child capture.
+    A branch nested on that worker runs on Torch's child stream until the outer lease ends.
     """
-    graph = (
-        torch.cuda.CUDAGraph.get_currently_capturing_graph()
-        if predicate.is_cuda and torch.cuda.is_current_stream_capturing()
-        else None
-    )
-    if graph is None:
+    if not predicate.is_cuda:
         yield
         return
-    parent = torch.cuda.current_stream(predicate.device)
-    worker = _shared_branch_stream(predicate.device, parent) if share_stream else None
-    graph.begin_capture_to_if_node(predicate)  # pyright: ignore[reportUnknownMemberType]
-    _release_scope()
-    try:
-        if worker is None:
+    with torch.cuda.device(predicate.device):
+        if not torch.cuda.is_current_stream_capturing():
             yield
+            return
+        graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
+        pool = _pool.get()
+        active = _active.get()
+        if active is None or active.device != predicate.device:
+            owner = pool.worker(predicate.device) if pool is not None else cuda_graph_bindings().Worker()
+            owner.retain_graph()
+            leased = False
         else:
-            child = torch.cuda.current_stream(predicate.device)
-            worker.wait_stream(child)
+            owner, leased = active.owner, active.worker_leased
+        shared = share_stream and pool is not None and not leased
+        with conditional_node(graph, predicate, pool.handle if pool is not None else None):
+            token = _active.set(_BranchCapture(predicate.device, owner, leased or shared))
             try:
-                with torch.cuda.stream(worker):
+                with _branch_body(owner, predicate.device, shared):
                     yield
             finally:
-                child.wait_stream(worker)
-    finally:
-        graph.end_capture_to_conditional_node()  # pyright: ignore[reportUnknownMemberType]
-        _release_scope()
+                _active.reset(token)
