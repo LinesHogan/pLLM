@@ -134,7 +134,9 @@ class SiteMemorySchedule:
         """Run the shared counted scan without changing the authored chunk's shapes."""
         values.update({name: value for name, value in zip(self.update.invariants, invariants, strict=True)})
         values.update(x=x, y=y)
-        result = self.update.counted(PreparedScan(self.update.step, self.update.chunk), count, values)
+        result = self.update.counted(
+            PreparedScan(self.update.step, self.update.chunk), count, values, private_page=True
+        )
         return {name: values[name] for name in _FIELDS}, result.output
 
     def compute(

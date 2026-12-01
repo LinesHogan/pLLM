@@ -639,7 +639,7 @@ class DecodeOverlay:
         )
         if isinstance(chunk, ChunkUpdate):
             assert self.plan is not None
-            result = chunk.counted(self.plan, count, arguments)
+            result = chunk.counted(self.plan, count, arguments, private_page=True)
         elif isinstance(chunk, GradientUpdate):
             result = chunk.advance(arguments, count, batched=False)
         else:
@@ -657,7 +657,7 @@ class DecodeOverlay:
             tails = tuple(self.tail(index, column) for column in columns)
             updated, _ = execute_scan(self.plan, self.read(index, name), tails, invariants, None)
             pool, slot = self.write_page(index, name)
-            copy_pages(updated.unsqueeze(0), pool, self.source, slot.masked_fill(~complete, -1))
+            copy_pages(updated.contiguous().unsqueeze(0), pool, self.source, slot.masked_fill(~complete, -1))
             for field in self.tail_fields:
                 slot = self.table[len(self.pools) + field, index : index + 1].masked_fill(~complete, -1)
                 clear_tail(self.pools[field], self.tail_bounds[field].values, slot)

@@ -8,7 +8,7 @@ from torch._higher_order_ops.associative_scan import associative_scan
 
 from pllm.contracts.tensor_policy import ScanForm
 from pllm.execution.scan_analysis import ScanAnalysis, stage
-from pllm.execution.torch_private import active_scan_rows
+from pllm.execution.torch_private import eager_carry_count, next_scan_inputs, private_scan_inputs
 from pllm.kernels.additive_scan import prefix as additive_prefix
 from pllm.kernels.right_matrix_scan import MatrixPrefixBuffers, launch_prefix as matrix_prefix
 
@@ -71,12 +71,14 @@ class PreparedScan:
         preserve_source: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         if self.analysis is None:
-            # Eager active chunks run on the authored carry, preserving row and invariant views.
-            # CUDA only needs a host decision for an alias. Overlay publication owns its source
-            # separately and always computes speculative updates in private storage.
+            # An ordinary CPU count can skip speculative copies for active chunks.
+            # Keep mapped and device counts in Torch throughout the scan.
             active_rows = (
-                active_scan_rows(valid_rows, carry, (*over, *invariants))
-                if valid_rows is not None and not preserve_source
+                int(valid_rows)
+                if valid_rows is not None
+                and not preserve_source
+                and valid_rows.device.type == "cpu"
+                and eager_carry_count(valid_rows)
                 else 0
             )
             outputs: list[torch.Tensor] = []
@@ -84,10 +86,25 @@ class PreparedScan:
                 # A counted step can mutate its argument even on an inactive chunk.
                 # Keep the incoming state intact until the device selects the update.
                 end = start + self.chunk
-                candidate = carry if valid_rows is None or end <= active_rows else carry.clone()
-                updated, output = self.step(candidate, *(t[start:end] for t in over), *invariants)
-                # A counted selection also separates the next carry from this step's readout views.
-                carry = updated if valid_rows is None else torch.where(end <= valid_rows, updated, carry)
+                rows, fixed = over, invariants
+                candidate = carry
+                speculative = valid_rows is not None and end > active_rows
+                if speculative:
+                    if start == 0:
+                        candidate, *inputs = private_scan_inputs(carry, (*over, *invariants))
+                        rows, fixed = tuple(inputs[: len(over)]), tuple(inputs[len(over) :])
+                    else:
+                        # The preceding where allocated a carry independent of every input.
+                        candidate = carry.clone()
+                updated, output = self.step(candidate, *(t[start:end] for t in rows), *fixed)
+                if valid_rows is None:
+                    carry = updated
+                else:
+                    active = end <= valid_rows
+                    carry = torch.where(active, updated, carry)
+                    if start == 0 and speculative and end < len(over[0]):
+                        future = next_scan_inputs(active, (*over, *invariants), (*rows, *fixed))
+                        over, invariants = future[: len(over)], future[len(over) :]
                 outputs.append(output)
             return carry, tuple(outputs)
         return self.windows(carry, over, invariants, valid_rows, tracing=tracing)

@@ -45,12 +45,23 @@ def copy_pages(
             bounds[destinations[active], 0] = -2
         destination.index_copy_(0, destinations[active], source.index_select(0, sources[active]))
         return
+    # The kernel flattens each page but permits padding between pages.
+    if not source[0].is_contiguous():
+        source = source.contiguous()
     width = source[0].numel()
     if width:
         # Larger tiles avoid thousands of idle blocks in masked optimizer fallback copies.
         block = 2048
         _copy_pages[(len(destinations) * ((width + block - 1) // block),)](
-            source, destination, sources, destinations, bounds, source.stride(0), destination.stride(0), width, block
+            source,
+            destination,
+            sources.contiguous(),
+            destinations.contiguous(),
+            bounds,
+            source.stride(0),
+            destination.stride(0),
+            width,
+            block,
         )
 
 

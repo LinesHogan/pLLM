@@ -121,7 +121,7 @@ struct Registration {
     } else {
       std::function<bool(cudaStream_t)> filter = [id, matches](cudaStream_t stream) {
         bool joined = matches(stream);
-        pllm::WorkspaceScope::observe_allocation(stream, *id, joined);
+        pllm::WorkspaceScope::check_allocation(*id, stream, joined);
         return joined;
       };
       if (replace) {

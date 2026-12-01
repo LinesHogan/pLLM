@@ -1,10 +1,12 @@
 // Exercise Torch's real workspace maps with host sentinels and captured CUDA GEMMs.
 #include "../../pllm/execution/conditional_worker.h"
 #include <ATen/core/CachingHostAllocator.h>
+#include <ATen/ops/empty.h>
 #include <ATen/ops/mm.h>
 #include <c10/cuda/CUDAEvent.h>
 #include <torch/csrc/utils/pybind.h>
 #include <atomic>
+#include <future>
 #include <pybind11/stl.h>
 
 namespace {
@@ -43,12 +45,13 @@ class Probe {
 
   uintptr_t scoped_address(bool clear, bool fail) {
     auto& cache = at::cuda::cublas_handle_stream_to_workspace();
-    pllm::ScopedWorkspaceCache scope(cache, c10::DeviceType::CPU, nullptr, [this] { return this; });
-    auto owner = scope.install(reinterpret_cast<cudaStream_t>(this), 8, retained_, allocator_);
+    std::atomic<bool> cleared{false};
+    pllm::ScopedWorkspaceCache scope(cache, c10::DeviceType::CPU, nullptr, cleared);
+    auto owner = scope.install(this, reinterpret_cast<cudaStream_t>(this), 8, retained_, allocator_);
     if (clear) {
       at::cuda::clearCublasWorkspaces();
       // Reinstallation during the same scope must never resurrect a cleared eager entry.
-      owner = scope.install(reinterpret_cast<cudaStream_t>(this), 8, retained_, allocator_);
+      owner = scope.install(this, reinterpret_cast<cudaStream_t>(this), 8, retained_, allocator_);
     }
     TORCH_CHECK(!fail, "body failed");
     return reinterpret_cast<uintptr_t>(owner->data.get());
@@ -81,7 +84,7 @@ std::vector<uintptr_t> workspace_addresses() {
 }
 
 std::vector<uintptr_t> joined_mm(uintptr_t side, const at::Tensor& left,
-                                 const at::Tensor& right, at::Tensor out, bool raw) {
+                                 const at::Tensor& right, at::Tensor out, bool raw, bool stream_clear) {
   auto body = c10::cuda::getCurrentCUDAStream();
   auto stream = c10::cuda::getStreamFromExternal(reinterpret_cast<cudaStream_t>(side), body.device_index());
   c10::cuda::CUDAEvent fork, join;
@@ -94,12 +97,58 @@ std::vector<uintptr_t> joined_mm(uintptr_t side, const at::Tensor& left,
   });
   if (raw) {
     (void)at::cuda::getCurrentCUDABlasHandle();
+    if (stream_clear) {
+      at::cuda::clearCublasWorkspacesForStream(stream.stream());
+    } else {
+      at::cuda::clearCublasWorkspaces();
+    }
+    return {};
   }
-  at::mm_out(out, left, right);
+  auto temporary = at::empty(out.sizes(), out.options());
+  at::mm_out(temporary, left, right);
+  out.copy_(temporary);
   auto addresses = workspace_addresses();
   at::cuda::clearCublasWorkspaces();
   return addresses;
 }
+
+// The pool keeps the same std::thread (and its cuBLAS handle) for eager
+// warmup and capture. Only the submitting thread forks and rejoins the stream.
+class ThreadMatmul {
+ public:
+  std::vector<uintptr_t> run(uintptr_t side, const at::Tensor& left, const at::Tensor& right,
+                             at::Tensor out, bool joined) {
+    auto body = c10::cuda::getCurrentCUDAStream();
+    auto stream = c10::cuda::getStreamFromExternal(reinterpret_cast<cudaStream_t>(side), body.device_index());
+    c10::cuda::CUDAEvent fork, join;
+    if (joined) {
+      fork.record(body);
+      fork.block(stream);
+    }
+    auto rejoin = c10::make_scope_exit([&] {
+      if (joined) {
+        join.record(stream);
+        join.block(body);
+      }
+    });
+    auto gemm = std::make_shared<std::packaged_task<std::vector<uintptr_t>()>>([&] {
+      c10::cuda::CUDAStreamGuard guard(stream);
+      at::mm_out(out, left, right);
+      auto addresses = workspace_addresses();
+      if (joined) {
+        at::cuda::clearCublasWorkspaces();
+      }
+      return addresses;
+    });
+    auto result = gemm->get_future();
+    worker_.run([gemm] { (*gemm)(); });
+    return result.get();
+  }
+
+ private:
+  c10::ThreadPool worker_{1};
+};
+
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
@@ -113,6 +162,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   module.def("open_blas_workspace", [] { (void)at::cuda::getCurrentCUDABlasHandle(); });
   module.def("workspace_addresses", &workspace_addresses);
   module.def("joined_mm", &joined_mm);
+  pybind11::class_<ThreadMatmul>(module, "ThreadMatmul")
+      .def(pybind11::init<>())
+      .def("run", &ThreadMatmul::run, pybind11::call_guard<pybind11::gil_scoped_release>());
   module.def("frees", [] { return frees.load(); });
   // Host pool bookkeeping can also run without allocating any pinned memory.
   module.def("begin_host", [](c10::MempoolId_t pool) {

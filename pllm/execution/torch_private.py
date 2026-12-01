@@ -21,7 +21,14 @@ import torch
 import triton
 from torch import _decomp
 from torch._C._dynamo.guards import compute_overlapping_tensors
-from torch._C._functorch import get_unwrapped, is_batchedtensor, is_functorch_wrapped_tensor
+from torch._C._functorch import (
+    _add_batch_dim,  # pyright: ignore[reportPrivateUsage]
+    get_unwrapped,
+    is_batchedtensor,
+    is_functorch_wrapped_tensor,
+    maybe_get_bdim,
+    maybe_get_level,
+)
 from torch._dynamo.convert_frame import _bytecode_hooks  # pyright: ignore[reportPrivateUsage]
 from torch._dynamo.utils import CleanupManager
 from torch._functorch import compile_utils
@@ -129,17 +136,113 @@ def scan_storage(value: torch.Tensor) -> torch.UntypedStorage:
     return _unwrapped(value).untyped_storage()
 
 
-def active_scan_rows(count: torch.Tensor, carry: torch.Tensor, inputs: tuple[torch.Tensor, ...]) -> int:
-    """Chunks below the smallest concrete lane count may update the authored carry in place."""
-    if torch.compiler.is_compiling():
-        return 0
-    while is_batchedtensor(count):
-        count = get_unwrapped(count)
-    if not eager_carry_count(count) or not count.numel():
-        return 0
-    if count.is_cuda and all(scan_storage(carry) != scan_storage(value) for value in inputs):
-        return 0
-    return int(count.min() if count.ndim else count)
+def _batch_strides(value: torch.Tensor) -> dict[int, tuple[int, int]]:
+    """Size and byte stride of each hidden vmap dimension."""
+    dims: dict[int, tuple[int, int]] = {}
+    while is_batchedtensor(value):
+        level, dim = maybe_get_level(value), maybe_get_bdim(value)
+        value = get_unwrapped(value)
+        dims[level] = value.size(dim), value.stride(dim) * value.element_size()
+    return dims
+
+
+def _scan_base(source: torch.Tensor) -> torch.Tensor:
+    """Expose batch dimensions and physical values while retaining the view's gradient path."""
+    while is_batchedtensor(source):
+        source = get_unwrapped(source)
+    if (
+        source._base is not None
+        and source._base.dtype == source.dtype
+        and source.requires_grad == source._base.requires_grad
+    ):
+        source = source._base
+    if source.is_conj():
+        source = source.conj()
+    if source.is_neg():
+        source = source._neg_view()  # pyright: ignore[reportPrivateUsage]
+    return source
+
+
+def _clone_scan_span(
+    views: list[torch.Tensor], shape: tuple[int, ...], common: tuple[int, ...], first: int, stop: int, alignment: int
+) -> torch.Tensor:
+    source = _scan_base(min(views, key=lambda t: (not t.requires_grad, t.element_size())))
+    unit = source.element_size()
+    width, tail = divmod(stop - first, unit)
+    backing = source.as_strided((*shape, width), (*tuple(s // unit for s in common), 1), first // unit)
+    padded = (stop - first + alignment - 1) // alignment * alignment
+    if width * unit == padded:
+        return backing.clone(memory_format=torch.contiguous_format)
+    private = torch.nn.functional.pad(backing, (0, padded // unit - width))
+    if tail:
+        # A narrower dtype view can extend past the final whole source element.
+        narrow = _scan_base(min(views, key=torch.Tensor.element_size))
+        size = narrow.element_size()
+        start = first + width * unit
+        suffix = narrow.as_strided((*shape, tail // size), (*tuple(s // size for s in common), 1), start // size)
+        private.view(narrow.dtype).narrow(-1, width * unit // size, tail // size).copy_(suffix)
+    return private
+
+
+@torch.compiler.allow_in_graph  # pyright: ignore[reportUnknownMemberType]
+def private_scan_inputs(carry: torch.Tensor, inputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+    """Clone the carry and rebase its input views onto the same private storage."""
+    storage = scan_storage(carry)
+    group = (carry, *inputs)
+    aliases = [i for i, t in enumerate(inputs, start=1) if scan_storage(t) == storage]
+    if not aliases:
+        return (carry.clone(), *inputs)
+
+    aliases.insert(0, 0)
+    views = [group[i] for i in aliases]
+    # Express view extents in bytes so dtype views retain their own offsets.
+    # Common batch strides advance all views together. Different strides
+    # (including a broadcast lane) need room for the relative displacement.
+    dims = [_batch_strides(t) for t in views]
+    sizes = {level: size for layout in dims for level, (size, _) in layout.items()}
+    levels = sorted(sizes)
+    shape = tuple(sizes[level] for level in levels)
+    strides = [tuple(layout.get(level, (0, 0))[1] for level in levels) for layout in dims]
+    alignment = max(t.element_size() for t in views)
+    common = tuple(min(axis) // alignment * alignment for axis in zip(*strides, strict=True))
+    offsets = [int(t.storage_offset()) * t.element_size() for t in views]
+    first = min(offsets) // alignment * alignment
+    stop = max(
+        (
+            offset
+            + (1 + sum((size - 1) * stride for size, stride in zip(t.shape, t.stride(), strict=True)))
+            * t.element_size()
+            + sum((size - 1) * (stride - base) for size, stride, base in zip(shape, layout, common, strict=True))
+            for t, offset, layout in zip(views, offsets, strides, strict=True)
+            if t.numel()
+        ),
+        default=first,
+    )
+    private = _clone_scan_span(views, shape, common, first, stop, alignment)
+    result = list(group)
+    for i, t, offset, layout in zip(aliases, views, offsets, strides, strict=True):
+        size = t.element_size()
+        typed = private if private.dtype == t.dtype else private.view(t.dtype)
+        batch = tuple(s + (a - b) // size for s, a, b in zip(typed.stride(), layout, common))
+        view = typed.as_strided((*shape, *t.shape), (*batch, *t.stride()), (offset - first) // size)
+        if not t.requires_grad and view.requires_grad:
+            view = view.detach()
+        if t.is_conj():
+            view = view.conj()
+        if t.is_neg():
+            view = view._neg_view()  # pyright: ignore[reportPrivateUsage]
+        for level in levels:
+            view = _add_batch_dim(view, 0, level)
+        result[i] = view
+    return tuple(result)
+
+
+@torch.compiler.allow_in_graph  # pyright: ignore[reportUnknownMemberType]
+def next_scan_inputs(
+    active: torch.Tensor, inputs: tuple[torch.Tensor, ...], private: tuple[torch.Tensor, ...]
+) -> tuple[torch.Tensor, ...]:
+    """Later rows observe an accepted in-place update to their shared backing."""
+    return tuple(t if p is t else torch.where(active, p, t) for t, p in zip(inputs, private, strict=True))
 
 
 def counted_carry_write(
