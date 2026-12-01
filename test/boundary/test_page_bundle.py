@@ -67,7 +67,19 @@ class _TailUpdates:
 
     def append_first_row(self, write, value, *, known_generation=True):
         roots = self.arena.lazy_roots((write,), self.indices, write.after_refs)
-        batch = TensorBatch(
+        batch = self.batch(write, roots)
+        generations = self.arena.write_generations(write, self.resource)
+        if self.row.is_cuda:
+            self.decode.reserve()
+        self.decode.prepare(batch, (self.identity,), generations if known_generation else None)
+        for field in self.decode.tail_fields:
+            self.decode.append(field, slice(0, 1), self.row * value, self.length)
+        slots = roots.slot_matrix()[1][0]
+        self.pools[-1][slots[-1]] = 1
+        return batch, int(slots[self.field]), generations[0, self.field]
+
+    def batch(self, write, roots):
+        return TensorBatch(
             self.selection,
             roots,
             write.after_refs,
@@ -78,15 +90,6 @@ class _TailUpdates:
             unclaimed_field_slots=roots.unclaimed_field_slots,
             tail_bounds=roots.tail_bounds,
         )
-        generations = self.arena.write_generations(write, self.resource)
-        if self.row.is_cuda:
-            self.decode.reserve()
-        self.decode.prepare(batch, (self.identity,), generations if known_generation else None)
-        for field in self.decode.tail_fields:
-            self.decode.append(field, slice(0, 1), self.row * value, self.length)
-        slots = roots.slot_matrix()[1][0]
-        self.pools[-1][slots[-1]] = 1
-        return batch, int(slots[self.field]), generations[0, self.field]
 
     def extend(self, writer, write, batch, slot, monkeypatch):
         if writer in ("serial", "tile"):
@@ -168,6 +171,45 @@ def _admit(arena, count: int = 2):
         arena.write_field(write, index, F0).fill_(index + 1)
     receipt = arena.publish(write)
     return receipt.after_refs
+
+
+def test_repeated_private_serial_update_never_reads_device_count(device_name, monkeypatch):
+    device = torch.device(device_name)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    updates = _TailUpdates(device, monkeypatch)
+    write = updates.transition()
+    roots = updates.arena.lazy_roots((write,), updates.indices, write.after_refs)
+    batch = updates.batch(write, roots)
+    math = updates.math
+    monkeypatch.setattr(type(math), "chunk_offset", lambda *_: None)
+    operand = ProjectionOperands(
+        updates.identity,
+        math.targets[0],
+        HiddenPhase.DECODE,
+        updates.row,
+        updates.row,
+        updates.row,
+        updates.length.new_zeros((), dtype=torch.bool),
+        updates.row,
+    )
+    plan = math.chunk.prepare(math.inputs(operand, dict(zip(math.buffers, (p[0] for p in updates.pools), strict=True))))
+    slots = np.repeat(roots.slot_matrix()[1].T, 5, axis=1)
+
+    def forbid_read(*_):
+        pytest.fail("serial update read its device count")
+
+    with torch.no_grad(), monkeypatch.context() as guard:
+        guard.setattr(torch.Tensor, "item", forbid_read)
+        guard.setattr(torch.Tensor, "__bool__", forbid_read)
+        results = OverlayBatch(math).serial((operand,) * 5, 0, slots, updates.pools, batch, plan)
+    assert [int(result.trained_rows) for result in results] == [0, 0, 0, 4, 0]
+    carry = updates.pools[0][slots[0, 0]]
+    expected = carry.new_full(carry.shape, 4 * 1e-3)
+    torch.testing.assert_close(carry, expected, atol=0, rtol=0)
+    torch.testing.assert_close(results[-1].output, expected, atol=0, rtol=0)
+    updates.arena.abort(write)
+    updates.arena.retire(updates.refs)
 
 
 def test_copy_on_write_transition_keeps_the_pinned_version_unchanged() -> None:

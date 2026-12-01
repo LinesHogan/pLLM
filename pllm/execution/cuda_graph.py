@@ -54,13 +54,12 @@ def conditional_graph_pool(pool: CudaPoolHandle) -> Generator[None]:
 def _branch_body(owner: ConditionalWorker, device: torch.device, shared: bool) -> Generator[None]:
     child = torch.cuda.current_stream(device)
     stream = torch.cuda.ExternalStream(owner.stream(), device=device) if shared else child
-    with capture_cleanup(lambda: owner.collect_workspaces(stream.cuda_stream)):
+    with captured_blas(owner):
         if not shared:
-            with captured_blas(owner):
-                yield
+            yield
             return
         stream.wait_stream(child)
-        with capture_cleanup(lambda: child.wait_stream(stream)), torch.cuda.stream(stream), captured_blas(owner):
+        with capture_cleanup(lambda: child.wait_stream(stream)), torch.cuda.stream(stream):
             yield
 
 

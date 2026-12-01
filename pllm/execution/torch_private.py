@@ -20,11 +20,12 @@ from uuid import UUID
 import torch
 import triton
 from torch import _decomp
-from torch._C._functorch import is_functorch_wrapped_tensor
+from torch._C._dynamo.guards import compute_overlapping_tensors
+from torch._C._functorch import get_unwrapped, is_functorch_wrapped_tensor
 from torch._dynamo.convert_frame import _bytecode_hooks  # pyright: ignore[reportPrivateUsage]
 from torch._dynamo.utils import CleanupManager
 from torch._functorch import compile_utils
-from torch._higher_order_ops.triton_kernel_wrap import triton_kernel_wrapper_mutation
+from torch._higher_order_ops.triton_kernel_wrap import triton_kernel_wrapper_functional, triton_kernel_wrapper_mutation
 from torch._library.custom_ops import CustomOpDef as CustomOpDef, _maybe_get_opdef  # pyright: ignore[reportPrivateUsage]
 from torch._ops import OpOverload, OpOverloadPacket, _OpNamespace, _Ops  # pyright: ignore[reportPrivateUsage]
 from torch._subclasses.fake_tensor import DynamicOutputShapeException, FakeTensor, FakeTensorMode as FakeTensorMode
@@ -107,19 +108,47 @@ def release_compilation(cleanups: tuple[int, ...]) -> None:
             CleanupManager.instance._remove_id(key)  # pyright: ignore[reportPrivateUsage]
 
 
-def eager_carry_count(value: torch.Tensor, *, cuda: bool) -> bool:
+def eager_carry_count(value: torch.Tensor) -> bool:
     """A concrete count may guard a version-sensitive eager write outside mapped or captured math."""
     if isinstance(value, FakeTensor) or is_functorch_wrapped_tensor(value) or torch.compiler.is_compiling():
         return False
-    if cuda and value.is_cuda:
+    if value.is_cuda:
         with torch.cuda.device(value.device):
             return not torch.cuda.is_current_stream_capturing()
     return value.device.type == "cpu"
 
 
+def _unwrapped(value: torch.Tensor) -> torch.Tensor:
+    while is_functorch_wrapped_tensor(value):
+        value = get_unwrapped(value)
+    return value
+
+
+def counted_carry_write(
+    source: torch.Tensor, target: torch.Tensor, trained: torch.Tensor, complete: bool | None
+) -> bool:
+    """A fresh destination always inherits. Skip empty updates to a saved view's version counter."""
+    if complete is True or torch.compiler.is_compiling():
+        return True
+    trained = _unwrapped(trained)
+    if complete is None and not eager_carry_count(trained):
+        return True
+    source, target = _unwrapped(source), _unwrapped(target)
+    if target is not source and (
+        target.untyped_storage() != source.untyped_storage()
+        or not compute_overlapping_tensors([source, target], symbolic=False)
+    ):
+        return True
+    if complete is not None:
+        return complete
+    # Outside vmap this is already a scalar. A mapped copy writes the version
+    # counter shared by every lane, so skip it when every lane is inactive.
+    return bool(trained if trained.ndim == 0 else trained.any())
+
+
 class _WorkspaceScope(Protocol):
-    def refresh(self) -> None: ...
-    def check(self) -> None: ...
+    def enter_op(self, may_use_blas: bool) -> None: ...
+    def leave_op(self, success: bool) -> None: ...
     def close(self) -> None: ...
 
 
@@ -129,11 +158,40 @@ class ConditionalWorker(Protocol):
     def stream(self) -> int: ...
     def retain_graph(self) -> None: ...
     def workspaces(self) -> _WorkspaceScope: ...
-    def collect_workspaces(self, stream: int) -> None: ...
+
+
+# Torch tags pointwise and view operators. These other overload families use
+# copy, indexing and initialization kernels, including their in-place variants.
+_blas_free_aten = frozenset(
+    "copy _to_copy _foreach_copy _reshape_copy split_copy unbind_copy narrow_copy split_with_sizes_copy "
+    "clone contiguous cat stack empty empty_like empty_strided new_empty new_empty_strided fill full full_like "
+    "new_full zero zeros zeros_like new_zeros ones ones_like new_ones arange index _unsafe_index index_select "
+    "index_put _index_put_impl index_add index_copy index_fill gather scatter scatter_add scatter_reduce take "
+    "take_along_dim masked_select masked_scatter masked_fill any all".split()
+)
+_blas_free_kernels = frozenset(
+    "pllm::copy_pages pllm::append_tail pllm::clear_tail pllm::gather_rows pllm::host_rows "
+    "pllm::routed_tap_copy pllm::masked_patch_add_into pllm::additive_prefix pllm::paged_adamw".split()
+)
+
+
+def _may_use_blas(func: Callable[..., object]) -> bool:
+    if not isinstance(func, OpOverload):
+        return func not in (triton_kernel_wrapper_mutation, triton_kernel_wrapper_functional)
+    if func.namespace != "aten":
+        return func.name() not in _blas_free_kernels
+    name = func.name().removeprefix("aten::").partition(".")[0].removesuffix("_")
+    return not (
+        func.is_view
+        or torch.Tag.pointwise in func.tags
+        or torch.Tag.view_copy in func.tags
+        or torch.Tag.inplace_view in func.tags
+        or name in _blas_free_aten
+    )
 
 
 class _CapturedBlas(TorchDispatchMode):
-    """Reclaim both workspace entries before each operator if an intervening flush erased them."""
+    """Retain scratch on each stream before an operator can call a BLAS library."""
 
     supports_higher_order_operators = True
 
@@ -154,9 +212,13 @@ class _CapturedBlas(TorchDispatchMode):
         args: tuple[object, ...] = (),
         kwargs: dict[str, object] | None = None,
     ) -> object:
-        self.scope.refresh()
-        result = func(*args, **(kwargs or {}))
-        self.scope.check()
+        self.scope.enter_op(_may_use_blas(func))
+        try:
+            result = func(*args, **(kwargs or {}))
+        except BaseException:
+            self.scope.leave_op(False)
+            raise
+        self.scope.leave_op(True)
         return result
 
 
@@ -196,9 +258,17 @@ def cuda_graph_bindings() -> _CudaGraphBindings:
 
 
 def _has_cuda_headers(includes: list[str]) -> bool:
-    return all(
-        any((Path(path) / name).is_file() for path in includes) for name in ("cuda_runtime.h", "crt/host_config.h")
+    # CUDAContextLight.h pulls in the math libraries as well as the runtime.
+    headers = (
+        "cuda_runtime.h",
+        "cuda_runtime_api.h",
+        "crt/host_config.h",
+        "cublas_v2.h",
+        "cublasLt.h",
+        "cusparse.h",
+        "cusolverDn.h",
     )
+    return all(any((Path(path) / name).is_file() for path in includes) for name in headers)
 
 
 def load_graph_extension(source: Path, name: str) -> ModuleType:
@@ -236,7 +306,7 @@ def load_graph_extension(source: Path, name: str) -> ModuleType:
                     break
             includes = [*includes, *toolkit_includes] if runtime.is_file() else toolkit_includes
             if not _has_cuda_headers(includes):
-                raise RuntimeError("CUDA headers must include cuda_runtime.h and crt/host_config.h.")
+                raise RuntimeError("Install the CUDA runtime, compiler, cuBLAS, cuSPARSE and cuSOLVER headers.")
         if runtime.is_file():
             cuda_libraries = [str(runtime), f"-Wl,-rpath,{runtime.parent}"]
         else:
@@ -290,7 +360,7 @@ class _ConditionalPool:
     bindings: _CudaGraphBindings
 
     @contextmanager
-    def switch(self, capture: int, parent_capture: int) -> Generator[None]:
+    def switch(self, capture: int, parent_capture: int) -> Generator[Callable[[], None]]:
         device = self.bindings.mark_device(self.device, self.handle, capture)
         host = self.bindings.mark_host(self.device, self.handle, capture)
 
@@ -304,13 +374,16 @@ class _ConditionalPool:
                 if device is not None:
                     settle(device, partial(self.bindings.release_device, self.device, self.handle), failed)
 
+        def complete() -> None:
+            finish(False)
+            # Torch installed its stock filter on the child (or restored parent).
+            # Route native allocations through the workspace guard between switches.
+            if device is not None:
+                self.bindings.mark_device(self.device, self.handle, self.bindings.capture_id())
+
         with _on_capture_failure(lambda _: finish(True)):
-            yield
-        finish(False)
-        # Torch just installed its stock filter on the child (or restored parent).
-        # Route native allocations through the workspace guard between switches.
-        if device is not None:
-            self.bindings.mark_device(self.device, self.handle, self.bindings.capture_id())
+            yield complete
+        complete()
 
 
 @contextmanager
@@ -331,10 +404,16 @@ def conditional_node(
             torch.cuda.set_stream(parent)
 
     def finish(child_capture: int) -> None:
-        with torch.cuda.device(pool.device), ExitStack() as cleanup:
-            with _on_capture_failure(lambda _: restore()):
+        def unwind_unmarked(_: BaseException) -> None:
+            # Marker setup failed before Torch's end call. A successful native
+            # unwind reopens each allocator just like a successful end.
+            child.unwind()
+            complete_switch()
+
+        with torch.cuda.device(pool.device), capture_cleanup(restore), ExitStack() as cleanup:
+            with _on_capture_failure(unwind_unmarked):
                 cleanup.enter_context(pool.switch(child_capture, parent_capture))
-            with capture_cleanup(restore), _on_capture_failure(lambda _: child.unwind()):
+            with _on_capture_failure(lambda _: child.unwind()):
                 graph.end_capture_to_conditional_node()  # pyright: ignore[reportUnknownMemberType]
 
     with ExitStack() as node:
@@ -347,7 +426,7 @@ def conditional_node(
             else:
                 node.enter_context(capture_cleanup(partial(finish, capture)))
 
-        with pool.switch(parent_capture, parent_capture), capture_cleanup(entered):
+        with pool.switch(parent_capture, parent_capture) as complete_switch, capture_cleanup(entered):
             graph.begin_capture_to_if_node(predicate)  # pyright: ignore[reportUnknownMemberType]
         yield
 

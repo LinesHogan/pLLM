@@ -159,7 +159,9 @@ class OverlayBatch:
                 results.append(math.result(operand, values))
             elif offset is None:
                 count = values["_pending_length"].new_full((), len(operand.hidden))
-                results.append(chunk.counted(chunk.prepare(arguments), count, arguments, destinations))
+                results.append(
+                    chunk.counted(chunk.prepare(arguments), count, arguments, destinations, private_page=True)
+                )
             else:
                 results.append(chunk.contiguous(arguments, plan, offset, destinations))
         return tuple(results)

@@ -37,7 +37,7 @@ from pllm.execution.scan_analysis import chunk_readout
 from pllm.execution.scan_execution import PreparedScan, Step
 from pllm.execution.tensor_frame import OverlayEntry, OverlayTargetResult, TensorFrame, Tensors, UpdateOutput
 from pllm.execution.tensor_program import PoolSGD, TaskOutput, TensorBatch, read_batch
-from pllm.execution.torch_private import MemoryTrace, eager_carry_count
+from pllm.execution.torch_private import MemoryTrace, counted_carry_write
 from pllm.kernels.page_copy import chunk_capacity, prepend_rows
 
 if TYPE_CHECKING:
@@ -114,6 +114,7 @@ class ChunkUpdate:
         destinations: Tensors | None = None,
         *,
         complete: bool | None = None,
+        private_page: bool = False,
     ) -> UpdateOutput:
         """Publish only complete chunks, even when an authored step updates its carry in place."""
         carry, *columns = self.arguments
@@ -125,21 +126,16 @@ class ChunkUpdate:
         positions = torch.arange(len(rows[0]), device=length.device) + length
         trained = valid // self.chunk * self.chunk
         updated, outputs = execute_scan(
-            plan, values[carry], joined, tuple(values[name] for name in self.invariants), trained
+            plan, values[carry], joined, tuple(values[name] for name in self.invariants), trained, preserve_source=True
         )
         dest = values if destinations is None else destinations
-        if carry in dest:
-            source, target = values[carry], dest[carry]
-            # A fresh page must inherit even an unchanged carry. An identical view
-            # already has that value and a copy would invalidate saved autograd inputs.
-            write = True
-            if complete is False or (
-                complete is None and eager_carry_count(trained, cuda=destinations is not None or source.requires_grad)
-            ):
-                if target is source or (not source.is_meta and target.is_set_to(source)):
-                    write = bool(trained) if complete is None else complete
-            if write:
-                target.copy_(updated)
+        # The serial writer owns its private page, so a masked no-grad write
+        # there can reuse the device result without inspecting the count.
+        if carry in dest and (
+            (private_page and not torch.is_grad_enabled())
+            or counted_carry_write(values[carry], dest[carry], trained, complete)
+        ):
+            dest[carry].copy_(updated)
         remaining = save_tail(
             tuple(dest[f"_pending_rows_{name}"] for name in columns), joined, dest["_pending_length"], valid, trained
         )

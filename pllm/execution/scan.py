@@ -288,6 +288,8 @@ def execute_scan(
     over: tuple[torch.Tensor, ...],
     invariants: tuple[torch.Tensor, ...],
     valid_rows: torch.Tensor | None,
+    *,
+    preserve_source: bool = False,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
     """Execute a selected plan, funding opaque workspace at the prepared input frontier."""
     if carry.is_meta:
@@ -296,7 +298,7 @@ def execute_scan(
         if prepared.analysis is not None:
             return state.clone(), tuple(output.clone() for output in outputs)
         return state, outputs
-    return prepared(carry, over, invariants, valid_rows)
+    return prepared(carry, over, invariants, valid_rows, preserve_source=preserve_source)
 
 
 def prepare_scan(
