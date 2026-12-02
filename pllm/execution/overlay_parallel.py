@@ -84,6 +84,9 @@ def _narrows_float(source: torch.Tensor, result: torch.Tensor) -> bool:
 
 def _partial_role(name: str, a: Node, roles: Mapping[Node, ShardRole]) -> Literal["partial"] | None:
     """Return 'partial' only when an op produces or linearly preserves an additive rank-local sum."""
+    op = a.target
+    if not isinstance(op, OpOverload) or op._schema.is_mutable:  # pyright: ignore[reportPrivateUsage]
+        return None
     result = a.meta.get("val")
     if not isinstance(result, torch.Tensor) or not result.is_floating_point():
         return None
@@ -134,7 +137,7 @@ def _partial_role(name: str, a: Node, roles: Mapping[Node, ShardRole]) -> Litera
     if name == "div":
         return (
             "partial"
-            if a.target in _LINEAR_DIV
+            if op in _LINEAR_DIV
             and a.kwargs.get("rounding_mode") is None
             and input_roles[0] == "partial"
             and all(r is None for r in input_roles[1:])
@@ -210,7 +213,8 @@ def _selected_dimensions(node: Node, ndim: int) -> tuple[int, ...]:
 
 
 def _tuple_roles(node: Node, axes: tuple[int | None, ...], roles: Mapping[Node, ShardRole]) -> tuple[ShardRole, ...]:
-    label = str(node.target)
+    op = node.target
+    label = str(op)
     inputs = node.all_input_nodes
     if not inputs or any(source not in roles for source in inputs):
         raise _reject(label)
@@ -218,12 +222,14 @@ def _tuple_roles(node: Node, axes: tuple[int | None, ...], roles: Mapping[Node, 
         if any(axis is not None for axis in axes):
             raise _reject(label)
         return axes
-    name = label.split(".")[1] if isinstance(node.target, OpOverload) else ""
+    name = label.split(".")[1] if isinstance(op, OpOverload) else ""
     source = inputs[0]
     role = roles[source]
     if role is None or any(roles[extra] is not None for extra in inputs[1:]):
         raise _reject(label)
     if role == "partial":
+        if not isinstance(op, OpOverload) or op._schema.is_mutable:  # pyright: ignore[reportPrivateUsage]
+            raise _reject(label)
         if name in _PARTITIONS and all(axis is None for axis in axes):
             return tuple("partial" for _ in axes)
         raise _reject(label)

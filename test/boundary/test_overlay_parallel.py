@@ -29,6 +29,17 @@ def _slice_shard(x, w, base):
     return w, cut(x) @ cut(w).T
 
 
+def _narrow(x, w, base):
+    y = x @ w.T
+    return w, torch.mul(x.sum(), torch.ones_like(y, dtype=torch.float16), out=torch.zeros_like(y))
+
+
+def _overwrite(x, w, base):
+    y = x @ w.T
+    ones = torch.ones_like(y)
+    return w, torch.mul(ones, ones, out=y)
+
+
 @pytest.mark.parametrize(
     ("update", "operation"),
     [
@@ -42,6 +53,8 @@ def _slice_shard(x, w, base):
         (lambda x, w, base: (w, (x.half() @ w.half().T).bfloat16().float()), "aten._to_copy"),
         (lambda x, w, base: (w, (x.sum() * torch.ones_like(x @ w.T, dtype=torch.float16)).float()), "aten.mul"),
         (lambda x, w, base: (w, (x.sum() / torch.ones_like(x @ w.T, dtype=torch.float16)).float()), "aten.div"),
+        (_narrow, r"aten\.mul\.out"),
+        (_overwrite, r"aten\.mul\.out"),
         (_slice_shard, "aten.slice"),
         (_select_weight, "output"),
         (lambda x, w, base: ((w if x.shape[-1] == 8 else base), x.float() @ w.T), "output"),
