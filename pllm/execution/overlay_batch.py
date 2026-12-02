@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -13,6 +13,7 @@ import numpy.typing as npt
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+from pllm.contracts.hidden_locator import HiddenPhase
 from pllm.contracts.parameter_overlay import ParameterOverlayOperator, ProjectionOperands
 from pllm.contracts.request_identity import RequestIdentity, RequestKeyField
 from pllm.contracts.semantic_graph import TaskResourceFact
@@ -53,6 +54,39 @@ def store_fields(
 def _tail_fields(math: OverlayTransition) -> tuple[int, ...]:
     # The same field layout repeats at each projection target.
     return tuple(int(field) for field, _ in math.write_contract.prefix_appends if int(field) < len(math.buffers))
+
+
+def _check_ownership(
+    math: OverlayTransition,
+    tail_fields: tuple[int, ...],
+    field_ids: range,
+    writable: npt.NDArray[np.bool_],
+    batch: TensorBatch,
+    lanes: Iterable[tuple[RequestIdentity, HiddenPhase, int]],
+) -> None:
+    """Only a provably incomplete chunk may share its incoming carry."""
+    if writable.all():
+        return
+    chunk = math.chunk
+    error = "raw writable access requires ownership of the requested field"
+    if not isinstance(chunk, ChunkUpdate) or not tail_fields:
+        raise ValueError(error)
+    contract = math.write_contract
+    required = [
+        i
+        for i, field in enumerate(field_ids)
+        if i in tail_fields or math.buffers[i] == "_pending_length" or contract.mode(field).requires_pre_copy
+    ]
+    if not writable[required].all():
+        raise ValueError(error)
+    rows = {row.identity: row for row in batch.selection.rows}
+    for (identity, phase, count), owned in zip(lanes, writable.T, strict=True):
+        if owned.all():
+            continue
+        row = rows[identity]
+        offset = math.chunk_offset(row, count) if row.phase is phase else None
+        if offset is None or offset % chunk.chunk + count >= chunk.chunk:
+            raise ValueError(error)
 
 
 def _restore_tile(
@@ -185,7 +219,14 @@ class OverlayBatch:
         writable = np.full((width, len(indices)), train, dtype=np.bool_)
         if train and roots is not None:
             writable = roots.writable_matrix()[:, field_ids].T
-            self.check_ownership(operands, field_ids, writable, batch)
+            _check_ownership(
+                self.math,
+                self.tail_fields,
+                field_ids,
+                writable,
+                batch,
+                ((op.identity, op.phase, len(op.hidden)) for op in operands),
+            )
         fields = tuple(
             batch.overlay_field_slots(field, indices, roots, writable=bool(owned.all()), tracked=bool(tail_bounds))
             for field, owned in zip(field_ids, writable, strict=True)
@@ -209,39 +250,6 @@ class OverlayBatch:
                     values = self.serial(items, target, tile_slots, tile_writable, pools, batch, tile.plan)
                 results.update(zip(selected, values, strict=True))
         return tuple(results[i] for i in range(len(operands)))
-
-    def check_ownership(
-        self,
-        operands: tuple[ProjectionOperands, ...],
-        field_ids: range,
-        writable: npt.NDArray[np.bool_],
-        batch: TensorBatch,
-    ) -> None:
-        """Only a provably incomplete chunk may share its incoming carry."""
-        if writable.all():
-            return
-        chunk = self.math.chunk
-        error = "raw writable access requires ownership of the requested field"
-        if not isinstance(chunk, ChunkUpdate) or not self.tail_fields:
-            raise ValueError(error)
-        contract = self.math.write_contract
-        required = [
-            i
-            for i, field in enumerate(field_ids)
-            if i in self.tail_fields
-            or self.math.buffers[i] == "_pending_length"
-            or contract.mode(field).requires_pre_copy
-        ]
-        if not writable[required].all():
-            raise ValueError(error)
-        rows = {row.identity: row for row in batch.selection.rows}
-        for lane in np.flatnonzero(~writable.all(axis=0)):
-            operand = operands[int(lane)]
-            row = rows[operand.identity]
-            count = len(operand.hidden)
-            offset = self.math.chunk_offset(row, count) if row.phase is operand.phase else None
-            if offset is None or offset % chunk.chunk + count >= chunk.chunk:
-                raise ValueError(error)
 
     def page_slots(
         self, target: int, slots: Slots, batch: TensorBatch, writable: npt.NDArray[np.bool_]
@@ -609,26 +617,39 @@ class DecodeOverlay:
             row.identity: int(index)
             for row, index in zip(batch.selection.rows, batch.selection.state_indices, strict=True)
         }
-        _, slots = batch.slot_matrix()
+        states = np.asarray([indices[identity] for identity in identities], dtype=np.int64)
+        field_ids = range(self.target * width, (self.target + 1) * width)
+        if isinstance(batch.roots, LazyRoots) and len(states):
+            roots = batch.roots.select(states)
+            writable = roots.writable_matrix()[:, field_ids].T
+            _check_ownership(
+                self.math,
+                self.tail_fields,
+                field_ids,
+                writable,
+                batch,
+                ((identity, HiddenPhase.DECODE, 1) for identity in identities),
+            )
+            _, slots = roots.slot_matrix()
+        else:
+            writable = np.ones((width, len(states)), dtype=np.bool_)
+            slots = batch.slot_matrix()[1][states]
         self.host[width : 2 * width] = -1
         self.write_sequence += 1
         self.host[-2] = self.write_sequence
         self.host[-1, : len(identities)] = 1
-        for i in range(width):
-            field_id = self.target * width + i
-            for lane, identity in enumerate(identities):
-                index = indices[identity]
+        for i, field_id in enumerate(field_ids):
+            for lane, owned in enumerate(writable[i]):
                 self.host[i, lane], self.host[width + i, lane] = batch.overlay_slots(
-                    field_id, int(slots[index, field_id]), True
+                    field_id, int(slots[lane, field_id]), bool(owned)
                 )
         if generations is None:
             self.host[2 * width : -2] = -1
         else:
-            states = [indices[identity] for identity in identities]
             for j, field in enumerate(self.tail_fields):
                 field_id = self.target * width + field
                 self.host[2 * width + j, : len(states)] = self.tail_bounds[field].generations(
-                    slots[states, field_id], generations[states, field_id]
+                    slots[:, field_id], generations[states, field_id]
                 )
         _guard_reused_tails(
             self.math,

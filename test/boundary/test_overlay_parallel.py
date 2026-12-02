@@ -40,6 +40,8 @@ def _slice_shard(x, w, base):
         (lambda x, w, base: (w, (x @ w.T).half().float()), "aten._to_copy"),
         (lambda x, w, base: (w, (x @ w.T).bfloat16().float()), "aten._to_copy"),
         (lambda x, w, base: (w, (x.half() @ w.half().T).bfloat16().float()), "aten._to_copy"),
+        (lambda x, w, base: (w, (x.sum() * torch.ones_like(x @ w.T, dtype=torch.float16)).float()), "aten.mul"),
+        (lambda x, w, base: (w, (x.sum() / torch.ones_like(x @ w.T, dtype=torch.float16)).float()), "aten.div"),
         (_slice_shard, "aten.slice"),
         (_select_weight, "output"),
         (lambda x, w, base: ((w if x.shape[-1] == 8 else base), x.float() @ w.T), "output"),

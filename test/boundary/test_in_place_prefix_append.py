@@ -193,7 +193,7 @@ def test_decode_reuse_fork_and_abort_watermark_recovery() -> None:
     pools = arena.pools[RESOURCE].leased_tensors
     original = arena.root(refs[0]).pages[TAIL]
     for length in range(2):
-        write = arena.prepare_transition(refs, fields=((TAIL, LEN),), copy_fields="defer", in_place_fields=(TAIL,))
+        write = arena.prepare_transition(refs, copy_fields="defer", in_place_fields=(TAIL,))
         prepare_decode(arena, decode, write)
         assert int(decode.table[TAIL, 0]) == int(decode.table[len(pools) + TAIL, 0]) == original.slot_id
         decode.append(TAIL, slice(0, 1), torch.full((1, 3), float(length + 1)), torch.tensor([length]))
@@ -204,7 +204,7 @@ def test_decode_reuse_fork_and_abort_watermark_recovery() -> None:
     expected = torch.tensor([[1.0] * 3, [2.0] * 3, [0.0] * 3, [0.0] * 3])
     torch.testing.assert_close(pools[TAIL][original.slot_id], expected)
     pin = arena.pin_exact(refs)
-    write = arena.prepare_transition(refs, fields=((TAIL, LEN),), copy_fields="defer", in_place_fields=(TAIL,))
+    write = arena.prepare_transition(refs, copy_fields="defer", in_place_fields=(TAIL,))
     prepare_decode(arena, decode, write)
     assert int(decode.table[TAIL, 0]) != int(decode.table[len(pools) + TAIL, 0])
     decode.append(TAIL, slice(0, 1), torch.full((1, 3), 9.0), torch.tensor([2]))
@@ -214,13 +214,13 @@ def test_decode_reuse_fork_and_abort_watermark_recovery() -> None:
     arena.abort(write)
     arena.wait_release(arena.release_pin(pin))
     # Aborting a longer speculative suffix must not preserve its dirty watermark.
-    write = arena.prepare_transition(refs, fields=((TAIL, LEN),), copy_fields="defer", in_place_fields=(TAIL,))
+    write = arena.prepare_transition(refs, copy_fields="defer", in_place_fields=(TAIL,))
     prepare_decode(arena, decode, write)
     for length in (2, 3):
         decode.append(TAIL, slice(0, 1), torch.full((1, 3), 7.0), torch.tensor([length]))
     arena.abort(write)
     assert int(decode.tail_bounds[TAIL].values[original.slot_id, 0]) == -2
-    write = arena.prepare_transition(refs, fields=((TAIL, LEN),), copy_fields="defer", in_place_fields=(TAIL,))
+    write = arena.prepare_transition(refs, copy_fields="defer", in_place_fields=(TAIL,))
     prepare_decode(arena, decode, write)
     decode.append(TAIL, slice(0, 1), torch.full((1, 3), 5.0), torch.tensor([2]))
     pools[LEN][decode.table[len(pools) + LEN, 0]] = 3
@@ -471,13 +471,13 @@ def test_in_place_write_blocks_late_pin_and_abort_restores_exact_snapshot() -> N
     decode = cpu_decode(arena, math, 1)
     pools = arena.pools[RESOURCE].leased_tensors
     for length in range(2):
-        write = arena.prepare_transition(refs, fields=((TAIL, LEN),), copy_fields="defer", in_place_fields=(TAIL,))
+        write = arena.prepare_transition(refs, copy_fields="defer", in_place_fields=(TAIL,))
         prepare_decode(arena, decode, write)
         decode.append(TAIL, slice(0, 1), torch.full((1, 3), float(length + 1)), torch.tensor([length]))
         decode.pools[LEN][decode.table[len(decode.pools) + LEN, :1]] = length + 1
         refs = arena.publish(write).after_refs
     expected = torch.tensor([[1.0] * 3, [2.0] * 3, [0.0] * 3, [0.0] * 3])
-    write = arena.prepare_transition(refs, fields=((TAIL, LEN),), copy_fields="defer", in_place_fields=(TAIL,))
+    write = arena.prepare_transition(refs, copy_fields="defer", in_place_fields=(TAIL,))
     prepare_decode(arena, decode, write)
     with pytest.raises(RuntimeError, match="in-place write"):
         arena.pin_exact(refs)
@@ -489,7 +489,7 @@ def test_in_place_write_blocks_late_pin_and_abort_restores_exact_snapshot() -> N
     finally:
         arena.wait_release(arena.release_pin(pin))
     # Aborting a prepared decode BEFORE append must preserve the committed prefix.
-    write_unused = arena.prepare_transition(refs, fields=((TAIL, LEN),), copy_fields="defer", in_place_fields=(TAIL,))
+    write_unused = arena.prepare_transition(refs, copy_fields="defer", in_place_fields=(TAIL,))
     prepare_decode(arena, decode, write_unused)
     arena.abort(write_unused)
     pin = arena.pin_exact(refs)
@@ -523,9 +523,7 @@ def test_in_place_write_blocks_late_pin_and_abort_restores_exact_snapshot() -> N
     owner_pin = arena.pin_exact(refs)
     try:
         torch.testing.assert_close(arena.borrow_field(owner_pin, refs[0], TAIL), expected)
-        write = arena.prepare_transition(
-            refs, fields=((TAIL, LEN),), copy_fields="defer", in_place_fields=(TAIL,), owner_pin=owner_pin
-        )
+        write = arena.prepare_transition(refs, copy_fields="defer", in_place_fields=(TAIL,), owner_pin=owner_pin)
         prepare_decode(arena, decode, write)
         decode.append(TAIL, slice(0, 1), torch.full((1, 3), 19.0), torch.tensor([2]))
         pools[LEN][decode.table[len(pools) + LEN, 0]] = 3
@@ -550,9 +548,10 @@ def test_reused_tail_needs_a_private_length(reuse_length: bool) -> None:
     arena, math = arena_and_math()
     refs = arena.publish(arena.prepare_admission((RESOURCE,))).after_refs
     decode = cpu_decode(arena, math, 1)
-    fields = (TAIL, LEN) if reuse_length else (TAIL,)
-    write = arena.prepare_transition(refs, fields=(fields,), copy_fields="defer", in_place_fields=fields)
-    with pytest.raises(ValueError, match="private _pending_length"):
+    fields = None if reuse_length else ((LayoutFieldId(0), TAIL, LayoutFieldId(2)),)
+    reuse = (TAIL, LEN) if reuse_length else (TAIL,)
+    write = arena.prepare_transition(refs, fields=fields, copy_fields="defer", in_place_fields=reuse)
+    with pytest.raises(ValueError, match="private _pending_length" if reuse_length else "requires ownership"):
         prepare_decode(arena, decode, write)
     arena.abort(write)
     arena.retire(refs)
@@ -601,7 +600,7 @@ def test_aborting_unexecuted_decode_preserves_raw_tail_suffix(masked_append: boo
     arena.write_field(admission, 0, LEN).fill_(1)
     refs = arena.publish(admission).after_refs
     decode = cpu_decode(arena, math, 1)
-    write = arena.prepare_transition(refs, fields=((TAIL, LEN),), copy_fields="defer", in_place_fields=(TAIL,))
+    write = arena.prepare_transition(refs, copy_fields="defer", in_place_fields=(TAIL,))
     prepare_decode(arena, decode, write)
     if masked_append:
         decode.append(TAIL, slice(0, 1), torch.ones(1, 3), torch.tensor([-1]))
@@ -642,8 +641,8 @@ def append_operand(math: OverlayTransition) -> ProjectionOperands:
     )
 
 
-@pytest.mark.parametrize("tiled", [False, True])
-def test_planned_incomplete_overlay_shares_carry_and_aborts(tiled: bool) -> None:
+@pytest.mark.parametrize("path", ["serial", "tiled", "decode"])
+def test_planned_incomplete_overlay_shares_carry_and_aborts(path: str) -> None:
     arena, math = arena_and_math()
     math = replace(math, visibility=replace(math.visibility, scope="overlay", policy="exact"))
     admission = arena.prepare_admission((RESOURCE,))
@@ -662,8 +661,15 @@ def test_planned_incomplete_overlay_shares_carry_and_aborts(tiled: bool) -> None
     _, slots = batch.slot_matrix()
     carry, tail, target, length = (pool[slot] for pool, slot in zip(pools, slots[0], strict=True))
     operand = append_operand(math)
-    with patch.object(OverlayTile, "batchable", tiled):
-        OverlayBatch(math).run((operand,), 0, (0,), batch)
+    if path == "decode":
+        decode = cpu_decode(arena, math, 1)
+        decode.reserve()
+        decode.prepare(batch, (IDENTITY,), None)
+        assert int(decode.write_page(0, "delta")[1]) == -1
+        decode.run(operand.hidden, operand.desired, operand.embedding, operand.base_weight)
+    else:
+        with patch.object(OverlayTile, "batchable", path == "tiled"):
+            OverlayBatch(math).run((operand,), 0, (0,), batch)
     torch.testing.assert_close(carry, torch.full_like(carry, 7))
     torch.testing.assert_close(tail[:1], operand.hidden)
     torch.testing.assert_close(target[:1], operand.desired)
@@ -677,9 +683,9 @@ def test_planned_incomplete_overlay_shares_carry_and_aborts(tiled: bool) -> None
     arena.retire(refs)
 
 
-@pytest.mark.parametrize("tiled", [False, True])
+@pytest.mark.parametrize("path", ["serial", "tiled", "decode"])
 @pytest.mark.parametrize("deferred", [False, True])
-def test_overlay_carry_ownership_follows_each_selected_state(tiled: bool, deferred: bool) -> None:
+def test_overlay_carry_ownership_follows_each_selected_state(path: str, deferred: bool) -> None:
     arena, math = arena_and_math()
     math = replace(math, visibility=replace(math.visibility, scope="overlay", policy="exact"))
     admission = arena.prepare_admission((RESOURCE, RESOURCE))
@@ -694,14 +700,32 @@ def test_overlay_carry_ownership_follows_each_selected_state(tiled: bool, deferr
     operands = tuple(replace(append_operand(math), identity=identity) for identity in reversed(identities))
     policy = math.write_contract.copy_policy if deferred else None
     invalid = arena.prepare_transition(refs, fields=(fields[0], fields[0]), copy_fields=policy)
+
+    def run(batch: TensorBatch) -> None:
+        if path == "decode":
+            decode = cpu_decode(arena, math, 2)
+            decode.reserve()
+            decode.prepare(batch, tuple(op.identity for op in operands), None)
+            destinations = decode.table[len(math.buffers)]
+            assert destinations[0] >= 0 and destinations[1] == -1
+            decode.run(
+                torch.cat([op.hidden for op in operands]),
+                torch.cat([op.desired for op in operands]),
+                operands[0].embedding,
+                operands[0].base_weight,
+            )
+            complete, pending = decode.outputs[2]
+        else:
+            with patch.object(OverlayTile, "batchable", path == "tiled"):
+                complete, pending = OverlayBatch(math).run(operands, 0, (1, 0), batch)
+        assert int(complete.update_count) == 1 and int(pending.update_count) == 0
+
     with pytest.raises(ValueError, match="requires ownership"):
-        OverlayBatch(math).run(operands, 0, (1, 0), write_batch(arena, invalid, selected))
+        run(write_batch(arena, invalid, selected))
     arena.abort(invalid)
     write = arena.prepare_transition(refs, fields=fields, copy_fields=policy)
     batch = write_batch(arena, write, selected)
-    with patch.object(OverlayTile, "batchable", tiled):
-        complete, pending = OverlayBatch(math).run(operands, 0, (1, 0), batch)
-    assert int(complete.update_count) == 1 and int(pending.update_count) == 0
+    run(batch)
     pool = arena.pools[RESOURCE].leased_tensors[0]
     shared, private = batch.slot_matrix()[1][:, 0]
     torch.testing.assert_close(pool[shared], torch.zeros_like(pool[shared]))
@@ -719,6 +743,10 @@ def test_overlay_cannot_train_through_private_read_pin() -> None:
     pin = arena.pin_exact(refs)
     context = StateTaskContext(selection(refs), arena, pin, ExecutionTrace(arena.plan.schedule), 0)
     batch = read_batch(context, "private", RESOURCE, defer_copies=True)
+    decode = cpu_decode(arena, math, 1)
+    decode.reserve()
+    with pytest.raises(ValueError, match="raw writable access requires ownership of the requested field"):
+        decode.prepare(batch, (IDENTITY,), None)
     with pytest.raises(ValueError, match="requires ownership"):
         OverlayBatch(math).run((append_operand(math),), 0, (0,), batch)
     with pytest.raises(ValueError, match="requires ownership"):
@@ -730,6 +758,29 @@ def test_overlay_cannot_train_through_private_read_pin() -> None:
     values = arena.snapshot(pin, refs[0])
     assert int(values[LEN]) == 0
     torch.testing.assert_close(values[TAIL], torch.full_like(values[TAIL], 91))
+    arena.wait_release(arena.release_pin(pin))
+    arena.retire(refs)
+
+
+def test_private_values_borrows_only_participating_states() -> None:
+    arena, math = arena_and_math()
+    refs = arena.publish(arena.prepare_admission((RESOURCE, RESOURCE))).after_refs
+    pin = arena.pin_exact(refs.take((1,)))
+    write = arena.prepare_transition(refs.take((0,)))
+    private = StateRefs.join((write.after_refs, refs.take((1,))))
+    indices = np.arange(2, dtype=np.int64)
+    rows = label_rows((IDENTITY, replace(IDENTITY, request_id="idle")), [1, 1], [1, 1], [1, 1], 0).row_batch
+    selected = RequestStateSelection(PackedRows(rows, indices), (ResourceSelection(RESOURCE, {}, private, indices),))
+    roots = arena.lazy_roots((write, pin), indices, private)
+    batch = TensorBatch(selected, roots, private, None, field_slots=roots.field_slots)
+    math = replace(math, chunk=None)
+    (values,) = math.private_values(0, (0,), batch, writing=True)
+    values["delta"].fill_(7)
+    torch.testing.assert_close(arena.write_field(write, 0, LayoutFieldId(0)), torch.full_like(values["delta"], 7))
+    with pytest.raises(ValueError, match="requires ownership"):
+        math.private_values(0, (1,), batch, writing=True)
+    assert not arena.snapshot(pin, refs[1])[0].any()
+    arena.abort(write)
     arena.wait_release(arena.release_pin(pin))
     arena.retire(refs)
 
@@ -879,17 +930,13 @@ def test_partial_lane_direct_append_abort_preserves_untouched_lane() -> None:
         decode.prepare(batch, (id0, id1), arena.write_generations(write, RESOURCE))
 
     for length in range(2):
-        write = arena.prepare_transition(
-            refs, fields=((TAIL, LEN), (TAIL, LEN)), copy_fields="defer", in_place_fields=(TAIL,)
-        )
+        write = arena.prepare_transition(refs, copy_fields="defer", in_place_fields=(TAIL,))
         prepare_two(write)
         decode.append(TAIL, slice(0, 2), torch.full((2, 3), float(length + 1)), torch.tensor([length, length]))
         decode.pools[LEN][decode.table[len(decode.pools) + LEN, :2]] = length + 1
         refs = arena.publish(write).after_refs
     expected = torch.tensor([[1.0] * 3, [2.0] * 3, [0.0] * 3, [0.0] * 3])
-    write = arena.prepare_transition(
-        refs, fields=((TAIL, LEN), (TAIL, LEN)), copy_fields="defer", in_place_fields=(TAIL,)
-    )
+    write = arena.prepare_transition(refs, copy_fields="defer", in_place_fields=(TAIL,))
     prepare_two(write)
     # Lane 1 is skipped by length=-1; abort must restore lane 0 and preserve lane 1's committed prefix.
     decode.append(TAIL, slice(0, 2), torch.full((2, 3), 9.0), torch.tensor([2, -1]))
@@ -902,10 +949,10 @@ def test_partial_lane_direct_append_abort_preserves_untouched_lane() -> None:
         arena.wait_release(arena.release_pin(pin))
     # Preparing a second disjoint write B before aborting write A must not lose A's rollback state.
     refs_a, refs_b = refs.take((0,)), refs.take((1,))
-    write_a = arena.prepare_transition(refs_a, fields=((TAIL, LEN),), copy_fields="defer", in_place_fields=(TAIL,))
+    write_a = arena.prepare_transition(refs_a, copy_fields="defer", in_place_fields=(TAIL,))
     prepare_decode(arena, decode, write_a)
     decode.append(TAIL, slice(0, 1), torch.full((1, 3), 9.0), torch.tensor([2]))
-    write_b = arena.prepare_transition(refs_b, fields=((TAIL, LEN),), copy_fields="defer", in_place_fields=(TAIL,))
+    write_b = arena.prepare_transition(refs_b, copy_fields="defer", in_place_fields=(TAIL,))
     prepare_decode(arena, decode, write_b)
     arena.abort(write_a)
     arena.abort(write_b)

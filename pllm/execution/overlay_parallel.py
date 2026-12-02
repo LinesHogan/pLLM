@@ -24,7 +24,7 @@ from pllm.execution.tensor_frame import UpdateOutput
 
 ShardRole = int | Literal["partial"] | None
 _STRUCTURAL = frozenset({"t", "transpose", "permute", "unsqueeze", "squeeze", "detach", "clone", "alias", "_to_copy"})
-_PARTIAL_LINEAR_UNARY = (_STRUCTURAL - {"_to_copy"}) | {"neg", "view", "_unsafe_view", "reshape", "slice"}
+_PARTIAL_LINEAR_UNARY = _STRUCTURAL | {"neg", "view", "_unsafe_view", "reshape", "slice"}
 
 
 def _axis(whole: Argument, local: Argument, size: int) -> int | None:
@@ -94,12 +94,23 @@ def _partial_role(name: str, a: Node, roles: Mapping[Node, ShardRole]) -> Litera
         if isinstance(arg, Node) and isinstance(arg.meta.get("val"), torch.Tensor)
     )
     input_roles = tuple(roles.get(node) for node in tensor_inputs)
+    for node, role in zip(tensor_inputs, input_roles, strict=True):
+        source: torch.Tensor = node.meta["val"]
+        if role == "partial" and (not source.is_floating_point() or _narrows_float(source, result)):
+            return None
     if name in ("mm", "bmm") and len(tensor_inputs) == 2:
         lhs, rhs = tensor_inputs
         lhs_role, rhs_role = input_roles
         lhs_val: torch.Tensor = lhs.meta["val"]
         rhs_val: torch.Tensor = rhs.meta["val"]
-        if lhs_role == lhs_val.ndim - 1 and rhs_role == rhs_val.ndim - 2:
+        if (
+            lhs_role == lhs_val.ndim - 1
+            and rhs_role == rhs_val.ndim - 2
+            and lhs_val.is_floating_point()
+            and rhs_val.is_floating_point()
+            and not _narrows_float(lhs_val, result)
+            and not _narrows_float(rhs_val, result)
+        ):
             return "partial"
         if (lhs_role == "partial" and rhs_role is None) or (lhs_role is None and rhs_role == "partial"):
             return "partial"
@@ -129,9 +140,6 @@ def _partial_role(name: str, a: Node, roles: Mapping[Node, ShardRole]) -> Litera
             and all(r is None for r in input_roles[1:])
             else None
         )
-    if name == "_to_copy" and len(tensor_inputs) == 1:
-        source: torch.Tensor = tensor_inputs[0].meta["val"]
-        return "partial" if source.is_floating_point() and not _narrows_float(source, result) else None
     if name in _PARTIAL_LINEAR_UNARY and len(tensor_inputs) == 1:
         return "partial"
     return None

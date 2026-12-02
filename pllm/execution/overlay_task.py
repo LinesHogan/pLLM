@@ -12,6 +12,7 @@ from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, NamedTuple
 
+import numpy as np
 import torch
 
 from pllm.contracts.hidden_locator import HiddenPhase
@@ -32,6 +33,7 @@ from pllm.contracts.visibility import VisibilitySource
 from pllm.contracts.write_contract import IN_PLACE, OVERWRITE, PREFIX_APPEND, WriteContract
 from pllm.execution.op_contract import authored_write_contract
 from pllm.execution.parameter_projection import parameter_correction
+from pllm.execution.ptts.page_bundle import LazyRoots
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.ptts.slot_pools import Slots
 from pllm.execution.scan import execute_scan, prepare_scan
@@ -709,7 +711,15 @@ class OverlayTransition:
         The task already owns these pages; borrowing their views avoids copying every dense carry twice.
         """
         width = len(self.buffers)
-        field_slots = batch.field_slots if writing else batch.read_field_slots
+        if not indices:
+            return ()
+        if isinstance(batch.roots, LazyRoots):
+            selected = batch.roots.select(np.asarray(indices, dtype=np.int64))
+            field_slots = selected.field_slots if writing else selected.read_field_slots
+            slot_indices = range(len(indices))
+        else:
+            field_slots = batch.field_slots if writing else batch.read_field_slots
+            slot_indices = indices
         fields = tuple(field_slots(target * width + i) for i in range(width))
         invariants = self.invariant_values(target, batch)
 
@@ -727,7 +737,7 @@ class OverlayTransition:
                 },
                 **invariants,
             }
-            for index in indices
+            for index in slot_indices
         )
 
     def chunk_offset(self, row: PackedPhaseRow, count: int) -> int | None:
