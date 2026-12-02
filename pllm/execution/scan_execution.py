@@ -9,6 +9,7 @@ from torch._higher_order_ops.associative_scan import associative_scan
 
 from pllm.contracts.tensor_policy import ScanForm
 from pllm.execution.scan_analysis import ScanAnalysis, stage
+from pllm.execution.torch_private import leaf_or_leaf_view
 from pllm.kernels.additive_scan import prefix as additive_prefix
 from pllm.kernels.right_matrix_scan import MatrixPrefixBuffers, launch_prefix as matrix_prefix
 
@@ -30,7 +31,7 @@ def _has_positive_stride_overlap(carry: torch.Tensor) -> bool:
 
 def _carry_coordinates(carry: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...] | None]:
     """Pack one lane's shared coordinates before cloning or masking a speculative carry."""
-    if torch.is_grad_enabled() and carry.requires_grad and carry.is_leaf:
+    if torch.is_grad_enabled() and carry.requires_grad and leaf_or_leaf_view(carry):
         # A leaf accumulates gradients at logical indices even when they share storage.
         return carry, None
     strides = carry.stride()

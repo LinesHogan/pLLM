@@ -202,11 +202,49 @@ def _input_storage_layout(*inputs: torch.Tensor) -> tuple[tuple[int, int, bool, 
     )
 
 
+@nonstrict_trace
+def _leaf_or_leaf_view(carry: torch.Tensor) -> bool:
+    return carry.is_leaf or (carry._base is not None and carry._base.is_leaf)
+
+
 def _install_view_guard(builder: GuardBuilderBase, guard: Guard, *, code: str) -> None:
     assert isinstance(builder, GuardBuilder)
     builder.add_python_lambda_leaf_guard_to_root(
-        [code], [code], {**_get_closure_vars(), "addresses": _carry_addresses_match, "layout": _input_storage_layout}
+        [code],
+        [code],
+        {
+            **_get_closure_vars(),
+            "addresses": _carry_addresses_match,
+            "layout": _input_storage_layout,
+            "leaf_or_leaf_view": _leaf_or_leaf_view,
+        },
     )
+
+
+def _tensor_inputs(context: ComptimeContext, roots: set[torch.fx.Node]) -> list[GraphArg]:
+    if any(node.op != "placeholder" for node in roots):
+        for node in reversed(context.graph().nodes):
+            if node in roots and node.op != "placeholder":
+                roots.remove(node)
+                roots.update(node.all_input_nodes)
+    return [node.meta["grapharg"] for node in roots if isinstance(node.meta["example_value"], torch.Tensor)]
+
+
+def _guard_leaf_inputs(context: ComptimeContext) -> None:
+    # An otherwise identical input can switch between a leaf and a nonleaf base on a cache hit.
+    carry = cast(torch.fx.Proxy, context.get_local("carry").as_proxy())
+    for arg in _tensor_inputs(context, {carry.node}):
+        source = arg.source
+        assert source is not None
+        code = f"leaf_or_leaf_view({source.name}) == {_leaf_or_leaf_view(cast(torch.Tensor, arg.example))!r}"
+        install_guard(source.make_guard(partial(_install_view_guard, code=code)))
+
+
+def leaf_or_leaf_view(carry: torch.Tensor) -> bool:
+    """Read leaf metadata before AOTAutograd flattens views into graph inputs."""
+    if torch.compiler.is_compiling():
+        comptime(_guard_leaf_inputs)
+    return _leaf_or_leaf_view(carry)
 
 
 def _guard_carry_inputs(context: ComptimeContext) -> None:
@@ -225,14 +263,7 @@ def _guard_carry_inputs(context: ComptimeContext) -> None:
     direct = all(node.op == "placeholder" for node in roots)
     if direct and len(roots) == 1:
         return
-    if not direct:
-        for node in reversed(context.graph().nodes):
-            if node in roots and node.op != "placeholder":
-                roots.remove(node)
-                roots.update(node.all_input_nodes)
-    inputs: list[GraphArg] = [
-        node.meta["grapharg"] for node in roots if isinstance(node.meta["example_value"], torch.Tensor)
-    ]
+    inputs = _tensor_inputs(context, roots)
     if not inputs:
         return
     sources = [arg.source for arg in inputs if arg.source is not None]
