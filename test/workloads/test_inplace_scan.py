@@ -456,6 +456,34 @@ def test_scan_preserves_alias_gradient_edges_and_tangents():
         assert (primal.item(), tangent.item()) == (12, 55)
 
 
+def test_forward_dual_carry_keeps_serial_scan_and_tangent():
+    from pllm.execution.scan import prepare_scan
+
+    def step(w, x):
+        return w + x.sum(0), x + w
+
+    context = ScanContext(TensorPolicy(True), 4, torch.device("cuda"), blas_workspace_bytes=0)
+    prepare = context.bind(prepare_scan)
+    with FakeTensorMode(), torch.autograd.forward_ad.dual_level():
+        w, x = torch.zeros(2, device="cuda:0"), torch.ones(4, 2, device="cuda:0")
+        assert prepare(step, w, (x,), 2).analysis is not None
+        dual = torch.autograd.forward_ad.make_dual(w, torch.ones_like(w))
+        assert not dual.requires_grad
+        plan = prepare(step, dual, (x,), 2)
+        assert plan.analysis is None
+        updated, _ = plan(dual, (x,), (), None)
+        assert torch.autograd.forward_ad.unpack_dual(updated).tangent is not None
+
+    with torch.autograd.forward_ad.dual_level():
+        w = torch.autograd.forward_ad.make_dual(torch.zeros(2), torch.tensor([2.0, 3.0]))
+
+        def run(carry, x):
+            return pllm.scan(step, carry=carry, over=(x,), chunk=2)[0]
+
+        updated = torch.compile(run, backend="eager", fullgraph=True)(w, torch.ones(4, 2))
+        torch.testing.assert_close(torch.autograd.forward_ad.unpack_dual(updated).tangent, torch.tensor([2.0, 3.0]))
+
+
 def test_disjoint_strided_scan_workspace_scales_with_carry_size():
     bank = torch.arange(512 * 512.0).view(512, 512)
     carries = bank[:, :1]
@@ -769,6 +797,71 @@ def test_incomplete_contiguous_chunk_copies_to_transposed_carry(external_storage
     torch.testing.assert_close(result.output, values["x"] @ expected, atol=0, rtol=0)
 
 
+def test_contiguous_tail_reads_transposed_updated_carry():
+    def step(w, x):
+        return w.T, x + w.reshape(-1)[:2]
+
+    chunk = ChunkUpdate(step, 2, ("w", "x"))
+    values = {
+        "w": torch.arange(4.0).view(2, 2),
+        "x": torch.arange(6.0).view(3, 2),
+        "_pending_rows_x": torch.zeros(1, 2),
+        "_pending_length": torch.tensor(0),
+    }
+    reference = {key: value.clone() for key, value in values.items()}
+    plan = chunk.prepare(values)
+    expected = chunk.counted(plan, torch.tensor(3), reference)
+    result = chunk.contiguous(values, plan, 0)
+    torch.testing.assert_close(result.output, expected.output, rtol=0, atol=0)
+    torch.testing.assert_close(values, reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("storage", ("numpy", "slots"))
+def test_contiguous_carry_publication_preserves_tail_gradient(storage):
+    chunk = ChunkUpdate(lambda w, x: (w + 1, x @ w), 2, ("w", "x"))
+    if storage == "numpy":
+        array = np.arange(4, dtype=np.float32).reshape(2, 2)
+        source, target = torch.from_numpy(array), torch.from_numpy(array.T)
+    else:
+        source, target = torch.arange(8.0).view(2, 2, 2).unbind()
+    x = torch.ones(1, 2, requires_grad=True)
+    values = {"w": source, "x": x, "_pending_rows_x": torch.zeros_like(x), "_pending_length": torch.tensor(0)}
+    result = chunk.contiguous(values, chunk.prepare(values), 0, {**values, "w": target})
+    result.output.sum().backward()
+    torch.testing.assert_close(x.grad, torch.tensor([[1.0, 5.0]]), rtol=0, atol=0)
+
+
+def test_incomplete_carry_ignores_singleton_strides():
+    chunk = ChunkUpdate(lambda w, x: (w + 1, x + w), 2, ("w", "x"))
+    a = torch.arange(2.0)
+    source, target = a.view(1, -1), a[:, None].T
+    leaf = torch.ones_like(source, requires_grad=True)
+    saved = (leaf * source).sum()
+    x = torch.ones_like(source)
+    values = {"w": source, "x": x, "_pending_rows_x": torch.zeros_like(x), "_pending_length": torch.tensor(0)}
+    assert source.stride() != target.stride()
+    chunk.counted(chunk.prepare(values), torch.tensor(1), values, {**values, "w": target}, complete=False)
+    assert a._version == 0
+    saved.backward()
+    torch.testing.assert_close(leaf.grad, source, rtol=0, atol=0)
+
+
+def test_counted_chunk_materializes_invariant_readout_before_publishing():
+    chunk = ChunkUpdate(lambda w, x, bias: (w + 10, bias.view_as(x)), 2, ("w", "x"), ("bias",))
+    bias = torch.arange(4.0).reshape(2, 2)
+    x = torch.zeros_like(bias)
+    values = {
+        "w": x.clone(),
+        "x": x,
+        "bias": bias,
+        "_pending_rows_x": torch.zeros(1, 2),
+        "_pending_length": torch.tensor(0),
+    }
+    result = chunk.counted(chunk.prepare(values), torch.tensor(2), values, {**values, "w": bias})
+    assert result.output.tolist() == [[0, 1], [2, 3]]
+    assert bias.tolist() == [[10, 10], [10, 10]]
+
+
 def test_contiguous_chunk_materializes_exclusive_readout_before_publishing():
     def step(w, x):
         return w + 10, w.view_as(x)
@@ -797,19 +890,67 @@ def test_incomplete_contiguous_tail_reads_differentiable_carry():
     torch.testing.assert_close(source.grad, torch.tensor(3.0), atol=0, rtol=0)
 
 
-def test_counted_chunk_preserves_expanded_candidate_aliases():
+@pytest.mark.parametrize("implicit", (True, False))
+def test_counted_chunk_preserves_expanded_candidate_aliases(implicit):
     def step(w, x):
         w[0].add_(1)
         return w, w.view_as(x)
 
     chunk = ChunkUpdate(step, 1, ("w", "x"))
-    source, target = torch.tensor([4.0]).expand(2), torch.empty(2)
+    source = torch.tensor([4.0]).expand(2)
+    target = source if implicit else torch.empty(2)
     x = torch.zeros(1, 2)
     values = {"w": source, "x": x, "_pending_rows_x": x[:0], "_pending_length": torch.tensor(0)}
-    result = chunk.counted(chunk.prepare(values), torch.tensor(1), values, {**values, "w": target})
-    assert source.tolist() == [4, 4]
+    result = chunk.counted(
+        chunk.prepare(values), torch.tensor(1), values, None if implicit else {**values, "w": target}
+    )
+    assert source.tolist() == ([5, 5] if implicit else [4, 4])
     assert target.tolist() == [5, 5]
     assert result.output.tolist() == [[5, 5]]
+
+
+def test_counted_chunk_rejects_inconsistent_expanded_destination():
+    chunk = ChunkUpdate(lambda w, x: (w + x[0], x), 1, ("w", "x"))
+    source = torch.tensor([4.0]).expand(2)
+    x = torch.tensor([[1.0, 2.0]])
+    values = {"w": source, "x": x, "_pending_rows_x": x[:0], "_pending_length": torch.tensor(0)}
+    with pytest.raises(RuntimeError, match="agree across expanded destination axes"):
+        chunk.counted(chunk.prepare(values), torch.tensor(1), values)
+    assert source.tolist() == [4, 4]
+
+
+def test_counted_chunk_keeps_overlapping_unfold_coordinates():
+    def step(w, x):
+        w[0, 1].add_(8)
+        return w, x + w[1, 0]
+
+    chunk = ChunkUpdate(step, 1, ("w", "x"))
+    source = torch.tensor([1.0, 2.0, 3.0]).unfold(0, 2, 1)
+    x = torch.zeros(2)
+    values = {"w": source, "x": x, "_pending_rows_x": x[:0], "_pending_length": torch.tensor(0)}
+    result = chunk.counted(chunk.prepare(values), torch.tensor(2), values)
+    assert result.output.tolist() == [10, 18]
+    assert source.tolist() == [[1, 18], [18, 3]]
+
+
+@pytest.mark.parametrize("backend", ("eager", "aot_eager"))
+def test_known_incomplete_chunk_compiles_for_separate_and_aliased_pages(backend):
+    from pllm.execution.scan_execution import PreparedScan
+
+    chunk = ChunkUpdate(lambda w, x: (w + 1, x + w), 2, ("w", "x"))
+    plan = PreparedScan(chunk.step, 2)
+
+    def run(w, target):
+        x = torch.zeros_like(w)
+        values = {"w": w, "x": x, "_pending_rows_x": x.clone(), "_pending_length": torch.tensor(0)}
+        return chunk.counted(plan, torch.tensor(1), values, {**values, "w": target}, complete=False).output
+
+    compiled = torch.compile(run, backend=backend, fullgraph=True)
+    source = torch.tensor([[1.0, 2.0]])
+    for target in (torch.empty_like(source), source, source.view(1, -1), torch.zeros_like(source)):
+        output = compiled(source, target)
+        torch.testing.assert_close((output, target), (source, source), rtol=0, atol=0)
+        assert source._version == 0
 
 
 @pytest.mark.parametrize("transposed", (True, False), ids=("transposed", "detached"))
@@ -1643,6 +1784,19 @@ def _check_threaded_per_thread_stream_matmul(device):
     _check_threaded_stream_matmul(device, per_thread=True)
 
 
+_DEFAULT_STREAM_RETRY = "Concurrent default-stream BLAS workspace allocation.*retry graph capture"
+
+
+def _live_workspace_addresses(device, pool=None):
+    return {
+        block["address"]
+        for segment in torch.cuda.memory_snapshot(pool, False)
+        if segment["device"] == device.index
+        for block in segment["blocks"]
+        if block["state"] == "active_allocated"
+    }
+
+
 def _check_per_thread_matmul_warmed_inside_branch(device):
     probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
     torch.backends.cuda.cublas_workspace_size(4 << 20)
@@ -1653,20 +1807,11 @@ def _check_per_thread_matmul_warmed_inside_branch(device):
     pred = torch.ones((), dtype=torch.bool, device=device)
     torch.cuda.synchronize(device)
 
-    def active_addresses():
-        return {
-            block["address"]
-            for segment in torch.cuda.memory_snapshot()
-            if segment["device"] == device.index
-            for block in segment["blocks"]
-            if block["state"] == "active_allocated"
-        }
-
     for clear in ("all", "stream", None):
         graph = torch.cuda.CUDAGraph()
         with (
             torch.cuda.graph(graph, capture_error_mode="thread_local"),
-            pytest.raises(RuntimeError, match="BLAS workspace cache changed") if clear else nullcontext(),
+            pytest.raises(RuntimeError, match="BLAS workspace cache changed" if clear else _DEFAULT_STREAM_RETRY),
             device_branch(pred),
         ):
             scratch = set(worker.run(handle, left, right, eager_out, False))
@@ -1675,78 +1820,88 @@ def _check_per_thread_matmul_warmed_inside_branch(device):
         pool = graph.pool()
         torch.cuda.synchronize(device)
         if not clear:
-            assert scratch.isdisjoint(
-                {block["address"] for segment in torch.cuda.memory_snapshot(pool, False) for block in segment["blocks"]}
-            )
-            torch._C._cuda_clearCublasWorkspaces()
-            assert scratch <= active_addresses()
-            eager = set(worker.run(handle, left, right, eager_out, False))
-            assert eager and scratch.isdisjoint(eager)
-            torch.cuda.synchronize(device)
-            churn = [torch.full((4 << 20,), i, dtype=torch.uint8, device=device) for i in range(8)]
-            for take in (False, True):
-                pred.fill_(take)
-                out.zero_()
-                graph.replay()
-                torch.testing.assert_close(out, expected if take else torch.zeros_like(out), rtol=0, atol=0)
-            torch.testing.assert_close(eager_out, expected, rtol=0, atol=0)
-            for i, buffer in enumerate(churn):
-                assert (buffer == i).all()
+            assert set(worker.run(handle, left, right, eager_out, False)) == scratch
+            assert scratch.isdisjoint(_live_workspace_addresses(device, pool))
         graph.reset()
         _wait_for_pool_release(pool, device)
-    deadline = time.monotonic() + 10
-    while scratch & active_addresses():
-        assert time.monotonic() < deadline, scratch
-        time.sleep(0.02)
+
+    retry = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(retry, capture_error_mode="thread_local"):
+        warm = set(worker.run(handle, left, right, eager_out, False))
+        with device_branch(pred):
+            captured = set(worker.run(handle, left, right, out, True))
+    pool = retry.pool()
+    assert captured and captured <= _live_workspace_addresses(device, pool) and warm.isdisjoint(captured)
+    assert set(worker.run(handle, left, right, eager_out, False)) == warm
+    retry.replay()
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    torch.testing.assert_close(eager_out, expected, rtol=0, atol=0)
+    retry.reset()
+    _wait_for_pool_release(pool, device)
 
 
 def _check_unrelated_per_thread_matmul(device):
     probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
     eager, joined = probe.ThreadMatmul(), probe.ThreadMatmul()
-    handle = probe.per_thread_stream
+    side = torch.cuda.Stream(device=device)
     pred = torch.ones((), dtype=torch.bool, device=device)
     left, right = (torch.full((64, 64), n, device=device) for n in (2.0, 3.0))
+    expected = torch.full_like(left, 384)
     eager_out, out = torch.empty_like(left), torch.empty_like(left)
     native = torch.cuda.get_allocator_backend() == "native"
     torch.cuda.synchronize(device)
-    # Warm the eager thread's cuBLAS handle before the conditional parks its cache.
-    assert eager.run(handle, left, right, eager_out, False)
+    assert eager.run(side.cuda_stream, left, right, eager_out, False)
     if native:
-        assert joined.run(handle, left, right, out, False)
+        assert joined.run(probe.per_thread_stream, left, right, out, False)
     torch.cuda.synchronize(device)
     for gemm in (False, True) if native else (False,):
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, capture_error_mode="thread_local"), device_branch(pred):
-            scratch = set(eager.run(handle, left, right, eager_out, False))
-            if gemm:
-                captured = set(joined.run(handle, left, right, out, True))
-            else:
-                out.copy_(left)
-        torch.cuda.synchronize(device)
-        fresh = set(eager.run(handle, left, right, eager_out, False))
-        assert scratch and fresh and scratch.isdisjoint(fresh)
-        torch.cuda.synchronize(device)
-        torch.testing.assert_close(eager_out, torch.full_like(left, 384), rtol=0, atol=0)
-        pool = graph.pool()
-        if native:
-            live = {
-                block["address"]
-                for segment in torch.cuda.memory_snapshot(pool, False)
-                for block in segment["blocks"]
-                if block["state"] == "active_allocated"
-            }
-            assert scratch.isdisjoint(live)
-            if gemm:
-                assert captured and captured <= live
-        for take in (False, True):
-            out.zero_()
-            pred.fill_(take)
-            graph.replay()
-            expected = torch.full_like(left, 384) if gemm else left
-            torch.testing.assert_close(out, expected if take else torch.zeros_like(out), rtol=0, atol=0)
-        graph.reset()
-        if native:
-            _wait_for_pool_release(pool, device)
+        for handle in (side.cuda_stream, probe.per_thread_stream):
+            graph = torch.cuda.CUDAGraph()
+            ambiguous = handle == probe.per_thread_stream
+            with (
+                torch.cuda.graph(graph, capture_error_mode="thread_local"),
+                pytest.raises(RuntimeError, match=_DEFAULT_STREAM_RETRY) if ambiguous else nullcontext(),
+                device_branch(pred),
+            ):
+                scratch = set(eager.run(handle, left, right, eager_out, False))
+                if gemm:
+                    captured = set(joined.run(probe.per_thread_stream, left, right, out, True))
+                else:
+                    out.copy_(left)
+            pool = graph.pool()
+            assert scratch and scratch == set(eager.run(handle, left, right, eager_out, False))
+            torch.cuda.synchronize(device)
+            torch.testing.assert_close(eager_out, expected, rtol=0, atol=0)
+            if native:
+                live = _live_workspace_addresses(device, pool)
+                assert scratch.isdisjoint(live)
+                if gemm:
+                    assert captured and captured <= live
+                torch._C._cuda_clearCublasWorkspaces()
+                assert scratch.isdisjoint(_live_workspace_addresses(device))
+            if ambiguous:
+                graph.reset()
+                if native:
+                    _wait_for_pool_release(pool, device)
+                # Retry after the competing eager work has finished.
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, capture_error_mode="thread_local"), device_branch(pred):
+                    if gemm:
+                        joined.run(probe.per_thread_stream, left, right, out, True)
+                    else:
+                        out.copy_(left)
+                pool = graph.pool()
+            for take in (False, True):
+                out.zero_()
+                pred.fill_(take)
+                graph.replay()
+                torch.testing.assert_close(
+                    out, (expected if gemm else left) if take else torch.zeros_like(out), rtol=0, atol=0
+                )
+            graph.reset()
+            if native:
+                _wait_for_pool_release(pool, device)
 
 
 def _check_threaded_copy(device):

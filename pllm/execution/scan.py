@@ -339,14 +339,16 @@ def prepare_scan(
     if torch.compiler.is_compiling():
         return source
     context = ScanContext.active.get() or _context(TensorPolicy(), over[0].shape[0], carry.device)
+    inputs = (carry, *over, *invariants)
     if (
         context.device.type == "cuda"
         and len(over[0])
         and len(over[0]) % chunk == 0
-        and all(t.layout == torch.strided and not t.is_nested for t in (carry, *over, *invariants))
+        and all(t.layout == torch.strided and not t.is_nested for t in inputs)
         and carry.is_contiguous()
-        and not (torch.is_grad_enabled() and any(t.requires_grad for t in (carry, *over, *invariants)))
-        and len({scan_storage(t) for t in (carry, *over, *invariants)}) == 1 + len(over) + len(invariants)
+        and not (torch.is_grad_enabled() and any(t.requires_grad for t in inputs))
+        and all(torch.autograd.forward_ad.unpack_dual(t).tangent is None for t in inputs)  # pyright: ignore[reportUnknownMemberType]
+        and len({scan_storage(t) for t in inputs}) == 1 + len(over) + len(invariants)
     ):
         samples = (carry, *invariants, *(t[:chunk] for t in over), *((valid_rows,) if valid_rows is not None else ()))
         return context.specialize(

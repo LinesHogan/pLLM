@@ -93,7 +93,8 @@ bool collects_default_workspace(uintptr_t handle) {
   auto eager = insert();
   std::atomic<bool> cleared{false};
   pllm::BlasWorkspace::Retained retained;
-  std::optional<pllm::ScopedWorkspaceCache::PoolSegments> segments;
+  const c10::MempoolId_t pool{0, 23};
+  std::optional<pllm::ScopedWorkspaceCache::PoolSegments> segments{std::in_place};
   {
     pllm::ScopedWorkspaceCache scope(cache, c10::DeviceType::CPU, nullptr, cleared);
     auto captured = insert();
@@ -103,16 +104,19 @@ bool collects_default_workspace(uintptr_t handle) {
         return false;
       }
     }
-    // Either handle could have joined after warming the shared default token.
+    // Model one graph-pool segment and a second key warmed eagerly mid-scope.
+    auto& segment = segments->emplace_back();
+    segment.device = c10::Device(c10::DeviceType::CPU).index();
+    segment.owner_private_pool_id = pool;
+    segment.address = reinterpret_cast<uintptr_t>(captured);
+    segment.total_size = 8;
     pllm::BlasWorkspace::Key other{&retained, stream};
     auto eager_thread = allocator.allocate(8);
     auto* eager_ptr = eager_thread.get();
     cache.map.try_emplace(other, std::move(eager_thread), 8);
-    if (!scope.collect(1, false, retained, {}, {0, 0}, segments) || captured == eager ||
-        cache.map.count(key) || cache.map.count(other) || retained.size() != 2 ||
-        !std::all_of(retained.begin(), retained.end(), [&](const auto& owner) {
-          return owner->data.get() == captured || owner->data.get() == eager_ptr;
-        })) {
+    if (scope.collect(1, false, retained, pool, segments) || !scope.concurrent_default() ||
+        captured == eager || cache.map.count(key) || cache.map.at(other).first.get() != eager_ptr ||
+        retained.size() != 1 || (*retained.begin())->data.get() != captured) {
       return false;
     }
   }

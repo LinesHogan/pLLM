@@ -14,12 +14,23 @@ from pllm.kernels.right_matrix_scan import MatrixPrefixBuffers, launch_prefix as
 Step = Callable[..., tuple[torch.Tensor, torch.Tensor]]
 
 
-def _clone_carry(carry: torch.Tensor) -> torch.Tensor:
-    if 0 not in carry.stride():
+def _overlap_span(carry: torch.Tensor) -> int:
+    if carry.is_contiguous() or not carry.numel():
+        return 0
+    span = 1
+    overlap = False
+    for stride, size in sorted(zip(carry.stride(), carry.shape, strict=True)):
+        if size > 1:
+            overlap |= stride < span
+            span += stride * (size - 1)
+    return span if overlap else 0
+
+
+def _clone_carry(carry: torch.Tensor, span: int) -> torch.Tensor:
+    if not span:
         return carry.clone()
-    # Keep writes to one expanded coordinate visible at every alias in the candidate.
-    base = tuple(slice(0, 1) if stride == 0 else slice(None) for stride in carry.stride())
-    return carry[base].clone().expand(carry.shape)
+    # Clone each storage coordinate once, so a write remains visible at every alias.
+    return carry.as_strided((span,), (1,)).clone().as_strided(carry.shape, carry.stride())
 
 
 def competitive(width: int, chunk: int, window: int, form: ScanForm) -> bool:
@@ -82,9 +93,20 @@ class PreparedScan:
             for start in range(0, len(over[0]), self.chunk):
                 end = start + self.chunk
                 # A counted PTTS step may mutate its candidate before the chunk is committed.
-                candidate = _clone_carry(carry) if preserve_source and valid_rows is not None else carry
+                private = preserve_source and valid_rows is not None
+                span = _overlap_span(carry) if private else 0
+                candidate = _clone_carry(carry, span) if private else carry
                 updated, output = self.step(candidate, *(t[start:end] for t in over), *invariants)
-                carry = updated if valid_rows is None else torch.where(end <= valid_rows, updated, carry)
+                if valid_rows is None:
+                    carry = updated
+                elif span and carry.shape == updated.shape and carry.stride() == updated.stride():
+                    # Mask each shared coordinate once so the next chunk sees the same aliases.
+                    selected = torch.where(
+                        end <= valid_rows, updated.as_strided((span,), (1,)), carry.as_strided((span,), (1,))
+                    )
+                    carry = selected.as_strided(carry.shape, carry.stride())
+                else:
+                    carry = torch.where(end <= valid_rows, updated, carry)
                 outputs.append(output)
             return carry, tuple(outputs)
         return self.windows(carry, over, invariants, valid_rows, tracing=tracing)

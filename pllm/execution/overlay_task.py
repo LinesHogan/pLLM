@@ -37,7 +37,7 @@ from pllm.execution.scan_analysis import chunk_readout
 from pllm.execution.scan_execution import PreparedScan, Step
 from pllm.execution.tensor_frame import OverlayEntry, OverlayTargetResult, TensorFrame, Tensors, UpdateOutput
 from pllm.execution.tensor_program import PoolSGD, TaskOutput, TensorBatch, read_batch
-from pllm.execution.torch_private import MemoryTrace, counted_carry_write, memory_overlaps, same_carry_view
+from pllm.execution.torch_private import MemoryTrace, counted_carry_write, publish_carry, same_carry_view
 from pllm.kernels.page_copy import chunk_capacity, prepend_rows
 
 if TYPE_CHECKING:
@@ -129,20 +129,16 @@ class ChunkUpdate:
         updated, outputs = execute_scan(
             plan, values[carry], joined, tuple(values[name] for name in self.invariants), trained, preserve_source=True
         )
+        output = torch.cat(outputs).index_select(0, positions)
         dest = values if destinations is None else destinations
         # A writer owns its private carry, so it can publish the masked result without inspecting the count.
         if carry in dest and (private_page or counted_carry_write(values[carry], dest[carry], trained, complete)):
-            target = dest[carry]
-            if memory_overlaps(target, updated) or (
-                torch.compiler.is_compiling() and target.stride() != updated.stride()
-            ):
-                updated = updated.clone()
-            target.copy_(updated)
+            publish_carry(dest[carry], updated)
         remaining = save_tail(
             tuple(dest[f"_pending_rows_{name}"] for name in columns), joined, dest["_pending_length"], valid, trained
         )
         return UpdateOutput(
-            torch.cat(outputs).index_select(0, positions),
+            output,
             trained > 0,
             trained // self.chunk,
             trained,
@@ -152,11 +148,13 @@ class ChunkUpdate:
     def readout(self, values: Tensors) -> Callable[..., torch.Tensor] | None:
         """Prepare the chunk's unchanged read arithmetic for eager tails and captured selection."""
         carry, *columns = self.arguments
-        samples = (
+        return self._readout(
             values[carry],
             *(values[f"_pending_rows_{name}"] for name in columns),
             *(values[name] for name in self.invariants),
         )
+
+    def _readout(self, *samples: torch.Tensor) -> Callable[..., torch.Tensor] | None:
         return chunk_readout(self.step, tuple((t.shape, t.stride(), t.dtype, t.device) for t in samples))
 
     def contiguous(
@@ -196,12 +194,21 @@ class ChunkUpdate:
             tail[: total - full].copy_(row[full:])
             tail[total - full :].zero_()
         length.copy_(remaining)
+        publish = carry in dest and not same_carry_view(updated, dest[carry])
         if total > full:
-            outputs.append(readout(updated, *tails, *invariants)[: total - full])
+            # Publication can change bytes or a shared version counter saved by the tail's backward.
+            tail_carry = updated.clone() if publish and torch.is_grad_enabled() else updated
+            if tail_carry is not values[carry] or destinations is not None:
+                readout = self._readout(tail_carry, *tails, *invariants)
+            tail_output = (
+                self.step(tail_carry.clone(), *tails, *invariants)[1]
+                if readout is None
+                else readout(tail_carry, *tails, *invariants)
+            )
+            outputs.append(tail_output[: total - full])
         output = torch.cat(outputs)[pending:]
-        if carry in dest and not same_carry_view(updated, dest[carry]):
-            target = dest[carry]
-            target.copy_(updated.clone() if memory_overlaps(target, updated) else updated)
+        if publish:
+            publish_carry(dest[carry], updated)
         return UpdateOutput(output, trained > 0, trained // self.chunk, trained, {"tail_rows": remaining})
 
 

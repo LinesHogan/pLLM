@@ -21,9 +21,14 @@ import torch
 import triton
 from torch import _decomp
 from torch._C._functorch import get_unwrapped, is_functorch_wrapped_tensor, maybe_get_bdim, maybe_get_level
+from torch._dynamo import nonstrict_trace
+from torch._dynamo.comptime import ComptimeContext, comptime
 from torch._dynamo.convert_frame import _bytecode_hooks  # pyright: ignore[reportPrivateUsage]
+from torch._dynamo.guards import GuardBuilder, _get_closure_vars, install_guard  # pyright: ignore[reportPrivateUsage]
 from torch._dynamo.utils import CleanupManager
+from torch._dynamo.variables.builder import GraphArg
 from torch._functorch import compile_utils
+from torch._guards import Guard, GuardBuilderBase
 from torch._higher_order_ops.triton_kernel_wrap import triton_kernel_wrapper_functional, triton_kernel_wrapper_mutation
 from torch._library.custom_ops import CustomOpDef as CustomOpDef, _maybe_get_opdef  # pyright: ignore[reportPrivateUsage]
 from torch._ops import OpOverload, OpOverloadPacket, _OpNamespace, _Ops  # pyright: ignore[reportPrivateUsage]
@@ -135,6 +140,26 @@ def memory_overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
     return start < other + right.nbytes() and other < start + left.nbytes()
 
 
+def publish_carry(target: torch.Tensor, updated: torch.Tensor) -> None:
+    """Write matching coordinates once when the destination broadcasts a storage element."""
+    if target.numel() and any(
+        size > 1 and stride == 0 for size, stride in zip(target.shape, target.stride(), strict=True)
+    ):
+        unique = tuple(slice(0, 1) if stride == 0 else slice(None) for stride in target.stride())
+        updated = updated.expand_as(target)
+        if updated.stride() != target.stride():
+            coords = torch.view_as_real(updated.resolve_conj()) if updated.is_complex() else updated
+            first = coords[unique]
+            agrees = (coords == first) | (coords.isnan() & first.isnan())
+            if not torch.compiler.is_compiling():
+                agrees = _unwrapped(agrees)
+            torch.ops.aten._assert_async.msg(agrees.all(), "carry update must agree across expanded destination axes")
+        target, updated = target[unique], updated[unique]
+    if memory_overlaps(target, updated) or (torch.compiler.is_compiling() and target.stride() != updated.stride()):
+        updated = updated.clone()
+    target.copy_(updated)
+
+
 def _carry_storage(value: torch.Tensor) -> tuple[torch.UntypedStorage, dict[int, int]]:
     # vmap hides each lane dimension from shape and stride. Its stride still
     # determines which elements a lane addresses when arguments use different in_dims.
@@ -147,31 +172,87 @@ def _carry_storage(value: torch.Tensor) -> tuple[torch.UntypedStorage, dict[int,
     return value.untyped_storage(), lane_strides
 
 
-def same_carry_view(source: torch.Tensor, target: torch.Tensor) -> bool:
-    """Compare the elements a carry read and write address, including mapped lanes."""
-    if source is target:
-        return True
-    if (
-        source.shape != target.shape
-        or source.stride() != target.stride()
-        or source.dtype != target.dtype
-        or source.device != target.device
-    ):
-        return False
-    if torch.compiler.is_compiling():
-        # Dynamo can prove pointer identity for detach(). resolve_* returns
-        # the input itself when the corresponding view bit is clear.
-        return (
-            source.data_ptr() == target.data_ptr()
-            and (source is source.resolve_conj()) == (target is target.resolve_conj())
-            and (source is source.resolve_neg()) == (target is target.resolve_neg())
-        )
+def _carry_addresses_match(source: torch.Tensor, target: torch.Tensor) -> bool:
     return (
-        source.storage_offset() == target.storage_offset()
+        (not source.numel() or source.storage_offset() == target.storage_offset())
         and source.is_conj() == target.is_conj()
         and source.is_neg() == target.is_neg()
         and _carry_storage(source) == _carry_storage(target)
     )
+
+
+_traced_carry_addresses_match = nonstrict_trace(_carry_addresses_match)
+
+
+def _input_storage_layout(*inputs: torch.Tensor) -> tuple[tuple[int, int, bool, bool], ...]:
+    # Derived views can depend on absolute offsets (as_strided) and view bits.
+    groups: dict[torch.UntypedStorage, int] = {}
+    return tuple(
+        (groups.setdefault(scan_storage(t), len(groups)), int(t.storage_offset()), t.is_conj(), t.is_neg())
+        for t in inputs
+    )
+
+
+def _install_view_guard(builder: GuardBuilderBase, guard: Guard, *, code: str) -> None:
+    assert isinstance(builder, GuardBuilder)
+    builder.add_python_lambda_leaf_guard_to_root(
+        [code], [code], {**_get_closure_vars(), "addresses": _carry_addresses_match, "layout": _input_storage_layout}
+    )
+
+
+def _guard_carry_inputs(context: ComptimeContext) -> None:
+    # Dynamo's tensor guards cover shape and strides. Storage sharing can change
+    # on a cache hit, so guard the fact used to omit or emit the mutation as well.
+    roots: set[torch.fx.Node] = set()
+    for name in ("source", "target"):
+        node = cast(torch.fx.Proxy, context.get_local(name).as_proxy()).node
+        # These views preserve the first address, even when the caller rotates pool slots.
+        while node.op == "call_method" and node.target in ("view", "view_as", "detach"):
+            parent = node.all_input_nodes[0]
+            if node.meta["example_value"].dtype != parent.meta["example_value"].dtype:
+                break  # dtype views can change offsets measured in elements.
+            node = parent
+        roots.add(node)
+    direct = all(node.op == "placeholder" for node in roots)
+    if direct and len(roots) == 1:
+        return
+    if not direct:
+        for node in reversed(context.graph().nodes):
+            if node in roots and node.op != "placeholder":
+                roots.remove(node)
+                roots.update(node.all_input_nodes)
+    inputs: list[GraphArg] = [
+        node.meta["grapharg"] for node in roots if isinstance(node.meta["example_value"], torch.Tensor)
+    ]
+    if not inputs:
+        return
+    sources = [arg.source for arg in inputs if arg.source is not None]
+    assert len(sources) == len(inputs)
+    names = ", ".join(source.name for source in sources)
+    values = [cast(torch.Tensor, arg.example) for arg in inputs]
+    code = (
+        f"addresses({names}) == {_carry_addresses_match(*values)!r}"
+        if direct and len(values) == 2
+        else f"layout({names}) == {_input_storage_layout(*values)!r}"
+    )
+    install_guard(sources[0].make_guard(partial(_install_view_guard, code=code)))
+
+
+def same_carry_view(source: torch.Tensor, target: torch.Tensor) -> bool:
+    """Compare the elements a carry read and write address, including mapped lanes."""
+    if source is target:
+        return True
+    if source.shape != target.shape or source.dtype != target.dtype or source.device != target.device:
+        return False
+    if source.numel() and any(
+        size > 1 and left != right
+        for size, left, right in zip(source.shape, source.stride(), target.stride(), strict=True)
+    ):
+        return False
+    if torch.compiler.is_compiling():
+        comptime(_guard_carry_inputs)
+        return _traced_carry_addresses_match(source, target)
+    return _carry_addresses_match(source, target)
 
 
 def counted_carry_write(

@@ -119,9 +119,9 @@ struct Registration {
       at::getHostAllocator(at::kCUDA)->begin_allocate_to_pool(pool, std::move(pinned));
       release_host(pool);
     } else {
-      std::function<bool(cudaStream_t)> filter = [id, matches, pool = pool](cudaStream_t stream) {
+      std::function<bool(cudaStream_t)> filter = [id, matches](cudaStream_t stream) {
         bool joined = matches(stream);
-        pllm::WorkspaceScope::check_allocation(*id, stream, joined, pool);
+        pllm::WorkspaceScope::check_allocation(*id, stream, joined);
         return joined;
       };
       if (replace) {
@@ -179,5 +179,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   });
   module.def("release_device", &allocator::releasePool);
   module.def("release_host", &release_host);
-  bind_conditional_worker(module);
+  using pllm::ConditionalWorker;
+  pybind11::class_<pllm::WorkspaceScope, pllm::WorkspaceScope::Ptr>(module, "WorkspaceScope")
+      .def("enter_op", &pllm::WorkspaceScope::enter_op)
+      .def("leave_op", &pllm::WorkspaceScope::leave_op)
+      .def("close", &pllm::WorkspaceScope::close);
+  pybind11::class_<ConditionalWorker, std::shared_ptr<ConditionalWorker>>(module, "Worker")
+      .def(pybind11::init<>())
+      .def("stream", &ConditionalWorker::stream)
+      .def("retain_graph", &ConditionalWorker::retain_graph)
+      .def("workspaces", [](std::shared_ptr<ConditionalWorker> worker) {
+        return pllm::WorkspaceScope::open(std::move(worker), CapturePool::current());
+      });
 }
