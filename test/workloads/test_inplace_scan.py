@@ -1021,6 +1021,24 @@ def test_contiguous_tail_preserves_custom_backward(operand):
     assert torch.autograd.grad(result.output.sum(), leaf)[0].item() == 7.0
 
 
+def test_contiguous_tail_rechecks_cached_readout_weight():
+    weight = torch.tensor(2.0)
+    chunk = ChunkUpdate(lambda w, x: (w, x + _SevenfoldBackward.apply(weight)), 2, ("w", "x"))
+
+    def run():
+        values = {
+            "w": torch.tensor(1.0),
+            "x": torch.ones(1),
+            "_pending_rows_x": torch.zeros(2),
+            "_pending_length": torch.tensor(0),
+        }
+        return chunk.contiguous(values, chunk.prepare(values), 0).output
+
+    assert run().item() == 3.0
+    weight.requires_grad_()
+    assert torch.autograd.grad(run().sum(), weight)[0].item() == 7.0
+
+
 def test_contiguous_tail_preserves_custom_backward_on_updated_carry():
     weight = torch.tensor(2.0)
 
@@ -1388,6 +1406,31 @@ def test_transformed_overlapping_mutation_raises(backend, transform):
         w = torch.ones(3, 1, requires_grad=True).expand(-1, 2)
     with pytest.raises(ValueError, match="internally overlapping carry"):
         _compile_counted(run, backend)(w)
+
+
+@pytest.mark.parametrize(
+    ("view", "tracks"),
+    [
+        (lambda a: a.detach(), False),
+        (lambda a: a, True),
+        (lambda a: a.view_as(a), True),
+        (lambda a: a.int().float(), False),
+        (torch.no_grad()(lambda a: a + 0), False),
+        (torch.inference_mode()(lambda a: a + 0), False),
+    ],
+    ids=["detach", "input", "view", "integer", "no_grad", "inference"],
+)
+def test_mapped_compiled_mutation_after_expand(view, tracks):
+    def run(a):
+        return _mutate_first_coordinate(view(a).expand(2))
+
+    scan = torch.vmap(torch.compile(run, backend="eager", fullgraph=True, dynamic=True))
+    p = torch.full((3, 1), 3.0, requires_grad=True)
+    if tracks:
+        with pytest.raises(ValueError, match="internally overlapping carry"):
+            scan(p)
+    else:
+        assert scan(p).tolist() == [6.0, 6.0, 6.0]
 
 
 def test_mapped_compiled_mutation_of_carry_slice():

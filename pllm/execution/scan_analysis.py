@@ -439,6 +439,10 @@ class _Extract:
         return ScanAnalysis(kind, GraphModule(self.source, self.graph), GraphModule(self.source, read), scale=scale)
 
 
+def _capture_needs_serial(captures: tuple[torch.Tensor, ...]) -> bool:
+    return any(value.requires_grad or needs_serial_scan(value) for value in captures)
+
+
 def functional_graph(step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs: Specs) -> GraphModule | None:
     """Trace shape-only inputs and reject effects before removing unused computations."""
     with disable_current_modes(), torch.inference_mode(False), FakeTensorMode(allow_non_fake_inputs=True):
@@ -446,7 +450,7 @@ def functional_graph(step: Callable[..., tuple[torch.Tensor, torch.Tensor]], spe
             torch.empty_strided(shape, stride, dtype=dtype, device=device) for shape, stride, dtype, device in specs
         )
         source = make_fx(lambda *args: step(*args), tracing_mode="fake")(*samples)
-        if any(value.requires_grad or needs_serial_scan(value) for value in (*source.parameters(), *source.buffers())):
+        if _capture_needs_serial((*source.parameters(), *source.buffers())):
             return None
         for node in source.graph.nodes:
             if node.op == "call_function":
@@ -488,14 +492,21 @@ _CHUNK_OPTIONS = {
 
 
 @lru_cache(maxsize=128)
+def _cached_chunk_step(
+    step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs: Specs, numerics: bool
+) -> tuple[Callable[..., tuple[torch.Tensor, torch.Tensor]], tuple[torch.Tensor, ...]]:
+    source = functional_graph(step, specs)
+    if source is None:
+        return step, ()
+    return compile_chunk(source) if numerics else source, (*source.parameters(), *source.buffers())
+
+
 def chunk_step(
     step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs: Specs, numerics: bool
 ) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
     """Compile the functional chunk only when the numerical policy permits transforms."""
-    source = functional_graph(step, specs)
-    if source is None:
-        return step
-    return compile_chunk(source) if numerics else source
+    run, captures = _cached_chunk_step(step, specs, numerics)
+    return step if _capture_needs_serial(captures) else run
 
 
 def readout_graph(step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs: Specs) -> GraphModule | None:
@@ -515,12 +526,21 @@ def readout_graph(step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs:
 
 
 @lru_cache(maxsize=128)
+def _cached_chunk_readout(
+    step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs: Specs
+) -> tuple[Callable[..., torch.Tensor] | None, tuple[torch.Tensor, ...]]:
+    source = readout_graph(step, specs)
+    if source is None:
+        return None, ()
+    return prepare_readout(source) if specs[0][3].type == "cuda" else source, (*source.parameters(), *source.buffers())
+
+
 def chunk_readout(
     step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs: Specs
 ) -> Callable[..., torch.Tensor] | None:
     """Keep the exact readout arithmetic and shapes while dropping unused carry updates."""
-    source = readout_graph(step, specs)
-    return None if source is None else prepare_readout(source) if specs[0][3].type == "cuda" else source
+    run, captures = _cached_chunk_readout(step, specs)
+    return None if _capture_needs_serial(captures) else run
 
 
 @dataclass(frozen=True, slots=True)

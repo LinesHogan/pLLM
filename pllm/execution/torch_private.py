@@ -37,7 +37,7 @@ from torch._dynamo.guards import GuardBuilder, _get_closure_vars, install_guard 
 from torch._dynamo.utils import CleanupManager
 from torch._dynamo.variables.builder import GraphArg
 from torch._functorch import compile_utils
-from torch._guards import Guard, GuardBuilderBase
+from torch._guards import Guard, GuardBuilderBase, TracingContext
 from torch._higher_order_ops.triton_kernel_wrap import triton_kernel_wrapper_functional, triton_kernel_wrapper_mutation
 from torch._library.custom_ops import CustomOpDef as CustomOpDef, _maybe_get_opdef  # pyright: ignore[reportPrivateUsage]
 from torch._ops import OpOverload, OpOverloadPacket, _OpNamespace, _Ops  # pyright: ignore[reportPrivateUsage]
@@ -267,9 +267,9 @@ def tensor_has_overlap(tensor: torch.Tensor) -> bool:
     return _layout_has_overlap(shape, strides)
 
 
-def _tracks_autograd(value: torch.Tensor) -> bool:
+def _tracks_autograd(value: torch.Tensor, forward_only: bool = False) -> bool:
     while True:
-        if torch.is_grad_enabled() and value.requires_grad:
+        if not forward_only and torch.is_grad_enabled() and value.requires_grad:
             return True
         # A batching layer has no unpack_dual rule. Its underlying tensor owns the tangent.
         if not is_batchedtensor(value) and torch.autograd.forward_ad.unpack_dual(value).tangent is not None:  # pyright: ignore[reportUnknownMemberType]
@@ -342,22 +342,73 @@ def _traced_tracks_autograd(carry: torch.Tensor) -> bool:
     return _tracks_autograd(carry) or vars(carry).get("pllm_input_tracks_ad") is True
 
 
+def _autograd_inputs(context: ComptimeContext, carry: torch.fx.Node) -> dict[torch.fx.Node, bool]:
+    """Map contributing placeholders to whether only a forward tangent can reach the carry."""
+    # Dynamo emits grad-mode changes as nodes. Views can retain their base's
+    # requires_grad under no_grad, and forward AD is independent of grad mode.
+    no_grad: set[torch.fx.Node] = set()
+    inference: set[torch.fx.Node] = set()
+    grad_enabled = bool(TracingContext.get().global_context.global_state["grad_enabled"][1])  # pyright: ignore[reportUnknownMemberType]
+    inference_mode = torch.is_inference_mode_enabled()
+    modes: list[tuple[bool, bool]] = []
+    for node in context.graph().nodes:
+        if node.target is torch._C._set_grad_enabled:  # pyright: ignore[reportPrivateUsage]
+            grad_enabled = bool(node.args[0])
+        elif node.target is torch.autograd.grad_mode._enter_inference_mode:  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+            modes.append((grad_enabled, inference_mode))
+            inference_mode = bool(node.args[0])
+            grad_enabled = not inference_mode
+        elif node.target is torch.autograd.grad_mode._exit_inference_mode:  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]
+            grad_enabled, inference_mode = modes.pop()
+        elif inference_mode:
+            inference.add(node)
+        elif not grad_enabled:
+            no_grad.add(node)
+        if node is carry:
+            break
+
+    roots = {carry: False}
+    for node in reversed(context.graph().nodes):
+        if node not in roots:
+            continue
+        value = node.meta.get("example_value")
+        if isinstance(value, torch.Tensor) and (value.is_floating_point() or value.is_complex()):
+            if node.op == "placeholder":
+                continue
+            name = node.target if isinstance(node.target, str) else getattr(node.target, "__name__", "")
+            fresh_inference = node in inference and _unwrapped(value)._base is None
+            if name.split(".")[0] not in ("detach", "detach_", "stop_gradient") and not fresh_inference:
+                forward_only = roots[node] or (node in no_grad and _unwrapped(value)._base is None)
+                # Shape arguments to *_as views do not contribute tensor data.
+                parents = (
+                    node.all_input_nodes[:1] if name in ("view_as", "expand_as", "reshape_as") else node.all_input_nodes
+                )
+                for parent in parents:
+                    roots[parent] = roots.get(parent, True) and forward_only
+        elif isinstance(value, (tuple, list)):
+            for parent in node.all_input_nodes:
+                roots[parent] = roots.get(parent, True) and roots[node]
+        del roots[node]
+    return roots
+
+
 def _guard_input_autograd(context: ComptimeContext) -> None:
     # Dynamo fake inputs omit externally attached tangents and the physical
     # requires_grad flag of a BatchedTensor passed to an already compiled body.
     node = cast(torch.fx.Proxy, context.get_local("carry").as_proxy()).node
     current_level = cast(int, vars(torch.autograd.forward_ad)["_current_level"])
     tracks = False
-    for arg in _tensor_inputs(context, {node}):
+    for parent, forward_only in _autograd_inputs(context, node).items():
+        arg: GraphArg = parent.meta["grapharg"]
         value = cast(torch.Tensor, arg.example)
         if not is_functorch_wrapped_tensor(value) and current_level < 0:
             continue
         source = arg.source
         assert source is not None
-        active = _tracks_autograd(value)
-        code = f"tracks_autograd({source.name}) == {active!r}"
+        active = _tracks_autograd(value, forward_only)
+        code = f"tracks_autograd({source.name}, {forward_only!r}) == {active!r}"
         install_guard(source.make_guard(partial(_install_carry_guard, code=code)))
-        tracks |= active and not _tracks_autograd(cast(torch.Tensor, arg.fake_tensor))  # pyright: ignore[reportUnknownMemberType]
+        tracks |= active and not _tracks_autograd(cast(torch.Tensor, arg.fake_tensor), forward_only)  # pyright: ignore[reportUnknownMemberType]
     vars(node.meta["example_value"])["pllm_input_tracks_ad"] = tracks
 
 
