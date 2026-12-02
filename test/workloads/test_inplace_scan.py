@@ -982,6 +982,63 @@ def test_incomplete_chunk_preserves_expanded_leaf_gradient():
     torch.testing.assert_close(w.grad, torch.tensor([0.0, 1.0]), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("rows", (1, 2), ids=("incomplete", "complete"))
+def test_counted_chunk_preserves_expanded_nonleaf_mutation(rows):
+    def step(w, x):
+        w[0].add_(2)
+        return w, x + w[1]
+
+    chunk = ChunkUpdate(step, 2, ("w", "x"))
+    base = torch.tensor([3.0], requires_grad=True)
+    w = (base * 1).expand(2)
+    result = chunk(w=w, x=torch.zeros(rows), _pending_rows_x=torch.zeros(1), _pending_length=torch.tensor(0))
+    assert result.output.tolist() == [5.0] * rows
+    assert w.tolist() == ([3.0, 3.0] if rows == 1 else [5.0, 5.0])
+    result.output.sum().backward()
+    torch.testing.assert_close(base.grad, torch.tensor([float(rows)]), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
+def test_incomplete_counted_chunk_preserves_unfolded_leaf_gradient(backend):
+    chunk = ChunkUpdate(lambda w, x: (w, x + w[1, 0]), 2, ("w", "x"))
+
+    def run(w, x):
+        values = {"w": w, "x": x, "_pending_rows_x": torch.zeros_like(x), "_pending_length": torch.tensor(0)}
+        return chunk.counted(chunk.prepare(values), torch.tensor(1), values, complete=False).output
+
+    w = torch.arange(3.0).unfold(0, 2, 1).detach().requires_grad_()
+    scan = torch.compile(run, backend=backend, fullgraph=True, dynamic=True) if backend else run
+    output = scan(w, torch.zeros(1))
+    assert output.tolist() == [1.0]
+    output.sum().backward()
+    torch.testing.assert_close(w.grad, torch.tensor([[0.0, 0.0], [1.0, 0.0]]), atol=0, rtol=0)
+
+
+def test_complete_contiguous_chunk_preserves_unfolded_leaf_gradient():
+    chunk = ChunkUpdate(lambda w, x: (w, x + w[1, 0]), 2, ("w", "x"))
+    w = torch.arange(3.0).unfold(0, 2, 1).detach().requires_grad_()
+    values = {"w": w, "x": torch.zeros(2), "_pending_rows_x": torch.zeros(1), "_pending_length": torch.tensor(0)}
+    result = chunk.contiguous(values, chunk.prepare(values), 0)
+    assert result.output.tolist() == [1.0, 1.0]
+    result.output.sum().backward()
+    torch.testing.assert_close(w.grad, torch.tensor([[0.0, 0.0], [2.0, 0.0]]), atol=0, rtol=0)
+
+
+def test_incomplete_counted_chunk_preserves_unfolded_nonleaf_mutation():
+    def step(w, x):
+        w[0, 1].add_(2)
+        return w, x + w[1, 0]
+
+    chunk = ChunkUpdate(step, 2, ("w", "x"))
+    base = torch.arange(3.0, requires_grad=True)
+    w = (base * 1).unfold(0, 2, 1)
+    result = chunk(w=w, x=torch.zeros(1), _pending_rows_x=torch.zeros(1), _pending_length=torch.tensor(0))
+    assert result.output.tolist() == [3.0]
+    assert w.tolist() == [[0.0, 1.0], [1.0, 2.0]]
+    result.output.sum().backward()
+    torch.testing.assert_close(base.grad, torch.tensor([0.0, 1.0, 0.0]), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("implicit", (True, False))
 def test_counted_chunk_preserves_expanded_candidate_aliases(implicit):
     def step(w, x):

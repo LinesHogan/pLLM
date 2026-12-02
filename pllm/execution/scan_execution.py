@@ -30,11 +30,11 @@ def _has_positive_stride_overlap(carry: torch.Tensor) -> bool:
 
 def _carry_coordinates(carry: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...] | None]:
     """Pack one lane's shared coordinates before cloning or masking a speculative carry."""
+    if torch.is_grad_enabled() and carry.requires_grad and carry.is_leaf:
+        # A leaf accumulates gradients at logical indices even when they share storage.
+        return carry, None
     strides = carry.stride()
     if 0 in strides:
-        if torch.is_grad_enabled() and carry.requires_grad:
-            # An expanded leaf has an independent derivative at each logical index.
-            return carry, None
         carry = carry[tuple(slice(0, 1) if stride == 0 else slice(None) for stride in strides)]
     if not _has_positive_stride_overlap(carry):
         return carry, None
@@ -85,7 +85,8 @@ def _counted_step(
     if shared and updated.shape == candidate.shape and updated.stride() == candidate.stride():
         # Mask shared coordinates once so updates through aliases survive into the next chunk.
         values = private if updated is candidate else _carry_coordinates(updated)[0]
-        return _carry_view(torch.where(active, values, source), carry.shape, layout), output
+        if values.shape == source.shape:
+            return _carry_view(torch.where(active, values, source), carry.shape, layout), output
     return torch.where(active, updated, carry), output
 
 
