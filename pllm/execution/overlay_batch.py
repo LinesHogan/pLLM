@@ -178,10 +178,12 @@ class OverlayBatch:
         results: dict[int, UpdateOutput] = {}
         width = len(self.math.buffers)
         tail_bounds = batch.overlay_tails(target, width)
-        field_slots = batch.field_slots if train else batch.read_field_slots
-        if tail_bounds or batch.deferred is not None:
-            field_slots = batch.unclaimed_field_slots
-        fields = tuple(field_slots(target * width + i) for i in range(width))
+        field_ids = range(target * width, (target + 1) * width)
+        if batch.deferred is not None or (train and tail_bounds):
+            fields = tuple(batch.unclaimed_field_slots(field, train) for field in field_ids)
+        else:
+            field_slots = batch.field_slots if train else batch.read_field_slots
+            fields = tuple(field_slots(field) for field in field_ids)
         pools = tuple(pool for pool, _ in fields)
         slots = np.array(tuple(slots for _, slots in fields), dtype=np.int64)
         invariants = self.math.invariant_values(target, batch)

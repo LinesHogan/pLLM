@@ -309,7 +309,9 @@ def test_gradient_split_slots_preserve_source_and_accumulate_across_calls(path: 
     original = tuple(pool[0].clone() for pool in pools)
     deferred = DeferredCopies({"state": 0}, {("state", f): {1: 0} for f in range(3)})
     selection = selection_for(refs())
-    batch = TensorBatch(selection, (), (), None, unclaimed_field_slots=lambda f: (pools[f], (1,)), deferred=deferred)
+    batch = TensorBatch(
+        selection, (), (), None, unclaimed_field_slots=lambda f, writable: (pools[f], (1,)), deferred=deferred
+    )
     overlay = OverlayBatch(math)
     operand = ProjectionOperands(
         RequestIdentity("request", 0, 0),

@@ -72,7 +72,7 @@ class TensorBatch:
     observing: bool = False
     # Field pool and the slot of every selected state's page, in selection order.
     field_slots: Callable[[int], tuple[torch.Tensor, tuple[int, ...]]] = _unwired
-    unclaimed_field_slots: Callable[[int], tuple[torch.Tensor, tuple[int, ...]]] = _unwired
+    unclaimed_field_slots: Callable[[int, bool], tuple[torch.Tensor, tuple[int, ...]]] = _unwired
     slot_matrix: Callable[[], tuple[str, Slots]] = _unwired
     results: dict[tuple[TaskSymbol, str], torch.Tensor] = field(
         default_factory=lambda: dict[tuple[TaskSymbol, str], torch.Tensor]()

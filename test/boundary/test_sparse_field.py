@@ -154,6 +154,30 @@ def test_invalid_sparse_index_copy_matches_dense(op, shape, dim, index, source):
         getattr(bank, op)(dim, index, source)
 
 
+@pytest.mark.parametrize("op", ["index_copy", "index_copy_"])
+def test_index_copy_int32_matches_dense_error(op):
+    dense = torch.arange(3)
+    bank = sparse_tensor(SparseFieldPool(dense, 0).initial_version())
+    index, source = torch.tensor(1, dtype=torch.int32), torch.tensor(7)
+    with pytest.raises(RuntimeError) as error:
+        getattr(dense, op)(0, index, source)
+    with pytest.raises(type(error.value)) as sparse_error:
+        getattr(bank, op)(0, index, source)
+    assert str(sparse_error.value) == str(error.value)
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_in_place_index_copy_overlap_matches_dense_error(alias):
+    dense = torch.arange(3)
+    bank = sparse_tensor(SparseFieldPool(dense, 0).initial_version())
+    index = torch.tensor([2, 1, 0])
+    with pytest.raises(RuntimeError) as error:
+        dense.index_copy_(0, index, dense.detach() if alias else dense)
+    with pytest.raises(type(error.value)) as sparse_error:
+        bank.index_copy_(0, index, bank.detach() if alias else bank)
+    assert str(sparse_error.value) == str(error.value)
+
+
 @pytest.mark.parametrize("in_place", [False, True])
 def test_scalar_index_copy_on_sparse_axis(in_place: bool) -> None:
     dense = torch.arange(6, dtype=torch.float32).reshape(2, 3)

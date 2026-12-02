@@ -591,7 +591,7 @@ def test_raw_field_slots_rejects_unsafe_access(lazy, fields, reuse, requested, e
             arena.field_slots((write,), write.after_refs, requested)
     if requested < 0:
         with pytest.raises(ValueError, match=error):
-            roots.unclaimed_field_slots(requested)
+            roots.unclaimed_field_slots(requested, writable=False)
     if TAIL not in fields:
         batch = write_batch(arena, write, selection(write.after_refs))
         pool, (slot,) = batch.read_field_slots(TAIL)
@@ -639,6 +639,55 @@ def test_raw_write_rejects_reused_slot_before_exposing_views() -> None:
     arena.retire(refs)
 
 
+def test_overlay_with_tracked_tail_requires_writable_fields() -> None:
+    arena, math = arena_and_math()
+    admission = arena.prepare_admission((RESOURCE,))
+    tail = arena.write_field(admission, 0, TAIL)
+    tail.fill_(91)
+    committed = tail.clone()
+    refs = arena.publish(admission).after_refs
+    arena.track_tail(RESOURCE, TAIL)
+    write = arena.prepare_transition(refs, fields=((LEN,),))
+    batch = write_batch(arena, write, selection(write.after_refs))
+    operand = ProjectionOperands(
+        IDENTITY,
+        math.targets[0],
+        HiddenPhase.DECODE,
+        torch.ones(1, 3),
+        torch.ones(1, 2),
+        torch.zeros(2, 3),
+        torch.tensor(False),
+        embedding=torch.empty(0, 0),
+    )
+    with pytest.raises(ValueError, match="requires ownership"):
+        OverlayBatch(math).run((operand,), 0, (0,), batch)
+    arena.abort(write)
+    pin = arena.pin_exact(refs)
+    torch.testing.assert_close(arena.snapshot(pin, refs[0])[TAIL], committed)
+    arena.wait_release(arena.release_pin(pin))
+    arena.retire(refs)
+
+
+def test_aborted_lazy_roots_reject_recycled_length_slot() -> None:
+    arena, _ = arena_and_math()
+    refs = arena.publish(arena.prepare_admission((RESOURCE,))).after_refs
+    write = arena.prepare_transition(refs, fields=((LEN,),))
+    roots = arena.lazy_roots((write,), np.array([0]), write.after_refs)
+    pool, (old,) = roots.read_field_slots(LEN)
+    arena.abort(write)
+    for _ in range(len(pool)):
+        replacement = arena.publish(arena.prepare_admission((RESOURCE,))).after_refs
+        if arena.root(replacement[0]).slots[LEN] == old:
+            break
+        arena.retire(replacement)
+    else:
+        pytest.fail("admissions did not recycle the aborted length slot")
+    with pytest.raises(RuntimeError, match="page access is no longer valid"):
+        roots.read_field_slots(LEN)
+    arena.retire(replacement)
+    arena.retire(refs)
+
+
 @pytest.mark.parametrize("defer", [False, True])
 def test_tiled_overlay_abort_restores_every_reused_tail(defer: bool) -> None:
     arena, math = arena_and_math()
@@ -658,9 +707,7 @@ def test_tiled_overlay_abort_restores_every_reused_tail(defer: bool) -> None:
     bounds = {f: arena.track_tail(RESOURCE, f) for f in tails}
     for field in tails:
         bounds[field].values[slots[field], 0] = 17
-    write = arena.prepare_transition(
-        refs, fields=((*tails, LEN),), copy_fields="defer" if defer else None, in_place_fields=tails
-    )
+    write = arena.prepare_transition(refs, copy_fields="defer" if defer else None, in_place_fields=tails)
     batch = write_batch(arena, write, selection(write.after_refs))
     operand = ProjectionOperands(
         IDENTITY,

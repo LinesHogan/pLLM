@@ -1448,6 +1448,10 @@ class _SparseFieldTensor(torch.Tensor):
             if not -value.ndim <= dim < value.ndim or dim % value.ndim != pool.dim:
                 return None
             ids, source = cast(torch.Tensor, args[2]), cast(torch.Tensor, args[3])
+            if ids.dtype != torch.long:
+                return None
+            if func == torch.ops.aten.index_copy_.default and isinstance(source, cls) and source.cell is value.cell:
+                return None
             if ids.ndim == 0:
                 ids = ids.reshape(1)
             if value.ndim == 1 and source.ndim == 0 and ids.numel() == 1:

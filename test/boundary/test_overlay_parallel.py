@@ -37,6 +37,8 @@ def _slice_shard(x, w, base):
         (lambda x, w, base: (w, (x @ w.T).bool().float()), "aten._to_copy"),
         (lambda x, w, base: (w + x.sort(dim=-1, stable=True).values[0:1], x @ w.T), "aten.sort"),
         (lambda x, w, base: (w, x.sum(-1, keepdim=True, dtype=torch.bool) * torch.ones_like(x @ w.T)), "aten.sum"),
+        (lambda x, w, base: (w, (x @ w.T).half().float()), "aten._to_copy"),
+        (lambda x, w, base: (w, (x @ w.T).bfloat16().float()), "aten._to_copy"),
         (_slice_shard, "aten.slice"),
         (_select_weight, "output"),
         (lambda x, w, base: ((w if x.shape[-1] == 8 else base), x.float() @ w.T), "output"),
@@ -68,7 +70,7 @@ def test_rejects_nonlocal_row_update(update, operation):
     ],
 )
 def test_admits_local_tuple_results_and_floating_partial_casts(local_row):
-    _check(lambda x, w, base: (w + local_row(x), (x @ w.T).bfloat16().float()))
+    _check(lambda x, w, base: (w + local_row(x), (x.bfloat16() @ w.bfloat16().T).float()))
 
 
 @pytest.mark.parametrize("dtype", [torch.int8, torch.int32, torch.int64, torch.float32])
@@ -82,3 +84,20 @@ def test_partial_sum_requires_floating_result_before_promotion(dtype):
     else:
         with pytest.raises(ValueError, match="aten.sum"):
             _check(update)
+
+
+@pytest.mark.parametrize(
+    ("source", "result"),
+    [
+        (torch.float32, torch.float16),
+        (torch.float32, torch.bfloat16),
+        (torch.bfloat16, torch.float16),
+    ],
+)
+def test_rejects_narrowing_partial_sum(source, result):
+    def update(x, w, base):
+        total = x.to(source).sum(-1, keepdim=True, dtype=result).float()
+        return w, total * torch.ones_like(x @ w.T)
+
+    with pytest.raises(ValueError, match="aten.sum"):
+        _check(update)

@@ -745,13 +745,16 @@ impl Arena {
         }
     }
 
-    fn access(&self, id: i64, stream: i64) -> &[Pages] {
-        assert!(self.valid_access(id, stream));
+    fn access(&self, id: i64, stream: i64) -> PyResult<&[Pages]> {
         if id < 0 {
-            &self.writes[&-id].targets
+            self.writes.get(&-id).map(|w| w.targets.as_slice())
         } else {
-            &self.pins[&id].pages
+            self.pins
+                .get(&id)
+                .filter(|p| p.stream == stream)
+                .map(|p| p.pages.as_slice())
         }
+        .ok_or_else(|| PyRuntimeError::new_err("page access is no longer valid"))
     }
 
     fn slots(
@@ -762,7 +765,7 @@ impl Arena {
         refs: &Refs<'_>,
     ) -> PyResult<(usize, Vec<i64>)> {
         if access.len() == 1 {
-            for group in self.access(access[0], streams[0]) {
+            for group in self.access(access[0], streams[0])? {
                 if group.refs.len() == refs.layouts.len()
                     && group
                         .refs
@@ -789,7 +792,7 @@ impl Arena {
             };
             let state = refs.get(i);
             let (group, row) = self
-                .access(access[owner], streams[owner])
+                .access(access[owner], streams[owner])?
                 .iter()
                 .find_map(|p| p.refs.iter().position(|r| *r == state).map(|i| (p, i)))
                 .ok_or_else(|| PyKeyError::new_err((state.layout, state.lineage, state.version)))?;
@@ -1303,10 +1306,10 @@ impl PageLedger {
         self.arena.pins.get_mut(&id).unwrap().stream = after_stream;
     }
 
-    fn access_resource(&self, access: i64, stream: i64) -> usize {
-        let pages = self.arena.access(access, stream);
+    fn access_resource(&self, access: i64, stream: i64) -> PyResult<usize> {
+        let pages = self.arena.access(access, stream)?;
         assert_eq!(pages.len(), 1);
-        pages[0].resource
+        Ok(pages[0].resource)
     }
 
     fn slots<'py>(
@@ -1336,7 +1339,7 @@ impl PageLedger {
         stream: i64,
         refs: Option<RefColumns<'py>>,
     ) -> PyResult<Vec<Snapshot<'py>>> {
-        let pages = self.arena.access(access, stream);
+        let pages = self.arena.access(access, stream)?;
         let selected = refs.as_ref().map(Refs::read).transpose()?;
         let mut result = Vec::new();
         for group in pages {

@@ -236,11 +236,11 @@ class LazyRoots(Sequence[tuple[torch.Tensor, ...]]):
 
     def field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
         """Expose initialized slots so subsequent publication preserves writes through the pool."""
-        return self._initialized_field_slots(field, writable=True)
+        return self._field_slots(field, writable=True, initialize=True)
 
     def read_field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
         """Borrow initialized values, including fields inherited from the committed version."""
-        return self._initialized_field_slots(field, writable=False)
+        return self._field_slots(field, writable=False, initialize=True)
 
     def _field_column(self, field: int) -> tuple[str, Slots]:
         resource, slots = self.slot_matrix()
@@ -248,11 +248,15 @@ class LazyRoots(Sequence[tuple[torch.Tensor, ...]]):
             raise ValueError("field index out of range")
         return resource, slots[:, field]
 
-    def _initialized_field_slots(self, field: int, *, writable: bool) -> tuple[torch.Tensor, tuple[int, ...]]:
+    def unclaimed_field_slots(self, field: int, writable: bool) -> tuple[torch.Tensor, tuple[int, ...]]:
+        """Resolve owned destinations or read slots, leaving copy and tail handling to the overlay."""
+        return self._field_slots(field, writable=writable, initialize=False)
+
+    def _field_slots(self, field: int, *, writable: bool, initialize: bool) -> tuple[torch.Tensor, tuple[int, ...]]:
         resource, column = self._field_column(field)
         writes: list[tuple[PageWrite, Slots, Slots | None]] = []
         for index, token in enumerate(self._access):
-            if isinstance(token, PageWrite):
+            if isinstance(token, PageWrite) and (writable or initialize):
                 rows = slice(None) if len(self._access) == 1 else np.flatnonzero(self._owners == index)
                 selected = column[rows]
                 if not len(selected):
@@ -260,21 +264,16 @@ class LazyRoots(Sequence[tuple[torch.Tensor, ...]]):
                 generations = None
                 if writable:
                     generations = self._arena.writable_field_generations(token, resource, self._refs.take(rows), field)
-                    if token.deferred is not None:
+                    if initialize and token.deferred is not None:
                         token.deferred.check_raw_slots(resource, field, selected)
-                writes.append((token, selected, generations))
+                if initialize:
+                    writes.append((token, selected, generations))
         for token, selected, generations in writes:
             if token.deferred is not None:
                 self._arena.materialize(token, (resource, field, selected))
             if generations is not None:
                 self._arena.pools[resource].invalidate_tail(field, selected, generations)
         return self._arena.pools[resource].dense_pool(field).detach(), tuple(column.tolist())
-
-    def unclaimed_field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
-        """Overlay writers resolve the source and claim each destination through DeferredCopies."""
-        resource, column = self._field_column(field)
-        pools = self._arena.pools[resource]
-        return pools.dense_pool(field).detach(), tuple(column.tolist())
 
     def tail_bounds(self) -> Mapping[int, TailBounds]:
         """Resolve shared write tracking for a resource-selected mathematical batch."""
@@ -771,6 +770,7 @@ class PageBundleArena:
         completion = self._record(token.stream)
         completed = self._events.completed()
         retained = self._ledger.publish(token.operation_id, self._events.add(completion), completed, False)
+        self.pin_revision += 1
         self._events.retain(retained)
         self._reclaim_sparse_pages()
         if token.deferred is not None:
@@ -788,6 +788,7 @@ class PageBundleArena:
         completion = self._record(token.stream)
         completed = self._events.completed()
         retained = self._ledger.publish(token.operation_id, self._events.add(completion), completed, True)
+        self.pin_revision += 1
         self._events.retain(retained)
         self._reclaim_sparse_pages()
         if token.deferred is not None:
@@ -808,6 +809,7 @@ class PageBundleArena:
             stream.wait_stream(pin.stream)
         moved = PagePin(pin.pin_id, pin.refs, stream)
         self._ledger.move_pin(pin.pin_id, _stream_id(pin.stream), _stream_id(stream))
+        self.pin_revision += 1
         return moved
 
     def borrow_field(self, pin: PagePin, ref: StateRef, field: LayoutFieldId) -> torch.Tensor:
@@ -1020,6 +1022,7 @@ class PageBundleArena:
             _stream_id(pin.stream),
             completed,
         )
+        self.pin_revision += 1
         self._events.retain(retained)
         self._reclaim_sparse_pages()
         receipt = PageRelease(release_id, pin, completion, remote)
@@ -1057,6 +1060,7 @@ class PageBundleArena:
             elif not all(read.query() for read in receipt.remote_reads):
                 continue
             retained = self._ledger.complete_release(receipt.release_id, self._events.completed())
+            self.pin_revision += 1
             self._events.retain(retained)
             self._reclaim_sparse_pages()
             del self.pending_releases[receipt]
@@ -1103,6 +1107,7 @@ class PageBundleArena:
             return event
         except Exception:
             self._poisoned = True
+            self.pin_revision += 1
             raise
 
     @staticmethod
