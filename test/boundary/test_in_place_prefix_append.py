@@ -569,17 +569,33 @@ def test_reused_tail_needs_a_private_length(reuse_length: bool) -> None:
 
 
 @pytest.mark.parametrize("lazy", [False, True])
-def test_raw_field_slots_rejects_reused_tail(lazy: bool) -> None:
+@pytest.mark.parametrize(
+    ("fields", "reuse", "requested", "error"),
+    [
+        ((TAIL, LEN), (TAIL,), TAIL, "rollback-guarded append"),
+        ((TAIL, LEN), (TAIL,), LayoutFieldId(-3), "field index out of range"),
+        ((LEN,), (), TAIL, "requires ownership"),
+    ],
+)
+def test_raw_field_slots_rejects_unsafe_access(lazy, fields, reuse, requested, error) -> None:
     arena, _ = arena_and_math()
     admission = arena.prepare_admission((RESOURCE,))
     arena.write_field(admission, 0, TAIL).fill_(91)
     refs = arena.publish(admission).after_refs
-    write = arena.prepare_transition(refs, fields=((TAIL, LEN),), copy_fields="defer", in_place_fields=(TAIL,))
-    with pytest.raises(ValueError, match="rollback-guarded append"):
+    write = arena.prepare_transition(refs, fields=(fields,), copy_fields="defer", in_place_fields=reuse)
+    roots = arena.lazy_roots((write,), np.array([0]), write.after_refs)
+    with pytest.raises(ValueError, match=error):
         if lazy:
-            arena.lazy_roots((write,), np.array([0]), write.after_refs).field_slots(TAIL)
+            roots.field_slots(requested)
         else:
-            arena.field_slots((write,), write.after_refs, TAIL)
+            arena.field_slots((write,), write.after_refs, requested)
+    if requested < 0:
+        with pytest.raises(ValueError, match=error):
+            roots.unclaimed_field_slots(requested)
+    if TAIL not in fields:
+        batch = write_batch(arena, write, selection(write.after_refs))
+        pool, (slot,) = batch.read_field_slots(TAIL)
+        torch.testing.assert_close(pool[slot], torch.full((4, 3), 91.0))
     arena.abort(write)
     pin = arena.pin_exact(refs)
     assert torch.equal(arena.snapshot(pin, refs[0])[TAIL], torch.full((4, 3), 91.0))

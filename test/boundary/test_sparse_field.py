@@ -115,6 +115,45 @@ def test_nonleading_advanced_index_can_flatten_as_dense_view() -> None:
     assert pool.materialized_entries == 0
 
 
+@pytest.mark.parametrize("op", ["index_copy", "index_copy_"])
+@pytest.mark.parametrize("index", [1, [1]])
+@pytest.mark.parametrize("source", [7, [7]])
+def test_vector_index_copy_single_entry(op, index, source):
+    dense = torch.arange(3)
+    pool = SparseFieldPool(dense, 0)
+    bank = sparse_tensor(pool.initial_version())
+    index, source = torch.tensor(index), torch.tensor(source)
+    result = getattr(bank, op)(0, index, source)
+    version = sparse_version(result)
+    assert version is not None and pool.written_entries == 1 and pool.materialized_entries == 0
+    torch.testing.assert_close(pool.materialize(version), getattr(dense, op)(0, index, source))
+    assert (result is bank) == (op == "index_copy_")
+
+
+@pytest.mark.parametrize("op", ["index_copy", "index_copy_"])
+@pytest.mark.parametrize(
+    ("shape", "dim", "index", "source"),
+    [
+        ((3,), 2, 1, 7),
+        ((3,), -2, 1, 7),
+        ((3,), 0, 1, [7, 8]),
+        ((3,), 0, [0, 1], 7),
+        ((3,), 0, 1, [[7]]),
+        ((3, 2), 0, 1, 7),
+        ((3, 2), 0, 1, [7, 8]),
+        ((3, 2), 0, 1, [[7]]),
+    ],
+)
+def test_invalid_sparse_index_copy_matches_dense(op, shape, dim, index, source):
+    dense = torch.zeros(shape, dtype=torch.long)
+    bank = sparse_tensor(SparseFieldPool(dense, 0).initial_version())
+    index, source = torch.tensor(index), torch.tensor(source)
+    with pytest.raises((RuntimeError, IndexError)) as error:
+        getattr(dense, op)(dim, index, source)
+    with pytest.raises(type(error.value)):
+        getattr(bank, op)(dim, index, source)
+
+
 @pytest.mark.parametrize("in_place", [False, True])
 def test_scalar_index_copy_on_sparse_axis(in_place: bool) -> None:
     dense = torch.arange(6, dtype=torch.float32).reshape(2, 3)

@@ -709,7 +709,8 @@ class OverlayTransition:
         The task already owns these pages; borrowing their views avoids copying every dense carry twice.
         """
         width = len(self.buffers)
-        fields = tuple(batch.field_slots(target * width + i) for i in range(width))
+        field_slots = batch.field_slots if writing else batch.read_field_slots
+        fields = tuple(field_slots(target * width + i) for i in range(width))
         invariants = self.invariant_values(target, batch)
 
         def value(field: int, pool: torch.Tensor, slot: int) -> torch.Tensor:

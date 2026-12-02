@@ -77,7 +77,7 @@ class FieldWriter:
         # complete root would materialize unrelated sparse fields for each write.
         target_batch = batch.for_resource(self.resource)
         targets = tuple(
-            view.read(target_batch.field_slots(view.field)[0], pooled=True)[:1].expand(len(selected), *view.shape)
+            view.read(target_batch.read_field_slots(view.field)[0], pooled=True)[:1].expand(len(selected), *view.shape)
             for view in self.fields
         )
         return field_values(values, targets, resource=self.resource, validate=validate)

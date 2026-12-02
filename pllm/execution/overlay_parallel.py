@@ -74,21 +74,14 @@ def _value_nodes(nodes: tuple[Node, ...]) -> set[Node]:
     return live
 
 
-_INTEGER_DTYPES = {
-    torch.uint8,
-    torch.uint16,
-    torch.uint32,
-    torch.uint64,
-    torch.int8,
-    torch.int16,
-    torch.int32,
-    torch.int64,
-}
 _LINEAR_DIV = (torch.ops.aten.div.Tensor, torch.ops.aten.div.Scalar)
 
 
 def _partial_role(name: str, a: Node, roles: Mapping[Node, ShardRole]) -> Literal["partial"] | None:
     """Return 'partial' only when an op produces or linearly preserves an additive rank-local sum."""
+    result = a.meta.get("val")
+    if not isinstance(result, torch.Tensor) or not result.is_floating_point():
+        return None
     # Preserve operand multiplicity so nonlinear self-products like `z * z` see two partial inputs.
     tensor_inputs = tuple(
         arg
@@ -107,9 +100,6 @@ def _partial_role(name: str, a: Node, roles: Mapping[Node, ShardRole]) -> Litera
             return "partial"
         return None
     if name == "sum" and len(tensor_inputs) == 1 and isinstance(input_roles[0], int):
-        total: torch.Tensor = a.meta["val"]
-        if not (total.is_floating_point() or total.dtype in _INTEGER_DTYPES):
-            return None
         val: torch.Tensor = tensor_inputs[0].meta["val"]
         axes = _selected_dimensions(a, val.ndim) or range(val.ndim)
         return "partial" if input_roles[0] in axes else None
@@ -134,8 +124,7 @@ def _partial_role(name: str, a: Node, roles: Mapping[Node, ShardRole]) -> Litera
         )
     if name == "_to_copy" and len(tensor_inputs) == 1:
         source: torch.Tensor = tensor_inputs[0].meta["val"]
-        result: torch.Tensor = a.meta["val"]
-        return "partial" if source.is_floating_point() and result.is_floating_point() else None
+        return "partial" if source.is_floating_point() else None
     if name in _PARTIAL_LINEAR_UNARY and len(tensor_inputs) == 1:
         return "partial"
     return None

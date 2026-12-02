@@ -236,25 +236,45 @@ class LazyRoots(Sequence[tuple[torch.Tensor, ...]]):
 
     def field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
         """Expose initialized slots so subsequent publication preserves writes through the pool."""
+        return self._initialized_field_slots(field, writable=True)
+
+    def read_field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
+        """Borrow initialized values, including fields inherited from the committed version."""
+        return self._initialized_field_slots(field, writable=False)
+
+    def _field_column(self, field: int) -> tuple[str, Slots]:
         resource, slots = self.slot_matrix()
+        if not 0 <= field < slots.shape[1]:
+            raise ValueError("field index out of range")
+        return resource, slots[:, field]
+
+    def _initialized_field_slots(self, field: int, *, writable: bool) -> tuple[torch.Tensor, tuple[int, ...]]:
+        resource, column = self._field_column(field)
+        writes: list[tuple[PageWrite, Slots, Slots | None]] = []
         for index, token in enumerate(self._access):
             if isinstance(token, PageWrite):
                 rows = slice(None) if len(self._access) == 1 else np.flatnonzero(self._owners == index)
-                selected = slots[rows, field]
+                selected = column[rows]
                 if not len(selected):
                     continue
-                if token.deferred is not None:
-                    token.deferred.check_raw_slots(resource, field, selected)
-                    self._arena.materialize(token, (resource, field, selected))
-                generations = self._arena.write_generations(token, resource, self._refs.take(rows))
-                self._arena.pools[resource].invalidate_tail(field, selected, generations[:, field])
-        return self.unclaimed_field_slots(field)
+                generations = None
+                if writable:
+                    generations = self._arena.writable_field_generations(token, resource, self._refs.take(rows), field)
+                    if token.deferred is not None:
+                        token.deferred.check_raw_slots(resource, field, selected)
+                writes.append((token, selected, generations))
+        for token, selected, generations in writes:
+            if token.deferred is not None:
+                self._arena.materialize(token, (resource, field, selected))
+            if generations is not None:
+                self._arena.pools[resource].invalidate_tail(field, selected, generations)
+        return self._arena.pools[resource].dense_pool(field).detach(), tuple(column.tolist())
 
     def unclaimed_field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
         """Overlay writers resolve the source and claim each destination through DeferredCopies."""
-        resource, slots = self.slot_matrix()
+        resource, column = self._field_column(field)
         pools = self._arena.pools[resource]
-        return pools.dense_pool(field).detach(), tuple(slots[:, field].tolist())
+        return pools.dense_pool(field).detach(), tuple(column.tolist())
 
     def tail_bounds(self) -> Mapping[int, TailBounds]:
         """Resolve shared write tracking for a resource-selected mathematical batch."""
@@ -671,6 +691,13 @@ class PageBundleArena:
         """Return allocation generations of `resource`'s target slots to validate cached page bounds."""
         pages = next(pages for pages in self._access_pages(token) if pages.resource == resource)
         return pages.generations if refs is None else pages.generations[pages.refs.positions(refs)]
+
+    def writable_field_generations(self, token: PageWrite, resource: str, refs: StateRefs, field: int) -> Slots:
+        pages = next(pages for pages in self._access_pages(token) if pages.resource == resource)
+        rows = pages.refs.positions(refs)
+        if np.any(rows < 0) or pages.written is None or not pages.written[rows, field].all():
+            raise ValueError("raw writable access requires ownership of the requested field")
+        return pages.generations[rows, field]
 
     def track_tail(self, resource: str, field: int) -> TailBounds:
         """Attach a watermark to stable field storage and order its initialization before arena writes."""

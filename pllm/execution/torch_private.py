@@ -1444,12 +1444,20 @@ class _SparseFieldTensor(torch.Tensor):
     ) -> _SparseFieldTensor | None:
         pool = value.cell.pool
         if func in (torch.ops.aten.index_copy.default, torch.ops.aten.index_copy_.default):
-            if cast(int, args[1]) % value.ndim != pool.dim:
+            dim = cast(int, args[1])
+            if not -value.ndim <= dim < value.ndim or dim % value.ndim != pool.dim:
                 return None
             ids, source = cast(torch.Tensor, args[2]), cast(torch.Tensor, args[3])
-            updated = pool.write_entries(
-                value.cell.sync(), ids.reshape(1) if ids.ndim == 0 else ids, source.movedim(pool.dim, 0)
-            )
+            if ids.ndim == 0:
+                ids = ids.reshape(1)
+            if value.ndim == 1 and source.ndim == 0 and ids.numel() == 1:
+                source = source.reshape(1)
+            if ids.ndim != 1 or source.ndim != value.ndim:
+                return None
+            entries = source.movedim(pool.dim, 0)
+            if entries.shape != (len(ids), *pool.entry_shape):
+                return None
+            updated = pool.write_entries(value.cell.sync(), ids, entries)
             if func == torch.ops.aten.index_copy_.default:
                 value.cell.set_version(updated)
                 return value

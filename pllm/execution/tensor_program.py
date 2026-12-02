@@ -31,7 +31,7 @@ from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.write_contract import CopyAll, CopyPolicy, DeferCopies, WriteContract
 from pllm.execution.cuda_stream import CudaStreamReadiness, upload
 from pllm.execution.ptts.page_borrow import BorrowedStateRoot, borrowed_root
-from pllm.execution.ptts.page_bundle import DeferredCopies, PagePin, PagePublication, PageWrite
+from pllm.execution.ptts.page_bundle import DeferredCopies, LazyRoots, PagePin, PagePublication, PageWrite
 from pllm.execution.ptts.request_state import RequestStateSelection, StateAddress
 from pllm.execution.ptts.slot_pools import Slots, TailBounds
 from pllm.execution.ptts.state_refs import StateRefs
@@ -83,6 +83,12 @@ class TensorBatch:
     retain_gradients: bool = True
     deferred: DeferredCopies | None = None
     tail_bounds: Callable[[], Mapping[int, TailBounds]] = dict[int, TailBounds]
+
+    def read_field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
+        """Read initialized pages without acquiring writable aliases on a private version."""
+        if isinstance(self.roots, LazyRoots):
+            return self.roots.read_field_slots(field)
+        return self.field_slots(field)
 
     def overlay_tails(self, target: int, width: int) -> dict[int, TailBounds]:
         """Watermarks in this projection's field order for writes into its physical pages."""

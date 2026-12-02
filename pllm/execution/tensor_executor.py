@@ -543,7 +543,7 @@ class TensorExecutor:
                     if self.optimizer is not None and resource == self.task.resource
                     else self.read_fields.get(resource, set())
                 )
-                pools = {field: selected.field_slots(field)[0] for field in sorted(needed) if field < field_count}
+                pools = {field: selected.read_field_slots(field)[0] for field in sorted(needed) if field < field_count}
                 if resource == self.task.resource:
                     states = self.state_count
                 elif self.capture is None:
@@ -743,7 +743,9 @@ class FieldWriteExecutor:
             self.rows = torch.arange(states, device=values[0].device)
         for buffer, value in zip(self.buffers, values, strict=True):
             buffer[: len(value)].copy_(value.detach())
-        self.targets = tuple(view.read(batch.field_slots(view.field)[0], pooled=True) for view in self.writer.fields)
+        self.targets = tuple(
+            view.read(batch.read_field_slots(view.field)[0], pooled=True) for view in self.writer.fields
+        )
         return batch, updated
 
 

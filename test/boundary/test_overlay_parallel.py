@@ -69,3 +69,16 @@ def test_rejects_nonlocal_row_update(update, operation):
 )
 def test_admits_local_tuple_results_and_floating_partial_casts(local_row):
     _check(lambda x, w, base: (w + local_row(x), (x @ w.T).bfloat16().float()))
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.int32, torch.int64, torch.float32])
+def test_partial_sum_requires_floating_result_before_promotion(dtype):
+    def update(x, w, base):
+        total = x.sum(-1, keepdim=True, dtype=dtype)
+        return w, total * torch.ones_like(x @ w.T)
+
+    if dtype.is_floating_point:
+        _check(update)
+    else:
+        with pytest.raises(ValueError, match="aten.sum"):
+            _check(update)
