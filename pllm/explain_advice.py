@@ -58,10 +58,11 @@ def _sparse_advice(binding: TensorDeclaration) -> tuple[ExplainAdvice, ...]:
             result.append(
                 ExplainAdvice(
                     target,
-                    "Automatic sparse storage was blocked.",
+                    "Automatic sparse storage was blocked."
+                    if decision.explicit_sparse_dim is None
+                    else f"The requested sparse_dim={decision.explicit_sparse_dim} uses dense storage on this backend.",
                     decision.reason,
-                    "Use bounded indexed writes and sparse reads; avoid conflicting writers, packed optimizers "
-                    "and sharding the entry axis. Use sparse_dim only when the explicit fallback cost is acceptable.",
+                    "Keep reads and writes indexed along the same replicated axis and bound the number of updates.",
                     "Eligible fields preserve unchanged entries without full-field copies.",
                 )
             )

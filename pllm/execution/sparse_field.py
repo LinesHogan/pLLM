@@ -1,16 +1,21 @@
 """Own entry-addressed field versions and adapt ordinary PyTorch indexed access.
 
 Each live version retains its entry slots. See residual_state for eager CPU
-integration; CUDA-graph capture continues to use dense pools."""
+integration."""
 
 from __future__ import annotations
 
+import sys
 from math import prod
 
 import torch
 
 from pllm.contracts.tensor_layout import normalize_sparse_dim
-from pllm.execution.torch_private import sparse_tensor as sparse_tensor, sparse_version as sparse_version
+from pllm.execution.torch_private import (
+    sparse_allocations as sparse_allocations,
+    sparse_tensor as sparse_tensor,
+    sparse_version as sparse_version,
+)
 
 
 def _int_list(tensor: torch.Tensor) -> list[int]:
@@ -21,11 +26,26 @@ def _int_list(tensor: torch.Tensor) -> list[int]:
 class SparseFieldVersion:
     """An immutable entry map; release it after its final reader completes."""
 
-    def __init__(self, pool: SparseFieldPool, slots: torch.Tensor) -> None:
+    _is_finalizing = staticmethod(sys.is_finalizing)
+    released = True
+
+    def __init__(self, pool: SparseFieldPool, slots: torch.Tensor, ownership: tuple[int, ...] | None = None) -> None:
         self.pool = pool
         self._slots = slots
+        self._ownership = tuple(_int_list(slots)) if ownership is None else ownership
+        pool.retain_slots(self._ownership)
         self.released = False
-        pool.retain_slots(slots)
+
+    def fork(self) -> SparseFieldVersion:
+        """Share an immutable map with independent ownership of its entries."""
+        self.pool.check_version(self)
+        return SparseFieldVersion(self.pool, self._slots, self._ownership)
+
+    @property
+    def map_allocation(self) -> tuple[int, int]:
+        """Address and byte count of this immutable map, shared by forks."""
+        storage = self._slots.untyped_storage()
+        return storage.data_ptr(), storage.nbytes()
 
     @property
     def slots(self) -> torch.Tensor:
@@ -45,11 +65,12 @@ class SparseFieldVersion:
 
     def release(self) -> None:
         if not self.released:
-            self.pool.release_slots(self._slots)
+            self.pool.release_slots(self._ownership)
             self.released = True
 
     def __del__(self) -> None:
-        self.release()
+        if not self._is_finalizing():
+            self.release()
 
 
 class SparseFieldPool:
@@ -85,14 +106,14 @@ class SparseFieldPool:
         if version.pool is not self or version.released:
             raise ValueError("sparse field version belongs to another pool or has been released")
 
-    def retain_slots(self, slots: torch.Tensor) -> None:
+    def retain_slots(self, slots: tuple[int, ...]) -> None:
         """Acquire one version reference for each allocated entry slot."""
-        for slot in _int_list(slots):
+        for slot in slots:
             self._refs[slot] += 1
 
-    def release_slots(self, slots: torch.Tensor) -> None:
+    def release_slots(self, slots: tuple[int, ...]) -> None:
         """Drop a version's references and recycle entries with no remaining readers."""
-        for slot in _int_list(slots):
+        for slot in slots:
             self._refs[slot] -= 1
             if self._refs[slot] == 0:
                 self._free.append(slot)
@@ -126,7 +147,7 @@ class SparseFieldPool:
 
     def fork(self, version: SparseFieldVersion) -> SparseFieldVersion:
         self.check_version(version)
-        return SparseFieldVersion(self, version.slots)
+        return version.fork()
 
     def normalize_ids(self, ids: torch.Tensor, *, negative: bool = False) -> torch.Tensor:
         """Validate entry indices and optionally resolve Python-style negative indices."""
@@ -147,7 +168,7 @@ class SparseFieldPool:
     def materialize(self, version: SparseFieldVersion) -> torch.Tensor:
         self.check_version(version)
         self.materialized_entries += self.count
-        return version.gather_entries().movedim(0, self.dim)
+        return version.gather_entries().movedim(0, self.dim).contiguous()
 
     def write_entries(
         self, version: SparseFieldVersion, dirty_ids: torch.Tensor, new_entries: torch.Tensor
@@ -203,12 +224,16 @@ class VersionCell:
         authoritative until replaced.
         """
         if self.dense is not None and (self.dense_dirty or self.dense_escaped):
-            self.version = self.version.pool.write_dense(self.version, self.dense)
+            self._replace_version(self.version.pool.write_dense(self.version, self.dense))
             self.dense_dirty = False
         return self.version
 
-    def set_version(self, updated: SparseFieldVersion) -> None:
+    def _replace_version(self, updated: SparseFieldVersion) -> None:
+        self.version.release()
         self.version = updated
+
+    def set_version(self, updated: SparseFieldVersion) -> None:
+        self._replace_version(updated)
         if self.dense_escaped and self.dense is not None:
             # Escaped views share `self.dense` storage; update it in place so aliasing holds.
             self.dense.copy_(updated.pool.materialize(updated))

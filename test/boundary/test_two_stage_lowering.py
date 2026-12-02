@@ -357,3 +357,106 @@ def test_chunk_identity_return_blocks_sparse_only_for_dense_reads(dense: bool) -
     assert decision.resolved_sparse_dim == (None if dense else 0)
     if dense:
         assert "dense reader" in decision.reason
+
+
+def test_sparse_token_program_matches_dense_recurrence_with_packed_chains() -> None:
+    from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool
+    from pllm.execution.sparse_step_execution import SparseStepExecution
+
+    class ColumnMemory(pllm.Workload):
+        memory = pllm.RequestState({"bank": pllm.Field((2, 8), torch.float32, sparse_dim=1)})
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(
+            self, x: torch.Tensor, y: torch.Tensor, bank: torch.Tensor = pllm.parameter("memory", "bank")
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            ids = torch.cat((x[0, :1].long() % 8, torch.tensor([3], device=x.device)))
+            values = bank.index_select(-1, ids)
+            return x + values.sum(), {"bank": bank.index_copy(-1, ids, values + y.sum())}
+
+    owner = ColumnMemory()
+    (rewrite,) = binding(owner).sites.rewrites
+    memory = rewrite.memory
+    assert isinstance(memory, StepMemory) and memory.sparse_program is not None
+    pool = SparseEntryPool((2, 8), 1, 4, 64)
+    bank = torch.arange(16, dtype=torch.float32).reshape(2, 8)
+    pool.init_dense_slot(0, bank)
+    pool.init_dense_slot(1, bank + 10)
+    rows = torch.tensor([0, 2, 3, 1])
+    program = SparseStepExecution(rewrite, memory, memory.sparse_program, {"bank": pool}, (torch.empty(0),), rows)
+    # One three-token chain and one independent request use different source and destination slots.
+    table = torch.tensor([[0, 3], [3, 1], [0, 1], [2, 3]])
+    program.prepare(table.numpy(), (3, 1))
+    x = torch.arange(12, dtype=torch.float32).view(4, 3)
+    y = x * 2
+    output = torch.full_like(x, -99)
+    program.bucket(table, torch.tensor([True, False]), 3, x, y, output, ())
+    torch.testing.assert_close(output[1], torch.full((3,), -99.0))
+    program.bucket(table, torch.tensor([False, True]), 1, x, y, output, ())
+    program.finish(abort=False)
+    for lane, tokens in enumerate(((0, 2, 3), (1,))):
+        state = bank + lane * 10
+        for index in tokens:
+            expected, update = owner.step(x[index : index + 1], y[index : index + 1], state)
+            torch.testing.assert_close(output[index : index + 1], expected)
+            state = update["bank"]
+        torch.testing.assert_close(pool.materialize(torch.tensor([2 + lane]))[0], state)
+    pool.release_slots((0, 1, 2, 3))
+    assert pool.free_entries == pool.entry_capacity
+
+
+@pytest.mark.parametrize("optimizer", [pllm.AdamW(0.01), pllm.SGD(0.01)])
+def test_optimizer_rejects_sparse_parameters_before_packing(optimizer: pllm.AdamW | pllm.SGD) -> None:
+    class SparseParameter(pllm.Workload):
+        memory = pllm.RequestState(fields={"bank": pllm.Field((16, 3), sparse_dim=0)}, optimizer=optimizer)
+
+    with pytest.raises(ValueError, match=r"memory\.bank: omit sparse_dim"):
+        binding(SparseParameter())
+
+
+def test_cuda_step_requires_a_lowerable_plan_even_with_explicit_axis() -> None:
+    from pllm.testing import backend_facts
+
+    class ReadUpdated(AutoMemory):
+        memory = pllm.RequestState(fields={"bank": pllm.Field((8, 3), torch.float32, sparse_dim=1)})
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(
+            self, x: torch.Tensor, y: torch.Tensor, bank: torch.Tensor = pllm.parameter("memory", "bank")
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            ids = x[0, :1].long().remainder(3)
+            updated = bank.index_copy(-1, ids, bank.index_select(-1, ids) + y.sum())
+            return x + updated.sum(), {"bank": updated}
+
+    facts = backend_facts(3, device="cuda", layer_count=1, max_rows=2)
+    declaration = ReadUpdated().build(facts)
+    decision = declaration.layout_decisions["memory", 0]
+    assert decision.origin == "blocked_fallback"
+    assert decision.resolved_sparse_dim is None and "verified indexed sparse step plan" in decision.reason
+    assert declaration.layouts.layouts[0].layout.fields[0].sparse_dim is None
+
+
+def test_cuda_sparse_schedule_defers_copies_for_mixed_carries() -> None:
+    from pllm.testing import backend_facts
+
+    class Mixed(pllm.Workload):
+        memory = pllm.RequestState({"bank": pllm.Field((8, 3), sparse_dim=0), "bias": pllm.Field((8, 3), dense=True)})
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(
+            self,
+            x: torch.Tensor,
+            y: torch.Tensor,
+            bank: torch.Tensor = pllm.parameter("memory", "bank"),
+            bias: torch.Tensor = pllm.parameter("memory", "bias"),
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            ids = x[0, :1].long().remainder(8)
+            values = bank.index_select(0, ids) + bias.index_select(0, ids) + y
+            return x + values, {"bank": bank.index_copy(0, ids, values), "bias": bias.index_copy(0, ids, y)}
+
+    declaration = Mixed().build(backend_facts(3, device="cuda", layer_count=1, max_rows=2))
+    memory = declaration.sites.rewrites[0].memory
+    assert isinstance(memory, StepMemory) and memory.sparse_dims == (("bank", 0),)
+    assert memory.sparse_program is not None
+    (operation,) = declaration.operations.values()
+    assert isinstance(operation.copy_policy, DeferCopies)

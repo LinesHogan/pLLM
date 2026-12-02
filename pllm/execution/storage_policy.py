@@ -5,6 +5,7 @@ Layout synthesis is deterministic and consumes immutable logical facts only.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import replace
 from math import prod
@@ -40,6 +41,7 @@ from pllm.contracts.write_contract import (
 from pllm.execution.logical_state import FieldAccessSummary, FieldStorageDecision, LogicalFieldSpec, LogicalStateSchema
 from pllm.execution.op_contract import authored_write_contract
 from pllm.execution.residual_state import StepMemory
+from pllm.execution.torch_private import tensor_node_metadata
 
 if TYPE_CHECKING:
     from pllm.execution.residual_state_binding import StepMemoryAnalysis
@@ -56,6 +58,7 @@ def has_dense_read(graph: GraphModule, placeholder: Node, dim: int, *, identity_
     """Accept only complete entry reads and functional writes on the incoming state."""
     if placeholder.graph is not graph.graph:
         raise ValueError("placeholder does not belong to the functional graph")
+    sample = tensor_node_metadata(placeholder)
     for user in placeholder.users:
         target = str(user.target)
         args = user.args
@@ -66,7 +69,14 @@ def has_dense_read(graph: GraphModule, placeholder: Node, dim: int, *, identity_
         if user.op != "call_function" or not args or args[0] is not placeholder:
             return True
         if target in ("aten.index_select.default", "aten.index_copy.default"):
-            if len(args) > 1 and args[1] == dim and all(arg is not placeholder for arg in args[1:]):
+            if (
+                len(args) > 1
+                and isinstance(args[1], int)
+                and sample is not None
+                and sample.ndim
+                and args[1] % sample.ndim == dim % sample.ndim
+                and all(arg is not placeholder for arg in args[1:])
+            ):
                 continue
         if target in ("aten.index.Tensor", "aten.index_put.default") and len(args) > 1:
             indices = args[1]
@@ -113,6 +123,8 @@ def _blocked(
 def synthesize_physical_layouts(
     logical_states: Mapping[str, LogicalStateSchema],
     access_summaries: Mapping[tuple[str, int], FieldAccessSummary],
+    *,
+    cuda_sparse_fields: frozenset[tuple[str, int]] | None = None,
 ) -> tuple[TensorLayoutRequest, dict[tuple[str, int], FieldStorageDecision]]:
     decisions: dict[tuple[str, int], FieldStorageDecision] = {}
     layouts: list[StateTensorLayout] = []
@@ -168,6 +180,17 @@ def synthesize_physical_layouts(
                 origin = "blocked_fallback"
             else:
                 origin = "dense_default"
+            if cuda_sparse_fields is not None and resolved is not None:
+                if summary.dense_read:
+                    reason = "A dense reader requires full-tensor materialization on CUDA."
+                elif (resource, field.field_id) not in cuda_sparse_fields or mode is None or resolved != mode.dim:
+                    reason = "CUDA execution requires a verified indexed sparse step plan for every writer."
+                else:
+                    reason = ""
+                if reason:
+                    resolved, origin = None, "blocked_fallback"
+                else:
+                    reason = "A verified CUDA sparse step plan reads and updates complete entries."
             decisions[resource, field.field_id] = FieldStorageDecision(
                 resource, field.field_id, field.name, explicit, resolved, origin, reason, mode
             )
@@ -284,7 +307,10 @@ def analyze_field_accesses(
     from pllm.execution.model_sites import StateInput
 
     for rewrite in binding.sites.rewrites:
-        for _, source in (*rewrite.inputs, *rewrite.read_inputs):
+        for _, source in rewrite.read_inputs:
+            if isinstance(source, StateInput):
+                dense(str(source.resource), source.view.field)
+        for _, source in rewrite.inputs:
             if isinstance(source, StateInput):
                 if (
                     rewrite.name in analyzed_names
@@ -299,7 +325,42 @@ def analyze_field_accesses(
             for _, source in result.producer.inputs:
                 if isinstance(source, StateInput):
                     dense(str(source.resource), source.view.field)
+    for overlay in binding.effects.overlay_bindings:
+        for view in overlay.fields:
+            dense(overlay.resource, view.field)
+        if overlay.route is not None:
+            dense(overlay.route.resource, overlay.route.field.field)
+    for patch in binding.effects.activation_bindings:
+        for view in patch.fields:
+            dense(str(patch.resource), view.field)
+        if patch.route_resource is not None and patch.route_field is not None:
+            dense(str(patch.route_resource), patch.route_field.field)
+    for method in binding.attention.methods.values():
+        for _, source in method.inputs:
+            if isinstance(source, StateInput):
+                dense(str(source.resource), source.view.field)
+    for program in (binding.custom_forward_programs or {}).values():
+        for _, source in program.parameters:
+            dense(str(source.resource), source.view.field)
     return summaries, task_contracts
+
+
+def verified_cuda_fields(
+    analyses: tuple[StepMemoryAnalysis, ...], summaries: Mapping[tuple[str, int], FieldAccessSummary]
+) -> frozenset[tuple[str, int]]:
+    """A physical entry pool can serve one scheduled writer per forward."""
+    schedules: Counter[tuple[str, int]] = Counter()
+    for analysis in analyses:
+        for rewrite in analysis.rewrites:
+            assert isinstance(rewrite.memory, StepMemory)
+            schedules.update((str(source.resource), source.view.field) for source in rewrite.memory.carries)
+    covered: set[tuple[str, int]] = set()
+    for analysis in analyses:
+        writers = {name for name, _ in analysis.write_contracts}
+        for field in analysis.gpu_sparse_fields:
+            if schedules[field] == 1 and writers.issuperset(summaries[field].writers):
+                covered.add(field)
+    return frozenset(covered)
 
 
 def install_task_copy_policies(binding: TensorDeclaration, task_contracts: _TaskContracts) -> None:

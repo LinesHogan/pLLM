@@ -21,6 +21,7 @@ from pllm.execution.ptts.slot_pools import SlotPools
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.residual_state import StepMemory
 from pllm.execution.site_memory import SiteMemorySchedule, request_spans
+from pllm.execution.sparse_step_execution import SparseStepExecution
 from pllm.execution.state_execution import StateTaskContext
 from pllm.execution.torch_private import needs_serial_scan
 from pllm.kernels.page_copy import copy_pages, prepend_rows
@@ -39,16 +40,42 @@ class StepMemorySchedule(SiteMemorySchedule):
         self.storage: SlotPools | None = arena.pools[memory.carry.resource]
         self.pools = tuple(
             self.storage.leased_tensors[view.field]
-            if view.field in self.storage.sparse
+            if view.field in self.storage.sparse or view.field in self.storage.sparse_entries
             else view.read(self.storage.dense_pool(view.field), pooled=True)
             for view in self.views
         )
         self.table = torch.zeros((2 + 2 * len(self.views), requests), dtype=torch.long, device=self.pools[0].device)
         self.rows = torch.zeros(rows, dtype=torch.long, device=self.pools[0].device)
-        self.staging = PinnedStaging()
-        self.row_staging = PinnedStaging()
+        entries = {
+            name: self.storage.sparse_entries[source.view.field]
+            for name, source in memory.fields
+            if source.view.field in self.storage.sparse_entries
+        }
+        if entries:
+            program = memory.sparse_program
+            if program is None or set(program.writes) != set(entries):
+                raise ValueError("GPU sparse state requires a lowered indexed residual for every sparse carry")
+            self._sparse_step = SparseStepExecution(rewrite, memory, program, entries, self.pools, self.rows)
+        slots = 3 if entries else 0
+        self.staging = PinnedStaging(capacity=self.table.numel(), slots=slots, wait_if_busy=True)
+        self.row_staging = PinnedStaging(capacity=rows, slots=slots, wait_if_busy=True)
         self._counts = None
         self._buckets = {}
+
+    _sparse_step: SparseStepExecution | None = None
+
+    @property
+    def sparse_reads(self) -> tuple[Tensor, ...]:
+        return self._sparse_step.read_buffers if self._sparse_step is not None else ()
+
+    @property
+    def sparse_writes(self) -> tuple[Tensor, ...]:
+        return self._sparse_step.write_buffers if self._sparse_step is not None else ()
+
+    def finish_step(self, *, abort: bool = False) -> None:
+        """Settle sparse entry ownership after forward completion or cancellation."""
+        if self._sparse_step is not None:
+            self._sparse_step.finish(abort=abort)
 
     _exact_width: int | None = None
 
@@ -78,6 +105,8 @@ class StepMemorySchedule(SiteMemorySchedule):
         changed = dict(memory.recurrence.write_contract.fields)
         width = len(self.views)
         self._counts = tuple(map(len, packed.values()))
+        with self.row_staging.fill(self.rows) as rows_host:
+            rows_host[: sum(self._counts)] = tuple(i for group in packed.values() for i in group)
         with self.staging.fill(self.table) as host:
             host[2 + width :] = -1
             offset = 0
@@ -91,8 +120,8 @@ class StepMemorySchedule(SiteMemorySchedule):
                     host[2 + field, index] = src
                     host[2 + width + field, index] = dst
                 offset += len(group)
-        with self.row_staging.fill(self.rows) as host:
-            host[: sum(self._counts)] = tuple(i for group in packed.values() for i in group)
+        if self._sparse_step is not None:
+            self._sparse_step.prepare(host, self._counts)
 
     def destination_slots(self, table: Tensor) -> Tensor:
         """Accept legacy single-slot tables used by eager schedule consumers."""
@@ -210,7 +239,9 @@ class StepMemorySchedule(SiteMemorySchedule):
         written: Tensor,
         invariants: tuple[TensorTree, ...],
     ) -> None:
-        if self._can_run_gated(width, stream, branch, invariants):
+        if self._sparse_step is not None:
+            self._sparse_step.bucket(table, active, width, stream, branch, written, invariants)
+        elif self._can_run_gated(width, stream, branch, invariants):
             self._run_gated_bucket(table, active, stream, branch, written, invariants)
         else:
             self._run_dense_bucket(table, active, width, stream, branch, written, invariants)

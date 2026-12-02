@@ -113,6 +113,20 @@ def sparse_entry_bytes(field: TensorFieldSpec, slot_capacity: int) -> int:
     return payload_bytes + map_bytes
 
 
+def sparse_cpu_bytes(field: TensorFieldSpec, pages: int) -> int:
+    """CPU entry slab and one immutable int64 map per page plus the shared seed."""
+    assert field.sparse_dim is not None
+    count = field.shape[field.sparse_dim]
+    entry_size = prod(field.shape[: field.sparse_dim] + field.shape[field.sparse_dim + 1 :]) * field.dtype.itemsize
+    return max((pages + 4) * count, 1) * entry_size + (pages + 1) * count * 8
+
+
+def field_reservation(field: TensorFieldSpec, pages: int, device: StateDeviceKind, host: bool) -> int:
+    if field.sparse_dim is not None and not host:
+        return sparse_entry_bytes(field, pages) if device is StateDeviceKind.CUDA else sparse_cpu_bytes(field, pages)
+    return pages * page_stride_bytes(field) + max(field.alignment_bytes - field.dtype.itemsize, 0)
+
+
 def version_capacity(lineages: int, history: int, *, written: bool) -> int:
     """Pages per field that the admitted lineages of one state can hold at the same time.
 
@@ -188,13 +202,7 @@ class PageBundleProviderFacts:
             for field in range(len(layout.fields))
         )
         reserved_bytes = sum(
-            pages * page_stride_bytes(field)
-            + max(field.alignment_bytes - field.dtype.itemsize, 0)
-            + (
-                sparse_entry_bytes(field, pages)
-                if self.device_kind is StateDeviceKind.CUDA and state.placement != "host"
-                else 0
-            )
+            field_reservation(field, pages, self.device_kind, state.placement == "host")
             for pages, field in zip(capacities, layout.fields, strict=True)
         )
         return StateProviderPlan(

@@ -20,7 +20,7 @@ from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType, TensorField
 from pllm.execution.cuda_graph import conditional_graph_pool
 from pllm.execution.declaration import Dimensions
 from pllm.execution.model_sites import ResidualRewrite
-from pllm.execution.ptts.slot_pools import SlotPools
+from pllm.execution.ptts.slot_pools import PageSlot, SlotPools
 from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool
 from pllm.execution.residual_state import StepMemory
 from pllm.execution.residual_state_schedule import StepMemorySchedule
@@ -523,13 +523,191 @@ def test_step_memory_dense_bucket_cuda_graph_capture() -> None:
     stream = torch.cuda.Stream(device=device)
     stream.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(stream):
-        # Warm up kernels outside graph capture.
+        schedule(x, y, ())
+        schedule._counts = (2,)
+        schedule.table[1].copy_(torch.tensor([2, 0], device=device))
         schedule(x, y, ())
     torch.cuda.current_stream(device).wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    graph_pool = torch.cuda.graph_pool_handle()
+    with conditional_graph_pool(graph_pool), torch.cuda.graph(graph, stream=stream, pool=graph_pool):
         captured = schedule(x, y, ())
-    graph.replay()
-    torch.cuda.synchronize(device)
-    torch.testing.assert_close(captured.cpu(), torch.full((2, 3), 5.0))
-    torch.testing.assert_close(schedule.pools[0][2:4].cpu(), torch.full((2, 3), 2.0))
+
+    for step, counts in enumerate(((0, 1), (1, 1), (1, 0)), start=1):
+        schedule.table[1].copy_(torch.tensor(counts, device=device))
+        schedule.pools[0][:2].fill_(2 * step)
+        schedule.pools[0][2:].fill_(-99)
+        captured.fill_(-88)
+        x.fill_(step)
+        y.fill_(step + 1)
+        graph.replay()
+        for lane, active in enumerate(counts):
+            carry = 2 * step + 1
+            torch.testing.assert_close(schedule.pools[0][2 + lane], torch.full_like(y[lane], carry if active else -99))
+            torch.testing.assert_close(captured[lane], torch.full_like(x[lane], 4 * step + 2 if active else -88))
+
+
+class _IndexedResidual(pllm.Workload):
+    memory = pllm.RequestState(fields={"bank": pllm.Field((8, 3), torch.float32, sparse_dim=0)})
+
+    @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+    def step(
+        self, x: torch.Tensor, y: torch.Tensor, bank: torch.Tensor = pllm.parameter("memory", "bank")
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        ids = x[0, :1].long().remainder(8)
+        values = bank.index_select(0, ids) + y
+        return x + values, {"bank": bank.index_copy(0, ids, values)}
+
+
+@pytest.mark.gpu
+def test_sparse_step_memory_graph_through_publication_and_retirement() -> None:
+    from pllm.contracts.packed_rows import label_rows
+    from pllm.contracts.request_identity import RequestIdentity
+    from pllm.execution.step_input import StepInput
+    from pllm.testing import backend_facts, compile_execution
+
+    device = _device("cuda:0")
+    current = torch.cuda.current_stream(device)
+    facts = backend_facts(3, device=str(device), layer_count=1, max_rows=2, pages=8, memory_bytes=1 << 20)
+    workload = _IndexedResidual()
+    requests = tuple(RequestIdentity(f"sparse-{lane}", 0, 0) for lane in range(2))
+    states = {identity: torch.zeros(8, 3) for identity in requests}
+    x, y = (torch.empty((2, 3), device=device) for _ in range(2))
+    graph = torch.cuda.CUDAGraph()
+    graph_pool = torch.cuda.graph_pool_handle()
+    with compile_execution(workload, facts, current) as execution:
+        execution.admit(requests, current)
+        (rewrite,) = execution.math.model_sites
+        schedule = StepMemorySchedule(rewrite, execution.arena, 2, 2)
+        storage = execution.arena.pools["memory"]
+        pool = storage.sparse_entries[0]
+        captured = torch.empty_like(x)
+        batches = (requests, requests[:1] * 2, requests, requests[1:], requests[:1] * 2, requests)
+        computed = dict.fromkeys(requests, 0)
+        for step, tokens in enumerate(batches):
+            live = tuple(dict.fromkeys(tokens))
+            counts = [tokens.count(identity) for identity in live]
+            rows = label_rows(live, counts, [2] * len(live), [computed[identity] for identity in live], step)
+            context = execution.start_step(StepInput(rows.row_batch, rows), current)
+            execution.advance_to(context, "model.execute")
+            schedule.prepare(rows.row_batch, context)
+            assert storage.sparse_entries[0] is pool
+            inputs = torch.arange(6, dtype=torch.float32).view(2, 3) + step % 2
+            branches = torch.full_like(inputs, step + 1)
+            x.copy_(inputs)
+            y.copy_(branches)
+            if step < 2:
+                output = schedule(x, y, ())
+            else:
+                if step == 2:
+                    with conditional_graph_pool(graph_pool), torch.cuda.graph(graph, pool=graph_pool):
+                        captured = schedule(x, y, ())
+                captured.fill_(-99)
+                graph.replay()
+                output = captured
+            with patch.object(torch.cuda.Event, "synchronize", side_effect=AssertionError("commit waited for CUDA")):
+                schedule.finish_step()
+            execution.advance_to(context, "next.prepare")
+            execution.finish_step(context, current)
+            for lane, identity in enumerate(tokens):
+                computed[identity] += 1
+                expected, update = workload.step(inputs[lane : lane + 1], branches[lane : lane + 1], states[identity])
+                states[identity] = update["bank"]
+                torch.testing.assert_close(output[lane : lane + 1].cpu(), expected, rtol=0, atol=0)
+            for identity in live:
+                (ref,) = execution.latest((identity,))
+                torch.testing.assert_close(execution.snapshot(ref, current)[0].cpu(), states[identity], rtol=0, atol=0)
+                assert storage.sparse_entries[0] is pool
+        execution.retire(requests, wait=True)
+        execution.release_history()
+        execution.arena.collect_completed(wait=True)
+        current.synchronize()
+        pool.collect_completed()
+        assert storage.sparse_entries[0] is pool and pool.free_entries == pool.entry_capacity
+
+
+def test_sparse_staging_rollback_and_reuse() -> None:
+    pool = SparseEntryPool((3, 2), 0, 2, 8)
+    start = torch.arange(6, dtype=torch.float32).view(3, 2)
+    pool.init_dense_slot(0, start)
+    buffers = pool.step_buffers(3, 1)
+    free = pool.free_entries
+    with pytest.raises(ValueError, match="tensor data"):
+        pool.init_dense_slot(0, torch.empty_like(start, device="meta"))
+    with patch.object(torch.Tensor, "copy_", side_effect=torch.OutOfMemoryError("staging")):
+        with pytest.raises(torch.OutOfMemoryError):
+            pool.prepare_step_into(buffers, [0], [0])
+    assert pool.free_entries == free
+    with patch.object(pool, "_record", side_effect=torch.OutOfMemoryError("completion event")):
+        with pytest.raises(torch.OutOfMemoryError):
+            pool.init_dense_slot(0, -start)
+        with pytest.raises(torch.OutOfMemoryError):
+            pool.prepare_step_into(buffers, [0], [0])
+    torch.testing.assert_close(pool.materialize(torch.tensor([0]))[0], start)
+    assert pool.free_entries == free
+    for _ in range(2):
+        plan = pool.prepare_step_into(buffers, [0], [0])
+        assert plan.new_eids.data_ptr() == buffers.new_eids.data_ptr()
+        ids = torch.tensor([[1], [-1], [-1]])
+        pool.scatter(plan, ids, torch.full((3, 1, 2), 93.0))
+        pool.abort_step(plan)
+        torch.testing.assert_close(pool.materialize(torch.tensor([0]))[0], start)
+        assert pool.free_entries == free
+
+
+def test_sparse_page_release_waits_for_last_holder() -> None:
+    layout = TensorLayoutSpec("test", (TensorFieldSpec(LayoutFieldId(0), (3, 2), TensorDType.FLOAT32, 16, 0),))
+    storage = SlotPools(layout, (2,), torch.device("cpu"))
+    slots, generations = storage.allocate(0, 1, None)
+    key = (0, int(slots[0]))
+    storage.tensor(0, PageSlot(key[1], int(generations[0]))).fill_(9)
+    storage.hold(slots.reshape(1, 1))
+    storage.release(slots.reshape(1, 1))
+    assert key in storage._sparse_pages
+    storage.release(slots.reshape(1, 1))
+    assert key not in storage._sparse_pages
+
+
+def test_sparse_arena_reserves_only_entry_slab_and_maps(device_name: str) -> None:
+    from pllm.testing import backend_facts, compile_execution
+
+    device = _device(device_name)
+    stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
+    facts = backend_facts(3, device=str(device), layer_count=1, max_rows=2, pages=8, memory_bytes=1 << 20)
+    with compile_execution(_IndexedResidual(), facts, stream) as execution:
+        arena = execution.arena
+        pools = arena.pools["memory"]
+        (pages,) = pools.capacities
+        usage = arena.usage()
+        if device.type == "cpu":
+            payload = pools.sparse[0].entries.nbytes
+            reserved_maps = (pages + 1) * 8 * 8
+            allocated_maps = 8 * 8
+        else:
+            payload = pools.sparse_entries[0].entries.nbytes
+            allocated_maps = reserved_maps = pools.sparse_entries[0].entry_map.nbytes
+        assert pools.leased_tensors[0].numel() == 0
+        assert usage.reserved_sparse_payload_bytes == payload
+        assert usage.reserved_sparse_map_bytes == reserved_maps
+        assert usage.allocated_sparse_map_bytes == allocated_maps
+        assert usage.reserved_bytes == payload + reserved_maps
+        assert usage.reserved_padding_bytes == 0
+        assert sum(size for _, _, size in arena.allocation_ranges) == payload + allocated_maps
+        admission = arena.prepare_admission(("memory", "memory"), stream)
+        with torch.cuda.stream(stream) if stream is not None else torch.no_grad():
+            first, second = arena.writable_roots(admission, initialize=True)
+            # CPU forks initially share the immutable seed map.
+            assert arena.usage().allocated_sparse_map_bytes == allocated_maps
+            first[0].index_copy_(0, torch.tensor([3], device=device), torch.full((1, 3), 7.0, device=device))
+            assert second[0].count_nonzero() == 0
+        if device.type == "cpu":
+            assert arena.usage().allocated_sparse_map_bytes == allocated_maps + 8 * 8
+        _, slots = arena.slot_matrix(admission, admission.after_refs)
+        arena.publish(admission)
+        assert bool(pools.sparse or pools.sparse_entries)
+        dense = pools.tensors[0]
+        assert dense.shape == (pages, 8, 3)
+        torch.testing.assert_close(dense[int(slots[0, 0]), 3], torch.full((3,), 7.0, device=device))
+        assert dense[int(slots[1, 0])].count_nonzero() == 0
+        assert not pools.sparse and not pools.sparse_entries
+        arena.retire(admission.after_refs)

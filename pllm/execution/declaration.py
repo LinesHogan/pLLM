@@ -104,6 +104,11 @@ class LayoutField:
     sparse_dim: int | None = None
     dense: bool = False
 
+    def require_dense_parameter(self, resource: str) -> None:
+        """Optimizer-managed fields have dense parameter and gradient storage."""
+        if self.sparse_dim is not None:
+            raise ValueError(f"{resource}.{self.name}: omit sparse_dim on optimizer-managed parameters")
+
 
 @dataclass(frozen=True, slots=True)
 class State:

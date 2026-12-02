@@ -776,6 +776,8 @@ class TensorDeclaration:
             )
             return State(declaration, ())
         if optimizer is not None:
+            for field in fields:
+                field.require_dense_parameter(name)
             (parameters,) = fields  # declare_parameters packs AdamW parameters into one flat field
             fields = tuple(
                 replace(

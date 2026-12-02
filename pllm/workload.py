@@ -320,7 +320,7 @@ class Workload:
     def compile_host(self, config: HostConfig) -> StateExecution:
         """Build, plan and bind the graph without a model (see pllm.host.make_host); training reads host batches."""
         declaration = host_declaration(type(self).__qualname__, config)
-        lower_workload(read_workload(self), declaration)
+        lower_workload(read_workload(self), declaration, config.timeline().capabilities)
         return bind_host_declaration(declaration, config, self._export_handler(declaration, declaration.graph))
 
 

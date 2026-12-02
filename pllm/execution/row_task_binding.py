@@ -210,6 +210,9 @@ def declare_parameters(
     Without AdamW the fields are the layout directly: readable, importable, updated only by their effects. AdamW
     packs them into one flat parameters field that its optimizer fields mirror.
     """
+    if optimizer is not None:
+        for field in fields:
+            field.require_dense_parameter(name)
     shapes = {field.name: field.shape for field in fields}
     if isinstance(optimizer, AdamWConfig):
         first = fields[0]

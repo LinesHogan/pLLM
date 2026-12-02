@@ -19,6 +19,8 @@ pub(crate) struct Pool {
     holders: Vec<i64>,
     generations: Vec<i64>,
     fences: Vec<(i64, Vec<bool>)>,
+    track_releases: Vec<bool>,
+    released: Vec<(usize, i64)>,
 }
 
 impl Pool {
@@ -33,6 +35,8 @@ impl Pool {
             .collect();
         let pages = capacities.iter().sum();
         Self {
+            track_releases: Vec::new(),
+            released: Vec::new(),
             width: capacities.len(),
             hands: vec![0; capacities.len()],
             capacities,
@@ -191,6 +195,13 @@ impl Pool {
             assert!(self.holders[index] >= 0);
             if self.holders[index] == 0 {
                 self.generations[index] += 1;
+                if self.track_releases.is_empty() {
+                    continue;
+                }
+                let field = self.offsets.partition_point(|&start| start <= index) - 1;
+                if self.track_releases[field] {
+                    self.released.push((field, (index - self.offsets[field]) as i64));
+                }
             }
         }
     }
@@ -221,6 +232,19 @@ impl SlotLedger {
         Self {
             pool: Pool::new(capacities),
         }
+    }
+
+    /// Indirect fields retire their entry holds when the last physical slot hold ends.
+    fn track_releases(&mut self, field: usize) {
+        self.pool.track_releases.resize(self.pool.width, false);
+        self.pool.track_releases[field] = true;
+    }
+
+    fn take_releases(&mut self) -> Vec<(usize, i64, Vec<i64>)> {
+        std::mem::take(&mut self.pool.released)
+            .into_iter()
+            .map(|(field, slot)| (field, slot, self.pool.slot_events(field, &[slot])))
+            .collect()
     }
 
     fn free_count(&self, field: usize) -> usize {

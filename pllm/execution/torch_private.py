@@ -1379,10 +1379,6 @@ def _single_axis_ids(indices: object, dim: int) -> torch.Tensor | None:
     return None
 
 
-def _is_view_op(schema: torch.FunctionSchema) -> bool:
-    return bool(schema.is_mutable) or any(ret.alias_info is not None for ret in schema.returns)
-
-
 class _SparseFieldTensor(torch.Tensor):
     """Internal tensor adapter; unsupported operators receive a safe dense value."""
 
@@ -1424,9 +1420,17 @@ class _SparseFieldTensor(torch.Tensor):
 
     @classmethod
     def _try_sparse_read(cls, func: object, value: _SparseFieldTensor, args: tuple[object, ...]) -> torch.Tensor | None:
+        # An escaped view may mutate dense storage at any time. Read it directly without
+        # allocating a fresh version of the full table just to gather a few entries.
+        if value.cell.dense_escaped:
+            return None
         pool = value.cell.pool
-        if func == torch.ops.aten.index_select.default and cast(int, args[1]) % value.ndim == pool.dim:
-            return pool.read_entries(value.cell.sync(), cast(torch.Tensor, args[2])).movedim(0, pool.dim)
+        if func == torch.ops.aten.index_select.default:
+            dim = cast(int, args[1])
+            if -value.ndim <= dim < value.ndim and dim % value.ndim == pool.dim:
+                ids = cast(torch.Tensor, args[2])
+                entries = pool.read_entries(value.cell.sync(), ids.reshape(1) if ids.ndim == 0 else ids)
+                return entries.movedim(0, pool.dim).contiguous()
         if func == torch.ops.aten.index.Tensor:
             ids = _single_axis_ids(args[1], pool.dim)
             if ids is not None:
@@ -1497,33 +1501,62 @@ class _SparseFieldTensor(torch.Tensor):
                 handled = handler()
                 if handled is not None:
                     return handled
-            # Unsupported views promote the shared cell to dense so mutations through the view persist.
-            schema: torch.FunctionSchema | None = getattr(func, "_schema", None)
-            if schema is not None and _is_view_op(schema):
-                dense_receiver = value.cell.materialize(writable=True, escaped=not schema.is_mutable)
-                dense_args = (dense_receiver, *tree_map(_dense_sparse, args[1:]))
-                result = func(*dense_args, **tree_map(_dense_sparse, kwargs))
-                if schema.is_mutable:
-                    value.cell.sync()
-                    return value
-                return result
-        dense_args = tree_map(_dense_sparse, args)
-        return func(*dense_args, **tree_map(_dense_sparse, kwargs))
+        return _dispatch_dense_sparse(func, args, kwargs)
+
+
+def _dispatch_dense_sparse(func: Callable[..., object], args: tuple[object, ...], kwargs: dict[str, object]) -> object:
+    schema: torch.FunctionSchema | None = getattr(func, "_schema", None)
+    if schema is None:
+        return func(*tree_map(_dense_sparse, args), **tree_map(_dense_sparse, kwargs))
+    written: set[VersionCell] = set()
+    write_aliases: dict[str, object] = {}
+    for index, argument in enumerate(schema.arguments):
+        alias = argument.alias_info
+        if alias is None:
+            continue
+        value = args[index] if index < len(args) else kwargs.get(argument.name)
+        for leaf in tree_leaves(value):
+            if isinstance(leaf, _SparseFieldTensor):
+                leaf.cell.materialize(writable=alias.is_write, escaped=not alias.is_write)
+                if alias.is_write:
+                    written.add(leaf.cell)
+        if alias.is_write:
+            for name in alias.after_set:
+                write_aliases[name] = value
+
+    result = func(*tree_map(_dense_sparse, args), **tree_map(_dense_sparse, kwargs))
+    for cell in written:
+        cell.sync()
+
+    if not write_aliases or not schema.returns:
+        return result
+    outputs = (result,) if len(schema.returns) == 1 else cast(tuple[object, ...], result)
+    restored: list[object] = []
+    for ret, output in zip(schema.returns, outputs, strict=True):
+        alias = ret.alias_info
+        if alias is not None and alias.is_write:
+            output = next((write_aliases[name] for name in alias.after_set if name in write_aliases), output)
+        restored.append(output)
+    return restored[0] if len(restored) == 1 else tuple(restored)
 
 
 def _dense_sparse(value: object) -> object:
-    if not isinstance(value, _SparseFieldTensor):
-        return value
-    if (value.cell.dense_dirty or value.cell.dense_escaped) and value.cell.dense is not None:
-        return value.cell.dense
-    return value.cell.materialize()
+    return value.cell.materialize() if isinstance(value, _SparseFieldTensor) else value
 
 
 def sparse_tensor(version: SparseFieldVersion) -> torch.Tensor:
     """Borrow a version through the tensor protocol used by authored methods."""
-    return _SparseFieldTensor(version)
+    return _SparseFieldTensor(version.fork())
 
 
 def sparse_version(value: torch.Tensor) -> SparseFieldVersion | None:
     """Inspect executor storage without adding an author-facing container API."""
-    return value.cell.sync() if isinstance(value, _SparseFieldTensor) else None
+    return value.cell.sync().fork() if isinstance(value, _SparseFieldTensor) else None
+
+
+def sparse_allocations(value: torch.Tensor) -> tuple[tuple[int, int], tuple[int, int] | None]:
+    """Inspect a page's map and cached dense storage without reconciling or allocating."""
+    assert isinstance(value, _SparseFieldTensor)
+    dense = value.cell.dense
+    cached = None if dense is None else (dense.untyped_storage().data_ptr(), dense.untyped_storage().nbytes())
+    return value.cell.version.map_allocation, cached

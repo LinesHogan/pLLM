@@ -165,11 +165,11 @@ class TensorExecutor:
     active_rows: int = 0
     active_states: int = 0
     updated: tuple[int, ...] = ()
-    read_fields: frozenset[int] = frozenset()
+    read_fields: dict[StateResource, set[int]] = dataclass_field(init=False)
     row_input_names: tuple[str, ...] = ()
     row_input_values: tuple[torch.Tensor, ...] = ()
-    resource_pools: dict[StateResource, tuple[torch.Tensor, ...]] = dataclass_field(
-        default_factory=lambda: dict[StateResource, tuple[torch.Tensor, ...]]()
+    resource_pools: dict[StateResource, dict[int, torch.Tensor]] = dataclass_field(
+        default_factory=lambda: dict[StateResource, dict[int, torch.Tensor]]()
     )
     layouts: dict[StateResource, TableLayout] = dataclass_field(
         default_factory=lambda: dict[StateResource, TableLayout]()
@@ -190,13 +190,16 @@ class TensorExecutor:
         self.rowwise = reads_rows(self.task, self.tasks)
         assert self.rowwise or self.optimizer is None
         dependencies = self.task.dependencies(self.tasks)
-        self.read_fields = frozenset(
-            port.field for task in dependencies for port in task.ports.values() if port.field is not None
+        self.read_fields = {}
+        for task in dependencies:
+            for port in task.ports.values():
+                if port.field is not None and isinstance(port.source, StateSelectionInputSource):
+                    self.read_fields.setdefault(port.source.resource, set()).add(port.field)
+            for resource in task.policy.parameter_gradients:
+                self.read_fields.setdefault(resource, set()).add(0)
+        self.differentiates = self.optimizer is not None or any(
+            task.policy.parameter_gradients for task in dependencies
         )
-        parameters = any(task.policy.parameter_gradients for task in dependencies)
-        if parameters:
-            self.read_fields |= {0}
-        self.differentiates = self.optimizer is not None or parameters
         self.row_input_names = tuple(
             sorted({port.row_input for task in dependencies for port in task.ports.values() if port.row_input})
         )
@@ -266,7 +269,7 @@ class TensorExecutor:
         for resource, layout in self.layouts.items():
             selected = batch.for_resource(resource) if resource else batch
             tables[resource], batches[resource] = self._resource_rows(
-                selected, layout, self.views[resource], self.resource_pools[resource]
+                resource, selected, layout, self.views[resource], self.resource_pools[resource]
             )
         table = tables.pop(self.task.resource)
         frame = replace(
@@ -280,28 +283,33 @@ class TensorExecutor:
 
     def _resource_rows(
         self,
+        resource: StateResource,
         batch: TensorBatch,
         layout: TableLayout,
         views: tuple[torch.Tensor, ...],
-        pools: tuple[torch.Tensor, ...],
+        pools: dict[int, torch.Tensor],
     ) -> tuple[FixedRows, TensorBatch]:
         columns, sources = views[0], views[1]
         # The eager optimizer updates gathered copies of its fields in place.
-        copied = frozenset(range(ADAM)) if self.optimizer is not None and not self.paged else frozenset[int]()
-        reads = self.read_fields | copied
-        instance = batch.selection.instance
-        gather = _cuda_gather if pools and pools[0].is_cuda else _gather_field
-        # A single-page instance has no alternate slot; borrow its pool instead of copying the network.
-        fields = tuple(
-            (
-                (pool if len(pool) == 1 and field not in copied else pool.index_select(0, slots[:1]))
-                if instance
-                else gather(pool, slots)
-            )
-            if field in reads
-            else pool.new_empty((layout.states + 1, 0))
-            for field, (pool, slots) in enumerate(zip(pools, sources, strict=True))
+        copied = (
+            set(range(ADAM))
+            if resource == self.task.resource and self.optimizer is not None and not self.paged
+            else set[int]()
         )
+        reads = self.read_fields.get(resource, set()) | copied
+        instance = batch.selection.instance
+        gather = _cuda_gather if sources.is_cuda else _gather_field
+
+        # A single-page instance has no alternate slot; borrow its pool instead of copying the network.
+        def field_rows(field: int, slots: torch.Tensor) -> torch.Tensor:
+            if field not in reads:
+                return columns.new_empty((layout.states + 1, 0))
+            pool = pools[field]
+            if instance:
+                return pool if len(pool) == 1 and field not in copied else pool.index_select(0, slots[:1])
+            return gather(pool, slots)
+
+        fields = tuple(field_rows(field, slots) for field, slots in enumerate(sources))
         rows = FixedRows(
             fields,
             layout.states,
@@ -313,7 +321,7 @@ class TensorExecutor:
             },
             self._row_inputs(columns),
             leaf=fields[0].detach().to(torch.promote_types(fields[0].dtype, torch.float32)).requires_grad_(True)
-            if self.differentiates
+            if self.differentiates and 0 in reads
             else None,
         )
         return rows, replace(batch, roots=FieldRoots(fields), results={}, observing=False)
@@ -528,9 +536,14 @@ class TensorExecutor:
             )
             for resource in resources:
                 selected = batch.for_resource(resource) if resource else batch
-                pools = (
-                    tuple(selected.field_slots(i)[0] for i in range(len(selected.roots[0]))) if selected.roots else ()
+                field_count = selected.slot_matrix()[1].shape[1] if selected.roots else 0
+                # Borrowing an unused field can claim a deferred copy or materialize a sparse pool.
+                needed = (
+                    range(field_count)
+                    if self.optimizer is not None and resource == self.task.resource
+                    else self.read_fields.get(resource, set())
                 )
+                pools = {field: selected.field_slots(field)[0] for field in sorted(needed) if field < field_count}
                 if resource == self.task.resource:
                     states = self.state_count
                 elif self.capture is None:
@@ -539,9 +552,9 @@ class TensorExecutor:
                     states = 1 if selected.selection.instance else self.rows
                 self.resource_pools[resource] = pools
                 self.layouts[resource] = TableLayout(
-                    self.rows, states, len(pools), len(self.row_input_names) if resource == self.task.resource else 0
+                    self.rows, states, field_count, len(self.row_input_names) if resource == self.task.resource else 0
                 )
-            self.pools = self.resource_pools[self.task.resource]
+            self.pools = tuple(self.resource_pools[self.task.resource].values())
         taps = () if data.step.hidden is None else data.step.hidden_batch(batch.stream).taps
         self.hidden_inputs = {item.resource.locator_key: item.storage for item in taps}
         self.row_input_values = tuple(self._row_input(name, data, batch) for name in self.row_input_names)

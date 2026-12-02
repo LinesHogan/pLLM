@@ -35,7 +35,7 @@ from pllm.backends.vllm.site_body import SiteBody, compile_site_method
 from pllm.contracts.hidden_locator import HiddenSite
 from pllm.contracts.packed_rows import PackedPhaseRowBatch
 from pllm.execution.attention_methods import AttentionProgram
-from pllm.execution.cuda_stream import upload
+from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.model_sites import (
     EarlierInput,
     PatchInput,
@@ -134,6 +134,11 @@ class ModelSites:
         self._requests_of = torch.zeros(rows, dtype=torch.long, device=weight.device)
         self.wave_inverse = torch.full((rows,), -1, dtype=torch.long, device=weight.device)
         self.state_inputs = state_inputs(rewrites, attention_program)
+        self._request_staging = (
+            PinnedStaging(capacity=rows, slots=3 if weight.is_cuda else 0, wait_if_busy=True)
+            if any(source.request for source in self.state_inputs)
+            else None
+        )
         self._memories = {
             (rewrite.name, rewrite.places[0]): (
                 StepMemorySchedule if isinstance(rewrite.memory, StepMemory) else SiteMemorySchedule
@@ -287,12 +292,15 @@ class ModelSites:
             writes.extend(self._activation.write_buffers)
         for memory in self._memories.values():
             reads.extend((memory.table, memory.rows))
-            if isinstance(memory.memory, StepMemory):
-                assert memory.memory.recurrence is not None
+            if isinstance(memory, StepMemorySchedule):
+                assert isinstance(memory.memory, StepMemory) and memory.memory.recurrence is not None
+                reads.extend(memory.sparse_reads)
+                writes.extend(memory.sparse_writes)
                 changed = dict(memory.memory.recurrence.write_contract.fields)
-                for (name, _), pool in zip(memory.memory.fields, memory.pools, strict=True):
-                    (writes if name in changed else reads).append(pool)
-            elif memory.memory.carry_written:
+                for (name, source), pool in zip(memory.memory.fields, memory.pools, strict=True):
+                    if memory.storage is None or source.view.field not in memory.storage.sparse_entries:
+                        (writes if name in changed else reads).append(pool)
+            elif not isinstance(memory.memory, StepMemory) and memory.memory.carry_written:
                 writes.extend(memory.pools)
             else:
                 reads.append(memory.pools[0])
@@ -326,9 +334,10 @@ class ModelSites:
                 target[: len(value)].copy_(value)
         requests = tuple(dict.fromkeys(row.identity for row in rows.rows))
         # Each packed row's index into `requests`, the order request state is staged in below.
-        index = {identity: position for position, identity in enumerate(requests)}
-        positions = tuple(index[row.identity] for row in rows.rows)
-        self._requests_of[: len(positions)].copy_(upload(positions, self._requests_of.device))
+        if self._request_staging is not None:
+            positions = {identity: index for index, identity in enumerate(requests)}
+            with self._request_staging.fill(self._requests_of) as host:
+                host[: rows.total_rows] = tuple(positions[row.identity] for row in rows.rows)
         for source in self.state_inputs:
             versions = (
                 context.read_versions(requests, source.resource, directory)
@@ -340,6 +349,12 @@ class ModelSites:
                 (self.state_values[source][index] if source.request else self.state_values[source]).copy_(field)
         for memory in self._memories.values():
             memory.prepare(rows, context)
+
+    def finish_step(self, *, abort: bool = False) -> None:
+        """Reconcile sparse entry leases before the driver publishes or discards its pages."""
+        for memory in self._memories.values():
+            if isinstance(memory, StepMemorySchedule):
+                memory.finish_step(abort=abort)
 
     def remember(self, rewrite: ResidualRewrite, stream: Tensor, branch: Tensor) -> Tensor:
         """Advance private PTTS memory through device-counted request buckets."""

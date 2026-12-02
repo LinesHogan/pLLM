@@ -15,17 +15,19 @@ from pllm.contracts.write_contract import (
     IN_PLACE,
     OVERWRITE,
     CopyOnly,
+    DeferCopies,
     FieldWriteMode,
     IndexedSparseWrite,
     InPlaceWrite,
     WriteContract,
 )
-from pllm.execution.cross_step import analyze_pure_transition
+from pllm.execution.cross_step import TransitionAnalysis, analyze_pure_transition
 from pllm.execution.model_sites import ResidualRewrite, ResultInput, SiteInput, StateInput, TensorTree
 from pllm.execution.module_graph import ModuleCall
 from pllm.execution.op_contract import authored_write_contract
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.residual_state import StepMemory
+from pllm.execution.sparse_step import lower_sparse_step
 from pllm.execution.task_memory import meta_site_state
 from pllm.execution.tensor_frame import TensorFrame
 
@@ -53,6 +55,8 @@ class StepMemoryAnalysis:
     rewrites: tuple[ResidualRewrite, ...]
     dense_reads: frozenset[tuple[str, int]]
     write_contracts: tuple[tuple[str, WriteContract], ...]
+    gpu_sparse_fields: frozenset[tuple[str, int]]
+    sparse_transition: TransitionAnalysis | None
 
 
 @dataclass(frozen=True)
@@ -101,7 +105,7 @@ def _probe_step(binding: TensorDeclaration, rewrite: ResidualRewrite, memory: St
 
 def _analyze_call(
     binding: TensorDeclaration, rewrite: ResidualRewrite, memory: StepMemory, chunk: bool
-) -> tuple[dict[str, FieldWriteMode], set[tuple[str, int]], GatedTransition | None]:
+) -> tuple[dict[str, FieldWriteMode], set[tuple[str, int]], GatedTransition | None, TransitionAnalysis]:
     from pllm.execution.storage_policy import has_dense_read
 
     samples = _probe_step(binding, rewrite, memory, chunk)
@@ -152,7 +156,7 @@ def _analyze_call(
             if isinstance(inferred, IndexedSparseWrite):
                 inferred = replace(inferred, dim=dim)
             local_modes[name] = inferred
-    return local_modes, dense_reads, gate
+    return local_modes, dense_reads, gate, analysis
 
 
 @torch.inference_mode(False)
@@ -166,10 +170,23 @@ def analyze_step_memory(operation: Operation, rewrites: list[ResidualRewrite]) -
     modes: dict[str, FieldWriteMode] = {}
     edges: list[StateEdge] = []
     gated: list[GatedTransition | None] = []
+    sparse_fields: set[tuple[str, int]] = set()
+    sparse_transition: TransitionAnalysis | None = None
     for rewrite in rewrites:
         token_gate: GatedTransition | None = None
         for chunk in (False, True) if memory.rule is not None else (False,):
-            local_modes, reads, gate = _analyze_call(binding, rewrite, memory, chunk)
+            local_modes, reads, gate, transition = _analyze_call(binding, rewrite, memory, chunk)
+            if len(rewrites) == 1 and memory.rule is None and not memory.buffered:
+                for name, source in memory.fields:
+                    key = str(source.resource), source.view.field
+                    shape = binding.logical_states[source.resource].fields[source.view.field].shape
+                    if key in reads or source.view.offset or source.view.shape != shape:
+                        continue
+                    inferred = dict(transition.write_contract.fields).get(name)
+                    if isinstance(inferred, IndexedSparseWrite) and inferred == local_modes.get(name):
+                        if lower_sparse_step(transition, (name,)) is not None:
+                            sparse_fields.add(key)
+                            sparse_transition = transition
             if not chunk and not memory.buffered:
                 token_gate = gate
             dense_reads.update(reads)
@@ -208,7 +225,14 @@ def analyze_step_memory(operation: Operation, rewrites: list[ResidualRewrite]) -
         )
         for rewrite, gate in zip(rewrites, gated, strict=True)
     )
-    return StepMemoryAnalysis(operation.name, analyzed, frozenset(dense_reads), tuple(write_contracts))
+    return StepMemoryAnalysis(
+        operation.name,
+        analyzed,
+        frozenset(dense_reads),
+        tuple(write_contracts),
+        frozenset(sparse_fields),
+        sparse_transition,
+    )
 
 
 def analyze_step_memories(context: WorkloadContext, binding: TensorDeclaration) -> tuple[StepMemoryAnalysis, ...]:
@@ -239,6 +263,14 @@ def finalize_step_memories(
                     is not None
                 ),
             )
+            if analysis.sparse_transition is not None:
+                names = tuple(
+                    name
+                    for name, source in memory.fields
+                    if name in dict(memory.sparse_dims)
+                    and (str(source.resource), source.view.field) in analysis.gpu_sparse_fields
+                )
+                memory = replace(memory, sparse_program=lower_sparse_step(analysis.sparse_transition, names))
             finalized.append(replace(rewrite, memory=memory))
         replacements[analysis.name] = tuple(finalized)
         _bind_analyzed_memory(binding, analysis, finalized[0])
@@ -276,10 +308,15 @@ def _bind_analyzed_memory(binding: TensorDeclaration, analysis: StepMemoryAnalys
     ) -> tuple[tuple[LayoutFieldId, ...], ...]:
         return tuple(written for _ in selected)
 
+    # The CUDA program gathers every carry from its source and stores complete dense outputs
+    # and sparse map deltas. A dense sibling therefore needs no eager page copy either.
+    native_sparse = (
+        memory.sparse_program is not None and binding.probe is not None and binding.probe.device_kind.value == "cuda"
+    )
     binding.operations[symbol] = replace(
         binding.operations[symbol],
         write_contract=physical,
-        copy_policy=step_memory_copy_policy(physical, binding.layout_decisions),
+        copy_policy=DeferCopies() if native_sparse else step_memory_copy_policy(physical, binding.layout_decisions),
         in_place_fields=(),
         select_fields=select_fields,
     )

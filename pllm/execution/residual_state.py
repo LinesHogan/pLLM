@@ -26,6 +26,7 @@ from pllm.execution.model_sites import (
 from pllm.execution.module_graph import ModuleCall
 from pllm.execution.overlay_task import join_tail, save_tail
 from pllm.execution.sparse_field import SparseFieldPool, sparse_tensor, sparse_version
+from pllm.execution.sparse_step import SparseStepProgram
 
 StepUpdates = torch.Tensor | dict[str, torch.Tensor]
 StepResult = tuple[torch.Tensor, StepUpdates]
@@ -51,6 +52,7 @@ class StepMemory:
     recurrence: RecurrenceGraph | None = None
     buffered: bool = False
     sparse_dims: tuple[tuple[str, int], ...] = ()
+    sparse_program: SparseStepProgram | None = None
 
     @property
     def carry(self) -> StateInput:
@@ -117,7 +119,7 @@ class StepMemory:
         state = dict(state)
         for name, dim in self.sparse_dims:
             value = state[name]
-            if sparse_version(value) is None and value.device.type != "meta":
+            if sparse_version(value) is None and value.device.type == "cpu":
                 pool = SparseFieldPool(value, dim, capacity=max(3 * value.shape[dim], 1))
                 state[name] = sparse_tensor(pool.initial_version())
         outputs: list[torch.Tensor] = []

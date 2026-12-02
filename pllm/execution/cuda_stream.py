@@ -39,7 +39,8 @@ class PinnedStaging:
     and while every buffer is still in flight a new one is added instead of waiting.
     """
 
-    def __init__(self, *, capacity: int = 0, slots: int = 0) -> None:
+    def __init__(self, *, capacity: int = 0, slots: int = 0, wait_if_busy: bool = False) -> None:
+        self._wait_if_busy = wait_if_busy
         self._bounded = slots > 0
         self._buffers: list[tuple[torch.Tensor, torch.cuda.Event]] = []
         self._buffers.extend(
@@ -50,6 +51,11 @@ class PinnedStaging:
     def take(self, size: int) -> npt.NDArray[np.int64]:
         """A zeroed int64 view of pinned host storage, valid until the next `take`."""
         self._current = next((item for item in self._buffers if item[0].numel() >= size and item[1].query()), None)
+        if self._current is None and self._wait_if_busy and self._bounded:
+            # An admitted model step must make progress even when all its reserved uploads are in flight.
+            self._current = next((item for item in self._buffers if item[0].numel() >= size), None)
+            if self._current is not None:
+                self._current[1].synchronize()
         if self._current is None:
             if self._bounded:
                 raise WindowBackpressure("pinned staging is still in flight; retry admission after completion")

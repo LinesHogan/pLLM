@@ -317,6 +317,9 @@ class PageBundleUsage:
     logical_live_bytes: int
     allocated_payload_bytes: int
     reserved_padding_bytes: int
+    reserved_sparse_payload_bytes: int
+    reserved_sparse_map_bytes: int
+    allocated_sparse_map_bytes: int
     free_field_pages: int
     live_field_pages: int
     private_field_pages: int
@@ -363,6 +366,7 @@ class PageBundleArena:
                 map_host=map_host,
                 writer_fields=states[resource].writer_fields,
             )
+        self._indirect_pools = tuple(pools for pools in self.pools.values() if pools.sparse or pools.sparse_entries)
         self.resource_names = tuple(self._plans)
         self._resource_ids = {resource: index for index, resource in enumerate(self.resource_names)}
         mutable = {
@@ -383,6 +387,7 @@ class PageBundleArena:
             for pools in self.pools.values()
         ]
         self._ledger = _core.PageLedger([pool.ledger for pool in self.pools.values()], specs, pinned)
+        self._initializers: dict[int, dict[tuple[str, int, int], torch.Tensor]] = {}
         self.pin_revision = 0
         self._events = PageEvents()
         self._remote_reads: dict[int, list[RemoteCompletion]] = {}
@@ -419,7 +424,19 @@ class PageBundleArena:
         return tuple(
             (str(tensor.device), tensor.untyped_storage().data_ptr(), tensor.untyped_storage().nbytes())
             for pools in self.pools.values()
-            for tensor in pools.leased_tensors
+            for tensor in (
+                *pools.leased_tensors,
+                *(tensor for pool in pools.sparse_entries.values() for tensor in (pool.entries, pool.entry_map)),
+                *(pool.entries for pool in pools.sparse.values()),
+            )
+            if tensor.untyped_storage().nbytes()
+        ) + tuple(
+            ("cpu", pointer, size)
+            for pools in self.pools.values()
+            for field in pools.sparse
+            for allocations in pools.cpu_sparse_allocations(field)
+            for pointer, size in allocations
+            if size
         )
 
     def usage(self) -> PageBundleUsage:
@@ -453,6 +470,31 @@ class PageBundleArena:
             for field in pool.layout.fields
         }
         reserved = sum(selected.reserved_bytes for selected in self._plans.values())
+        sparse_payload = sparse_maps = allocated_maps = live_payload = padding = 0
+        occupied = live_pages | private_pages | retiring_pages
+        for resource, pools in self.pools.items():
+            if self._plans[resource].host_bytes:
+                continue
+            for field in range(len(pools.layout.fields)):
+                if field in pools.sparse_entries:
+                    entries = pools.sparse_entries[field]
+                    sparse_payload += entries.entries.nbytes
+                    sparse_maps += entries.entry_map.nbytes
+                    allocated_maps += entries.entry_map.nbytes
+                    live_payload += entries.live_entries * entries.entries[0].nbytes
+                elif field in pools.sparse:
+                    cpu = pools.sparse[field]
+                    sparse_payload += cpu.entries.nbytes
+                    sparse_maps += (pools.capacities[field] + 1) * cpu.count * 8
+                    maps, cached = pools.cpu_sparse_allocations(field)
+                    allocated_maps += sum(size for _, size in maps)
+                    live_payload += (len(cpu.entries) - cpu.free_count) * cpu.entry_bytes + sum(
+                        size for _, size in cached
+                    )
+                else:
+                    slab = pools.leased_tensors[field]
+                    padding += slab.untyped_storage().nbytes() - slab.nbytes
+                    live_payload += sum(sizes[r, f] for r, f, _ in occupied if (r, f) == (resource, field))
         return PageBundleUsage(
             reserved,
             sum(
@@ -460,13 +502,11 @@ class PageBundleArena:
                 for root in (*live, *retiring, *private)
                 for field in self.pools[root.resource].layout.fields
             ),
-            sum(sizes[resource, field] for resource, field, _ in live_pages | private_pages | retiring_pages),
-            reserved
-            - sum(
-                selected.page_capacities[field.field_id] * sizes[resource, field.field_id]
-                for resource, selected in self._plans.items()
-                for field in self.pools[resource].layout.fields
-            ),
+            live_payload,
+            padding,
+            sparse_payload,
+            sparse_maps,
+            allocated_maps,
             sum(pool.free_count(field) for pool in self.pools.values() for field in range(len(pool.leased_tensors))),
             len(live_pages),
             len(private_pages),
@@ -618,6 +658,9 @@ class PageBundleArena:
                 changed = source != destination
                 if not changed.any():
                     continue
+                if field in pools.sparse_entries:
+                    pools.sparse_entries[field].copy_slots(source[changed], destination[changed])
+                    continue
                 pairs = upload(np.stack((source[changed], destination[changed])), self.device)
                 pools.copy_from(field, pools.leased_tensors[field], pairs[0], pairs[1])
 
@@ -655,7 +698,8 @@ class PageBundleArena:
             self._check_raw_root(token, root, writable)
         self.materialize(token)
         roots = tuple(
-            self.pools[root.resource].views(root.slots, root.generations, host=initialize) for root, _ in held
+            self.pools[root.resource].views(root.slots, root.generations, host=initialize, initialize=initialize)
+            for root, _ in held
         )
         if (
             initialize
@@ -664,6 +708,17 @@ class PageBundleArena:
         ):
             # Admission zeroing and prior GPU readers must finish before CPU writes to mapped pages.
             token.stream.synchronize()
+        if initialize:
+            staged = self._initializers.setdefault(token.operation_id, {})
+            roots = tuple(
+                tuple(
+                    staged.setdefault((root.resource, field, int(root.slots[field])), value)
+                    if field in self.pools[root.resource].sparse_entries
+                    else value
+                    for field, value in enumerate(values)
+                )
+                for (root, _), values in zip(held, roots, strict=True)
+            )
         return roots
 
     def materialize(self, token: PageWrite, selected: tuple[str, int, Slots] | None = None) -> None:
@@ -675,10 +730,19 @@ class PageBundleArena:
 
     def publish(self, token: PageWrite) -> PagePublication:
         self.materialize(token)
+        with self._scope(token.stream):
+            for (resource, field, slot), value in self._initializers.get(token.operation_id, {}).items():
+                entries = self.pools[resource].sparse_entries[field]
+                if bool(torch.count_nonzero(value)):
+                    entries.init_dense_slot(slot, value)
+                else:
+                    entries.init_zero_slots((slot,))
+        self._initializers.pop(token.operation_id, None)
         completion = self._record(token.stream)
         completed = self._events.completed()
         retained = self._ledger.publish(token.operation_id, self._events.add(completion), completed, False)
         self._events.retain(retained)
+        self._reclaim_sparse_pages()
         if token.deferred is not None:
             token.deferred.abort_callbacks.clear()
         return PagePublication(token.operation_id, token.before_refs, token.after_refs, completion)
@@ -686,6 +750,7 @@ class PageBundleArena:
     def abort(self, token: PageWrite) -> None:
         """End logical ownership now; future physical reuse waits for the queued writes."""
         self._issued_write(token)
+        self._initializers.pop(token.operation_id, None)
         if token.deferred is not None:
             with self._scope(token.stream), torch.no_grad():
                 for callback in reversed(token.deferred.abort_callbacks):
@@ -694,6 +759,7 @@ class PageBundleArena:
         completed = self._events.completed()
         retained = self._ledger.publish(token.operation_id, self._events.add(completion), completed, True)
         self._events.retain(retained)
+        self._reclaim_sparse_pages()
         if token.deferred is not None:
             token.deferred.abort_callbacks.clear()
 
@@ -721,7 +787,8 @@ class PageBundleArena:
         owned exports use snapshot. The original pin owns completion and reclamation.
         """
         (root,) = self._held_fields(pin, StateRefs.of((ref,)), (field,))
-        return self.pools[root.resource].tensor(field, root.pages[field], writable=False).detach()
+        with self._scope(pin.stream):
+            return self.pools[root.resource].tensor(field, root.pages[field], writable=False).detach()
 
     def _access_pages(self, access: PagePin | PageWrite, refs: StateRefs | None = None) -> tuple[_Pages, ...]:
         if isinstance(access, PagePin):
@@ -816,10 +883,13 @@ class PageBundleArena:
             if isinstance(token, PageWrite) and token.deferred is not None:
                 self.materialize(token)
         held = self._held_roots(access, refs)
+        views: list[tuple[torch.Tensor, ...]] = []
         for token, (root, writable) in zip(access, held, strict=True):
             if isinstance(token, PageWrite):
                 self._check_raw_root(token, root, writable)
-        return tuple(self._root_views(root, writable) for root, writable in held)
+            with self._scope(token.stream):
+                views.append(self._root_views(root, writable))
+        return tuple(views)
 
     def field_pool(self, resource: str, field: LayoutFieldId) -> torch.Tensor:
         """Bind stable graph storage; each invocation still supplies pin-authorized read slots."""
@@ -921,6 +991,7 @@ class PageBundleArena:
             completed,
         )
         self._events.retain(retained)
+        self._reclaim_sparse_pages()
         receipt = PageRelease(release_id, pin, completion, remote)
         self._remote_reads.pop(pin.pin_id, None)
         if remote:
@@ -943,6 +1014,7 @@ class PageBundleArena:
     def retire(self, refs: StateRefs) -> None:
         self._require_live()
         self._events.retain(self._ledger.retire(_ref_columns(refs)))
+        self._reclaim_sparse_pages()
         self.collect_completed()
 
     def collect_completed(self, *, wait: bool = False) -> None:
@@ -956,7 +1028,15 @@ class PageBundleArena:
                 continue
             retained = self._ledger.complete_release(receipt.release_id, self._events.completed())
             self._events.retain(retained)
+            self._reclaim_sparse_pages()
             del self.pending_releases[receipt]
+        for pools in self._indirect_pools:
+            for entries in pools.sparse_entries.values():
+                entries.collect_completed(wait=wait)
+
+    def _reclaim_sparse_pages(self) -> None:
+        for pools in self._indirect_pools:
+            pools.reclaim(self._events)
 
     def _issued_write(self, token: PageWrite) -> None:
         self._require_live()

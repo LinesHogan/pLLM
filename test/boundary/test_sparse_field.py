@@ -4,6 +4,8 @@ from __future__ import annotations
 
 # Boundary tests inspect executor ownership and report builders.
 # pyright: reportPrivateUsage=false
+import subprocess
+import sys
 from dataclasses import replace
 from typing import Any, NamedTuple, cast
 
@@ -210,7 +212,7 @@ def test_ptts_private_pages_share_entries_and_preserve_pinned_source() -> None:
     slots, generations = storage.allocate(0, 2, None)
     before = storage.tensor(0, PageSlot(int(slots[0]), int(generations[0])))
     before.fill_(1)
-    storage.copy_from(0, storage.tensors[0], torch.tensor([slots[0]]), torch.tensor([slots[1]]))
+    storage.copy_from(0, storage.leased_tensors[0], torch.tensor([slots[0]]), torch.tensor([slots[1]]))
     after = storage.tensor(0, PageSlot(int(slots[1]), int(generations[1])))
     old, new = sparse_version(before), sparse_version(after)
     assert old is not None and new is not None
@@ -593,3 +595,107 @@ def test_cuda_provider_plan_reserves_sparse_entry_pool_bytes() -> None:
     assert extra > 0
     assert extra == (max((8 + 4) * 64 + 128, 256) * 128 * 4) + (8 * 128 * 8)
     assert page_stride_bytes(sparse_field) * 8 + extra > page_stride_bytes(dense_field) * 8
+
+
+@pytest.mark.parametrize("escaped", [False, True])
+def test_schema_writes_through_out_and_tensor_lists(escaped: bool) -> None:
+    dense = torch.arange(6, dtype=torch.float32).view(2, 3)
+    bank = sparse_tensor(SparseFieldPool(torch.zeros_like(dense)).initial_version())
+    other = sparse_tensor(SparseFieldPool(torch.ones_like(dense)).initial_version())
+    view = bank.view(-1) if escaped else None
+    before = sparse_version(bank)
+    assert before is not None
+    assert torch.add(dense, dense, out=bank) is bank
+    if view is not None:
+        torch.testing.assert_close(view, (2 * dense).flatten())
+    ids = torch.tensor([1, 0])
+    torch.testing.assert_close(bank + 0, 2 * dense)
+    torch.testing.assert_close(bank.index_select(0, ids), (2 * dense)[ids])
+    before.release()
+    torch._foreach_add_([other, bank], 3.0)
+    torch.testing.assert_close(other.index_select(0, ids), torch.full_like(dense, 4.0))
+    torch.testing.assert_close(bank.index_select(0, ids), (2 * dense + 3)[ids])
+
+
+def test_tuple_out_returns_the_supplied_wrapper_for_each_alias() -> None:
+    source = torch.tensor([[3.0, 4.0, 1.0], [7.0, 2.0, 1.0]])
+    bank = sparse_tensor(SparseFieldPool(source).initial_version())
+    values = sparse_tensor(SparseFieldPool(torch.zeros_like(source)).initial_version())
+    indices = sparse_tensor(SparseFieldPool(torch.zeros_like(source, dtype=torch.long)).initial_version())
+    result = torch.sort(bank, out=(values, indices))
+    assert result.values is values and result.indices is indices
+    expected = torch.sort(source)
+    ids = torch.arange(len(source))
+    torch.testing.assert_close(values.index_select(0, ids), expected.values)
+    torch.testing.assert_close(indices.index_select(0, ids), expected.indices)
+    torch.testing.assert_close(bank + 0, source)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_nonleading_axis_scalar_select_and_contiguous_view(dtype: torch.dtype) -> None:
+    source = torch.arange(6).view(2, 3)
+    pool = SparseFieldPool(source, dim=1)
+    bank = sparse_tensor(pool.initial_version())
+    index = torch.tensor(0, dtype=dtype)
+    torch.testing.assert_close(bank.index_select(1, index), source.index_select(1, index))
+    assert pool.materialized_entries == 0
+    assert bank.stride() == source.stride()
+    torch.testing.assert_close(bank.view(-1), source.view(-1))
+
+
+def test_live_sparse_field_at_interpreter_shutdown() -> None:
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import torch\n"
+            "from pllm.execution.sparse_field import SparseFieldPool, sparse_tensor\n"
+            "bank = sparse_tensor(SparseFieldPool(torch.ones(2, 3)).initial_version())",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_row_tensor_task_only_borrows_the_fields_it_reads() -> None:
+    from pllm.config import ExecutionOptions
+    from pllm.execution.task_memory import example
+    from pllm.execution.tensor_executor import TensorExecutor
+    from pllm.testing import backend_facts
+
+    class ReadLabel(pllm.Workload):
+        memory = pllm.RequestState(fields={"bank": pllm.Field((8, 3), sparse_dim=0), "label": (3,)})
+
+        @pllm.export(max_rows=2, max_cols=3)
+        def inspect_label(self, label=pllm.parameter("memory", "label", per_row=True)):
+            return label + 1
+
+    binding = _binding(ReadLabel())
+    data, batch = example(binding, backend_facts(3, layer_count=2), ExecutionOptions())
+    task = next(task for task in binding.tensor_tasks.values() if task.export is not None)
+    executor = TensorExecutor(task, binding.tensor_tasks)
+    borrowed: list[int] = []
+
+    def borrow(field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
+        borrowed.append(field)
+        return batch.field_slots(field)
+
+    executor._inputs(data, replace(batch, field_slots=borrow))
+    assert borrowed == [binding.field_views["memory", "label"].field]
+
+
+def test_dense_commit_preserves_independently_held_version() -> None:
+    pool = SparseFieldPool(torch.ones(4, 3))
+    seed = pool.initial_version()
+    bank = sparse_tensor(seed)
+    snapshot = sparse_version(bank)
+    assert snapshot is not None
+    bank.fill_(2.0)
+    torch.testing.assert_close(pool.materialize(seed), torch.ones(4, 3))
+    torch.testing.assert_close(pool.materialize(snapshot), torch.ones(4, 3))
+    seed.release()
+    snapshot.release()
+    assert pool.free_count == 4
+    torch.testing.assert_close(bank.index_select(0, torch.tensor([0])), torch.full((1, 3), 2.0))

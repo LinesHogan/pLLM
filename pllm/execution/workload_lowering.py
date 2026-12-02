@@ -71,6 +71,7 @@ from pllm.execution.model_effect_binding import declare_activation_patch, declar
 from pllm.execution.model_sites import StateInput
 from pllm.execution.parameter_projection import custom_operator_id
 from pllm.execution.position_state import PositionState
+from pllm.execution.residual_state import StepMemory
 from pllm.execution.row_task_binding import declare_logits, declare_parameters, declare_tensor, validate_gradients
 from pllm.execution.shared_tensor import SharedTensor
 from pllm.execution.state_execution import MathBinding, StateExecution
@@ -962,12 +963,16 @@ def lower_workload(context: WorkloadContext, b: TensorDeclaration, capabilities:
         analyze_field_accesses,
         install_task_copy_policies,
         synthesize_physical_layouts,
+        verified_cuda_fields,
     )
 
     analyses = analyze_step_memories(context, b)
     accesses, task_contracts = analyze_field_accesses(context, b, analyses)
     # Stage 3: pure physical synthesis, then execution binding and composition signing.
-    layouts, decisions = synthesize_physical_layouts(b.logical_states, accesses)
+    cuda = b.probe.device_kind.value == "cuda" if b.probe is not None else "compute/cuda@1" in capabilities
+    layouts, decisions = synthesize_physical_layouts(
+        b.logical_states, accesses, cuda_sparse_fields=verified_cuda_fields(analyses, accesses) if cuda else None
+    )
     b.finalize_layouts(layouts, decisions)
     install_task_copy_policies(b, task_contracts)
     finalize_step_memories(context, b, analyses)
@@ -1034,6 +1039,12 @@ def reserve_resources(
             for source in {source for rewrite in declaration.sites.rewrites for source in rewrite.results}
         )
     )
+    if facts.device.type == "cuda":
+        resident += facts.probe.max_packed_rows * sum(
+            rewrite.memory.sparse_program.staging_bytes_per_row
+            for rewrite in declaration.sites.rewrites
+            if isinstance(rewrite.memory, StepMemory) and rewrite.memory.sparse_program is not None
+        )
     return replace(
         timeline,
         reserved_bytes=tuple(value + resident for value in (timeline.reserved_bytes or (0,) * len(timeline.anchors))),

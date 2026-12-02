@@ -78,7 +78,8 @@ def _unpack_pair(value: tuple[Any, ...]) -> tuple[Argument, Argument]:
     return value[0], value[1]
 
 
-def _outputs(source: GraphModule, fields: tuple[str, ...]) -> tuple[Argument, dict[str, Argument]]:
+def transition_outputs(source: GraphModule, fields: tuple[str, ...]) -> tuple[Argument, dict[str, Argument]]:
+    """Separate readout expressions from the complete named carry result."""
     value = next(n for n in source.graph.nodes if n.op == "output").args[0]
     if not isinstance(value, tuple):
         raise ValueError("transition must return (output, next_states)")
@@ -283,7 +284,7 @@ def analyze_pure_transition(
         source = functional_graph(step, specs)
         if source is None:
             raise ValueError("transition contains effects or unsupported operations")
-        output, states = _outputs(source, state_fields)
+        output, states = transition_outputs(source, state_fields)
         placeholders = [n for n in source.graph.nodes if n.op == "placeholder"]
         writes: list[tuple[FieldKey, FieldWriteMode]] = []
         dense_fallbacks: list[tuple[str, str]] = []
@@ -550,7 +551,7 @@ def analyze_cross_step_liveness(analysis: TransitionAnalysis) -> RecurrenceGraph
     if source is None:
         return analysis.recurrence
     try:
-        output, states = _outputs(source, analysis.state_fields)
+        output, states = transition_outputs(source, analysis.state_fields)
         inputs = dict(
             zip(analysis.state_fields, (n for n in source.graph.nodes if n.op == "placeholder"), strict=False)
         )
