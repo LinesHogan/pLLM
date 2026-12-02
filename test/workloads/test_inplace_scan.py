@@ -1215,16 +1215,127 @@ def test_view_leaf_walk_stops_at_new_storage(backend):
         assert run(base) == (False, False, True)
 
 
-def test_view_leaf_walk_stops_at_custom_autograd_edges():
-    class Alias(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, value, *others):
-            return value.view_as(value)
+def _read_second_coordinate(w):
+    chunk = ChunkUpdate(lambda w, x: (w, x + w[1]), 2, ("w", "x"))
+    values = {"w": w, "x": torch.zeros(1), "_pending_rows_x": torch.zeros(1), "_pending_length": torch.tensor(0)}
+    return chunk.counted(chunk.prepare(values), torch.tensor(1), values, complete=False).output.sum()
 
-    root = torch.tensor([3.0]).expand(2).requires_grad_()
-    for view in (Alias.apply(root), Alias.apply(root, root)):
-        assert not _overlapping_leaf(view)
-        assert not _overlapping_leaf(view.expand(2))
+
+def _compile_counted(run, backend):
+    return (
+        torch.compile(run, backend=backend, fullgraph=True, dynamic=True, isolate_recompiles=True) if backend else run
+    )
+
+
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"))
+@pytest.mark.parametrize("levels", (1, 2))
+def test_mapped_counted_chunk_preserves_logical_gradients(backend, levels):
+    run = _read_second_coordinate
+    for _ in range(levels):
+        run = torch.vmap(run)
+    scan = _compile_counted(run, backend)
+    shape = (2, 3)[:levels]
+    for independent in (False, True, False):
+        base = torch.ones(*shape, 1, requires_grad=True)
+        w = base.expand(*shape, 2)
+        if independent:
+            w = w.detach().requires_grad_()
+        leaf = w if independent else base
+        expected = torch.autograd.grad(w[..., 1].sum(), leaf)[0]
+        actual = torch.autograd.grad(scan(w).sum(), leaf)[0]
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_eager_backend_guards_batched_tensor_graph_input():
+    # Here the graph input is already wrapped, so its visible requires_grad is false.
+    def run(w):
+        return _read_second_coordinate(w.view_as(w))
+
+    scan = torch.vmap(_compile_counted(run, "eager"))
+    leaf = torch.tensor([[3.0], [4.0]]).expand(2, 2).detach().requires_grad_()
+    (grad,) = torch.autograd.grad(scan(leaf).sum(), leaf)
+    torch.testing.assert_close(grad, torch.tensor([[0.0, 1.0]] * 2), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"))
+@pytest.mark.parametrize("grad_inside", (False, True))
+def test_counted_chunk_preserves_grad_tracking_at_each_vmap_level(backend, grad_inside):
+    def mapped_sum(w):
+        return torch.vmap(_read_second_coordinate)(w).sum()
+
+    run = torch.vmap(torch.func.grad(_read_second_coordinate)) if grad_inside else torch.func.grad(mapped_sum)
+    w = torch.tensor([[3.0], [4.0]]).expand(2, 2)
+    torch.testing.assert_close(_compile_counted(run, backend)(w), torch.tensor([[0.0, 1.0]] * 2), rtol=0, atol=0)
+
+
+class _Alias(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, w):
+        return w.view_as(w)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad
+
+
+class _TwoInputAlias(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, w, other):
+        return w.view_as(w)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad, grad.flip((0,))
+
+
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"))
+def test_counted_chunk_preserves_custom_backward_coordinates(backend):
+    scan = _compile_counted(_read_second_coordinate, backend)
+    base = torch.tensor([3.0], requires_grad=True)
+    expanded = (base * 2).expand(2)
+    leaf = expanded.detach().requires_grad_()
+    other = torch.zeros(2, requires_grad=True)
+    for w, inputs in (
+        (base.expand(2), (base,)),
+        (_Alias.apply(leaf), (leaf,)),
+        (_Alias.apply(leaf).expand(2), (leaf,)),
+        (_Alias.apply(expanded), (expanded,)),
+        (_TwoInputAlias.apply(expanded, other), (expanded, other)),
+        (base.expand(2), (base,)),
+    ):
+        expected = torch.autograd.grad(w[1], inputs, retain_graph=True)
+        actual = torch.autograd.grad(scan(w), inputs)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"))
+def test_counted_chunk_preserves_custom_backward_inside_graph(backend):
+    def run(base, other):
+        return _read_second_coordinate(_TwoInputAlias.apply(base.expand(2), other))
+
+    base = torch.tensor([3.0], requires_grad=True)
+    other = torch.zeros(2, requires_grad=True)
+    grads = torch.autograd.grad(_compile_counted(run, backend)(base, other), (base, other))
+    torch.testing.assert_close(grads, (torch.ones(1), torch.tensor([1.0, 0.0])), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"))
+@pytest.mark.parametrize("layout", (torch.sparse_coo, torch.sparse_csr))
+def test_counted_chunk_preserves_overlapping_sparse_values_gradient(backend, layout):
+    values = torch.tensor([3.0]).expand(2)
+    if layout == torch.sparse_coo:
+        leaf = torch.sparse_coo_tensor(
+            [[0, 1]], values, (2,), is_coalesced=True, check_invariants=True, requires_grad=True
+        )
+    else:
+        leaf = torch.sparse_csr_tensor([0, 1, 2], [0, 0], values, (2, 1), check_invariants=True, requires_grad=True)
+    scan = _compile_counted(_read_second_coordinate, backend)
+    # Dynamo cannot fake a strided graph input with a sparse _base. unsafe_chunk
+    # has the same storage and backward ancestry, and can start the compiled graph.
+    expected = torch.autograd.grad(leaf.values()[1], leaf)[0].to_dense()
+    for carry in (torch.unsafe_chunk(leaf.values(), 1)[0], leaf.values()):
+        actual = torch.autograd.grad(scan(carry), leaf)[0].to_dense()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_large_interleaved_leaf_overlap_guard():

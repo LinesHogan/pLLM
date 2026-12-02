@@ -17,13 +17,16 @@ Step = Callable[..., tuple[torch.Tensor, torch.Tensor]]
 
 def _carry_coordinates(carry: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...] | None]:
     """Pack one lane's shared coordinates before cloning or masking a speculative carry."""
-    if torch.is_grad_enabled() and carry.requires_grad and overlapping_leaf(carry):
-        # A leaf accumulates gradients at logical indices even when they share storage.
-        return carry, None
     strides = carry.stride()
+    positive_overlap = has_positive_stride_overlap(carry)
+    if 0 not in strides and not positive_overlap:
+        return carry, None
+    if torch.is_grad_enabled() and overlapping_leaf(carry):
+        # The backward edge can distinguish logical indices that share storage.
+        return carry, None
     if 0 in strides:
         carry = carry[tuple(slice(0, 1) if stride == 0 else slice(None) for stride in strides)]
-    if not has_positive_stride_overlap(carry):
+    if not positive_overlap:
         return carry, None
 
     # Interleaved vmap lanes can have an unfold stride of two (or more).

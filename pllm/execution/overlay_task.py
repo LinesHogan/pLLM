@@ -170,7 +170,9 @@ class ChunkUpdate:
         joined = tuple(_safe_autograd_input(row, written_targets) for row in joined)
         invariants = tuple(_safe_autograd_input(values[name], written_targets) for name in self.invariants)
         updated, outputs = execute_scan(plan, source, joined, invariants, trained, preserve_source=True)
-        output = torch.cat(outputs).index_select(0, positions)
+        # A single chunk needs no concatenation. Advanced indexing also supports
+        # nested vmap lanes with symbolic batch sizes on this readout.
+        output = outputs[0][positions] if len(outputs) == 1 else torch.cat(outputs).index_select(0, positions)
         if target is not None:
             publish_carry(target, updated)
         remaining = save_tail(tail_targets, joined, dest["_pending_length"], valid, trained)
