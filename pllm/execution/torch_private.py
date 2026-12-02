@@ -268,26 +268,22 @@ class _NodeWithMetadata(Protocol):
 
 @nonstrict_trace
 def _overlapping_leaf(tensor: torch.Tensor) -> bool:
+    if tensor.layout != torch.strided or tensor.is_nested:
+        return False
     if tensor.is_leaf:
         return _tensor_has_overlap(tensor)
-    base = tensor._base
-    stop = base.grad_fn if base is not None else None
-    fake = is_fake(tensor)
     fn = tensor.grad_fn
     while fn is not None:
-        if fn is stop or isinstance(fn, torch.autograd.function.BackwardCFunction):
+        if isinstance(fn, torch.autograd.function.BackwardCFunction):
             return False
-        if fake:
-            metadata = cast(_NodeWithMetadata, fn).metadata
-            if "pllm_overlapping_leaf" in metadata:
-                return metadata["pllm_overlapping_leaf"] == scan_storage(tensor)
         if fn.name() == "torch::autograd::AccumulateGrad":
             leaf = cast(_ViewAccumulator, fn).variable
-            # unsafe_chunk shares the leaf's storage without setting _base.
             return (
                 leaf is not None
                 and leaf.is_leaf
-                and (base is not None or scan_storage(leaf) == scan_storage(tensor))
+                and leaf.layout == torch.strided
+                and not leaf.is_nested
+                and scan_storage(leaf) == scan_storage(tensor)
                 and _tensor_has_overlap(leaf)
             )
         if len(fn.next_functions) != 1:
@@ -336,10 +332,28 @@ def _guard_leaf_inputs(context: ComptimeContext) -> None:
         install_guard(source.make_guard(partial(_install_view_guard, code=code)))
 
 
+@nonstrict_trace
+def _traced_overlapping_leaf(carry: torch.Tensor) -> bool:
+    # At a graph input Dynamo may have reconstructed a different autograd history.
+    # Follow views back to the guarded input edge while they share its storage.
+    if carry.layout != torch.strided or carry.is_nested:
+        return False
+    fn = carry.grad_fn
+    while fn is not None:
+        metadata = cast(_NodeWithMetadata, fn).metadata
+        if "pllm_overlapping_leaf" in metadata:
+            return metadata["pllm_overlapping_leaf"] == scan_storage(carry)
+        if isinstance(fn, torch.autograd.function.BackwardCFunction) or len(fn.next_functions) != 1:
+            break
+        fn = fn.next_functions[0][0]
+    return _overlapping_leaf(carry)
+
+
 def overlapping_leaf(carry: torch.Tensor) -> bool:
     """Check the root leaf for overlap before AOTAutograd flattens views into graph inputs."""
     if torch.compiler.is_compiling():
         comptime(_guard_leaf_inputs)
+        return _traced_overlapping_leaf(carry)
     return _overlapping_leaf(carry)
 
 

@@ -1168,6 +1168,39 @@ def test_chunk_view_preserves_overlapping_leaf_gradient(backend, chunk):
 
 
 @pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
+def test_view_of_second_unsafe_chunk_preserves_leaf_gradient(backend):
+    root = torch.tensor([3.0]).expand(4).detach().requires_grad_()
+    w = torch.unsafe_chunk(root, 2)[1]
+    w2 = w.view_as(w)
+    readout = _expanded_carry_readout()
+    scan = (
+        torch.compile(readout, backend=backend, fullgraph=True, dynamic=True, isolate_recompiles=True)
+        if backend
+        else readout
+    )
+    output = scan(w2)
+    assert output.tolist() == [3.0]
+    output.sum().backward()
+    torch.testing.assert_close(root.grad, torch.tensor([0.0, 0.0, 0.0, 1.0]), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
+def test_dense_carry_preserves_sparse_leaf_gradient(backend):
+    sparse = torch.tensor([3.0, 4.0]).to_sparse().requires_grad_()
+    w = sparse.to_dense()
+    readout = _expanded_carry_readout()
+    scan = (
+        torch.compile(readout, backend=backend, fullgraph=True, dynamic=True, isolate_recompiles=True)
+        if backend
+        else readout
+    )
+    output = scan(w)
+    assert output.tolist() == [4.0]
+    output.sum().backward()
+    torch.testing.assert_close(sparse.grad.to_dense(), torch.tensor([0.0, 1.0]), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
 def test_view_leaf_walk_stops_at_new_storage(backend):
     def classify(base):
         return (
