@@ -1433,6 +1433,20 @@ def test_mapped_compiled_mutation_after_expand(view, tracks):
         assert scan(p).tolist() == [6.0, 6.0, 6.0]
 
 
+def test_mapped_compiled_mutation_ignores_metadata_inputs():
+    def via_shape(a):
+        carry = torch.ops.aten.view_as.default(a.detach(), a)
+        return _mutate_first_coordinate(carry.expand(2))
+
+    def via_factory(a):
+        return _mutate_first_coordinate(a.new_ones(1).expand(2))
+
+    p = torch.full((3, 1), 3.0, requires_grad=True)
+    for run, expected in ((via_shape, 6.0), (via_factory, 2.0)):
+        scan = torch.vmap(torch.compile(run, backend="eager", fullgraph=True, dynamic=True))
+        assert scan(p).tolist() == [expected] * 3
+
+
 def test_mapped_compiled_mutation_of_carry_slice():
     scan = torch.vmap(_compile_counted(lambda w: _mutate_first_coordinate(w[:]), "eager"))
     w = torch.full((3, 1), 3.0, requires_grad=True).expand(-1, 2)

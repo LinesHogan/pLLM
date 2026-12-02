@@ -376,13 +376,19 @@ def _autograd_inputs(context: ComptimeContext, carry: torch.fx.Node) -> dict[tor
             if node.op == "placeholder":
                 continue
             name = node.target if isinstance(node.target, str) else getattr(node.target, "__name__", "")
+            base_name = name.split(".")[0]
             fresh_inference = node in inference and _unwrapped(value)._base is None
-            if name.split(".")[0] not in ("detach", "detach_", "stop_gradient") and not fresh_inference:
+            breaks_grad = (
+                base_name in ("detach", "detach_", "stop_gradient")
+                or base_name.startswith("new_")
+                or base_name.endswith("_like")
+            )
+            if not breaks_grad and not fresh_inference:
                 forward_only = roots[node] or (node in no_grad and _unwrapped(value)._base is None)
-                # Shape arguments to *_as views do not contribute tensor data.
-                parents = (
-                    node.all_input_nodes[:1] if name in ("view_as", "expand_as", "reshape_as") else node.all_input_nodes
-                )
+                # The second argument supplies only shape or type metadata.
+                parents = node.all_input_nodes
+                if base_name in ("view_as", "expand_as", "reshape_as", "type_as"):
+                    parents = parents[:1]
                 for parent in parents:
                     roots[parent] = roots.get(parent, True) and forward_only
         elif isinstance(value, (tuple, list)):
