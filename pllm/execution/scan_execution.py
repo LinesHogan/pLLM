@@ -2,14 +2,13 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from itertools import product
 
 import torch
 from torch._higher_order_ops.associative_scan import associative_scan
 
 from pllm.contracts.tensor_policy import ScanForm
 from pllm.execution.scan_analysis import ScanAnalysis, stage
-from pllm.execution.torch_private import has_positive_stride_overlap, leaf_or_leaf_view
+from pllm.execution.torch_private import has_positive_stride_overlap, overlapping_leaf, relative_storage_offsets
 from pllm.kernels.additive_scan import prefix as additive_prefix
 from pllm.kernels.right_matrix_scan import MatrixPrefixBuffers, launch_prefix as matrix_prefix
 
@@ -18,7 +17,7 @@ Step = Callable[..., tuple[torch.Tensor, torch.Tensor]]
 
 def _carry_coordinates(carry: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...] | None]:
     """Pack one lane's shared coordinates before cloning or masking a speculative carry."""
-    if torch.is_grad_enabled() and carry.requires_grad and leaf_or_leaf_view(carry):
+    if torch.is_grad_enabled() and carry.requires_grad and overlapping_leaf(carry):
         # A leaf accumulates gradients at logical indices even when they share storage.
         return carry, None
     strides = carry.stride()
@@ -40,9 +39,7 @@ def _carry_coordinates(carry: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ..
     if any(s > 1 + sum(extent for smaller, extent in extents if smaller < s) for s in layout):
         # Intersecting spans can still address disjoint elements. Never read a
         # hole in this lane: another batch lane may occupy it.
-        offsets = {
-            sum(i * s for i, s in zip(index, layout, strict=True)) for index in product(*map(range, carry.shape))
-        }
+        offsets = relative_storage_offsets(carry.shape, layout)
         if len(offsets) == carry.numel():
             return carry, None
         indices = torch.tensor([i if i in offsets else 0 for i in range(span)], device=carry.device)

@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache, partial
 from inspect import getclosurevars, unwrap
+from itertools import product
 from pathlib import Path
 from types import FunctionType, ModuleType
 from typing import TYPE_CHECKING, ParamSpec, Protocol, TypedDict, TypeVar, cast
@@ -215,14 +216,32 @@ def has_positive_stride_overlap(carry: torch.Tensor) -> bool:
     return False
 
 
-def _tensor_has_overlap(base: torch.Tensor) -> bool:
-    return 0 in base.stride() or has_positive_stride_overlap(base)
+def relative_storage_offsets(shape: torch.Size, strides: tuple[int, ...]) -> set[int]:
+    """Enumerate the storage offsets addressed by a strided view, relative to its first element."""
+    # Symbolic strides must be concrete before their offsets can be hashed.
+    strides = tuple(map(int, strides))
+    return {sum(i * s for i, s in zip(index, strides, strict=True)) for index in product(*map(range, shape))}
+
+
+def _tensor_has_overlap(tensor: torch.Tensor) -> bool:
+    if tensor.numel() <= 1:
+        return False
+    dims = tuple(zip(tensor.stride(), tensor.shape, strict=True))
+    if any(s == 0 and n > 1 for s, n in dims):
+        return True
+    if not has_positive_stride_overlap(tensor):
+        return False
+    # More logical indices than slots guarantees a collision, as in a typical unfold.
+    span = 1 + sum((n - 1) * s for s, n in dims)
+    if tensor.numel() > span:
+        return True
+    return bool(len(relative_storage_offsets(tensor.shape, tensor.stride())) < tensor.numel())
 
 
 @nonstrict_trace
-def _leaf_or_leaf_view(carry: torch.Tensor) -> bool:
-    base = carry._base
-    return carry.is_leaf or (base is not None and base.is_leaf and _tensor_has_overlap(base))
+def _overlapping_leaf(tensor: torch.Tensor) -> bool:
+    root = tensor if tensor.is_leaf else tensor._base
+    return root is not None and root.is_leaf and _tensor_has_overlap(root)
 
 
 def _install_view_guard(builder: GuardBuilderBase, guard: Guard, *, code: str) -> None:
@@ -234,7 +253,7 @@ def _install_view_guard(builder: GuardBuilderBase, guard: Guard, *, code: str) -
             **_get_closure_vars(),
             "addresses": _carry_addresses_match,
             "layout": _input_storage_layout,
-            "_leaf_or_leaf_view": _leaf_or_leaf_view,
+            "_overlapping_leaf": _overlapping_leaf,
         },
     )
 
@@ -254,15 +273,15 @@ def _guard_leaf_inputs(context: ComptimeContext) -> None:
     for arg in _tensor_inputs(context, {carry.node}):
         source = arg.source
         assert source is not None
-        code = f"_leaf_or_leaf_view({source.name}) == {_leaf_or_leaf_view(cast(torch.Tensor, arg.example))!r}"
+        code = f"_overlapping_leaf({source.name}) == {_overlapping_leaf(cast(torch.Tensor, arg.example))!r}"
         install_guard(source.make_guard(partial(_install_view_guard, code=code)))
 
 
-def leaf_or_leaf_view(carry: torch.Tensor) -> bool:
-    """Read leaf metadata before AOTAutograd flattens views into graph inputs."""
+def overlapping_leaf(carry: torch.Tensor) -> bool:
+    """Check the root leaf for overlap before AOTAutograd flattens views into graph inputs."""
     if torch.compiler.is_compiling():
         comptime(_guard_leaf_inputs)
-    return _leaf_or_leaf_view(carry)
+    return _overlapping_leaf(carry)
 
 
 def _guard_carry_inputs(context: ComptimeContext) -> None:
