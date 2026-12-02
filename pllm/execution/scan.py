@@ -17,7 +17,14 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from pllm.contracts.tensor_policy import ScanForm, TensorPolicy
 from pllm.execution.scan_analysis import Specs, analyze
 from pllm.execution.scan_execution import PreparedScan, Step, associative_prefix, competitive
-from pllm.execution.torch_private import MemoryTrace, blas_workspace_bytes, disable_current_modes, measure, scan_storage
+from pllm.execution.torch_private import (
+    MemoryTrace,
+    blas_workspace_bytes,
+    disable_current_modes,
+    measure,
+    needs_serial_scan,
+    scan_storage,
+)
 
 R = TypeVar("R")
 P = ParamSpec("P")
@@ -346,8 +353,7 @@ def prepare_scan(
         and len(over[0]) % chunk == 0
         and all(t.layout == torch.strided and not t.is_nested for t in inputs)
         and carry.is_contiguous()
-        and not (torch.is_grad_enabled() and any(t.requires_grad for t in inputs))
-        and all(torch.autograd.forward_ad.unpack_dual(t).tangent is None for t in inputs)  # pyright: ignore[reportUnknownMemberType]
+        and not any(needs_serial_scan(t) for t in inputs)
         and len({scan_storage(t) for t in inputs}) == 1 + len(over) + len(invariants)
     ):
         samples = (carry, *invariants, *(t[:chunk] for t in over), *((valid_rows,) if valid_rows is not None else ()))

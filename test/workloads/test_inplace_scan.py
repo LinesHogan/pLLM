@@ -484,6 +484,36 @@ def test_forward_dual_carry_keeps_serial_scan_and_tangent():
         torch.testing.assert_close(torch.autograd.forward_ad.unpack_dual(updated).tangent, torch.tensor([2.0, 3.0]))
 
 
+def test_chunk_prepare_checks_row_autograd_before_sampling():
+    chunk = ChunkUpdate(lambda w, x: (w + x.sum(0), x + w), 2, ("w", "x"))
+    context = ScanContext(TensorPolicy(True), 4, torch.device("cuda"), blas_workspace_bytes=0)
+    prepare = context.bind(chunk.prepare)
+    with FakeTensorMode(), torch.autograd.forward_ad.dual_level():
+        x = torch.ones(2, 2, device="cuda:0")
+        values = {
+            "w": x[0].clone(),
+            "x": x,
+            "_pending_rows_x": x[:1],
+            "_pending_length": x.new_zeros((), dtype=torch.long),
+        }
+        assert prepare(values).analysis is not None
+        dual = torch.autograd.forward_ad.make_dual(x, torch.ones_like(x))
+        assert prepare({**values, "x": dual}).analysis is None
+        assert prepare({**values, "x": x.requires_grad_()}).analysis is None
+
+
+def test_jvp_of_mapped_scan_under_cuda_policy():
+    context = ScanContext(TensorPolicy(True), 2, torch.device("cuda"), blas_workspace_bytes=0)
+
+    def run(x):
+        return pllm.scan(lambda w, rows: (w + rows.sum(0), rows + w), carry=x.new_zeros(2), over=(x,), chunk=1)[0]
+
+    x = torch.arange(8.0).reshape(2, 2, 2)
+    primal, tangent = context.bind(torch.func.jvp)(torch.vmap(run), (x,), (torch.ones_like(x),))
+    torch.testing.assert_close(primal, x.sum(1))
+    torch.testing.assert_close(tangent, torch.full_like(primal, 2))
+
+
 def test_disjoint_strided_scan_workspace_scales_with_carry_size():
     bank = torch.arange(512 * 512.0).view(512, 512)
     carries = bank[:, :1]
@@ -817,18 +847,45 @@ def test_contiguous_tail_reads_transposed_updated_carry():
 
 
 @pytest.mark.parametrize("storage", ("numpy", "slots"))
-def test_contiguous_carry_publication_preserves_tail_gradient(storage):
+@pytest.mark.parametrize("contiguous, rows", ((True, 1), (True, 2), (False, 2)))
+def test_carry_publication_preserves_matmul_gradient(storage, contiguous, rows):
     chunk = ChunkUpdate(lambda w, x: (w + 1, x @ w), 2, ("w", "x"))
     if storage == "numpy":
         array = np.arange(4, dtype=np.float32).reshape(2, 2)
         source, target = torch.from_numpy(array), torch.from_numpy(array.T)
     else:
         source, target = torch.arange(8.0).view(2, 2, 2).unbind()
-    x = torch.ones(1, 2, requires_grad=True)
-    values = {"w": source, "x": x, "_pending_rows_x": torch.zeros_like(x), "_pending_length": torch.tensor(0)}
-    result = chunk.contiguous(values, chunk.prepare(values), 0, {**values, "w": target})
+    expected = source + rows // 2
+    x = torch.ones(rows, 2, requires_grad=True)
+    values = {"w": source, "x": x, "_pending_rows_x": torch.zeros(1, 2), "_pending_length": torch.tensor(0)}
+    plan, dest = chunk.prepare(values), {**values, "w": target}
+    result = (
+        chunk.contiguous(values, plan, 0, dest) if contiguous else chunk.counted(plan, torch.tensor(rows), values, dest)
+    )
+    torch.testing.assert_close(target, expected)
     result.output.sum().backward()
-    torch.testing.assert_close(x.grad, torch.tensor([[1.0, 5.0]]), rtol=0, atol=0)
+    torch.testing.assert_close(x.grad, torch.tensor([1.0, 5.0]).expand_as(x), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("contiguous", (True, False))
+def test_chunk_publication_preserves_saved_invariant(contiguous):
+    chunk = ChunkUpdate(lambda w, x, bias: (w + 1, x @ bias), 2, ("w", "x"), ("bias",))
+    bias = torch.arange(4.0).reshape(2, 2)
+    x = torch.ones_like(bias, requires_grad=True)
+    values = {
+        "w": torch.zeros_like(bias),
+        "bias": bias,
+        "x": x,
+        "_pending_rows_x": torch.zeros(1, 2),
+        "_pending_length": torch.tensor(0),
+    }
+    plan, dest = chunk.prepare(values), {**values, "w": bias}
+    result = (
+        chunk.contiguous(values, plan, 0, dest) if contiguous else chunk.counted(plan, torch.tensor(2), values, dest)
+    )
+    torch.testing.assert_close(bias, torch.ones_like(bias))
+    result.output.sum().backward()
+    torch.testing.assert_close(x.grad, torch.tensor([[1.0, 5.0], [1.0, 5.0]]), atol=0, rtol=0)
 
 
 def test_incomplete_carry_ignores_singleton_strides():
@@ -931,6 +988,55 @@ def test_counted_chunk_keeps_overlapping_unfold_coordinates():
     result = chunk.counted(chunk.prepare(values), torch.tensor(2), values)
     assert result.output.tolist() == [10, 18]
     assert source.tolist() == [[1, 18], [18, 3]]
+
+
+def test_counted_chunk_clones_interleaved_unfold_per_lane():
+    from pllm.execution.scan_execution import PreparedScan
+
+    chunk = ChunkUpdate(lambda w, x: (w, x + w[0, 1]), 1, ("w", "x"))
+    plan = PreparedScan(chunk.step, 1)
+
+    def run(w, x):
+        values = {"w": w, "x": x, "_pending_rows_x": x[:0], "_pending_length": x.new_zeros((), dtype=torch.long)}
+        return chunk.counted(plan, torch.tensor(2), values, {k: v for k, v in values.items() if k != "w"}).output
+
+    w = torch.arange(6.0).reshape(3, 2).T.unfold(1, 2, 1)
+    assert torch.vmap(run)(w, torch.zeros(2, 2)).tolist() == [[2, 2], [3, 3]]
+
+
+def test_dynamic_counted_chunk_clones_transposed_carry():
+    from pllm.execution.scan_execution import PreparedScan
+
+    chunk = ChunkUpdate(lambda w, x: (w + 1, x + w[0, 0]), 2, ("w", "x"))
+    plan = PreparedScan(chunk.step, 2)
+
+    def run(w, x):
+        values = {"w": w, "x": x, "_pending_rows_x": torch.zeros_like(x), "_pending_length": torch.tensor(0)}
+        return chunk.counted(plan, torch.tensor(1), values, complete=False).output
+
+    compiled = torch.compile(run, backend="eager", fullgraph=True, dynamic=True)
+    for width in (3, 5):
+        w = torch.arange(2 * width).reshape(2, width).T
+        x = torch.ones(1, width)
+        torch.testing.assert_close(compiled(w, x), x)
+
+
+def test_counted_chunk_clones_only_unique_expanded_coordinates():
+    def step(w, x):
+        assert w.untyped_storage().nbytes() == 2 * w.element_size()
+        return w, x + w[1, 1]
+
+    chunk = ChunkUpdate(step, 1, ("w", "x"))
+    stride = 1 << 20
+    w = torch.zeros(stride + 1).as_strided((2, 2), (0, stride))
+    rows, valid = torch.ones(1), torch.tensor(1)
+    dest = {"_pending_rows_x": rows[:0], "_pending_length": torch.tensor(0)}
+    values = {**dest, "w": w, "x": rows}
+    plan = chunk.prepare(values)
+    with MemoryTrace() as usage:
+        result = chunk.counted(plan, valid, values, dest)
+    torch.testing.assert_close(result.output, rows)
+    assert usage.peak <= 6 << 10
 
 
 @pytest.mark.parametrize("backend", ("eager", "aot_eager"))
@@ -1398,6 +1504,16 @@ def test_mid_body_clear_keeps_both_blas_workspaces(native_probe):
         assert probe.alive()
     del probe
     assert native_probe.frees() == before + 6
+
+
+def test_dispatch_workspace_rejects_allocation_outside_pool(native_probe):
+    probe = native_probe.Probe()
+    torch._C._cuda_clearCublasWorkspaces()
+    before = native_probe.frees()
+    with pytest.raises(RuntimeError, match="outside the conditional graph pool"):
+        probe.prepare(8, (0, 23))
+    assert not probe.cached_address()
+    assert native_probe.frees() == before + 1
 
 
 @pytest.mark.parametrize("handle", (0, 1, 2), ids=("null", "legacy", "per_thread"))
@@ -2101,6 +2217,49 @@ def _check_branch_pool_reclamation(device):
             time.sleep(0.02)
 
 
+def _check_nested_stream_workspace_eviction(device):
+    probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+    torch.backends.cuda.cublas_workspace_size(4 << 20)
+    worker, side = probe.ThreadMatmul(), torch.cuda.Stream(device=device)
+    pred = torch.ones((), dtype=torch.bool, device=device)
+    left, right = (torch.ones((64, 64), device=device) for _ in range(2))
+    out = left @ right
+    torch.cuda.synchronize(device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+        with pytest.raises(RuntimeError, match="BLAS workspace cache changed"), device_branch(pred):
+            with device_branch(pred):
+                warm = worker.run(side.cuda_stream, left, right, out, False)
+            hit = worker.run(side.cuda_stream, left, right, out, True, stream_clear=True)
+    assert warm and hit == warm
+    pool = graph.pool()
+    graph.reset()
+    _wait_for_pool_release(pool, device)
+
+
+def _check_branch_matmul_with_other_pool(device):
+    probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+    torch.backends.cuda.cublas_workspace_size(4 << 20)
+    pred = torch.ones((), dtype=torch.bool, device=device)
+    left, right, out = (torch.ones((64, 64), device=device) for _ in range(3))
+    other = torch.cuda.MemPool()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        try:
+            with device_branch(pred), torch.cuda.use_mem_pool(other):
+                torch.mm(left, right, out=out)
+                scratch = set(probe.workspace_addresses())
+        except RuntimeError as error:
+            assert "outside the conditional graph pool" in str(error)
+            scratch = None
+    pool = graph.pool()
+    if scratch is not None:
+        assert scratch and scratch <= _live_workspace_addresses(device, pool)
+    assert not _live_workspace_addresses(device, other.id)
+    graph.reset()
+    _wait_for_pool_release(pool, device)
+
+
 def _check_nested_branches(device):
     outer, inner = torch.ones(2, dtype=torch.bool, device=device)
     value = torch.zeros((), dtype=torch.int64, device=device)
@@ -2235,6 +2394,8 @@ def _run_on_device(probe, index):
         _check_cold_unpooled_matmul,
         _check_branch_pool_reclamation,
         _check_nested_branches,
+        _check_nested_stream_workspace_eviction,
+        _check_branch_matmul_with_other_pool,
         _check_failed_conditional_capture,
         _check_predicate_device,
     ),

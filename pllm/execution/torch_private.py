@@ -123,6 +123,15 @@ def _unwrapped(value: torch.Tensor) -> torch.Tensor:
     return value
 
 
+def needs_serial_scan(value: torch.Tensor) -> bool:
+    """Fused scan kernels have no autograd or functorch transform rules."""
+    return (
+        is_functorch_wrapped_tensor(value)
+        or (torch.is_grad_enabled() and value.requires_grad)
+        or torch.autograd.forward_ad.unpack_dual(value).tangent is not None  # pyright: ignore[reportUnknownMemberType]
+    )
+
+
 def scan_storage(value: torch.Tensor) -> torch.UntypedStorage:
     """A mapped lane shares storage with its underlying tensor."""
     return _unwrapped(value).untyped_storage()

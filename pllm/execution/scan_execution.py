@@ -2,6 +2,8 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import product
+from math import gcd
 
 import torch
 from torch._higher_order_ops.associative_scan import associative_scan
@@ -14,23 +16,59 @@ from pllm.kernels.right_matrix_scan import MatrixPrefixBuffers, launch_prefix as
 Step = Callable[..., tuple[torch.Tensor, torch.Tensor]]
 
 
-def _overlap_span(carry: torch.Tensor) -> int:
-    if carry.is_contiguous() or not carry.numel():
-        return 0
+def _carry_coordinates(carry: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...] | None]:
+    """Pack one lane's shared coordinates before cloning or masking a speculative carry."""
+    strides = carry.stride()
+    if 0 in strides:
+        carry = carry[tuple(slice(0, 1) if stride == 0 else slice(None) for stride in strides)]
+    if torch.compiler.is_compiling() or carry.is_contiguous() or not carry.numel():
+        return carry, None
+
+    # Interleaved vmap lanes can have an unfold stride of two (or more).
+    # Measure the span in units of the lane's own stride.
+    unit = gcd(*(s for s, size in zip(strides, carry.shape, strict=True) if size > 1))
+    layout = tuple(s // unit if size > 1 else 0 for s, size in zip(strides, carry.shape, strict=True))
     span = 1
-    overlap = False
-    for stride, size in sorted(zip(carry.stride(), carry.shape, strict=True)):
+    overlap, holes = False, False
+    for stride, size in sorted(zip(layout, carry.shape, strict=True)):
         if size > 1:
             overlap |= stride < span
+            holes |= stride > span
             span += stride * (size - 1)
-    return span if overlap else 0
+    if not overlap:
+        return carry, None
+    if holes:
+        # Intersecting spans can still address disjoint elements. Never read a
+        # hole in this lane: another batch lane may occupy it.
+        offsets = {
+            sum(i * s for i, s in zip(index, layout, strict=True)) for index in product(*map(range, carry.shape))
+        }
+        if len(offsets) == carry.numel():
+            return carry, None
+        indices = torch.tensor([i if i in offsets else 0 for i in range(span)], device=carry.device)
+        return carry.as_strided((span,), (unit,)).index_select(0, indices), layout
+    return carry.as_strided((span,), (unit,)), layout
 
 
-def _clone_carry(carry: torch.Tensor, span: int) -> torch.Tensor:
-    if not span:
-        return carry.clone()
-    # Clone each storage coordinate once, so a write remains visible at every alias.
-    return carry.as_strided((span,), (1,)).clone().as_strided(carry.shape, carry.stride())
+def _carry_view(values: torch.Tensor, shape: torch.Size, layout: tuple[int, ...] | None) -> torch.Tensor:
+    if layout is None:
+        return values.expand(shape) if values.shape != shape else values
+    return values.as_strided(shape, tuple(s * values.stride(0) for s in layout))
+
+
+def _counted_step(
+    step: Step, carry: torch.Tensor, args: tuple[torch.Tensor, ...], active: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    source, layout = _carry_coordinates(carry)
+    private = source.clone()
+    candidate = _carry_view(private, carry.shape, layout)
+    updated, output = step(candidate, *args)
+    shared = layout is not None or source.shape != carry.shape
+    if shared and updated.shape == candidate.shape and updated.stride() == candidate.stride():
+        # Mask shared coordinates once so updates through aliases survive into the next chunk.
+        values = private if updated is candidate else _carry_coordinates(updated)[0]
+        return _carry_view(torch.where(active, values, source), carry.shape, layout), output
+    return torch.where(active, updated, carry), output
 
 
 def competitive(width: int, chunk: int, window: int, form: ScanForm) -> bool:
@@ -92,21 +130,12 @@ class PreparedScan:
             outputs: list[torch.Tensor] = []
             for start in range(0, len(over[0]), self.chunk):
                 end = start + self.chunk
-                # A counted PTTS step may mutate its candidate before the chunk is committed.
-                private = preserve_source and valid_rows is not None
-                span = _overlap_span(carry) if private else 0
-                candidate = _clone_carry(carry, span) if private else carry
-                updated, output = self.step(candidate, *(t[start:end] for t in over), *invariants)
-                if valid_rows is None:
-                    carry = updated
-                elif span and carry.shape == updated.shape and carry.stride() == updated.stride():
-                    # Mask each shared coordinate once so the next chunk sees the same aliases.
-                    selected = torch.where(
-                        end <= valid_rows, updated.as_strided((span,), (1,)), carry.as_strided((span,), (1,))
-                    )
-                    carry = selected.as_strided(carry.shape, carry.stride())
+                args = (*(t[start:end] for t in over), *invariants)
+                if preserve_source and valid_rows is not None:
+                    carry, output = _counted_step(self.step, carry, args, end <= valid_rows)
                 else:
-                    carry = torch.where(end <= valid_rows, updated, carry)
+                    updated, output = self.step(carry, *args)
+                    carry = updated if valid_rows is None else torch.where(end <= valid_rows, updated, carry)
                 outputs.append(output)
             return carry, tuple(outputs)
         return self.windows(carry, over, invariants, valid_rows, tracing=tracing)

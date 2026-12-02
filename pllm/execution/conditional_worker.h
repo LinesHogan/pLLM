@@ -25,6 +25,16 @@
 
 namespace pllm {
 
+using PoolSegments = std::vector<c10::cuda::CUDACachingAllocator::SegmentInfo>;
+
+inline bool workspace_in_pool(const c10::DataPtr& data, c10::MempoolId_t pool, const PoolSegments& segments) {
+  auto ptr = reinterpret_cast<uintptr_t>(data.get());
+  return std::any_of(segments.begin(), segments.end(), [&](const auto& segment) {
+    return segment.owner_private_pool_id == pool && segment.device == data.device().index() &&
+        ptr >= segment.address && ptr - segment.address < segment.total_size;
+  });
+}
+
 // Each cache entry and the graph own the same allocation. A cache clear can
 // discard its reference on any thread, including the one executing the body.
 struct BlasWorkspace {
@@ -53,7 +63,8 @@ struct BlasWorkspace {
   }
 
   static Owner install(at::cuda::WorkspaceMapWithMutex& cache, Key key, size_t bytes,
-                       Retained& retained, c10::Allocator& allocator) {
+                       Retained& retained, c10::Allocator& allocator,
+                       std::optional<c10::MempoolId_t> pool = std::nullopt) {
     std::unique_lock lock(cache.mutex);
     auto lookup = [&] {
       auto it = cache.map.find(key);
@@ -69,6 +80,12 @@ struct BlasWorkspace {
     if (it == cache.map.end() || it->second.second < bytes) {
       lock.unlock();
       auto allocation = allocator.allocate(bytes);
+      if (pool && allocation.get()) {
+        auto segments = c10::cuda::CUDACachingAllocator::snapshot(*pool, false).segments;
+        TORCH_CHECK(workspace_in_pool(allocation, *pool, segments),
+                    "Captured BLAS workspace was allocated outside the conditional graph pool; "
+                    "run the GEMM outside torch.cuda.use_mem_pool(other_pool)");
+      }
       lock.lock();
       it = lookup();
       if (it == cache.map.end() || it->second.second < bytes) {
@@ -260,9 +277,10 @@ class ScopedWorkspaceCache {
   ScopedWorkspaceCache(const ScopedWorkspaceCache&) = delete;
 
   BlasWorkspace::Owner install(void* handle, cudaStream_t stream, size_t bytes,
-                               BlasWorkspace::Retained& retained, c10::Allocator& allocator) {
+                               BlasWorkspace::Retained& retained, c10::Allocator& allocator,
+                               std::optional<c10::MempoolId_t> pool = std::nullopt) {
     Key key{handle, stream};
-    auto owner = BlasWorkspace::install(cache_, key, bytes, retained, allocator);
+    auto owner = BlasWorkspace::install(cache_, key, bytes, retained, allocator, pool);
     touched_default_ |= is_per_thread_or_default_stream(stream);
     if (!is_exclusive(stream)) {
       temporary_.insert_or_assign(key, owner);
@@ -285,8 +303,6 @@ class ScopedWorkspaceCache {
     std::shared_lock lock(cache_.mutex);
     return cache_.map.count({this, stream});
   }
-
-  using PoolSegments = std::vector<c10::cuda::CUDACachingAllocator::SegmentInfo>;
 
   bool touched_default() const { return touched_default_; }
   bool concurrent_default() const { return concurrent_default_; }
@@ -330,12 +346,7 @@ class ScopedWorkspaceCache {
             it = cache_.map.begin();
             continue;
           }
-          auto ptr = reinterpret_cast<uintptr_t>(data.get());
-          const bool in_pool = segments && std::any_of(segments->begin(), segments->end(), [&](const auto& segment) {
-            return segment.owner_private_pool_id == pool && segment.device == device_.index() && ptr >= segment.address &&
-                ptr - segment.address < segment.total_size;
-          });
-          if (!in_pool) {
+          if (!segments || !workspace_in_pool(data, pool, *segments)) {
             // A per-thread token cannot distinguish unrelated eager work from
             // a thread that warmed this address and then joined capture on a hit.
             concurrent_default_ |= default_stream;
@@ -474,19 +485,9 @@ class WorkspaceScope {
         return;
       }
     }
-    auto sizes = std::pair(at::cuda::getChosenWorkspaceSize(), at::cuda::getCUDABlasLtWorkspaceSize());
-    auto [seen, first] = scope.unprepared_.try_emplace(stream, sizes);
-    // Replacing an uncollected entry with a larger one can also retire its address.
-    if (seen->second != sizes) {
-      seen->second.reset();
-    }
-    if (first && scope.native_ && !is_per_thread_or_default_stream(stream)) {
-      // A stream-specific clear erases its sentinel even on a previously cold
-      // stream. An ordinary tensor allocation leaves this evidence intact.
-      if (!scope.blas_->watch(stream)) {
-        scope.lt_->watch(stream);
-      }
-    }
+    // Keep an enclosing scope's sentinel live even if this stream first joins
+    // that capture after the inner body has restored its cache.
+    scope.observe_stream(stream, joined);
   }
 
   void leave_op(bool success) {
@@ -505,8 +506,11 @@ class WorkspaceScope {
     auto restore = c10::make_scope_exit([this] {
       lt_.reset();
       blas_.reset();
+      if (parent_ && cache_cleared_) {
+        parent_->cache_cleared_ = true;
+      }
     });
-    std::optional<ScopedWorkspaceCache::PoolSegments> segments;
+    std::optional<PoolSegments> segments;
     bool blas_ok = blas_->collect(capture_, !native_, worker_->allocations_, pool_, segments);
     bool lt_ok = lt_->collect(capture_, !native_, worker_->allocations_, pool_, segments);
     if (preparation_error_) {
@@ -527,6 +531,25 @@ class WorkspaceScope {
   }
 
  private:
+  void observe_stream(cudaStream_t stream, bool joined) {
+    if (!joined && parent_) {
+      parent_->observe_stream(stream, false);
+    }
+    auto sizes = std::pair(at::cuda::getChosenWorkspaceSize(), at::cuda::getCUDABlasLtWorkspaceSize());
+    auto [seen, first] = unprepared_.try_emplace(stream, sizes);
+    // Replacing an uncollected entry with a larger one can also retire its address.
+    if (seen->second != sizes) {
+      seen->second.reset();
+    }
+    if (first && native_ && !is_per_thread_or_default_stream(stream)) {
+      // A stream-specific clear erases its sentinel even on a previously cold
+      // stream. An ordinary tensor allocation leaves this evidence intact.
+      if (!blas_->watch(stream)) {
+        lt_->watch(stream);
+      }
+    }
+  }
+
   bool unregister() {
     if (callback_ != at::INVALID_CALLBACK_HANDLE) {
       at::removeCallback(callback_);
@@ -587,8 +610,9 @@ class WorkspaceScope {
     auto& allocator = *c10::cuda::CUDACachingAllocator::get();
     auto bytes = at::cuda::getChosenWorkspaceSize();
     auto lt_bytes = at::cuda::getCUDABlasLtWorkspaceSize();
-    auto blas = blas_->install(handle, stream, bytes, worker_->allocations_, allocator);
-    auto lt = lt_->install(lt_handle, stream, lt_bytes, worker_->allocations_, allocator);
+    auto pool = native_ ? std::optional(pool_) : std::nullopt;
+    auto blas = blas_->install(handle, stream, bytes, worker_->allocations_, allocator, pool);
+    auto lt = lt_->install(lt_handle, stream, lt_bytes, worker_->allocations_, allocator, pool);
     streams_.insert_or_assign(stream, WorkspaceUse{blas, lt, bytes, lt_bytes, handle, lt_handle});
   }
 

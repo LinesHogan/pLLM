@@ -29,10 +29,10 @@ struct HostSentinels : c10::Allocator {
 
 class Probe {
  public:
-  void prepare(size_t bytes) {
+  void prepare(size_t bytes, std::optional<c10::MempoolId_t> pool) {
     for (auto* cache : {&at::cuda::cublas_handle_stream_to_workspace(),
                         &at::cuda::cublaslt_handle_stream_to_workspace()}) {
-      pllm::BlasWorkspace::install(*cache, {this, this}, bytes, retained_, allocator_);
+      pllm::BlasWorkspace::install(*cache, {this, this}, bytes, retained_, allocator_, pool);
     }
   }
 
@@ -94,7 +94,7 @@ bool collects_default_workspace(uintptr_t handle) {
   std::atomic<bool> cleared{false};
   pllm::BlasWorkspace::Retained retained;
   const c10::MempoolId_t pool{0, 23};
-  std::optional<pllm::ScopedWorkspaceCache::PoolSegments> segments{std::in_place};
+  std::optional<pllm::PoolSegments> segments{std::in_place};
   {
     pllm::ScopedWorkspaceCache scope(cache, c10::DeviceType::CPU, nullptr, cleared);
     auto captured = insert();
@@ -225,7 +225,7 @@ class ThreadMatmul {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   pybind11::class_<Probe>(module, "Probe")
       .def(pybind11::init<>())
-      .def("prepare", &Probe::prepare)
+      .def("prepare", &Probe::prepare, pybind11::arg("bytes"), pybind11::arg("pool") = std::nullopt)
       .def("alive", &Probe::alive)
       .def("cached_address", &Probe::cached_address)
       .def("scoped_address", &Probe::scoped_address);
