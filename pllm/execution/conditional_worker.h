@@ -282,28 +282,38 @@ class ScopedWorkspaceCache {
     return cache_.map.count({this, stream});
   }
 
+  using PoolSegments = std::vector<c10::cuda::CUDACachingAllocator::SegmentInfo>;
+
   bool collect(c10::CaptureId_t capture, bool async, BlasWorkspace::Retained& retained,
-               const std::unordered_set<cudaStream_t>& unjoined, std::vector<uintptr_t>& check_pool) {
+               const std::unordered_set<cudaStream_t>& unjoined, c10::MempoolId_t pool,
+               std::optional<PoolSegments>& segments) {
     std::unique_lock lock(cache_.mutex);
     bool intact = true;
     for (auto it = cache_.map.begin(); it != cache_.map.end();) {
       auto entry = it++;
       auto stream = static_cast<cudaStream_t>(std::get<1>(entry->first));
       auto& data = entry->second.first;
-      // Default handles cannot identify a foreign thread's stream at scope exit.
-      // All of their pre-existing entries were parked at scope entry.
+      const bool default_stream = is_per_thread_or_default_stream(stream);
       if (data.device() != device_ || is_marker(data) || parked_.is_shadow(entry->first) ||
-          !(is_per_thread_or_default_stream(stream) || in_capture(stream, capture, async))) {
+          !(default_stream || in_capture(stream, capture, async))) {
         continue;
       }
       // A foreign handle misses the eager entry parked at scope entry. Take
       // ownership of the actual workspace it allocated, including on side streams.
       if (data.get_deleter() == BlasWorkspace::drop) {
         if (!retained.count(*static_cast<BlasWorkspace::Owner*>(data.get_context()))) {
-          intact = false;  // Another graph owns this stream's scratch.
+          // The same default-stream token can belong to an unrelated thread.
+          if (!default_stream) {
+            intact = false;  // Another graph owns this stream's scratch.
+          }
           continue;
         }
       } else {
+        if (default_stream && (async || !data.get() || pool == c10::MempoolId_t{0, 0})) {
+          // Async allocations cannot be captured in a conditional body. On native,
+          // no private pool was observed unless an allocation needed classification.
+          continue;
+        }
         if (async) {
           // cudaMallocAsync may have published a pointer before CUDA reported
           // that allocation nodes are illegal in a conditional body.
@@ -311,8 +321,29 @@ class ScopedWorkspaceCache {
           intact = false;
           continue;
         }
-        if (unjoined.count(stream) && data.get()) {
-          check_pool.push_back(reinterpret_cast<uintptr_t>(data.get()));
+        if (default_stream || (unjoined.count(stream) && data.get())) {
+          if (!segments) {
+            // The allocator filter can inspect these maps. Release the map lock
+            // for the snapshot and restart the walk in case a cache entry changed.
+            lock.unlock();
+            segments = c10::cuda::CUDACachingAllocator::snapshot(pool, false).segments;
+            lock.lock();
+            it = cache_.map.begin();
+            continue;
+          }
+          auto ptr = reinterpret_cast<uintptr_t>(data.get());
+          const bool in_pool = std::any_of(segments->begin(), segments->end(), [&](const auto& segment) {
+            return segment.owner_private_pool_id == pool && segment.device == device_.index() && ptr >= segment.address &&
+                ptr - segment.address < segment.total_size;
+          });
+          if (!in_pool) {
+            // A named stream joined after warming this key. A default token can
+            // instead denote a separate eager stream. Leave its entry in place.
+            if (!default_stream) {
+              intact = false;
+            }
+            continue;
+          }
         }
         retained.insert(BlasWorkspace::share(data));
       }
@@ -430,10 +461,14 @@ class WorkspaceScope {
                                c10::MempoolId_t pool = {0, 0}) {
     std::lock_guard lock(registry_mutex_);
     auto it = registry_.find(capture);
-    if (it == registry_.end() || unchecked_ == it->second || factory_ == it->second) {
+    if (it == registry_.end()) {
       return;
     }
     auto& scope = *it->second;
+    scope.pool_ = pool;
+    if (unchecked_ == &scope || factory_ == &scope || (!joined && is_per_thread_or_default_stream(stream))) {
+      return;
+    }
     if (joined && observing_ == &scope) {
       auto prepared = scope.streams_.find(stream);
       if (prepared != scope.streams_.end()) {
@@ -443,7 +478,6 @@ class WorkspaceScope {
     }
     if (!joined) {
       scope.unjoined_.insert(stream);
-      scope.pool_ = pool;
     }
     auto sizes = std::pair(at::cuda::getChosenWorkspaceSize(), at::cuda::getCUDABlasLtWorkspaceSize());
     auto [seen, first] = scope.unprepared_.try_emplace(stream, sizes);
@@ -477,9 +511,9 @@ class WorkspaceScope {
       lt_.reset();
       blas_.reset();
     });
-    std::vector<uintptr_t> check_pool;
-    bool blas_ok = blas_->collect(capture_, !native_, worker_->allocations_, unjoined_, check_pool);
-    bool lt_ok = lt_->collect(capture_, !native_, worker_->allocations_, unjoined_, check_pool);
+    std::optional<ScopedWorkspaceCache::PoolSegments> segments;
+    bool blas_ok = blas_->collect(capture_, !native_, worker_->allocations_, unjoined_, pool_, segments);
+    bool lt_ok = lt_->collect(capture_, !native_, worker_->allocations_, unjoined_, pool_, segments);
     if (preparation_error_) {
       std::rethrow_exception(preparation_error_);
     }
@@ -490,19 +524,7 @@ class WorkspaceScope {
       }
     }
     TORCH_CHECK(blas_ok && lt_ok && !(cache_cleared_ && !native_),
-                "BLAS workspace cache changed inside a captured operator; retry graph capture");
-    if (!check_pool.empty()) {
-      // A raw eager GEMM between scope entry and the stream joining can warm
-      // the same key. Only accept workspaces allocated in the private pool.
-      const auto snapshot = c10::cuda::CUDACachingAllocator::snapshot(pool_, false);
-      for (auto ptr : check_pool) {
-        bool in_pool = std::any_of(snapshot.segments.begin(), snapshot.segments.end(), [&](const auto& segment) {
-          return segment.device == *worker_->device_ && ptr >= segment.address &&
-              ptr - segment.address < segment.total_size;
-        });
-        TORCH_CHECK(in_pool, "Join the side stream before using it for BLAS inside the conditional body");
-      }
-    }
+                "BLAS workspace cache changed inside a captured operator; join side streams before BLAS and retry graph capture");
   }
 
  private:

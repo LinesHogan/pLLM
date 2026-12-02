@@ -37,7 +37,7 @@ from pllm.execution.scan_analysis import chunk_readout
 from pllm.execution.scan_execution import PreparedScan, Step
 from pllm.execution.tensor_frame import OverlayEntry, OverlayTargetResult, TensorFrame, Tensors, UpdateOutput
 from pllm.execution.tensor_program import PoolSGD, TaskOutput, TensorBatch, read_batch
-from pllm.execution.torch_private import MemoryTrace, counted_carry_write
+from pllm.execution.torch_private import MemoryTrace, counted_carry_write, same_carry_view, scan_storage
 from pllm.kernels.page_copy import chunk_capacity, prepend_rows
 
 if TYPE_CHECKING:
@@ -104,6 +104,7 @@ class ChunkUpdate:
             self.chunk,
             tuple(values[name] for name in self.invariants),
             valid_rows=values["_pending_length"],
+            preserve_source=True,
         )
 
     def counted(
@@ -129,12 +130,8 @@ class ChunkUpdate:
             plan, values[carry], joined, tuple(values[name] for name in self.invariants), trained, preserve_source=True
         )
         dest = values if destinations is None else destinations
-        # A writer owns its private carry, so a masked no-grad write
-        # there can reuse the device result without inspecting the count.
-        if carry in dest and (
-            (private_page and not torch.is_grad_enabled())
-            or counted_carry_write(values[carry], dest[carry], trained, complete)
-        ):
+        # A writer owns its private carry, so it can publish the masked result without inspecting the count.
+        if carry in dest and (private_page or counted_carry_write(values[carry], dest[carry], trained, complete)):
             dest[carry].copy_(updated)
         remaining = save_tail(
             tuple(dest[f"_pending_rows_{name}"] for name in columns), joined, dest["_pending_length"], valid, trained
@@ -186,12 +183,9 @@ class ChunkUpdate:
         if full:
             updated, scanned = execute_scan(plan, values[carry], tuple(row[:full] for row in rows), invariants, None)
             outputs.extend(scanned)
-        if (
-            carry in dest
-            and dest[carry] is not updated
-            and (full or updated.is_meta or not dest[carry].is_set_to(updated))
-        ):
-            dest[carry].copy_(updated)
+        if carry in dest and not same_carry_view(updated, dest[carry]):
+            target = dest[carry]
+            target.copy_(updated.clone() if scan_storage(target) == scan_storage(updated) else updated)
         length = dest["_pending_length"]
         trained = length.new_full((), full)
         remaining = length.new_full((), total - full)

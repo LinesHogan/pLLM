@@ -93,7 +93,7 @@ bool collects_default_workspace(uintptr_t handle) {
   auto eager = insert();
   std::atomic<bool> cleared{false};
   pllm::BlasWorkspace::Retained retained;
-  std::vector<uintptr_t> check_pool;
+  std::optional<pllm::ScopedWorkspaceCache::PoolSegments> segments(std::in_place, 1);
   {
     pllm::ScopedWorkspaceCache scope(cache, c10::DeviceType::CPU, nullptr, cleared);
     auto captured = insert();
@@ -103,7 +103,18 @@ bool collects_default_workspace(uintptr_t handle) {
         return false;
       }
     }
-    if (captured == eager || !scope.collect(1, false, retained, {}, check_pool) || cache.map.count(key) ||
+    // Both live handles use the same token. Only the captured pointer is in the pool.
+    pllm::BlasWorkspace::Key other{&retained, stream};
+    auto eager_thread = allocator.allocate(8);
+    auto* eager_ptr = eager_thread.get();
+    cache.map.try_emplace(other, std::move(eager_thread), 8);
+    auto& segment = segments->front();
+    segment.owner_private_pool_id = {1, 0};
+    segment.device = c10::Device(c10::DeviceType::CPU).index();
+    segment.address = reinterpret_cast<uintptr_t>(captured);
+    segment.total_size = 8;
+    if (captured == eager || !scope.collect(1, false, retained, {}, {1, 0}, segments) || cache.map.count(key) ||
+        cache.map.at(other).first.get() != eager_ptr ||
         retained.size() != 1 || (*retained.begin())->data.get() != captured) {
       return false;
     }

@@ -20,8 +20,7 @@ from uuid import UUID
 import torch
 import triton
 from torch import _decomp
-from torch._C._dynamo.guards import compute_overlapping_tensors
-from torch._C._functorch import get_unwrapped, is_functorch_wrapped_tensor
+from torch._C._functorch import get_unwrapped, is_functorch_wrapped_tensor, maybe_get_bdim, maybe_get_level
 from torch._dynamo.convert_frame import _bytecode_hooks  # pyright: ignore[reportPrivateUsage]
 from torch._dynamo.utils import CleanupManager
 from torch._functorch import compile_utils
@@ -119,29 +118,52 @@ def scan_storage(value: torch.Tensor) -> torch.UntypedStorage:
     return _unwrapped(value).untyped_storage()
 
 
+def _carry_storage(value: torch.Tensor) -> tuple[torch.UntypedStorage, dict[int, int]]:
+    # vmap hides each lane dimension from shape and stride. Its stride still
+    # determines which elements a lane addresses when arguments use different in_dims.
+    lane_strides: dict[int, int] = {}
+    if not torch.compiler.is_compiling():
+        while is_functorch_wrapped_tensor(value):
+            dim, level = maybe_get_bdim(value), maybe_get_level(value)
+            value = get_unwrapped(value)
+            if dim >= 0 and value.size(dim) > 1 and value.stride(dim):
+                lane_strides[level] = value.stride(dim)
+    return value.untyped_storage(), lane_strides
+
+
+def same_carry_view(source: torch.Tensor, target: torch.Tensor) -> bool:
+    """Compare the elements a carry read and write address, including mapped lanes."""
+    if source is target:
+        return True
+    return (
+        _carry_storage(source) == _carry_storage(target)
+        and source.dtype == target.dtype
+        and source.storage_offset() == target.storage_offset()
+        and source.shape == target.shape
+        and all(n == 1 or a == b for n, a, b in zip(source.shape, source.stride(), target.stride(), strict=True))
+        and source.is_conj() == target.is_conj()
+        and source.is_neg() == target.is_neg()
+    )
+
+
 def counted_carry_write(
     source: torch.Tensor, target: torch.Tensor, trained: torch.Tensor, complete: bool | None
 ) -> bool:
     """A fresh destination always inherits. Skip empty updates to a saved view's version counter."""
-    if complete is True:
+    if complete is True or not same_carry_view(source, target):
         return True
+    if complete is False:
+        return False
     if not torch.compiler.is_compiling():
         trained = _unwrapped(trained)
-        if complete is None:
-            if isinstance(trained, FakeTensor) or trained.is_meta:
-                return True
-            if trained.is_cuda:
-                with torch.cuda.device(trained.device):
-                    if torch.cuda.is_current_stream_capturing():
-                        return True
-        source, target = _unwrapped(source), _unwrapped(target)
-    if target is not source and (
-        target.untyped_storage() != source.untyped_storage()
-        or not compute_overlapping_tensors([source, target], symbolic=False)
-    ):
-        return True
-    if complete is not None:
-        return complete
+        if isinstance(trained, FakeTensor):
+            raise RuntimeError("Tracing an implicit carry write needs a known chunk completion or a private page")
+        if trained.is_meta:
+            return True
+        if trained.is_cuda:
+            with torch.cuda.device(trained.device):
+                if torch.cuda.is_current_stream_capturing():
+                    return True
     # Outside vmap this is already a scalar. A mapped copy writes the version
     # counter shared by every lane, so skip it when every lane is inactive.
     return bool(trained.any())

@@ -79,11 +79,21 @@ class ScanContext:
         return run
 
     @lru_cache(maxsize=128)
-    def _template(self, step: Step, specs: Specs, invariants: int, chunk: int, counted: bool) -> "ScanTemplate":
-        return ScanTemplate(self, step, specs, invariants, chunk, counted)
+    def _template(
+        self, step: Step, specs: Specs, invariants: int, chunk: int, counted: bool, preserve_source: bool
+    ) -> "ScanTemplate":
+        return ScanTemplate(self, step, specs, invariants, chunk, counted, preserve_source)
 
     def specialize(
-        self, step: Step, specs: Specs, invariants: int, chunk: int, count: int, counted: bool = False
+        self,
+        step: Step,
+        specs: Specs,
+        invariants: int,
+        chunk: int,
+        count: int,
+        counted: bool = False,
+        *,
+        preserve_source: bool = False,
     ) -> PreparedScan:
         """Reuse tracing and preparation across a bounded bucket of actual chunk counts."""
         tracing = specs[0][3].type == "meta"
@@ -91,17 +101,27 @@ class ScanContext:
             (shape, stride, dtype, self.device if device.type == "meta" else device)
             for shape, stride, dtype, device in specs
         )
-        return self._template(step, layouts, invariants, chunk, counted).for_count(count, tracing=tracing)
+        return self._template(step, layouts, invariants, chunk, counted, preserve_source).for_count(
+            count, tracing=tracing
+        )
 
 
 class ScanTemplate:
     """Cold shape analysis and one selected plan per count bucket; no carry storage."""
 
     def __init__(
-        self, context: ScanContext, step: Step, specs: Specs, invariants: int, chunk: int, counted: bool
+        self,
+        context: ScanContext,
+        step: Step,
+        specs: Specs,
+        invariants: int,
+        chunk: int,
+        counted: bool,
+        preserve_source: bool,
     ) -> None:
         self.context, self.step, self.specs = context, step, specs
         self.invariants, self.chunk, self.counted = invariants, chunk, counted
+        self.preserve_source = preserve_source
         self.budget = context.payload_bytes
         trace = MemoryTrace.active.get()
         if self.budget is not None and trace is not None:
@@ -162,7 +182,7 @@ class ScanTemplate:
                     carry, over, invariants, _ = args
                     packed = tuple(t.new_empty((choice.window, self.chunk, *t.shape[1:])) for t in over)
                     choice = replace(choice, analysis=choice.analysis.batched((carry, *packed, *invariants), len(over)))
-                usage = measure(lambda: choice(*args, tracing=True))
+                usage = measure(lambda: choice(*args, tracing=True, preserve_source=self.preserve_source))
                 workspace = usage.workspace + scratch
                 if choice.analysis is not None and choice.analysis.kind == "diagonal":
                     # Pointwise HOP composition has two products and an addition per
@@ -230,17 +250,17 @@ class ScanTemplate:
     ) -> float:
         """Warm CUDA replay timing includes source execution as a real candidate."""
         for _ in range(3):
-            plan(*args)
+            plan(*args, preserve_source=self.preserve_source)
         torch.cuda.synchronize()
         if not self.context.replay:
             started = perf_counter()
             for _ in range(3):
-                plan(*args)
+                plan(*args, preserve_source=self.preserve_source)
                 torch.cuda.synchronize()
             return (perf_counter() - started) * 1000 / 3
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            result = plan(*args)
+            result = plan(*args, preserve_source=self.preserve_source)
         for _ in range(3):
             graph.replay()
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
@@ -310,6 +330,8 @@ def prepare_scan(
     chunk: int,
     invariants: tuple[torch.Tensor, ...] = (),
     valid_rows: torch.Tensor | None = None,
+    *,
+    preserve_source: bool = False,
 ) -> PreparedScan:
     """Select the scan using ordinary tensors before entering vmap or CUDA capture."""
     source = PreparedScan(step, chunk)
@@ -334,5 +356,6 @@ def prepare_scan(
             chunk,
             len(over[0]) // chunk,
             valid_rows is not None,
+            preserve_source=preserve_source,
         )
     return source
