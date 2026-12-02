@@ -39,6 +39,7 @@ from pllm.execution.scan import ScanContext, ScanTemplate
 from pllm.execution.scan_analysis import analyze
 from pllm.execution.torch_private import (
     MemoryTrace,
+    _overlapping_leaf,
     _tensor_has_overlap,
     captured_blas,
     conditional_node,
@@ -1098,6 +1099,65 @@ def test_compiled_expansion_guards_leaf_overlap_in_both_orders(backend, overlapp
 
 
 @pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
+@pytest.mark.parametrize("overlapping_first", (False, True), ids=("contiguous_first", "overlapping_first"))
+@pytest.mark.parametrize("expand_inside", (False, True), ids=("view_input", "root_input"))
+def test_expanded_view_follows_autograd_leaf(backend, overlapping_first, expand_inside):
+    readout = _expanded_carry_readout()
+
+    def run(root):
+        return readout(root.expand(2))
+
+    run_scan = run if expand_inside else readout
+    scan = (
+        torch.compile(run_scan, backend=backend, fullgraph=True, dynamic=True, isolate_recompiles=True)
+        if backend
+        else run_scan
+    )
+    layouts = ("contiguous", "detached", "view")
+    for layout in reversed(layouts) if overlapping_first else layouts:
+        overlapping = layout != "contiguous"
+        root = torch.tensor([3.0])
+        if overlapping:
+            root = root.expand(2)
+            if layout == "detached":
+                root = root.detach()
+        root.requires_grad_()
+        w = root.expand(2)
+        assert _overlapping_leaf(root) == _overlapping_leaf(w) == overlapping
+        output = scan(root if expand_inside else w)
+        assert output.tolist() == ([3.0] if overlapping else [6.0])
+        output.sum().backward()
+        assert root.grad.tolist() == ([0.0, 1.0] if overlapping else [2.0])
+
+
+def test_view_leaf_walk_stops_at_custom_autograd_edges():
+    class Alias(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value, *others):
+            return value.view_as(value)
+
+    root = torch.tensor([3.0]).expand(2).requires_grad_()
+    for view in (Alias.apply(root), Alias.apply(root, root)):
+        assert not _overlapping_leaf(view.expand(2))
+
+
+def test_large_interleaved_leaf_overlap_guard():
+    leaf = torch.empty_strided((65536, 2), (2, 3)).fill_(3.0).requires_grad_()
+    assert not _tensor_has_overlap(leaf)
+    start = time.thread_time()
+    for _ in range(100):
+        assert not _tensor_has_overlap(leaf)
+    assert time.thread_time() - start < 0.005
+
+    root = leaf[0, :1]
+    output = _expanded_carry_readout()(root.expand(2))
+    assert output.tolist() == [6.0]
+    output.sum().backward()
+    assert leaf.grad[0, 0].item() == 2.0
+    assert leaf.grad.count_nonzero().item() == 1
+
+
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
 def test_incomplete_counted_chunk_preserves_overlap_introduced_by_unfold(backend):
     def step(w, x):
         w[0, 1].mul_(2)
@@ -1111,7 +1171,9 @@ def test_incomplete_counted_chunk_preserves_overlap_introduced_by_unfold(backend
 
     scan = torch.compile(run, backend=backend, fullgraph=True, dynamic=True) if backend else run
     base = torch.tensor([2.0, 3.0, 4.0], requires_grad=True)
-    output = scan(base.unfold(0, 2, 1))
+    w = base.unfold(0, 2, 1)
+    assert not _overlapping_leaf(base) and not _overlapping_leaf(w)
+    output = scan(w)
     assert output.tolist() == [6.0]
     output.sum().backward()
     torch.testing.assert_close(base.grad, torch.tensor([0.0, 2.0, 0.0]), atol=0, rtol=0)

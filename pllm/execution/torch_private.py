@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import linecache
+import math
 import re
 import sys
 import weakref
@@ -10,9 +11,9 @@ from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import cache, partial
+from functools import cache, lru_cache, partial
 from inspect import getclosurevars, unwrap
-from itertools import product
+from itertools import combinations, product
 from pathlib import Path
 from types import FunctionType, ModuleType
 from typing import TYPE_CHECKING, ParamSpec, Protocol, TypedDict, TypeVar, cast
@@ -208,6 +209,10 @@ def has_positive_stride_overlap(carry: torch.Tensor) -> bool:
     if carry.is_contiguous() or carry.ndim <= 1 or carry.numel() <= 1:
         return False
     dims = tuple((s, n) for s, n in zip(carry.stride(), carry.shape, strict=True) if s > 0 and n > 1)
+    return _positive_stride_spans_intersect(dims)
+
+
+def _positive_stride_spans_intersect(dims: tuple[tuple[int, int], ...]) -> bool:
     for i, (stride, _) in enumerate(dims):
         # Several smaller strides can reach this dimension even when no single one does.
         extent = sum((n - 1) * s for j, (s, n) in enumerate(dims) if i != j and s <= stride)
@@ -216,32 +221,82 @@ def has_positive_stride_overlap(carry: torch.Tensor) -> bool:
     return False
 
 
-def relative_storage_offsets(shape: torch.Size, strides: tuple[int, ...]) -> set[int]:
+def relative_storage_offsets(shape: tuple[int, ...], strides: tuple[int, ...]) -> set[int]:
     """Enumerate the storage offsets addressed by a strided view, relative to its first element."""
     # Symbolic strides must be concrete before their offsets can be hashed.
     strides = tuple(map(int, strides))
     return {sum(i * s for i, s in zip(index, strides, strict=True)) for index in product(*map(range, shape))}
 
 
-def _tensor_has_overlap(tensor: torch.Tensor) -> bool:
-    if tensor.numel() <= 1:
+@lru_cache(maxsize=256)
+def _layout_has_overlap(shape: tuple[int, ...], strides: tuple[int, ...]) -> bool:
+    if 0 in shape:
         return False
-    dims = tuple(zip(tensor.stride(), tensor.shape, strict=True))
-    if any(s == 0 and n > 1 for s, n in dims):
+    if any(s == 0 and n > 1 for s, n in zip(strides, shape, strict=True)):
         return True
-    if not has_positive_stride_overlap(tensor):
+    dims = tuple((s, n) for s, n in zip(strides, shape, strict=True) if s > 0 and n > 1)
+    if len(dims) <= 1 or not _positive_stride_spans_intersect(dims):
+        return False
+    for (s0, n0), (s1, n1) in combinations(dims, 2):
+        # The smallest equal displacement uses s1/g steps on axis 0 and s0/g on axis 1.
+        g = math.gcd(s0, s1)
+        if s1 // g < n0 and s0 // g < n1:
+            return True
+    if len(dims) == 2:
         return False
     # More logical indices than slots guarantees a collision, as in a typical unfold.
     span = 1 + sum((n - 1) * s for s, n in dims)
-    if tensor.numel() > span:
-        return True
-    return bool(len(relative_storage_offsets(tensor.shape, tensor.stride())) < tensor.numel())
+    numel = math.prod(shape)
+    return bool(numel > span or len(relative_storage_offsets(shape, strides)) < numel)
+
+
+def _tensor_has_overlap(tensor: torch.Tensor) -> bool:
+    shape, strides = tuple(tensor.shape), tuple(tensor.stride())
+    if is_fake(tensor):
+        # Dynamic dimensions are unhashable. Evaluate their predicates while tracing.
+        return _layout_has_overlap.__wrapped__(shape, strides)
+    return _layout_has_overlap(shape, strides)
+
+
+_VIEW_BACKWARD_NODES = frozenset(
+    "AliasBackward0 AsStridedBackward0 AsStridedBackward1 ChunkBackward0 ConjBackward0 DiagonalBackward0 "
+    "ExpandBackward0 NegViewBackward0 PermuteBackward0 ReshapeAliasBackward0 SelectBackward0 SliceBackward0 "
+    "SplitBackward0 SplitWithSizesBackward0 SqueezeBackward0 SqueezeBackward1 SqueezeBackward2 SqueezeBackward3 "
+    "SqueezeBackward4 SqueezeBackward5 TBackward0 TBackward1 TransposeBackward0 TransposeBackward1 "
+    "UnbindBackward0 UnfoldBackward0 UnsqueezeBackward0 UnsqueezeBackward1 ViewAsComplexBackward0 "
+    "ViewAsRealBackward0 ViewBackward0".split()
+)
+
+
+class _ViewAccumulator(Protocol):
+    variable: torch.Tensor
+    metadata: dict[str, object]
+
+
+def _view_accumulator(tensor: torch.Tensor) -> _ViewAccumulator | None:
+    fn = tensor.grad_fn
+    while fn is not None and type(fn).__name__ in _VIEW_BACKWARD_NODES:
+        if len(fn.next_functions) != 1:
+            return None
+        fn = fn.next_functions[0][0]
+    return cast(_ViewAccumulator, fn) if type(fn).__name__ == "AccumulateGrad" else None
 
 
 @nonstrict_trace
 def _overlapping_leaf(tensor: torch.Tensor) -> bool:
-    root = tensor if tensor.is_leaf else tensor._base
-    return root is not None and root.is_leaf and _tensor_has_overlap(root)
+    if tensor.is_leaf:
+        leaf = tensor
+    elif tensor._base is not None and tensor._base.requires_grad:
+        leaf = tensor._base
+    else:
+        # Enabling gradients on a view leaves its storage base outside the autograd graph.
+        accumulator = _view_accumulator(tensor)
+        if accumulator is None:
+            return False
+        if is_fake(tensor) and "pllm_overlapping_leaf" in accumulator.metadata:
+            return bool(accumulator.metadata["pllm_overlapping_leaf"])
+        leaf = accumulator.variable
+    return leaf.is_leaf and _tensor_has_overlap(leaf)
 
 
 def _install_view_guard(builder: GuardBuilderBase, guard: Guard, *, code: str) -> None:
@@ -273,7 +328,15 @@ def _guard_leaf_inputs(context: ComptimeContext) -> None:
     for arg in _tensor_inputs(context, {carry.node}):
         source = arg.source
         assert source is not None
-        code = f"_overlapping_leaf({source.name}) == {_overlapping_leaf(cast(torch.Tensor, arg.example))!r}"
+        overlap = _overlapping_leaf(cast(torch.Tensor, arg.example))
+        fake = cast(FakeTensor | None, arg.fake_tensor)  # pyright: ignore[reportUnknownMemberType]
+        if fake is not None and not fake.is_leaf and fake._base is not None and not fake._base.requires_grad:
+            # FakeTensor reconstructs a view-based leaf with the storage base's layout.
+            # Its accumulator is shared by subsequent views traced from this input.
+            accumulator = _view_accumulator(fake)
+            if accumulator is not None:
+                accumulator.metadata["pllm_overlapping_leaf"] = overlap
+        code = f"_overlapping_leaf({source.name}) == {overlap!r}"
         install_guard(source.make_guard(partial(_install_view_guard, code=code)))
 
 
