@@ -258,45 +258,42 @@ def _tensor_has_overlap(tensor: torch.Tensor) -> bool:
     return _layout_has_overlap(shape, strides)
 
 
-_VIEW_BACKWARD_NODES = frozenset(
-    "AliasBackward0 AsStridedBackward0 AsStridedBackward1 ChunkBackward0 ConjBackward0 DiagonalBackward0 "
-    "ExpandBackward0 NegViewBackward0 PermuteBackward0 ReshapeAliasBackward0 SelectBackward0 SliceBackward0 "
-    "SplitBackward0 SplitWithSizesBackward0 SqueezeBackward0 SqueezeBackward1 SqueezeBackward2 SqueezeBackward3 "
-    "SqueezeBackward4 SqueezeBackward5 TBackward0 TBackward1 TransposeBackward0 TransposeBackward1 "
-    "UnbindBackward0 UnfoldBackward0 UnsqueezeBackward0 UnsqueezeBackward1 ViewAsComplexBackward0 "
-    "ViewAsRealBackward0 ViewBackward0".split()
-)
-
-
 class _ViewAccumulator(Protocol):
-    variable: torch.Tensor
+    variable: torch.Tensor | None
+
+
+class _NodeWithMetadata(Protocol):
     metadata: dict[str, object]
-
-
-def _view_accumulator(tensor: torch.Tensor) -> _ViewAccumulator | None:
-    fn = tensor.grad_fn
-    while fn is not None and type(fn).__name__ in _VIEW_BACKWARD_NODES:
-        if len(fn.next_functions) != 1:
-            return None
-        fn = fn.next_functions[0][0]
-    return cast(_ViewAccumulator, fn) if type(fn).__name__ == "AccumulateGrad" else None
 
 
 @nonstrict_trace
 def _overlapping_leaf(tensor: torch.Tensor) -> bool:
     if tensor.is_leaf:
-        leaf = tensor
-    elif tensor._base is not None and tensor._base.requires_grad:
-        leaf = tensor._base
-    else:
-        # Enabling gradients on a view leaves its storage base outside the autograd graph.
-        accumulator = _view_accumulator(tensor)
-        if accumulator is None:
+        return _tensor_has_overlap(tensor)
+    base = tensor._base
+    stop = base.grad_fn if base is not None else None
+    fake = is_fake(tensor)
+    fn = tensor.grad_fn
+    while fn is not None:
+        if fn is stop or isinstance(fn, torch.autograd.function.BackwardCFunction):
             return False
-        if is_fake(tensor) and "pllm_overlapping_leaf" in accumulator.metadata:
-            return bool(accumulator.metadata["pllm_overlapping_leaf"])
-        leaf = accumulator.variable
-    return leaf.is_leaf and _tensor_has_overlap(leaf)
+        if fake:
+            metadata = cast(_NodeWithMetadata, fn).metadata
+            if "pllm_overlapping_leaf" in metadata:
+                return metadata["pllm_overlapping_leaf"] == scan_storage(tensor)
+        if fn.name() == "torch::autograd::AccumulateGrad":
+            leaf = cast(_ViewAccumulator, fn).variable
+            # unsafe_chunk shares the leaf's storage without setting _base.
+            return (
+                leaf is not None
+                and leaf.is_leaf
+                and (base is not None or scan_storage(leaf) == scan_storage(tensor))
+                and _tensor_has_overlap(leaf)
+            )
+        if len(fn.next_functions) != 1:
+            return False
+        fn = fn.next_functions[0][0]
+    return False
 
 
 def _install_view_guard(builder: GuardBuilderBase, guard: Guard, *, code: str) -> None:
@@ -330,12 +327,11 @@ def _guard_leaf_inputs(context: ComptimeContext) -> None:
         assert source is not None
         overlap = _overlapping_leaf(cast(torch.Tensor, arg.example))
         fake = cast(FakeTensor | None, arg.fake_tensor)  # pyright: ignore[reportUnknownMemberType]
-        if fake is not None and not fake.is_leaf and fake._base is not None and not fake._base.requires_grad:
-            # FakeTensor reconstructs a view-based leaf with the storage base's layout.
-            # Its accumulator is shared by subsequent views traced from this input.
-            accumulator = _view_accumulator(fake)
-            if accumulator is not None:
-                accumulator.metadata["pllm_overlapping_leaf"] = overlap
+        if fake is not None and fake.grad_fn is not None:
+            # FakeTensor reconstructs the input's history. Record its real overlap
+            # on the input edge so views traced from it can reuse the guarded fact.
+            metadata = cast(_NodeWithMetadata, fake.grad_fn).metadata
+            metadata["pllm_overlapping_leaf"] = scan_storage(fake) if overlap else None
         code = f"_overlapping_leaf({source.name}) == {overlap!r}"
         install_guard(source.make_guard(partial(_install_view_guard, code=code)))
 

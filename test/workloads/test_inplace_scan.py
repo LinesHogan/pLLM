@@ -46,6 +46,7 @@ from pllm.execution.torch_private import (
     cuda_graph_bindings,
     cuda_graph_pool_bytes,
     load_graph_extension,
+    overlapping_leaf,
 )
 from pllm.testing import RequestIdentity, backend_facts
 from test.dense_update import DenseUpdate, DenseUpdateConfig
@@ -1130,6 +1131,57 @@ def test_expanded_view_follows_autograd_leaf(backend, overlapping_first, expand_
         assert root.grad.tolist() == ([0.0, 1.0] if overlapping else [2.0])
 
 
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
+def test_expanded_view_keeps_leaf_when_storage_base_enables_grad(backend):
+    base = torch.tensor([3.0])
+    root = base.expand(2).requires_grad_()
+    w = root.expand(2)
+    run = _expanded_carry_readout()
+    scan = (
+        torch.compile(run, backend=backend, fullgraph=True, dynamic=True, isolate_recompiles=True) if backend else run
+    )
+
+    for base_requires_grad in (False, True):
+        base.requires_grad_(base_requires_grad)
+        assert _overlapping_leaf(w)
+        root.grad = None
+        output = scan(w)
+        assert output.tolist() == [3.0]
+        output.sum().backward()
+        torch.testing.assert_close(root.grad, torch.tensor([0.0, 1.0]), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
+@pytest.mark.parametrize("chunk", (torch.unsafe_chunk, torch.chunk), ids=("unsafe_chunk", "chunk"))
+def test_chunk_view_preserves_overlapping_leaf_gradient(backend, chunk):
+    root = torch.tensor([3.0]).expand(2).requires_grad_()
+    w = chunk(root, 1)[0]
+    assert _overlapping_leaf(w)
+    run = _expanded_carry_readout()
+    scan = (
+        torch.compile(run, backend=backend, fullgraph=True, dynamic=True, isolate_recompiles=True) if backend else run
+    )
+    output = scan(w)
+    assert output.tolist() == [3.0]
+    output.sum().backward()
+    torch.testing.assert_close(root.grad, torch.tensor([0.0, 1.0]), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
+def test_view_leaf_walk_stops_at_new_storage(backend):
+    def classify(base):
+        return (
+            overlapping_leaf((base * 2).expand(2)),
+            overlapping_leaf(torch.cat((base,))),
+            overlapping_leaf(base.expand(2)),
+        )
+
+    root = torch.tensor([3.0]).expand(2).requires_grad_()
+    run = torch.compile(classify, backend=backend, fullgraph=True, dynamic=True) if backend else classify
+    for base in (root, root.expand(2)):
+        assert run(base) == (False, False, True)
+
+
 def test_view_leaf_walk_stops_at_custom_autograd_edges():
     class Alias(torch.autograd.Function):
         @staticmethod
@@ -1138,6 +1190,7 @@ def test_view_leaf_walk_stops_at_custom_autograd_edges():
 
     root = torch.tensor([3.0]).expand(2).requires_grad_()
     for view in (Alias.apply(root), Alias.apply(root, root)):
+        assert not _overlapping_leaf(view)
         assert not _overlapping_leaf(view.expand(2))
 
 
