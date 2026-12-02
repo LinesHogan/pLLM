@@ -202,9 +202,27 @@ def _input_storage_layout(*inputs: torch.Tensor) -> tuple[tuple[int, int, bool, 
     )
 
 
+def has_positive_stride_overlap(carry: torch.Tensor) -> bool:
+    """Check whether positive-stride dimensions have intersecting spans."""
+    if carry.is_contiguous() or carry.ndim <= 1 or carry.numel() <= 1:
+        return False
+    dims = tuple((s, n) for s, n in zip(carry.stride(), carry.shape, strict=True) if s > 0 and n > 1)
+    for i, (stride, _) in enumerate(dims):
+        # Several smaller strides can reach this dimension even when no single one does.
+        extent = sum((n - 1) * s for j, (s, n) in enumerate(dims) if i != j and s <= stride)
+        if extent >= stride:
+            return True
+    return False
+
+
+def _tensor_has_overlap(base: torch.Tensor) -> bool:
+    return 0 in base.stride() or has_positive_stride_overlap(base)
+
+
 @nonstrict_trace
 def _leaf_or_leaf_view(carry: torch.Tensor) -> bool:
-    return carry.is_leaf or (carry._base is not None and carry._base.is_leaf)
+    base = carry._base
+    return carry.is_leaf or (base is not None and base.is_leaf and _tensor_has_overlap(base))
 
 
 def _install_view_guard(builder: GuardBuilderBase, guard: Guard, *, code: str) -> None:
@@ -216,7 +234,7 @@ def _install_view_guard(builder: GuardBuilderBase, guard: Guard, *, code: str) -
             **_get_closure_vars(),
             "addresses": _carry_addresses_match,
             "layout": _input_storage_layout,
-            "leaf_or_leaf_view": _leaf_or_leaf_view,
+            "_leaf_or_leaf_view": _leaf_or_leaf_view,
         },
     )
 
@@ -231,12 +249,12 @@ def _tensor_inputs(context: ComptimeContext, roots: set[torch.fx.Node]) -> list[
 
 
 def _guard_leaf_inputs(context: ComptimeContext) -> None:
-    # An otherwise identical input can switch between a leaf and a nonleaf base on a cache hit.
+    # Identically strided inputs can differ in whether the leaf already overlaps.
     carry = cast(torch.fx.Proxy, context.get_local("carry").as_proxy())
     for arg in _tensor_inputs(context, {carry.node}):
         source = arg.source
         assert source is not None
-        code = f"leaf_or_leaf_view({source.name}) == {_leaf_or_leaf_view(cast(torch.Tensor, arg.example))!r}"
+        code = f"_leaf_or_leaf_view({source.name}) == {_leaf_or_leaf_view(cast(torch.Tensor, arg.example))!r}"
         install_guard(source.make_guard(partial(_install_view_guard, code=code)))
 
 

@@ -1018,7 +1018,7 @@ def test_incomplete_counted_chunk_preserves_unfolded_leaf_gradient(backend, view
 @pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
 def test_incomplete_counted_chunk_distinguishes_expanded_view_bases(backend):
     def step(w, x):
-        w[0].add_(2)
+        w[0].mul_(2)
         return w, x + w[1]
 
     chunk = ChunkUpdate(step, 2, ("w", "x"))
@@ -1028,6 +1028,13 @@ def test_incomplete_counted_chunk_distinguishes_expanded_view_bases(backend):
         return chunk.counted(chunk.prepare(values), torch.tensor(1), values, complete=False).output
 
     scan = torch.compile(run, backend=backend, fullgraph=True, dynamic=True) if backend else run
+    base = torch.tensor([3.0], requires_grad=True)
+    output = scan(base.expand(2))
+    assert output.tolist() == [6.0]
+    output.sum().backward()
+    torch.testing.assert_close(base.grad, torch.tensor([2.0]), atol=0, rtol=0)
+
+    # Same input shape and stride, but this leaf already has independent logical gradients.
     leaf = torch.tensor([3.0]).expand(2).detach().requires_grad_()
     output = scan(leaf.view_as(leaf))
     assert output.tolist() == [3.0]
@@ -1037,9 +1044,29 @@ def test_incomplete_counted_chunk_distinguishes_expanded_view_bases(backend):
     # The same compiled callable must preserve the shared write for a view of a nonleaf.
     base = torch.tensor([3.0], requires_grad=True)
     output = scan((base * 1).expand(2))
-    assert output.tolist() == [5.0]
+    assert output.tolist() == [6.0]
     output.sum().backward()
-    torch.testing.assert_close(base.grad, torch.ones_like(base), atol=0, rtol=0)
+    torch.testing.assert_close(base.grad, torch.tensor([2.0]), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
+def test_incomplete_counted_chunk_preserves_overlap_introduced_by_unfold(backend):
+    def step(w, x):
+        w[0, 1].mul_(2)
+        return w, x + w[1, 0]
+
+    chunk = ChunkUpdate(step, 2, ("w", "x"))
+
+    def run(w):
+        values = {"w": w, "x": torch.zeros(1), "_pending_rows_x": torch.zeros(1), "_pending_length": torch.tensor(0)}
+        return chunk.counted(chunk.prepare(values), torch.tensor(1), values, complete=False).output
+
+    scan = torch.compile(run, backend=backend, fullgraph=True, dynamic=True) if backend else run
+    base = torch.tensor([2.0, 3.0, 4.0], requires_grad=True)
+    output = scan(base.unfold(0, 2, 1))
+    assert output.tolist() == [6.0]
+    output.sum().backward()
+    torch.testing.assert_close(base.grad, torch.tensor([0.0, 2.0, 0.0]), atol=0, rtol=0)
 
 
 def test_complete_contiguous_chunk_preserves_unfolded_leaf_gradient():

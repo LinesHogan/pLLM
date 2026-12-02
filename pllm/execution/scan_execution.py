@@ -9,24 +9,11 @@ from torch._higher_order_ops.associative_scan import associative_scan
 
 from pllm.contracts.tensor_policy import ScanForm
 from pllm.execution.scan_analysis import ScanAnalysis, stage
-from pllm.execution.torch_private import leaf_or_leaf_view
+from pllm.execution.torch_private import has_positive_stride_overlap, leaf_or_leaf_view
 from pllm.kernels.additive_scan import prefix as additive_prefix
 from pllm.kernels.right_matrix_scan import MatrixPrefixBuffers, launch_prefix as matrix_prefix
 
 Step = Callable[..., tuple[torch.Tensor, torch.Tensor]]
-
-
-def _has_positive_stride_overlap(carry: torch.Tensor) -> bool:
-    """Check whether positive-stride dimensions have intersecting spans."""
-    if carry.is_contiguous() or carry.ndim <= 1 or carry.numel() <= 1:
-        return False
-    dims = tuple((s, n) for s, n in zip(carry.stride(), carry.shape, strict=True) if s > 0 and n > 1)
-    for i, (stride, _) in enumerate(dims):
-        # Several smaller strides can reach this dimension even when no single one does.
-        extent = sum((n - 1) * s for j, (s, n) in enumerate(dims) if i != j and s <= stride)
-        if extent >= stride:
-            return True
-    return False
 
 
 def _carry_coordinates(carry: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...] | None]:
@@ -37,7 +24,7 @@ def _carry_coordinates(carry: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ..
     strides = carry.stride()
     if 0 in strides:
         carry = carry[tuple(slice(0, 1) if stride == 0 else slice(None) for stride in strides)]
-    if not _has_positive_stride_overlap(carry):
+    if not has_positive_stride_overlap(carry):
         return carry, None
 
     # Interleaved vmap lanes can have an unfold stride of two (or more).
