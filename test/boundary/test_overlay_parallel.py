@@ -1,0 +1,61 @@
+"""CPU graph proofs for projection updates with a row-parallel weight."""
+
+import pytest
+import torch
+from torch.fx.experimental.proxy_tensor import make_fx
+
+from pllm.execution.overlay_parallel import _check_graphs
+
+
+def _check(update):
+    graphs = []
+    for width in (8, 4):
+        tensors = (torch.empty(3, width), torch.empty(5, width), torch.empty(5, width))
+        graph = make_fx(update, tracing_mode="fake")(*tensors).graph
+        graph.eliminate_dead_code()
+        graphs.append(tuple(graph.nodes))
+    _check_graphs(*graphs, 2, allow_partial_outputs=(False, True))
+
+
+def _select_weight(x, w, base):
+    n = -w
+    return (n if x.shape[-1] == 4 else w), x @ n.T
+
+
+@pytest.mark.parametrize(
+    ("update", "operation"),
+    [
+        (lambda x, w, base: (w + x.max(dim=-1).values.sum(), x @ w.T), "aten.max"),
+        (lambda x, w, base: (w, (x @ w.T).int().float()), "aten._to_copy"),
+        (lambda x, w, base: (w, (x @ w.T).bool().float()), "aten._to_copy"),
+        (lambda x, w, base: (w + x.sort(dim=-1, stable=True).values[0:1], x @ w.T), "aten.sort"),
+        (_select_weight, "output"),
+        (lambda x, w, base: ((w if x.shape[-1] == 8 else base), x.float() @ w.T), "output"),
+        (
+            lambda x, w, base: (w + torch.full(x.shape, x.shape[-1], device=x.device).unbind(0)[-1], x @ w.T),
+            "aten.full",
+        ),
+    ],
+)
+def test_rejects_nonlocal_row_update(update, operation):
+    with pytest.raises(ValueError, match=operation):
+        _check(update)
+
+
+@pytest.mark.parametrize(
+    "local_row",
+    [
+        lambda x: x.max(dim=0).values,
+        lambda x: torch.native_layer_norm(x.T, (3,), None, None, 1e-5)[0].T[0:1],
+        lambda x: torch.var_mean(x, dim=0)[1],
+        lambda x: x.topk(2, dim=0).values[0:1],
+        lambda x: x.sort(dim=0).values[0:1],
+        lambda x: x.sort(dim=0, stable=True).values[0:1],
+        lambda x: x.unbind(0)[-1],
+        lambda x: x.split(1, dim=0)[-1],
+        lambda x: x.chunk(3, dim=0)[-1],
+        lambda x: torch.full(x.shape, 7, device=x.device).unbind(0)[-1],
+    ],
+)
+def test_admits_local_tuple_results_and_floating_partial_casts(local_row):
+    _check(lambda x, w, base: (w + local_row(x), (x @ w.T).bfloat16().float()))

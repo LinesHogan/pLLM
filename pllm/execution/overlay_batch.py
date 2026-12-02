@@ -48,6 +48,79 @@ def store_fields(
         copy_pages(values[name], pool, sources, destination, None if bounds is None else bounds.values)
 
 
+def _tail_fields(math: OverlayTransition) -> tuple[int, ...]:
+    # The same field layout repeats at each projection target.
+    return tuple(int(field) for field, _ in math.write_contract.prefix_appends if int(field) < len(math.buffers))
+
+
+def _restore_tile(
+    pool: torch.Tensor, slot_ids: torch.Tensor, saved: torch.Tensor, slots: tuple[int, ...], bounds: TailBounds | None
+) -> None:
+    pool.index_copy_(0, slot_ids, saved)
+    if bounds is not None:
+        bounds.invalidate_device(slots)
+
+
+def _restore_tail(
+    pool: torch.Tensor,
+    slots: tuple[int, ...],
+    lengths: torch.Tensor,
+    length_slots: tuple[int, ...],
+    bounds: TailBounds | None,
+) -> None:
+    """Clear the speculative suffix using the immutable source length, including after graph replay."""
+    slot_ids = torch.tensor(slots, device=pool.device)
+    keep_len = lengths.index_select(0, torch.tensor(length_slots, device=pool.device))
+    positions = torch.arange(pool.shape[1], device=pool.device)
+    clear = positions[None, :] >= keep_len[:, None]
+    clear = clear.reshape(*clear.shape, *((1,) * (pool.ndim - 2)))
+    pool[slot_ids] = pool.index_select(0, slot_ids).masked_fill(clear, 0)
+    if bounds is not None:
+        bounds.invalidate_device(slots)
+
+
+def _guard_reused_tails(
+    math: OverlayTransition,
+    target: int,
+    pools: tuple[torch.Tensor, ...],
+    writes: Slots,
+    batch: TensorBatch,
+    bounds: dict[int, TailBounds],
+    tail_fields: tuple[int, ...],
+    *,
+    tiled: bool = False,
+) -> None:
+    """Bind each reused prefix destination to its committed length before enqueuing the write."""
+    deferred = batch.deferred
+    if deferred is None:
+        return
+    start = target * len(pools)
+    for field in tail_fields:
+        reused = deferred.reused_slots.get((math.resource, start + field))
+        if not reused:
+            continue
+        reused_ids = set(reused)
+        lanes = [(lane, int(slot)) for lane, slot in enumerate(writes[field]) if slot in reused_ids]
+        if not lanes:
+            continue
+        length_field = math.buffers.index("_pending_length")
+        lengths = writes[length_field]
+        source_lengths = tuple(
+            deferred.source_slot(math.resource, start + length_field, int(lengths[lane])) for lane, _ in lanes
+        )
+        if any(src < 0 or src == lengths[lane] for (lane, _), src in zip(lanes, source_lengths, strict=True)):
+            raise ValueError("give every reused prefix-append lane a private _pending_length destination")
+        slots = tuple(slot for _, slot in lanes)
+        pool = pools[field]
+        if tiled:
+            # The tile scatters whole gathered pages, including any raw-written bytes beyond the live prefix.
+            slot_ids = torch.tensor(slots, device=pool.device)
+            restore = partial(_restore_tile, pool, slot_ids, pool.index_select(0, slot_ids), slots, bounds.get(field))
+        else:
+            restore = partial(_restore_tail, pool, slots, pools[length_field], source_lengths, bounds.get(field))
+        deferred.abort_callbacks.append(restore)
+
+
 class OverlayBatch:
     """At most eight captured shapes per target: four row capacities and two phases."""
 
@@ -55,6 +128,7 @@ class OverlayBatch:
 
     def __init__(self, math: OverlayTransition, budget: TaskResourceFact | None = None) -> None:
         self.math, self.budget = math, budget
+        self.tail_fields = _tail_fields(math)
         if budget is not None:
             self.states = min(self.states, budget.input_shapes[0][0])
         self.tiles: dict[tuple[int, bool, int], OverlayTile] = {}
@@ -105,6 +179,9 @@ class OverlayBatch:
                 states = tuple(indices[i] for i in selected)
                 if tile.batchable:
                     reads, writes = self.page_slots(target, slots[:, states], batch, train)
+                    _guard_reused_tails(
+                        self.math, target, pools, writes, batch, tail_bounds, self.tail_fields, tiled=True
+                    )
                     values = tile.run(items, reads, writes, pools, batch.stream, tail_bounds)
                 else:
                     values = self.serial(items, target, slots[:, states], pools, batch, tile.plan)
@@ -137,6 +214,7 @@ class OverlayBatch:
         for i, operand in enumerate(operands):
             train = operand.phase in math.phases
             reads, writes = self.page_slots(target, slots[:, i : i + 1], batch, train)
+            _guard_reused_tails(math, target, pools, writes, batch, tails, self.tail_fields)
             for field, bounds in tails.items():
                 bounds.invalidate_device((int(writes[field, 0]),))
             values = {name: pool[src] for name, pool, src in zip(math.buffers, pools, reads[:, 0], strict=True)}
@@ -170,23 +248,8 @@ class OverlayBatch:
                     chunk.counted(chunk.prepare(arguments), count, arguments, destinations, private_page=True)
                 )
             else:
-                if batch.deferred is not None:
-                    keep_len = offset % chunk.chunk
-                    for field, name in enumerate(math.buffers):
-                        dst = int(writes[field, 0])
-                        if name.startswith("_pending_rows_") and dst >= 0 and reads[field, 0] == dst:
-                            batch.deferred.abort_callbacks.append(
-                                partial(self._clear_serial_suffix, pools[field], dst, keep_len, tails.get(field))
-                            )
                 results.append(chunk.contiguous(arguments, plan, offset, destinations))
         return tuple(results)
-
-    @staticmethod
-    def _clear_serial_suffix(pool: torch.Tensor, slot: int, keep_len: int, bounds: TailBounds | None) -> None:
-        """Erase speculative rows appended in place by the serial fallback when aborted."""
-        pool[slot, keep_len:].zero_()
-        if bounds is not None:
-            bounds.invalidate_device((slot,))
 
     def tile(
         self,
@@ -430,11 +493,7 @@ class DecodeOverlay:
         self.mutable_invariants = frozenset(invariants) if mutable_invariants is None else mutable_invariants
         self.batch_invariant = batch_invariant
         width = len(pools)
-        self.tail_fields = tuple(
-            int(field) - target * width
-            for field, _ in math.write_contract.prefix_appends
-            if target * width <= int(field) < (target + 1) * width
-        )
+        self.tail_fields = _tail_fields(math)
         self.tail_bounds = {i: track_tail(target * width + i) for i in self.tail_fields}
         self.table = torch.zeros(
             (2 * width + len(self.tail_fields) + 1, requests), device=pools[0].device, dtype=torch.long
@@ -450,7 +509,6 @@ class DecodeOverlay:
         self.read_row: Callable[..., torch.Tensor] | None = None
         self.dense_readout: DenseReadout | None = None
         self.prompt_end = self.table.new_zeros((), dtype=torch.bool)
-        self._direct_appended: dict[int, dict[int, int]] | None = None
 
     @property
     def buffers(self) -> list[torch.Tensor]:
@@ -498,77 +556,20 @@ class DecodeOverlay:
                 self.host[2 * width + j, : len(states)] = self.tail_bounds[field].generations(
                     slots[states, field_id], generations[states, field_id]
                 )
-        self._direct_appended = None
-        if batch.deferred is not None and self.tail_fields:
-            length_field = self.math.buffers.index("_pending_length")
-            touched: dict[int, dict[int, int]] | None = None
-            for field in self.tail_fields:
-                reused = batch.deferred.reused_slots.get((self.math.resource, self.target * width + field), ())
-                if reused:
-                    lane_info = {
-                        int(self.host[width + field, lane]): (
-                            int(self.host[length_field, lane]),
-                            int(self.host[width + length_field, lane]),
-                        )
-                        for lane in range(len(identities))
-                        if int(self.host[width + field, lane]) >= 0
-                    }
-                    matched = tuple(slot for slot in reused if slot in lane_info)
-                    if matched:
-                        length_slots = tuple(lane_info[slot][0] for slot in matched)
-                        length_written = all(lane_info[slot][1] >= 0 for slot in matched)
-                        if not length_written and touched is None:
-                            touched = {}
-                            self._direct_appended = touched
-                        batch.deferred.abort_callbacks.append(
-                            partial(
-                                self.invalidate_reused,
-                                field,
-                                matched,
-                                length_slots,
-                                length_written,
-                                touched,
-                            )
-                        )
+        _guard_reused_tails(
+            self.math,
+            self.target,
+            self.pools,
+            self.host[width : 2 * width, : len(identities)],
+            batch,
+            self.tail_bounds,
+            self.tail_fields,
+        )
         self.staging.copy_to(self.table)
         if self.mutable_invariants:
             values = self.math.invariant_values(self.target, batch)
             for name in self.mutable_invariants:
                 self.invariants[name].copy_(values[name])
-
-    def invalidate_reused(
-        self,
-        field: int,
-        slots: tuple[int, ...],
-        length_slots: tuple[int, ...] = (),
-        length_written: bool = True,
-        touched: dict[int, dict[int, int]] | None = None,
-    ) -> None:
-        """Restore the pre-write suffix on abort and invalidate the cached dirty watermark."""
-        if not slots:
-            return
-        bounds = self.tail_bounds[field]
-        if length_slots and length_written:
-            pool = self.pools[field]
-            slot_ids = torch.tensor(slots, dtype=torch.long, device=pool.device)
-            # `_pending_length` is never written in place, so the source slot holds the exact pre-write length
-            # both before and after append (including under CUDA Graph replay).
-            length_pool = self.pools[self.math.buffers.index("_pending_length")]
-            keep_len = length_pool.index_select(0, torch.tensor(length_slots, dtype=torch.long, device=pool.device))
-            positions = torch.arange(pool.shape[1], device=pool.device)
-            keep = positions[None, :] < keep_len[:, None]
-            pool[slot_ids] = torch.where(keep.unsqueeze(-1), pool.index_select(0, slot_ids), 0)
-        elif touched is not None:
-            recorded = touched.get(field, {})
-            active = tuple((slot, recorded[slot]) for slot in slots if slot in recorded)
-            if active:
-                pool = self.pools[field]
-                slot_ids = torch.tensor([slot for slot, _ in active], dtype=torch.long, device=pool.device)
-                keep_len = torch.tensor([keep for _, keep in active], dtype=torch.long, device=pool.device)
-                positions = torch.arange(pool.shape[1], device=pool.device)
-                keep = positions[None, :] < keep_len[:, None]
-                pool[slot_ids] = torch.where(keep.unsqueeze(-1), pool.index_select(0, slot_ids), 0)
-        bounds.invalidate_device(slots)
 
     def page(self, index: int, name: str) -> tuple[torch.Tensor, torch.Tensor]:
         """A request's readable page of one field: the field's pool and a one-element slot index."""
@@ -629,15 +630,6 @@ class DecodeOverlay:
     def append(self, field: int, lanes: slice, rows: torch.Tensor, lengths: torch.Tensor) -> None:
         """Copy only the live prefix, append arriving rows and clear stale rows from recycled slots."""
         width = len(self.pools)
-        if self._direct_appended is not None and self.host.size:
-            capacity = self.pools[field].shape[1]
-            srcs = self.host[field, lanes]
-            dsts = self.host[width + field, lanes]
-            recorded = self._direct_appended.setdefault(field, {})
-            for src, dst, length in zip(srcs, dsts, lengths.detach().cpu().unbind(), strict=False):
-                src_i, dst_i, length_i = int(src), int(dst), int(length)
-                if src_i >= 0 and dst_i >= 0 and 0 <= length_i < capacity:
-                    recorded.setdefault(dst_i, length_i)
         slot = self.tail_fields.index(field)
         append_tail(
             self.pools[field],

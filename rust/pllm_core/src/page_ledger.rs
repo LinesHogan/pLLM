@@ -4,6 +4,7 @@
 //! returns only array snapshots, copy descriptors and event IDs for the owner to enqueue.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::{PyKeyError, PyRuntimeError};
@@ -130,13 +131,13 @@ impl Pages {
         table.reclaim(&self.rows);
     }
 
-    fn columns(&self) -> Vec<i64> {
-        self.refs
-            .iter()
+    fn columns(&self, range: Range<usize>) -> Vec<i64> {
+        let refs = &self.refs[range.clone()];
+        refs.iter()
             .map(|r| r.layout)
-            .chain(self.refs.iter().map(|r| r.lineage))
-            .chain(self.refs.iter().map(|r| r.version))
-            .chain(self.rows.iter().map(|&r| r as i64))
+            .chain(refs.iter().map(|r| r.lineage))
+            .chain(refs.iter().map(|r| r.version))
+            .chain(self.rows[range].iter().map(|&r| r as i64))
             .collect()
     }
 }
@@ -636,28 +637,41 @@ impl Arena {
         }
     }
 
-    fn has_in_place_write(&self, resource: usize, row: usize, slot: i64, field: usize) -> bool {
+    fn has_in_place_write(&self, resource: usize, slot: i64, field: usize) -> bool {
         self.writes.values().any(|write| {
-            write
-                .sources
-                .iter()
-                .zip(&write.targets)
-                .filter(|(src, _)| src.resource == resource)
-                .any(|(src, dst)| {
-                    let Some(written) = dst.written.as_ref() else {
-                        return false;
-                    };
-                    let width = src.held.len();
-                    src.rows
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, &r)| r == row)
-                        .any(|(i, _)| {
-                            let idx = i * width + field;
-                            written[idx] && src.slots[idx] == slot && dst.slots[idx] == slot
-                        })
+            write.sources.iter().zip(&write.targets).any(|(src, dst)| {
+                src.resource == resource && (0..src.rows.len()).any(|pos| {
+                    reused_slot(src, dst, pos, field, src.held.len()) == Some(slot)
                 })
+            })
         })
+    }
+
+    fn check_exact_row(&self, group: &Pages, pos: usize) -> PyResult<()> {
+        if group.mutated[pos] {
+            return Err(PyRuntimeError::new_err(
+                "cannot read an earlier version whose slot was reused in place",
+            ));
+        }
+        let table = &self.tables[group.resource];
+        let row = &table.rows[group.rows[pos]];
+        // A historical pin can still hold a slot now owned by a different lineage.
+        if !self.writes.is_empty()
+            && (row.writing || row.status != 2 || row.version != group.refs[pos].version)
+            && table.pinned.iter().enumerate().any(|(field, &pinned)| {
+                pinned
+                    && self.has_in_place_write(
+                        group.resource,
+                        group.slots[pos * table.pinned.len() + field],
+                        field,
+                    )
+            })
+        {
+            return Err(PyRuntimeError::new_err(
+                "cannot read a version while an in-place write is modifying its slot",
+            ));
+        }
+        Ok(())
     }
 
     fn pin(
@@ -668,30 +682,10 @@ impl Arena {
     ) -> PyResult<(i64, Vec<i64>)> {
         let mut groups = self.select(refs, false);
         for group in &mut groups {
-            if group.mutated.iter().any(|&m| m) {
-                return Err(PyRuntimeError::new_err(
-                    "cannot pin an earlier version whose slot was reused in place",
-                ));
+            for pos in 0..group.rows.len() {
+                self.check_exact_row(group, pos)?;
             }
-            let pinned = &self.tables[group.resource].pinned;
-            let width = pinned.len();
-            for (i, &row) in group.rows.iter().enumerate() {
-                for (field, &is_pinned) in pinned.iter().enumerate() {
-                    if is_pinned
-                        && self.has_in_place_write(
-                            group.resource,
-                            row,
-                            group.slots[i * width + field],
-                            field,
-                        )
-                    {
-                        return Err(PyRuntimeError::new_err(
-                            "cannot pin a version while an in-place write is modifying its slot",
-                        ));
-                    }
-                }
-            }
-            group.held.clone_from(pinned);
+            group.held.clone_from(&self.tables[group.resource].pinned);
         }
         let events = unique_events(groups.iter().flat_map(|p| p.readiness.iter().copied()));
         for group in &groups {
@@ -776,6 +770,11 @@ impl Arena {
                         .enumerate()
                         .all(|(i, r)| *r == refs.get(i))
                 {
+                    if access[0] > 0 {
+                        for pos in 0..group.rows.len() {
+                            self.check_exact_row(group, pos)?;
+                        }
+                    }
                     return Ok((group.resource, group.slots.clone()));
                 }
             }
@@ -795,6 +794,9 @@ impl Arena {
                 .find_map(|p| p.refs.iter().position(|r| *r == state).map(|i| (p, i)))
                 .ok_or_else(|| PyKeyError::new_err((state.layout, state.lineage, state.version)))?;
             assert!(resource.is_none_or(|r| r == group.resource));
+            if access[owner] > 0 {
+                self.check_exact_row(group, row)?;
+            }
             resource = Some(group.resource);
             let width = group.slots.len() / group.refs.len();
             slots.extend_from_slice(&group.slots[row * width..(row + 1) * width]);
@@ -978,16 +980,23 @@ fn matrix<'py>(py: Python<'py>, values: Vec<i64>, rows: usize, columns: usize) -
         .into_pyarray(py)
 }
 
-fn snapshot<'py>(py: Python<'py>, pages: &Pages, width: usize) -> Snapshot<'py> {
-    let count = pages.rows.len();
+fn snapshot<'py>(py: Python<'py>, pages: &Pages, rows: Range<usize>) -> Snapshot<'py> {
+    let width = pages.held.len();
+    let count = rows.len();
+    let fields = rows.start * width..rows.end * width;
     (
         pages.resource,
-        matrix(py, pages.columns(), 4, count),
-        matrix(py, pages.slots.clone(), count, width),
-        matrix(py, pages.generations.clone(), count, width),
-        pages.readiness.clone().into_pyarray(py),
+        matrix(py, pages.columns(rows.clone()), 4, count),
+        matrix(py, pages.slots[fields.clone()].to_vec(), count, width),
+        matrix(py, pages.generations[fields.clone()].to_vec(), count, width),
+        pages
+            .readiness
+            .get(rows)
+            .unwrap_or_default()
+            .to_vec()
+            .into_pyarray(py),
         pages.written.as_ref().map(|mask| {
-            numpy::ndarray::Array2::from_shape_vec((count, width), mask.clone())
+            numpy::ndarray::Array2::from_shape_vec((count, width), mask[fields].to_vec())
                 .unwrap()
                 .into_pyarray(py)
         }),
@@ -1319,12 +1328,35 @@ impl PageLedger {
         Ok((resource, matrix(py, slots, count, width)))
     }
 
-    fn access_pages<'py>(&self, py: Python<'py>, access: i64, stream: i64) -> Vec<Snapshot<'py>> {
-        self.arena
-            .access(access, stream)
-            .iter()
-            .map(|p| snapshot(py, p, self.pools[p.resource].borrow(py).pool.width))
-            .collect()
+    #[pyo3(signature = (access, stream, refs=None))]
+    fn access_pages<'py>(
+        &self,
+        py: Python<'py>,
+        access: i64,
+        stream: i64,
+        refs: Option<RefColumns<'py>>,
+    ) -> PyResult<Vec<Snapshot<'py>>> {
+        let pages = self.arena.access(access, stream);
+        let selected = refs.as_ref().map(Refs::read).transpose()?;
+        let mut result = Vec::new();
+        for group in pages {
+            if access > 0 {
+                if let Some(refs) = &selected {
+                    let positions = (0..refs.layouts.len())
+                        .filter_map(|i| group.refs.iter().position(|r| *r == refs.get(i)));
+                    for pos in positions {
+                        self.arena.check_exact_row(group, pos)?;
+                        result.push(snapshot(py, group, pos..pos + 1));
+                    }
+                    continue;
+                }
+                for pos in 0..group.rows.len() {
+                    self.arena.check_exact_row(group, pos)?;
+                }
+            }
+            result.push(snapshot(py, group, 0..group.rows.len()));
+        }
+        Ok(result)
     }
 
     fn inspect<'py>(&self, py: Python<'py>, category: &str) -> Vec<Snapshot<'py>> {
@@ -1376,7 +1408,7 @@ impl PageLedger {
         };
         pages
             .iter()
-            .map(|p| snapshot(py, p, self.pools[p.resource].borrow(py).pool.width))
+            .map(|p| snapshot(py, p, 0..p.rows.len()))
             .collect()
     }
 
@@ -1523,6 +1555,20 @@ mod tests {
         arena.release_pin(&mut [&mut pool], owner_pin_2, 0, false, 0);
         arena.release_pin(&mut [&mut pool], external_pin, 0, false, 0);
         assert_eq!(pool.free_count(0), 2);
+    }
+
+    #[test]
+    fn owner_pin_exact_slots_revoked_during_reuse_and_after_publication() {
+        let (mut arena, mut pool) = fixture(true, 2);
+        let (pin, _) = arena.pin(&mut [&mut pool], &refs(&[0]), 0).unwrap();
+        let write = arena
+            .prepare_transition(&mut [&mut pool], &refs(&[0]), None, None, &[0], Some(pin))
+            .unwrap();
+        assert!(arena.slots(&[pin], &[0], &[], &refs(&[0])).is_err());
+        arena.publish(&mut [&mut pool], write.id, 0);
+        assert!(arena.slots(&[pin], &[0], &[], &refs(&[0])).is_err());
+        arena.release_pin(&mut [&mut pool], pin, 0, false, 0);
+        assert!(pool.is_sole_owner(0, arena.tables[0].rows[0].slots[0] as usize));
     }
 
     #[test]

@@ -1,6 +1,9 @@
 """PTTS evidence 9/10/12: copy-on-write versions, exact pins, atomic failure and reclamation."""
 
+from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -241,6 +244,63 @@ def test_repeated_private_serial_update_never_reads_device_count(device_name, mo
     torch.testing.assert_close(results[-1].output, expected, atol=0, rtol=0)
     updates.arena.abort(write)
     updates.arena.retire(updates.refs)
+
+
+def test_partial_write_cannot_expose_unowned_fields() -> None:
+    arena = page_arena()
+    refs = _admit(arena, 1)
+    pin = arena.pin_exact(refs)
+    before = arena.snapshot(pin, refs[0])
+    write = arena.prepare_transition(refs, fields=((F0,),), copy_fields="defer")
+    with pytest.raises(ValueError, match="every field"):
+        arena.writable_roots(write)
+    with pytest.raises(ValueError, match="requested field"):
+        arena.write_field(write, 0, LayoutFieldId(1))
+    arena.write_field(write, 0, F0).fill_(17)
+    arena.abort(write)
+    torch.testing.assert_close(arena.snapshot(pin, refs[0]), before, rtol=0, atol=0)
+    arena.wait_release(arena.release_pin(pin))
+    arena.retire(refs)
+
+
+@pytest.mark.parametrize("policy", [None, (), "defer"])
+def test_reused_raw_write_rejected_even_when_all_fields_owned(policy) -> None:
+    arena = page_arena()
+    refs = _admit(arena, 2)
+    owner = arena.pin_exact(refs)
+    before = tuple(arena.snapshot(owner, ref) for ref in refs)
+    lazy = arena.lazy_roots((owner,), np.zeros(2, dtype=np.int64), refs)
+    lazy.slot_matrix()
+    _ = lazy[0]
+    write = arena.prepare_transition(refs[:1], in_place_fields=(F0,), owner_pin=owner, copy_fields=policy)
+    with pytest.raises(ValueError, match="rollback-guarded append"):
+        arena.writable_roots(write)
+    with pytest.raises(ValueError, match="rollback-guarded append"):
+        arena.write_field(write, 0, F0)
+    with pytest.raises(RuntimeError, match="in-place write"):
+        lazy.slot_matrix()
+    with pytest.raises(RuntimeError, match="in-place write"):
+        _ = lazy[0]
+    torch.testing.assert_close(arena.snapshot(owner, refs[1]), before[1], rtol=0, atol=0)
+    arena.abort(write)
+    torch.testing.assert_close(arena.snapshot(owner, refs[0]), before[0], rtol=0, atol=0)
+    arena.wait_release(arena.release_pin(owner))
+    arena.retire(refs)
+
+
+def test_snapshot_waits_for_mapped_host_views_before_cloning(monkeypatch) -> None:
+    arena = page_arena()
+    refs = _admit(arena, 1)
+    pin = arena.pin_exact(refs)
+    value = arena.borrow_field(pin, refs[0], F0)
+    stream = Mock(cuda_stream=0)
+    stream.synchronize.side_effect = lambda: value.fill_(7)
+    monkeypatch.setattr(arena, "_scope", lambda _: nullcontext())
+    snapshot = arena.snapshot(replace(pin, stream=stream), refs[0])
+    stream.synchronize.assert_called_once_with()
+    torch.testing.assert_close(snapshot[0], torch.full_like(value, 7))
+    arena.wait_release(arena.release_pin(pin))
+    arena.retire(refs)
 
 
 def test_copy_on_write_transition_keeps_the_pinned_version_unchanged() -> None:
