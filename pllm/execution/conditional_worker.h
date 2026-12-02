@@ -220,7 +220,11 @@ class ScopedWorkspaceCache {
     std::unique_lock lock(cache_.mutex);
     ++parked_.scopes;
     try {
-      cache_.map.try_emplace({this, nullptr}, c10::DataPtr(nullptr, &cleared, mark_clear, device), 0);
+      // A per-thread default stream can hit a foreign eager allocation even
+      // when the allocator supplies no callbacks (cudaMallocAsync).
+      for (cudaStream_t stream : {cudaStream_t{}, cudaStreamLegacy, cudaStreamPerThread}) {
+        cache_.map.try_emplace({this, stream}, c10::DataPtr(nullptr, &cleared, mark_clear, device), 0);
+      }
       for (auto it = cache_.map.begin(); it != cache_.map.end();) {
         auto entry = it++;
         auto stream = static_cast<cudaStream_t>(std::get<1>(entry->first));
@@ -260,6 +264,7 @@ class ScopedWorkspaceCache {
                                BlasWorkspace::Retained& retained, c10::Allocator& allocator) {
     Key key{handle, stream};
     auto owner = BlasWorkspace::install(cache_, key, bytes, retained, allocator);
+    touched_default_ |= is_per_thread_or_default_stream(stream);
     if (!is_exclusive(stream)) {
       temporary_.insert_or_assign(key, owner);
     }
@@ -284,6 +289,8 @@ class ScopedWorkspaceCache {
 
   using PoolSegments = std::vector<c10::cuda::CUDACachingAllocator::SegmentInfo>;
 
+  bool touched_default() const { return touched_default_; }
+
   bool collect(c10::CaptureId_t capture, bool async, BlasWorkspace::Retained& retained,
                const std::unordered_set<cudaStream_t>& unjoined, c10::MempoolId_t pool,
                std::optional<PoolSegments>& segments) {
@@ -300,20 +307,17 @@ class ScopedWorkspaceCache {
       }
       // A foreign handle misses the eager entry parked at scope entry. Take
       // ownership of the actual workspace it allocated, including on side streams.
-      if (data.get_deleter() == BlasWorkspace::drop) {
+      if (default_stream) {
+        // The same thread can warm this key eagerly, then join and hit it
+        // without allocating. Either pool's scratch must leave the eager cache.
+        touched_default_ = true;
+        retained.insert(BlasWorkspace::share(data));
+      } else if (data.get_deleter() == BlasWorkspace::drop) {
         if (!retained.count(*static_cast<BlasWorkspace::Owner*>(data.get_context()))) {
-          // The same default-stream token can belong to an unrelated thread.
-          if (!default_stream) {
-            intact = false;  // Another graph owns this stream's scratch.
-          }
+          intact = false;  // Another graph owns this stream's scratch.
           continue;
         }
       } else {
-        if (default_stream && (async || !data.get() || pool == c10::MempoolId_t{0, 0})) {
-          // Async allocations cannot be captured in a conditional body. On native,
-          // no private pool was observed unless an allocation needed classification.
-          continue;
-        }
         if (async) {
           // cudaMallocAsync may have published a pointer before CUDA reported
           // that allocation nodes are illegal in a conditional body.
@@ -321,7 +325,7 @@ class ScopedWorkspaceCache {
           intact = false;
           continue;
         }
-        if (default_stream || (unjoined.count(stream) && data.get())) {
+        if (unjoined.count(stream) && data.get()) {
           if (!segments) {
             // The allocator filter can inspect these maps. Release the map lock
             // for the snapshot and restart the walk in case a cache entry changed.
@@ -337,11 +341,7 @@ class ScopedWorkspaceCache {
                 ptr - segment.address < segment.total_size;
           });
           if (!in_pool) {
-            // A named stream joined after warming this key. A default token can
-            // instead denote a separate eager stream. Leave its entry in place.
-            if (!default_stream) {
-              intact = false;
-            }
+            intact = false;  // This named stream joined after warming its key.
             continue;
           }
         }
@@ -415,6 +415,7 @@ class ScopedWorkspaceCache {
   c10::Device device_;
   cudaStream_t exclusive_;
   Parked& parked_;
+  bool touched_default_ = false;
   std::map<Key, char> parent_keys_;
   std::map<Key, BlasWorkspace::Owner> temporary_;
 };
@@ -466,7 +467,7 @@ class WorkspaceScope {
     }
     auto& scope = *it->second;
     scope.pool_ = pool;
-    if (unchecked_ == &scope || factory_ == &scope || (!joined && is_per_thread_or_default_stream(stream))) {
+    if (unchecked_ == &scope || factory_ == &scope) {
       return;
     }
     if (joined && observing_ == &scope) {
@@ -485,7 +486,7 @@ class WorkspaceScope {
     if (seen->second != sizes) {
       seen->second.reset();
     }
-    if (first && scope.native_) {
+    if (first && scope.native_ && !is_per_thread_or_default_stream(stream)) {
       // A stream-specific clear erases its sentinel even on a previously cold
       // stream. An ordinary tensor allocation leaves this evidence intact.
       if (!scope.blas_->watch(stream)) {
@@ -523,7 +524,8 @@ class WorkspaceScope {
                     "BLAS workspace cache changed inside a captured operator; retry graph capture");
       }
     }
-    TORCH_CHECK(blas_ok && lt_ok && !(cache_cleared_ && !native_),
+    const bool clear_requires_retry = !native_ || blas_->touched_default() || lt_->touched_default();
+    TORCH_CHECK(blas_ok && lt_ok && !(cache_cleared_ && clear_requires_retry),
                 "BLAS workspace cache changed inside a captured operator; join side streams before BLAS and retry graph capture");
   }
 

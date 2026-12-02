@@ -37,7 +37,7 @@ from pllm.execution.scan_analysis import chunk_readout
 from pllm.execution.scan_execution import PreparedScan, Step
 from pllm.execution.tensor_frame import OverlayEntry, OverlayTargetResult, TensorFrame, Tensors, UpdateOutput
 from pllm.execution.tensor_program import PoolSGD, TaskOutput, TensorBatch, read_batch
-from pllm.execution.torch_private import MemoryTrace, counted_carry_write, same_carry_view, scan_storage
+from pllm.execution.torch_private import MemoryTrace, counted_carry_write, memory_overlaps, same_carry_view
 from pllm.kernels.page_copy import chunk_capacity, prepend_rows
 
 if TYPE_CHECKING:
@@ -82,10 +82,10 @@ class ChunkUpdate:
     arguments: tuple[str, ...]
     invariants: tuple[str, ...] = ()
 
-    def __call__(self, **values: torch.Tensor) -> UpdateOutput:
+    def __call__(self, private_page: bool = False, /, **values: torch.Tensor) -> UpdateOutput:
         plan = self.prepare(values)
         count = values["_pending_length"].new_full((), len(values[self.arguments[1]]))
-        return self.counted(plan, count, values)
+        return self.counted(plan, count, values, private_page=private_page)
 
     def prepare(self, values: Tensors) -> PreparedScan:
         """Inspect storage and select policy outside the mapped mathematical body."""
@@ -132,7 +132,12 @@ class ChunkUpdate:
         dest = values if destinations is None else destinations
         # A writer owns its private carry, so it can publish the masked result without inspecting the count.
         if carry in dest and (private_page or counted_carry_write(values[carry], dest[carry], trained, complete)):
-            dest[carry].copy_(updated)
+            target = dest[carry]
+            if memory_overlaps(target, updated) or (
+                torch.compiler.is_compiling() and target.stride() != updated.stride()
+            ):
+                updated = updated.clone()
+            target.copy_(updated)
         remaining = save_tail(
             tuple(dest[f"_pending_rows_{name}"] for name in columns), joined, dest["_pending_length"], valid, trained
         )
@@ -183,9 +188,6 @@ class ChunkUpdate:
         if full:
             updated, scanned = execute_scan(plan, values[carry], tuple(row[:full] for row in rows), invariants, None)
             outputs.extend(scanned)
-        if carry in dest and not same_carry_view(updated, dest[carry]):
-            target = dest[carry]
-            target.copy_(updated.clone() if scan_storage(target) == scan_storage(updated) else updated)
         length = dest["_pending_length"]
         trained = length.new_full((), full)
         remaining = length.new_full((), total - full)
@@ -195,10 +197,12 @@ class ChunkUpdate:
             tail[total - full :].zero_()
         length.copy_(remaining)
         if total > full:
-            outputs.append(readout(dest.get(carry, updated), *tails, *invariants)[: total - full])
-        return UpdateOutput(
-            torch.cat(outputs)[pending:], trained > 0, trained // self.chunk, trained, {"tail_rows": remaining}
-        )
+            outputs.append(readout(updated, *tails, *invariants)[: total - full])
+        output = torch.cat(outputs)[pending:]
+        if carry in dest and not same_carry_view(updated, dest[carry]):
+            target = dest[carry]
+            target.copy_(updated.clone() if memory_overlaps(target, updated) else updated)
+        return UpdateOutput(output, trained > 0, trained // self.chunk, trained, {"tail_rows": remaining})
 
 
 def overlay_apply(effect: ProjectionDelta, hidden: torch.Tensor, values: Tensors) -> torch.Tensor:
@@ -614,11 +618,14 @@ class OverlayTransition:
             values, operand.hidden, operand.desired, operand.embedding, operand.base_weight, operand.prompt_end
         )
 
-    def result(self, operand: ProjectionOperands, values: Tensors) -> UpdateOutput:
+    def result(self, operand: ProjectionOperands, values: Tensors, *, private_page: bool = False) -> UpdateOutput:
         """Run one request eagerly."""
         if operand.phase not in self.phases:
             return UpdateOutput.unchanged(self.apply(operand.hidden, values))
-        return self.function(**self.inputs(operand, values))
+        inputs = self.inputs(operand, values)
+        if private_page and isinstance(self.chunk, ChunkUpdate):
+            return self.function(True, **inputs)
+        return self.function(**inputs)
 
     def check(
         self,
@@ -764,7 +771,7 @@ class ProgramOverlay:
                 embedding=operand.embedding.detach().clone(),
             )
             if not self.in_program and self.math.visibility.in_forward:
-                result = self.math.result(captured, self.values(operand.target, True))
+                result = self.math.result(captured, self.values(operand.target, True), private_page=True)
                 self.results.append(OverlayTargetResult(operand.target, result))
                 output = result.output
             else:
@@ -784,7 +791,7 @@ class ProgramOverlay:
     def apply_updates(self) -> None:
         """Concatenate every encounter at a target before invoking the author's batch math."""
         for operand in join_encounters(self.pending, lambda operand: operand.target):
-            result = self.math.result(operand, self.values(operand.target, True))
+            result = self.math.result(operand, self.values(operand.target, True), private_page=True)
             self.results.append(OverlayTargetResult(operand.target, result))
         if self.pending:
             self.private = True

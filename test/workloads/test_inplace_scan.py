@@ -33,7 +33,7 @@ from pllm.contracts.parameter_overlay import (
 from pllm.contracts.tensor_policy import TensorPolicy
 from pllm.execution.compile_facts import BackendCompileFacts
 from pllm.execution.cuda_graph import conditional_graph_pool, device_branch
-from pllm.execution.overlay_task import ChunkUpdate
+from pllm.execution.overlay_task import ChunkUpdate, ProgramOverlay
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.scan import ScanContext, ScanTemplate
 from pllm.execution.scan_analysis import analyze
@@ -699,14 +699,17 @@ def test_compiled_counted_chunk_with_implicit_destination(fullgraph, private_pag
             assert source.item() == 2
 
 
-@pytest.mark.parametrize("layout", ("interleaved", "transposed", "separate"))
+@pytest.mark.parametrize("layout", ("interleaved", "transposed", "separate", "numpy"))
 def test_empty_counted_chunk_copies_distinct_carry_views(layout):
     def step(w, x):
         return w.add_(1), x + w
 
     chunk = ChunkUpdate(step, 2, ("w", "x"))
     bank = torch.arange(8.0)
-    if layout == "interleaved":
+    if layout == "numpy":
+        array = np.arange(4, dtype=np.float32).reshape(2, 2)
+        source, target = torch.from_numpy(array), torch.from_numpy(array.T)
+    elif layout == "interleaved":
         source, target = bank[::2], bank[1::2]
     else:
         source = bank[:4].view(2, 2)
@@ -743,12 +746,15 @@ def test_empty_mapped_chunk_copies_between_rows_and_columns():
     torch.testing.assert_close(bank, expected, atol=0, rtol=0)
 
 
-def test_incomplete_contiguous_chunk_copies_to_transposed_carry():
+@pytest.mark.parametrize("external_storage", (False, True))
+def test_incomplete_contiguous_chunk_copies_to_transposed_carry(external_storage):
     def step(w, x):
         return w + 1, x @ w
 
     chunk = ChunkUpdate(step, 4, ("w", "x"))
-    source = torch.arange(4.0).reshape(2, 2)
+    array = np.arange(4, dtype=np.float32).reshape(2, 2)
+    source = torch.from_numpy(array)
+    target = torch.from_numpy(array.T) if external_storage else source.T
     expected = source.clone()
     values = {
         "w": source,
@@ -756,12 +762,100 @@ def test_incomplete_contiguous_chunk_copies_to_transposed_carry():
         "_pending_rows_x": torch.zeros(3, 2),
         "_pending_length": torch.tensor(0),
     }
-    target = source.T
     assert chunk.readout(values) is not None
     result = chunk.contiguous(values, chunk.prepare(values), 0, {**values, "w": target})
     assert int(result.trained_rows) == 0
     torch.testing.assert_close(target, expected, atol=0, rtol=0)
     torch.testing.assert_close(result.output, values["x"] @ expected, atol=0, rtol=0)
+
+
+def test_contiguous_chunk_materializes_exclusive_readout_before_publishing():
+    def step(w, x):
+        return w + 10, w.view_as(x)
+
+    chunk = ChunkUpdate(step, 2, ("w", "x"))
+    source = torch.arange(4.0).view(2, 2)
+    expected = source.clone()
+    x = torch.zeros_like(source)
+    values = {"w": source, "x": x, "_pending_rows_x": torch.zeros_like(x), "_pending_length": torch.tensor(0)}
+    result = chunk.contiguous(values, chunk.prepare(values), 0, {**values, "w": source.T})
+    torch.testing.assert_close(result.output, expected, atol=0, rtol=0)
+    torch.testing.assert_close(source.T, expected + 10, atol=0, rtol=0)
+
+
+def test_incomplete_contiguous_tail_reads_differentiable_carry():
+    chunk = ChunkUpdate(lambda w, x: (w + 1, x * w), 2, ("w", "x"))
+    source = torch.tensor(2.0, requires_grad=True)
+    values = {
+        "w": source,
+        "x": torch.tensor([3.0]),
+        "_pending_rows_x": torch.zeros(1),
+        "_pending_length": torch.tensor(0),
+    }
+    result = chunk.contiguous(values, chunk.prepare(values), 0, {**values, "w": source.detach()})
+    result.output.sum().backward()
+    torch.testing.assert_close(source.grad, torch.tensor(3.0), atol=0, rtol=0)
+
+
+def test_counted_chunk_preserves_expanded_candidate_aliases():
+    def step(w, x):
+        w[0].add_(1)
+        return w, w.view_as(x)
+
+    chunk = ChunkUpdate(step, 1, ("w", "x"))
+    source, target = torch.tensor([4.0]).expand(2), torch.empty(2)
+    x = torch.zeros(1, 2)
+    values = {"w": source, "x": x, "_pending_rows_x": x[:0], "_pending_length": torch.tensor(0)}
+    result = chunk.counted(chunk.prepare(values), torch.tensor(1), values, {**values, "w": target})
+    assert source.tolist() == [4, 4]
+    assert target.tolist() == [5, 5]
+    assert result.output.tolist() == [[5, 5]]
+
+
+@pytest.mark.parametrize("transposed", (True, False), ids=("transposed", "detached"))
+def test_incomplete_counted_chunk_compiles_with_carry_view(transposed):
+    from pllm.execution.scan_execution import PreparedScan
+
+    def step(w, x):
+        return w + 1, x @ w
+
+    chunk = ChunkUpdate(step, 2, ("w", "x"))
+    plan = PreparedScan(step, 2)
+
+    def run(w, count):
+        x = w.new_ones((1, 2))
+        values = {"w": w, "x": x, "_pending_rows_x": torch.zeros_like(x), "_pending_length": count.new_zeros(())}
+        target = w.T if transposed else w.detach()
+        return chunk.counted(plan, count, values, {**values, "w": target}, complete=False).output
+
+    source = torch.arange(4.0).view(2, 2)
+    expected = source.clone()
+    output = torch.compile(run, backend="eager", fullgraph=True)(source, torch.tensor(1))
+    torch.testing.assert_close(source.T if transposed else source, expected, atol=0, rtol=0)
+    if not transposed:
+        assert source._version == 0
+    torch.testing.assert_close(output, expected.sum(0, keepdim=True), atol=0, rtol=0)
+
+
+def test_capturing_an_implicit_carry_write_preserves_version():
+    from pllm.execution.torch_private import counted_carry_write
+
+    source = torch.ones(1)
+    leaf = torch.ones_like(source, requires_grad=True)
+    saved = (leaf * source).sum()
+    with (
+        patch.object(torch.Tensor, "is_cuda", True),
+        patch("torch.cuda.device"),
+        patch("torch.cuda.is_current_stream_capturing", return_value=True),
+        pytest.raises(
+            RuntimeError, match="Capturing an implicit carry write needs a known chunk completion or a private page"
+        ),
+    ):
+        if counted_carry_write(source, source, torch.tensor(0), None):
+            source.copy_(torch.zeros_like(source))
+    assert source._version == 0
+    saved.backward()
+    torch.testing.assert_close(leaf.grad, torch.ones_like(source), atol=0, rtol=0)
 
 
 def test_fake_tracing_requires_completion_for_an_implicit_carry():
@@ -817,17 +911,53 @@ def test_counted_scan_admission_includes_speculative_carry():
     assert (15 << 20) <= plan.workspace == trace.peak <= (16 << 20)
 
 
+class NoScalarRead(TorchDispatchMode):
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        assert func != torch.ops.aten._local_scalar_dense.default
+        return func(*args, **(kwargs or {}))
+
+
+def test_program_overlay_applies_private_chunk_without_scalar_reads():
+    math = (
+        DenseUpdate(DenseUpdateConfig((TARGET,), chunk_size=2))
+        .build(facts_for(torch.device("cpu"), torch.float32))
+        .overlay_math
+    )
+    batch = Mock()
+    batch.for_resource.return_value = batch
+    identity = RequestIdentity("private", 0, 0)
+
+    def run(delta, inputs, targets, length):
+        fields = (delta, torch.zeros_like(inputs), torch.zeros_like(targets), length)
+        batch.roots = (fields,)
+        overlay = ProgramOverlay(math, batch, batch, Mock())
+        overlay.fields = fields
+        overlay.pending = [
+            ProjectionOperands(identity, TARGET, HiddenPhase.PREFILL, inputs, targets, delta, length.bool(), inputs)
+        ]
+        overlay.apply_updates()
+        return overlay.results[0].update.trained_rows, delta
+
+    inputs, targets = torch.ones(2, 7), torch.ones(2, 5)
+
+    def args():
+        return torch.zeros(5, 7), inputs, targets, torch.tensor(0)
+
+    with NoScalarRead():
+        eager = run(*args())
+        traced = make_fx(run, tracing_mode="fake")(*args())
+        replay = traced(*args())
+    for trained, delta in (eager, replay):
+        assert trained.item() == 2
+        torch.testing.assert_close(delta, torch.full_like(delta, 0.002), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("grad_enabled", (False, True))
 def test_site_memory_one_keeps_count_on_device(device_name, grad_enabled):
     from pllm.execution.site_memory import SiteMemorySchedule
 
     if device_name.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA required")
-
-    class NoScalarRead(TorchDispatchMode):
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            assert func != torch.ops.aten._local_scalar_dense.default
-            return func(*args, **(kwargs or {}))
 
     schedule = SiteMemorySchedule.__new__(SiteMemorySchedule)
     schedule.update = ChunkUpdate(lambda w, x, y: (w + y.sum(), x + w), 2, ("carry", "x", "y"))
@@ -1513,6 +1643,63 @@ def _check_threaded_per_thread_stream_matmul(device):
     _check_threaded_stream_matmul(device, per_thread=True)
 
 
+def _check_per_thread_matmul_warmed_inside_branch(device):
+    probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+    torch.backends.cuda.cublas_workspace_size(4 << 20)
+    worker, handle = probe.ThreadMatmul(), probe.per_thread_stream
+    left, right = (torch.full((512, 512), n, device=device) for n in (2.0, 3.0))
+    expected = left @ right
+    eager_out, out = torch.empty_like(expected), torch.empty_like(expected)
+    pred = torch.ones((), dtype=torch.bool, device=device)
+    torch.cuda.synchronize(device)
+
+    def active_addresses():
+        return {
+            block["address"]
+            for segment in torch.cuda.memory_snapshot()
+            if segment["device"] == device.index
+            for block in segment["blocks"]
+            if block["state"] == "active_allocated"
+        }
+
+    for clear in ("all", "stream", None):
+        graph = torch.cuda.CUDAGraph()
+        with (
+            torch.cuda.graph(graph, capture_error_mode="thread_local"),
+            pytest.raises(RuntimeError, match="BLAS workspace cache changed") if clear else nullcontext(),
+            device_branch(pred),
+        ):
+            scratch = set(worker.run(handle, left, right, eager_out, False))
+            captured = worker.run(handle, left, right, out, True, clear=clear == "all", stream_clear=clear == "stream")
+            assert scratch and set(captured) == scratch
+        pool = graph.pool()
+        torch.cuda.synchronize(device)
+        if not clear:
+            assert scratch.isdisjoint(
+                {block["address"] for segment in torch.cuda.memory_snapshot(pool, False) for block in segment["blocks"]}
+            )
+            torch._C._cuda_clearCublasWorkspaces()
+            assert scratch <= active_addresses()
+            eager = set(worker.run(handle, left, right, eager_out, False))
+            assert eager and scratch.isdisjoint(eager)
+            torch.cuda.synchronize(device)
+            churn = [torch.full((4 << 20,), i, dtype=torch.uint8, device=device) for i in range(8)]
+            for take in (False, True):
+                pred.fill_(take)
+                out.zero_()
+                graph.replay()
+                torch.testing.assert_close(out, expected if take else torch.zeros_like(out), rtol=0, atol=0)
+            torch.testing.assert_close(eager_out, expected, rtol=0, atol=0)
+            for i, buffer in enumerate(churn):
+                assert (buffer == i).all()
+        graph.reset()
+        _wait_for_pool_release(pool, device)
+    deadline = time.monotonic() + 10
+    while scratch & active_addresses():
+        assert time.monotonic() < deadline, scratch
+        time.sleep(0.02)
+
+
 def _check_unrelated_per_thread_matmul(device):
     probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
     eager, joined = probe.ThreadMatmul(), probe.ThreadMatmul()
@@ -1536,7 +1723,8 @@ def _check_unrelated_per_thread_matmul(device):
             else:
                 out.copy_(left)
         torch.cuda.synchronize(device)
-        assert scratch and set(eager.run(handle, left, right, eager_out, False)) == scratch
+        fresh = set(eager.run(handle, left, right, eager_out, False))
+        assert scratch and fresh and scratch.isdisjoint(fresh)
         torch.cuda.synchronize(device)
         torch.testing.assert_close(eager_out, torch.full_like(left, 384), rtol=0, atol=0)
         pool = graph.pool()
@@ -1884,6 +2072,7 @@ def _run_on_device(probe, index):
         _check_joined_stream_matmul,
         _check_threaded_stream_matmul,
         _check_threaded_per_thread_stream_matmul,
+        _check_per_thread_matmul_warmed_inside_branch,
         _check_unrelated_per_thread_matmul,
         _check_threaded_copy,
         _check_copy_only_decode_lanes,

@@ -27,7 +27,12 @@ from torch._functorch import compile_utils
 from torch._higher_order_ops.triton_kernel_wrap import triton_kernel_wrapper_functional, triton_kernel_wrapper_mutation
 from torch._library.custom_ops import CustomOpDef as CustomOpDef, _maybe_get_opdef  # pyright: ignore[reportPrivateUsage]
 from torch._ops import OpOverload, OpOverloadPacket, _OpNamespace, _Ops  # pyright: ignore[reportPrivateUsage]
-from torch._subclasses.fake_tensor import DynamicOutputShapeException, FakeTensor, FakeTensorMode as FakeTensorMode
+from torch._subclasses.fake_tensor import (
+    DynamicOutputShapeException,
+    FakeTensor,
+    FakeTensorMode as FakeTensorMode,
+    is_fake,
+)
 from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode
 from torch.fx.graph import _PyTreeCodeGen  # pyright: ignore[reportPrivateUsage]
 from torch.multiprocessing.reductions import StorageWeakRef
@@ -118,16 +123,27 @@ def scan_storage(value: torch.Tensor) -> torch.UntypedStorage:
     return _unwrapped(value).untyped_storage()
 
 
+def memory_overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Check storage byte ranges, including distinct storages backed by the same external memory."""
+    if torch.compiler.is_compiling() or a.device != b.device or a.is_meta:
+        return False
+    a, b = _unwrapped(a), _unwrapped(b)
+    if is_fake(a) or is_fake(b) or not a.numel() or not b.numel():
+        return False
+    left, right = a.untyped_storage(), b.untyped_storage()
+    start, other = left.data_ptr(), right.data_ptr()
+    return start < other + right.nbytes() and other < start + left.nbytes()
+
+
 def _carry_storage(value: torch.Tensor) -> tuple[torch.UntypedStorage, dict[int, int]]:
     # vmap hides each lane dimension from shape and stride. Its stride still
     # determines which elements a lane addresses when arguments use different in_dims.
     lane_strides: dict[int, int] = {}
-    if not torch.compiler.is_compiling():
-        while is_functorch_wrapped_tensor(value):
-            dim, level = maybe_get_bdim(value), maybe_get_level(value)
-            value = get_unwrapped(value)
-            if dim >= 0 and value.size(dim) > 1 and value.stride(dim):
-                lane_strides[level] = value.stride(dim)
+    while is_functorch_wrapped_tensor(value):
+        dim, level = maybe_get_bdim(value), maybe_get_level(value)
+        value = get_unwrapped(value)
+        if dim >= 0 and value.size(dim) > 1 and value.stride(dim):
+            lane_strides[level] = value.stride(dim)
     return value.untyped_storage(), lane_strides
 
 
@@ -135,14 +151,26 @@ def same_carry_view(source: torch.Tensor, target: torch.Tensor) -> bool:
     """Compare the elements a carry read and write address, including mapped lanes."""
     if source is target:
         return True
+    if (
+        source.shape != target.shape
+        or source.stride() != target.stride()
+        or source.dtype != target.dtype
+        or source.device != target.device
+    ):
+        return False
+    if torch.compiler.is_compiling():
+        # Dynamo can prove pointer identity for detach(). resolve_* returns
+        # the input itself when the corresponding view bit is clear.
+        return (
+            source.data_ptr() == target.data_ptr()
+            and (source is source.resolve_conj()) == (target is target.resolve_conj())
+            and (source is source.resolve_neg()) == (target is target.resolve_neg())
+        )
     return (
-        _carry_storage(source) == _carry_storage(target)
-        and source.dtype == target.dtype
-        and source.storage_offset() == target.storage_offset()
-        and source.shape == target.shape
-        and all(n == 1 or a == b for n, a, b in zip(source.shape, source.stride(), target.stride(), strict=True))
+        source.storage_offset() == target.storage_offset()
         and source.is_conj() == target.is_conj()
         and source.is_neg() == target.is_neg()
+        and _carry_storage(source) == _carry_storage(target)
     )
 
 
@@ -163,7 +191,9 @@ def counted_carry_write(
         if trained.is_cuda:
             with torch.cuda.device(trained.device):
                 if torch.cuda.is_current_stream_capturing():
-                    return True
+                    raise RuntimeError(
+                        "Capturing an implicit carry write needs a known chunk completion or a private page"
+                    )
     # Outside vmap this is already a scalar. A mapped copy writes the version
     # counter shared by every lane, so skip it when every lane is inactive.
     return bool(trained.any())

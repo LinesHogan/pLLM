@@ -14,6 +14,14 @@ from pllm.kernels.right_matrix_scan import MatrixPrefixBuffers, launch_prefix as
 Step = Callable[..., tuple[torch.Tensor, torch.Tensor]]
 
 
+def _clone_carry(carry: torch.Tensor) -> torch.Tensor:
+    if 0 not in carry.stride():
+        return carry.clone()
+    # Keep writes to one expanded coordinate visible at every alias in the candidate.
+    base = tuple(slice(0, 1) if stride == 0 else slice(None) for stride in carry.stride())
+    return carry[base].clone().expand(carry.shape)
+
+
 def competitive(width: int, chunk: int, window: int, form: ScanForm) -> bool:
     """Both matrix work guards, independently of measured host or device latency."""
     depth = window if form is ScanForm.ORDERED else 2 * (window.bit_length() - 1) + 1
@@ -74,7 +82,7 @@ class PreparedScan:
             for start in range(0, len(over[0]), self.chunk):
                 end = start + self.chunk
                 # A counted PTTS step may mutate its candidate before the chunk is committed.
-                candidate = carry.clone() if preserve_source and valid_rows is not None else carry
+                candidate = _clone_carry(carry) if preserve_source and valid_rows is not None else carry
                 updated, output = self.step(candidate, *(t[start:end] for t in over), *invariants)
                 carry = updated if valid_rows is None else torch.where(end <= valid_rows, updated, carry)
                 outputs.append(output)

@@ -93,7 +93,7 @@ bool collects_default_workspace(uintptr_t handle) {
   auto eager = insert();
   std::atomic<bool> cleared{false};
   pllm::BlasWorkspace::Retained retained;
-  std::optional<pllm::ScopedWorkspaceCache::PoolSegments> segments(std::in_place, 1);
+  std::optional<pllm::ScopedWorkspaceCache::PoolSegments> segments;
   {
     pllm::ScopedWorkspaceCache scope(cache, c10::DeviceType::CPU, nullptr, cleared);
     auto captured = insert();
@@ -103,19 +103,16 @@ bool collects_default_workspace(uintptr_t handle) {
         return false;
       }
     }
-    // Both live handles use the same token. Only the captured pointer is in the pool.
+    // Either handle could have joined after warming the shared default token.
     pllm::BlasWorkspace::Key other{&retained, stream};
     auto eager_thread = allocator.allocate(8);
     auto* eager_ptr = eager_thread.get();
     cache.map.try_emplace(other, std::move(eager_thread), 8);
-    auto& segment = segments->front();
-    segment.owner_private_pool_id = {1, 0};
-    segment.device = c10::Device(c10::DeviceType::CPU).index();
-    segment.address = reinterpret_cast<uintptr_t>(captured);
-    segment.total_size = 8;
-    if (captured == eager || !scope.collect(1, false, retained, {}, {1, 0}, segments) || cache.map.count(key) ||
-        cache.map.at(other).first.get() != eager_ptr ||
-        retained.size() != 1 || (*retained.begin())->data.get() != captured) {
+    if (!scope.collect(1, false, retained, {}, {0, 0}, segments) || captured == eager ||
+        cache.map.count(key) || cache.map.count(other) || retained.size() != 2 ||
+        !std::all_of(retained.begin(), retained.end(), [&](const auto& owner) {
+          return owner->data.get() == captured || owner->data.get() == eager_ptr;
+        })) {
       return false;
     }
   }
@@ -155,11 +152,13 @@ std::vector<uintptr_t> joined_mm(uintptr_t side, const at::Tensor& left,
 class ThreadMatmul {
  public:
   std::vector<uintptr_t> run(uintptr_t side, const at::Tensor& left, const at::Tensor& right,
-                             at::Tensor out, bool joined, bool clear, bool empty_before_join) {
+                             at::Tensor out, bool joined, bool clear, bool empty_before_join, bool stream_clear) {
     return submit(side, joined, empty_before_join, out, [&] {
       at::mm_out(out, left, right);
       auto addresses = workspace_addresses();
-      if (clear) {
+      if (stream_clear) {
+        at::cuda::clearCublasWorkspacesForStream(reinterpret_cast<cudaStream_t>(side));
+      } else if (clear) {
         at::cuda::clearCublasWorkspaces();
       }
       return addresses;
@@ -236,7 +235,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
       .def(pybind11::init<>())
       .def("run", &ThreadMatmul::run, pybind11::arg("side"), pybind11::arg("left"), pybind11::arg("right"),
            pybind11::arg("out"), pybind11::arg("joined"), pybind11::arg("clear") = false,
-           pybind11::arg("empty_before_join") = false, pybind11::call_guard<pybind11::gil_scoped_release>())
+           pybind11::arg("empty_before_join") = false, pybind11::arg("stream_clear") = false,
+           pybind11::call_guard<pybind11::gil_scoped_release>())
       .def("copy", &ThreadMatmul::copy, pybind11::call_guard<pybind11::gil_scoped_release>());
   module.def("frees", [] { return frees.load(); });
   // Host pool bookkeeping can also run without allocating any pinned memory.
