@@ -93,7 +93,10 @@ def test_shared_params_frozen_inputs_and_hooks() -> None:
     handle.remove()
     assert parameter.grad is not None and parameter.grad.item() == 9
     assert len(calls) == 1 and calls[0].item() == 9
-    assert unused.grad is not None and unused.grad.item() == 0
+    assert unused.grad is None
+    optimizer = torch.optim.AdamW([parameter, unused], lr=0.1, weight_decay=0.1)
+    optimizer.step()
+    assert unused.item() == 9
 
 
 @pytest.mark.parametrize("ids", [torch.tensor([4]), torch.tensor([-1]), torch.tensor([1.0]), torch.tensor([[1]])])
@@ -127,3 +130,44 @@ def test_higher_order_gradients_fail_explicitly() -> None:
     y, _ = run_sparse_chunks(chunk, table, torch.ones(2))
     with pytest.raises(RuntimeError, match="first-order"):
         torch.autograd.grad(y.sum(), table, create_graph=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
+def test_disconnected_chunks_and_excluded_writes(dtype: torch.dtype) -> None:
+    chunks = torch.ones(3, dtype=dtype, requires_grad=dtype.is_floating_point)
+    table = torch.ones(2, requires_grad=True)
+    output_param = nn.Parameter(torch.tensor(1.0))
+    write_param = nn.Parameter(torch.tensor(2.0))
+
+    def chunk(v: Tensor, x: Tensor, *params: Tensor) -> SparseChunkOutput:
+        return SparseChunkOutput(0 * params[0], torch.tensor([0]), params[1].reshape(1))
+
+    y, final = run_sparse_chunks(chunk, table, chunks, output_param, write_param)
+    # Integer leaves discard any gradient at accumulation. Inspect the Function boundary as well.
+    chunk_gradients: list[Tensor | None] = []
+
+    def capture(inputs: tuple[Tensor | None, ...], outputs: tuple[Tensor | None, ...]) -> None:
+        chunk_gradients.append(inputs[1])
+
+    assert y.grad_fn is not None
+    y.grad_fn.register_hook(capture)
+    torch.autograd.backward(y.sum(), retain_graph=True)
+    assert chunks.grad is None and table.grad is None and write_param.grad is None
+    assert torch.equal(output_param.grad, torch.tensor(0.0))
+    output_param.grad = None
+    backward(final.sum())
+    assert chunks.grad is None and output_param.grad is None
+    assert torch.equal(write_param.grad, torch.tensor(1.0))
+    assert chunk_gradients == [None, None]
+
+
+def test_partially_connected_chunks() -> None:
+    chunks = torch.tensor([-1.0, 2.0, -3.0], requires_grad=True)
+
+    def chunk(v: Tensor, x: Tensor, *params: Tensor) -> SparseChunkOutput:
+        output = x if x.item() > 0 else v.sum()
+        return SparseChunkOutput(output, torch.tensor([0]), v[:1])
+
+    y, _ = run_sparse_chunks(chunk, torch.ones(2), chunks)
+    backward(y.sum())
+    assert torch.equal(chunks.grad, torch.tensor([0.0, 1.0, 0.0]))

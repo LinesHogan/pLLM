@@ -171,3 +171,68 @@ def test_equivalence_catches_detached_gradients_inside_no_grad() -> None:
         result = verify_chunk_equivalence(step, detached_chunk, x, {}, check_grads=True)
     assert isinstance(result, EquivalenceFailure)
     assert any("grad_x" in line for line in result.diagnostics)
+
+
+@pytest.mark.parametrize("lost", ["output_only", "state_only"])
+def test_equivalence_detects_disconnected_zero_in_one_loss(lost: str) -> None:
+    p = torch.tensor(2.0, requires_grad=True)
+    x = torch.ones(1, 3)
+    shared = torch.ones(1)
+
+    def step(value: Tensor, state: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        return value + 0 * p, {"a": state["b"] + 0 * p}
+
+    def chunk(value: Tensor, state: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        if lost == "output_only":
+            return value, {"a": state["b"] + 0 * p}
+        return value + 0 * p, {"a": state["b"]}
+
+    result = verify_chunk_equivalence(step, chunk, x, {"a": shared, "b": shared}, params=(p,))
+    assert isinstance(result, EquivalenceFailure)
+    assert len(result.diagnostics) == 1
+    assert f"{lost}/grad_params[0]" in result.diagnostics[0]
+
+
+@pytest.mark.parametrize("dtype", [torch.int64, torch.bool])
+def test_discrete_outputs_require_exact_equality(dtype: torch.dtype) -> None:
+    x = torch.full((1, 3), 1_000_000, dtype=dtype)
+
+    def changed(value: Tensor, state: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        return (value.logical_not() if dtype == torch.bool else value + 1), {}
+
+    result = verify_chunk_equivalence(lambda value, state: (value, {}), changed, x, {}, atol=2)
+    assert isinstance(result, EquivalenceFailure)
+
+
+def test_complex_gradients_with_meta_default_device() -> None:
+    x = torch.randn(2, 3, dtype=torch.complex128)
+
+    def rule(value: Tensor, state: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        return value.conj() * (1 + 2j), {}
+
+    def detached(value: Tensor, state: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        y, _ = rule(value, state)
+        return y.detach(), {}
+
+    with torch.device("meta"):
+        assert isinstance(verify_chunk_equivalence(rule, rule, x, {}), EquivalencePass)
+        result = verify_chunk_equivalence(rule, detached, x, {})
+    assert isinstance(result, EquivalenceFailure)
+    assert any("grad_x" in message for message in result.diagnostics)
+
+
+def test_aliased_state_keys_have_independent_gradients() -> None:
+    shared = torch.tensor(2.0)
+    state = {"left": shared, "right": shared}
+    x = torch.ones(1, 3)
+
+    def step(value: Tensor, carry: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        return value * carry["left"], {}
+
+    def swapped(value: Tensor, carry: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        return value * carry["right"], {}
+
+    assert isinstance(verify_chunk_equivalence(step, step, x, state), EquivalencePass)
+    result = verify_chunk_equivalence(step, swapped, x, state)
+    assert isinstance(result, EquivalenceFailure)
+    assert any("output_only/grad_state[left]" in message for message in result.diagnostics)

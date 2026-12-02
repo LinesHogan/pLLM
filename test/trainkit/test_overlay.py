@@ -4,6 +4,7 @@ Read test_recurrence.py next for checkpointed training with sparse states.
 
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from typing import cast
 
 import pytest
@@ -12,7 +13,16 @@ from torch import Tensor, nn
 from torch.autograd.function import FunctionCtx
 from torch.utils import checkpoint as checkpoint_utils
 
-from pllm_trainkit import CustomOverlay, DenseDelta, LowRankAdapter, OverlayContext, ProjectionOverlay, attach_overlay
+from pllm_trainkit import (
+    CustomOverlay,
+    DenseDelta,
+    LowRankAdapter,
+    OverlayContext,
+    ProjectionOverlay,
+    ResidualWrapper,
+    attach_overlay,
+    attach_residual,
+)
 from test.trainkit.helpers import backward, custom_add
 
 
@@ -44,11 +54,11 @@ def test_dense_and_second_order(batched: bool, sequence: bool) -> None:
 def test_low_rank(a_batch: bool, b_batch: bool) -> None:
     base = nn.Linear(3, 4, bias=False, dtype=torch.float64)
     x = torch.randn(2, 5, 3, dtype=torch.float64, requires_grad=True)
-    a = torch.randn((2, 3, 2) if a_batch else (3, 2), dtype=torch.float64, requires_grad=True)
-    b = torch.randn((2, 2, 4) if b_batch else (2, 4), dtype=torch.float64, requires_grad=True)
+    a = torch.randn((2, 2, 3) if a_batch else (2, 3), dtype=torch.float64, requires_grad=True)
+    b = torch.randn((2, 4, 2) if b_batch else (4, 2), dtype=torch.float64, requires_grad=True)
     result = ProjectionOverlay(base, LowRankAdapter(a, b, 0.2)).forward(x)
     expected = base.forward(x) + 0.2 * torch.stack(
-        [x[i] @ (a[i] if a_batch else a) @ (b[i] if b_batch else b) for i in range(2)]
+        [x[i] @ (a[i] if a_batch else a).T @ (b[i] if b_batch else b).T for i in range(2)]
     )
     torch.testing.assert_close(result, expected)
     weights = torch.randn_like(result)
@@ -146,3 +156,63 @@ def test_direct_autograd_function_rejects_trainable_dict_state() -> None:
     wrapper = ProjectionOverlay(base, OverlayContext(CustomOverlay(DirectFn), {"offset": offset}))
     with pytest.raises(ValueError, match="OverlayContext.state"):
         wrapper.forward(torch.ones(1, 2, requires_grad=True))
+
+
+@pytest.mark.parametrize("wrapper", ["overlay", "residual"])
+def test_attachment_selects_all_paths_to_shared_slot(wrapper: str) -> None:
+    model = nn.Module()
+    branch = nn.Module()
+    base = nn.Linear(3, 2)
+    branch.p = base
+    model.a = model.b = branch
+
+    def attach(names: tuple[str, ...]) -> AbstractContextManager[nn.Module]:
+        if wrapper == "overlay":
+            return attach_overlay(model, DenseDelta(torch.ones_like(base.weight)), names=names)
+        return attach_residual(model, torch.add, names=names)
+
+    with pytest.raises(ValueError, match=r"alias paths.*a\.p.*b\.p"):
+        with attach(("a.p",)):
+            pass
+    assert branch.p is base
+    with attach(("a.p", "b.p")):
+        wrapped = model.get_submodule("a.p")
+        assert model.get_submodule("b.p") is wrapped
+        if wrapper == "overlay":
+            assert isinstance(wrapped, ProjectionOverlay) and wrapped.base is base
+        else:
+            assert isinstance(wrapped, ResidualWrapper) and wrapped.base_sublayer is base
+    assert branch.p is base
+
+
+def test_module_overlay_owns_parameters_but_fast_state_is_external() -> None:
+    class Projection(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.scale = nn.Parameter(torch.tensor(2.0))
+
+        def forward(self, x: Tensor, weight: Tensor, bias: Tensor | None, state: Mapping[str, Tensor]) -> Tensor:
+            return self.scale * (x @ weight.T) + state["fast"]
+
+    projection = Projection()
+    fast = nn.Parameter(torch.ones(1))
+    wrapper = ProjectionOverlay(nn.Linear(2, 1, bias=False), OverlayContext(CustomOverlay(projection), {"fast": fast}))
+    assert dict(wrapper.named_parameters())["custom_projection.scale"] is projection.scale
+    assert set(wrapper.state_dict()) == {"base.weight", "custom_projection.scale"}
+    wrapper.eval()
+    assert not projection.training
+    wrapper.train()
+    assert projection.training
+    wrapper.to(dtype=torch.float64)
+    assert projection.scale.dtype == torch.float64 and fast.dtype == torch.float32
+    x = torch.ones(1, 2, dtype=torch.float64)
+    backward(wrapper(x).sum())
+    assert projection.scale.grad is not None and fast.grad is not None
+
+
+@pytest.mark.parametrize("shapes", [((3, 2), (2, 4)), ((2, 3), (4, 1))])
+def test_rejects_misaligned_low_rank_factors(shapes: tuple[tuple[int, ...], tuple[int, ...]]) -> None:
+    a, b = (torch.zeros(shape) for shape in shapes)
+    wrapper = ProjectionOverlay(nn.Linear(3, 4), LowRankAdapter(a, b))
+    with pytest.raises(ValueError, match="Adapter"):
+        wrapper(torch.ones(1, 3))

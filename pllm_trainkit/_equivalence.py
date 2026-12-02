@@ -9,32 +9,18 @@ import torch
 from torch import Tensor
 
 from pllm_trainkit._comparison import EquivalenceFailure, EquivalencePass, Tolerance
+from pllm_trainkit._gradients import projected_gradients
 from pllm_trainkit._rules import Rule, sequential
 
 
 def _leaf(value: Tensor) -> Tensor:
     result = value.detach().clone()
-    return result.requires_grad_(value.is_floating_point())
+    return result.requires_grad_(value.is_floating_point() or value.is_complex())
 
 
 def _weights(value: Tensor, generator: torch.Generator) -> Tensor:
-    return torch.randn(value.shape, generator=generator, dtype=torch.float64).to(value)
-
-
-def _gradients(outputs: list[Tensor], weights: list[Tensor], inputs: list[Tensor]) -> list[Tensor]:
-    active = [(value, weight) for value, weight in zip(outputs, weights, strict=True) if value.requires_grad]
-    targets = [value for value in inputs if value.requires_grad]
-    if not active or not targets:
-        return [torch.zeros_like(value) for value in inputs]
-    values, projections = zip(*active, strict=True)
-    gradients = iter(
-        torch.autograd.grad(values, targets, grad_outputs=projections, allow_unused=True, retain_graph=True)
-    )
-    result: list[Tensor] = []
-    for value in inputs:
-        gradient = next(gradients) if value.requires_grad else None
-        result.append(torch.zeros_like(value) if gradient is None else gradient)
-    return result
+    dtype = torch.complex128 if value.is_complex() else torch.float64
+    return torch.randn(value.shape, generator=generator, device=generator.device, dtype=dtype).to(value)
 
 
 def verify_chunk_equivalence(
@@ -101,20 +87,19 @@ def verify_chunk_equivalence(
         ]
         ref_inputs = [x_ref, *s_ref.values(), *params]
         test_inputs = [x_test, *s_test.values(), *params]
-        for mode in ("joint", "output_only", "state_only"):
-            weights = [
-                torch.zeros_like(weight)
-                if (mode == "output_only" and i > 0) or (mode == "state_only" and i == 0)
-                else weight
-                for i, weight in enumerate(projections)
-            ]
+        for mode, selected in (("joint", slice(None)), ("output_only", slice(1)), ("state_only", slice(1, None))):
+            weights = projections[selected]
             try:
-                grad_ref = _gradients(expected, weights, ref_inputs)
-                grad_test = _gradients(actual, weights, test_inputs)
+                grad_ref = projected_gradients(expected[selected], ref_inputs, weights, retain_graph=True)
+                grad_test = projected_gradients(actual[selected], test_inputs, weights, retain_graph=True)
             except RuntimeError as error:
                 return EquivalenceFailure((f"{mode}/backward failed: {error}",))
             for label, a, b in zip(input_labels, grad_ref, grad_test, strict=True):
                 name = f"{mode}/{label}"
-                failures.extend(tolerance.compare(name, a, b))
+                if a is None or b is None:
+                    if a is not b:
+                        failures.append(f"{name}: gradient connected in only one rule")
+                else:
+                    failures.extend(tolerance.compare(name, a, b))
                 checks.append(name)
     return EquivalenceFailure(tuple(failures)) if failures else EquivalencePass(tuple(checks))

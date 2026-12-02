@@ -9,16 +9,25 @@ import torch
 from torch import Tensor
 from torch.autograd.function import FunctionCtx
 
+from pllm_trainkit._gradients import projected_gradients
 from pllm_trainkit._sparse_types import (
     SparseChunkFunction,
     SparseChunkOutput,
     SparseMemoryStats,
     SparseSpec,
     canonicalize,
-    local_gradients,
 )
 
 __all__ = ["SparseChunkFunction", "SparseChunkOutput", "SparseMemoryStats", "run_sparse_chunks"]
+
+
+def _accumulate(total: Tensor | None, contribution: Tensor | None) -> Tensor | None:
+    if contribution is None:
+        return total
+    if total is None:
+        # A local derivative can be a view into replay storage or a broadcast gradient.
+        return contribution.clone()
+    return total.add_(contribution)
 
 
 class _SparseLoop(torch.autograd.Function):
@@ -26,6 +35,7 @@ class _SparseLoop(torch.autograd.Function):
     def forward(
         ctx: FunctionCtx, spec: SparseSpec, table: Tensor, chunks: Tensor, *params: Tensor
     ) -> tuple[Tensor, Tensor, SparseMemoryStats]:
+        ctx.set_materialize_grads(False)
         working = table.clone()
         outputs: list[Tensor] = []
         records: list[Tensor] = []
@@ -65,28 +75,36 @@ class _SparseLoop(torch.autograd.Function):
         # One scratch copy preserves the returned final state and retained graphs.
         working = final.clone()
         grad_y, grad_final = grad_outputs[:2]
-        grad_v = torch.zeros_like(final) if grad_final is None else grad_final.clone()
-        grad_x = torch.zeros_like(chunks)
-        grad_params = [torch.zeros_like(value) for value in params]
+        grad_v = None if grad_final is None else grad_final.clone()
+        grad_x = None
+        grad_params: list[Tensor | None] = [None] * count
+        _, table_grad, chunk_grad, *param_grads = cast(tuple[bool, ...], getattr(ctx, "needs_input_grad"))
         for t in reversed(range(spec.chunks)):
             ids, last, old = records[3 * t : 3 * t + 3]
             working.index_copy_(spec.dim, ids, old)
             with torch.enable_grad():
-                v = working.detach().requires_grad_(True)
-                x = chunks[t].detach().requires_grad_(chunks.requires_grad)
-                leaves = tuple(p.detach().requires_grad_(p.requires_grad) for p in params)
+                # Intermediate tables carry gradients back to earlier writes even if the initial table is frozen.
+                v = working.detach().requires_grad_(table_grad or t > 0)
+                x = chunks[t].detach().requires_grad_(chunk_grad)
+                leaves = tuple(p.detach().requires_grad_(needed) for p, needed in zip(params, param_grads, strict=True))
                 with torch.amp.autocast(device_type, enabled=autocast_enabled, dtype=autocast_dtype):
                     step = spec.fn(v, x, *leaves)
-                grad_values = torch.zeros_like(step.values)
-                grad_values.index_copy_(spec.dim, last, grad_v.index_select(spec.dim, ids))
-                grad_v.index_fill_(spec.dim, ids, 0)
-                output_weight = torch.zeros_like(step.output) if grad_y is None else grad_y[t]
-                dv, dx, *dp = local_gradients((step.output, step.values), (v, x, *leaves), (output_weight, grad_values))
-            grad_v.add_(dv)
-            grad_x[t] = dx
-            for total, gradient in zip(grad_params, dp, strict=True):
-                total.add_(gradient)
-        return (None, grad_v, grad_x, *grad_params)
+                grad_values = None
+                if grad_v is not None:
+                    grad_values = torch.zeros_like(step.values)
+                    grad_values.index_copy_(spec.dim, last, grad_v.index_select(spec.dim, ids))
+                    grad_v.index_fill_(spec.dim, ids, 0)
+                dv, dx, *dp = projected_gradients(
+                    (step.output, step.values), (v, x, *leaves), (None if grad_y is None else grad_y[t], grad_values)
+                )
+            grad_v = _accumulate(grad_v, dv)
+            if dx is not None:
+                if grad_x is None:
+                    grad_x = torch.zeros_like(chunks)
+                grad_x[t] = dx
+            for i, gradient in enumerate(dp):
+                grad_params[i] = _accumulate(grad_params[i], gradient)
+        return (None, grad_v if table_grad else None, grad_x, *grad_params)
 
 
 def run_sparse_chunks(

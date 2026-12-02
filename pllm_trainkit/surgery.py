@@ -2,13 +2,14 @@
 Read _layers.py for scheduled depth, history, checkpoints, and explicit taps.
 """
 
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Protocol, cast
 
 import torch
 from torch import Tensor, nn
 
+from pllm_trainkit._attachment import selected_slots
 from pllm_trainkit._layers import Detached, KeepGrad, LayerTap, TapPolicy, run_layers
 
 __all__ = [
@@ -60,30 +61,11 @@ def attach_residual(
     active through backward for callers that look up modules during replay.
     Targets must be disjoint residual boundaries, without an outer residual add.
     """
-    if not names and predicate is None:
-        raise ValueError("Specify names or a predicate")
-    targets: list[tuple[str, nn.Module]] = []
-    modules = cast(Iterator[tuple[str, nn.Module]], model.named_modules(remove_duplicate=False))
-    for path, module in modules:
-        if not path:
-            continue
-        selected = path in names or path.rsplit(".", 1)[-1] in names
-        if predicate is not None:
-            selected = selected or predicate(path, module)
-        if selected:
-            targets.append((path, module))
-    if not targets:
+    replacements = selected_slots(model, nn.Module, names, predicate, disjoint=True)
+    if not replacements:
         raise ValueError("No residual boundaries matched")
-    paths = {path for path, _ in targets}
-    for path in paths:
-        if any(path.startswith(parent + ".") for parent in paths):
-            raise ValueError("Residual targets must not contain one another")
-    replacements: list[tuple[nn.Module, str, nn.Module]] = []
     try:
-        for path, base in targets:
-            parent_path, _, name = path.rpartition(".")
-            parent = model.get_submodule(parent_path)
-            replacements.append((parent, name, base))
+        for parent, name, base in replacements:
             setattr(parent, name, ResidualWrapper(base, combine))
         yield model
     finally:

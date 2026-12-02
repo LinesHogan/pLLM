@@ -25,7 +25,8 @@ package never imports `pllm`, serving backends, or the parent compiled extension
 `attach_residual(model, combine, names=("branch",))` installs these wrappers and
 restores the original modules on exit, including exceptions. Names select exact
 paths or leaf names; `predicate(path, module)` can select other boundaries.
-Nested target paths are rejected. A module combiner registers its parameters.
+Nested residual targets are rejected. For either attachment helper, select every alias
+path that reaches the same child slot on a shared parent. A module combiner registers its parameters.
 Function subclasses use `.apply`; ordinary callables and registered custom ops
 work directly. Custom ops must provide an autograd implementation.
 
@@ -111,10 +112,17 @@ parameter hook delivery, not a multi-rank deployment.
 ## Overlays, chunk rules, and scans
 
 `DenseDelta(delta)` and `LowRankAdapter(a, b, scale=1.0)` support shared or
-per-example fast weights. `CustomOverlay(fn)` accepts a callable, module, custom
+per-example fast weights. A shared `delta` has shape `(out_features, in_features)`.
+For the low-rank adapter, `a` has shape `(rank, in_features)` and `b` has shape
+`(out_features, rank)`, matching serving's `Adapter(operator="low_rank")`.
+The update is `scale * (x @ a.T) @ b.T`. Each matrix can independently take a
+leading batch dimension. In that case the same formula applies within each example.
+
+`CustomOverlay(fn)` accepts a callable, module, custom
 op, or autograd Function subclass. `OverlayContext(policy, state)` binds a copied
 mapping without copying or detaching its tensors. Fast weights remain
-caller-owned. `attach_overlay` selects linear paths and restores them on exit.
+caller-owned. A module callback registers its parameters and buffers on the wrapper.
+`attach_overlay` selects linear paths and restores them on exit.
 Keep attachment active through backward when replay performs model lookups.
 
 Chunk rules return `(output, state_updates)` for inputs `(batch, time, ...)`.
@@ -135,7 +143,15 @@ small differences from sequential execution.
 
 ## Bridge trained math to serving
 
-Keep this package independent. In a separate serving integration:
+| Operation | TrainKit | pLLM serving |
+| --- | --- | --- |
+| Custom projection | `CustomOverlay` returns the full projection, including the base contribution. | A custom adapter returns the delta that serving adds to the base projection. |
+| Residual | `attach_residual` wraps a module and calls `combine(x, base(x))`. | `@pllm.custom_residual` binds the method to a declared residual site and layers. |
+| Layer selection | `run_layers` numbers executions. A repeated layer has a new depth on each visit. | Layer selectors use physical layer indices. Map each depth through the training schedule. |
+| Chunk updates | `run_chunked` processes the supplied sequence immediately, including its tail. | Buffered chunk updates carry partial chunks across serving calls until the chunk boundary. |
+| Scan readout | An inclusive scan returns the state after each update. | An exclusive readout observes the incoming state. To align states, prepend the initial carry and shift the inclusive result by one position. |
+
+In a separate serving integration:
 
 1. Save learned tensors and specify the exact step equation, state layout,
    residual boundary, depth schedule, and sparse last-write semantics.

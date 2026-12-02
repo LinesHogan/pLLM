@@ -32,10 +32,14 @@ class Tolerance:
             return [f"{label}: dtype mismatch {expected.dtype} != {actual.dtype}"]
         if expected.device != actual.device:
             return [f"{label}: device mismatch {expected.device} != {actual.device}"]
+        if not (expected.is_floating_point() or expected.is_complex()):
+            return [] if torch.equal(expected, actual) else [f"{label}: discrete values differ"]
         if not bool(torch.isfinite(expected).all() & torch.isfinite(actual).all()):
             return [f"{label}: nonfinite values"]
         if torch.allclose(expected, actual, rtol=self.rtol, atol=self.atol):
             return []
+        if expected.is_complex():
+            return [f"{label}: max_abs={float((expected - actual).abs().max()):.6g}"]
         a, b = expected.detach().double().flatten(), actual.detach().double().flatten()
         difference = float((a - b).square().sum().sqrt())
         norm_a, norm_b = float(a.square().sum().sqrt()), float(b.square().sum().sqrt())

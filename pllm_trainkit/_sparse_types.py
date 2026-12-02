@@ -60,19 +60,3 @@ def canonicalize(step: SparseChunkOutput, table: Tensor, dim: int) -> tuple[Tens
     positions = torch.arange(indices.numel(), device=indices.device)
     last = torch.full_like(ids, -1).scatter_reduce_(0, inverse, positions, reduce="amax")
     return ids, last
-
-
-def local_gradients(
-    outputs: tuple[Tensor, Tensor], inputs: tuple[Tensor, ...], weights: tuple[Tensor, Tensor]
-) -> list[Tensor]:
-    active = [(value, weight) for value, weight in zip(outputs, weights, strict=True) if value.requires_grad]
-    targets = [value for value in inputs if value.requires_grad]
-    if not active or not targets:
-        return [torch.zeros_like(value) for value in inputs]
-    values, projections = zip(*active, strict=True)
-    gradients = iter(torch.autograd.grad(values, targets, grad_outputs=projections, allow_unused=True))
-    result: list[Tensor] = []
-    for value in inputs:
-        gradient = next(gradients) if value.requires_grad else None
-        result.append(torch.zeros_like(value) if gradient is None else gradient)
-    return result
