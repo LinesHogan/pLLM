@@ -96,6 +96,8 @@ class FieldView:
     def read(self, tensor: torch.Tensor, *, pooled: bool = False) -> torch.Tensor:
         """Borrow the named slice while preserving a pool's leading slot axis."""
         prefix = (len(tensor),) if pooled else ()
+        if self.offset == 0 and tuple(tensor.shape) == (*prefix, *self.shape):
+            return tensor
         flat = tensor.reshape(*prefix, -1)
         # Even a full-width narrow allocates and copies a full gradient in backward.
         if self.offset or prod(self.shape) != flat.shape[-1]:

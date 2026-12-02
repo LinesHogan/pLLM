@@ -39,11 +39,11 @@ from pllm.contracts.semantic_graph import (
 from pllm.contracts.state_feed import FeedBinding
 from pllm.contracts.state_ref import StateRef
 from pllm.contracts.tensor_layout import LayoutFieldId
+from pllm.contracts.write_contract import CopyAll, CopyOnly, CopyPolicy
 from pllm.execution.admission import WindowBackpressure
 from pllm.execution.cuda_stream import CudaStreamReadiness, DeviceCounters
 from pllm.execution.ptts.page_borrow import BorrowedStateRoot
 from pllm.execution.ptts.page_bundle import (
-    CopyFields,
     FieldNumericHealth,
     PageBundleArena,
     PageBundleUsage,
@@ -230,20 +230,30 @@ class StateTaskContext:
         sources: StateRefs,
         fields: tuple[tuple[LayoutFieldId, ...], ...] | None = None,
         *,
-        copy_fields: CopyFields = (),
+        copy_fields: CopyPolicy = CopyOnly(()),
+        in_place_fields: tuple[LayoutFieldId, ...] = (),
     ) -> PageWrite:
         """Prepare and retain a private transition, returning its explicit write token."""
         self.check_page_execution()
         authorized = self.current_owned_refs(self.pin.refs)
         assert authorized == sources or (authorized.positions(sources) >= 0).all()
-        token = self.arena.prepare_transition(sources, self.pin.stream, fields=fields, copy_fields=copy_fields)
+        token = self.arena.prepare_transition(
+            sources,
+            self.pin.stream,
+            fields=fields,
+            copy_fields=copy_fields,
+            in_place_fields=in_place_fields,
+            owner_pin=self.pin if in_place_fields else None,
+        )
         self._obligations.append(_WriteAbort(token))
         return token
 
     def owned_write_slots(self, sources: StateRefs, *, copy_fields: tuple[LayoutFieldId, ...] | None) -> Slots:
         """Prepare a private transition of `sources` and return its destination slots: a row per source, a column
         per field."""
-        write = self.prepare_owned_write(sources, copy_fields=copy_fields)
+        write = self.prepare_owned_write(
+            sources, copy_fields=CopyAll() if copy_fields is None else CopyOnly(copy_fields)
+        )
         return self.arena.slot_matrix(write, write.after_refs)[1]
 
     def publish_owned_write(self, token: PageWrite) -> PagePublication:

@@ -39,7 +39,7 @@ from pllm.contracts.state_ref import LayoutId, LineageId, StateRef, VersionId
 from pllm.execution.compile_facts import BackendCompileFacts
 from pllm.execution.declaration import Call
 from pllm.execution.host_runtime import HostConfig, measured_timeline
-from pllm.execution.model_sites import EarlierInput, PatchInput, ResultInput, SiteInput, StateInput
+from pllm.execution.model_sites import EarlierInput, PatchInput, ResultInput, SiteInput, StateInput, TensorTree
 from pllm.execution.module_graph import ModuleCall
 from pllm.execution.ptts.request_state import RequestStateSelection, ResourceSelection
 from pllm.execution.ptts.slot_pools import Slots
@@ -307,7 +307,7 @@ def _site_input_shapes(
                 shape=tuple(batch.results[source.task, "value"].shape[1:]),
                 dtype=batch.results[source.task, "value"].dtype,
             )
-            if isinstance(source, ResultInput)
+            if isinstance(source, ResultInput) and source.producer is None
             else source,
         )
         for name, source in inputs
@@ -501,7 +501,7 @@ def derive_host_resources(binding: TensorDeclaration, config: HostConfig) -> Sch
     return measured_timeline(config, held, costs, ((rows, config.hidden_size),))
 
 
-SiteArgument = torch.Tensor | int | ModuleCall | Callable[[torch.Tensor], torch.Tensor]
+SiteArgument = TensorTree | int | ModuleCall | Callable[[torch.Tensor], torch.Tensor]
 
 
 def _identity(value: torch.Tensor) -> torch.Tensor:
@@ -510,7 +510,7 @@ def _identity(value: torch.Tensor) -> torch.Tensor:
 
 def meta_site_state(binding: TensorDeclaration, source: StateInput, rows: int | None) -> torch.Tensor | ModuleCall:
     """A site's state input on meta storage, for planning traces."""
-    layout = next(item.layout for item in binding.layouts.layouts if item.resource == source.resource)
+    layout = binding.logical_states[source.resource]
     return _site_value(source, tuple(meta(*field.shape, dtype=field.dtype.torch) for field in layout.fields), rows)
 
 
@@ -518,7 +518,7 @@ def seeded_site_state(
     binding: TensorDeclaration, source: StateInput, rows: int | None, seed: int
 ) -> torch.Tensor | ModuleCall:
     """A site's state input initialized on CPU from `seed`, for numerical checks."""
-    layout = next(item.layout for item in binding.layouts.layouts if item.resource == source.resource)
+    layout = binding.logical_states[source.resource]
     root = tuple(torch.zeros(field.shape, dtype=field.dtype.torch) for field in layout.fields)
     binding.initializer(str(source.resource), torch.device("cpu"), seed)((root,), (None,))
     return _site_value(source, root, rows)
@@ -538,7 +538,7 @@ def meta_site_arguments(binding: TensorDeclaration, facts: BackendCompileFacts) 
         binding,
         facts,
         partial(meta_site_state, binding),
-        lambda source: meta(rows, *source.shape, dtype=source.dtype),
+        lambda source: source.allocate(rows, "meta"),
         torch.device("meta"),
     )
 
@@ -563,7 +563,7 @@ def _site_arguments(
     binding: TensorDeclaration,
     facts: BackendCompileFacts,
     state: Callable[[StateInput, int | None], torch.Tensor | ModuleCall],
-    result: Callable[[ResultInput], torch.Tensor],
+    result: Callable[[ResultInput], TensorTree],
     device: torch.device,
 ) -> dict[str, dict[str, SiteArgument]]:
     arguments: dict[str, dict[str, SiteArgument]] = {}
@@ -574,12 +574,16 @@ def _site_arguments(
                 if isinstance(source, StateInput):
                     rows = (
                         None
-                        if rewrite.memory is not None and source == rewrite.memory.carry
+                        if rewrite.memory is not None and source in rewrite.memory.carries
                         else facts.max_admitted_lineages
                     )
                     kwargs[key] = state(source, rows)
                 elif isinstance(source, ResultInput):
-                    kwargs[key] = result(source)
+                    kwargs[key] = (
+                        result(source)
+                        if source.producer is None
+                        else source.allocate(1 if rewrite.memory is not None else facts.max_admitted_lineages, device)
+                    )
                 elif isinstance(source, EarlierInput):
                     kwargs[key] = torch.zeros(
                         (facts.max_admitted_lineages, facts.probe.hidden_size),

@@ -40,6 +40,7 @@ from pllm.execution.method_effects import (
     CustomResidual,
     Effect,
     Gradient,
+    OnLayer,
     TrainInForward,
     Write,
 )
@@ -53,7 +54,6 @@ from pllm.execution.method_inputs import (
     StateVersion,
     Value,
 )
-from pllm.execution.overlay_task import ChunkUpdate
 from pllm.execution.position_state import PositionState
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.page_bundle_planning import compile_page_bundle_plan, version_capacity
@@ -342,6 +342,8 @@ def _model_site_requirements(
             value_site |= effect.site == "value"
             if effect.state:
                 reads.add(effect.state)
+        elif isinstance(effect, OnLayer):
+            methods.append(op.name)
         elif isinstance(effect, CustomAttention):
             custom_attention = True
             methods.append(op.name)
@@ -425,7 +427,7 @@ def _decode_tail_buffer_bytes(
     math, probe = declaration.overlay_math, facts.probe
     if (
         math is None
-        or not isinstance(math.chunk, ChunkUpdate)
+        or not math.write_contract.prefix_appends
         or not graph.updates_in_forward
         or math.custom_forward
         or HiddenPhase.DECODE not in math.phases
@@ -437,7 +439,7 @@ def _decode_tail_buffer_bytes(
         max((provider.minimum_pages for provider in facts.providers), default=0),
     )
     requests = probe.max_packed_rows if probe.causal_domain is None else probe.causal_domain.requests
-    return len(math.targets) * (len(math.chunk.arguments) - 1) * (16 * pages + 24 * requests)
+    return len(math.write_contract.prefix_appends) * (16 * pages + 24 * requests)
 
 
 def _fund_attachment(

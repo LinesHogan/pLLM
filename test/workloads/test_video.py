@@ -104,8 +104,15 @@ def binding_case(*, alias=False, write_failure=False, runtime=False, missing=Non
         if missing is not None:
             b.conditional_input(("features",), publication)
         facts = backend_facts(2, pages=3)
+        from pllm.execution.storage_policy import synthesize_physical_layouts
+
+        b.finalize_layouts(*synthesize_physical_layouts(b.logical_states, {}))
         buffers = attachment_buffer_bytes(facts.probe, b.graph, b.layouts, b.effects)
         timeline = replace(timeline, reserved_bytes=(buffers,) * len(timeline.anchors))
+    else:
+        from pllm.execution.storage_policy import synthesize_physical_layouts
+
+        b.finalize_layouts(*synthesize_physical_layouts(b.logical_states, {}))
     plan = compile_page_bundle_plan(
         (b.graph, b.layouts), timeline, (PageBundleProviderFacts("video.binding@1"),), 1, 65536
     )

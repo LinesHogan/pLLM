@@ -19,6 +19,8 @@ import torch
 from pllm import _core
 from pllm.contracts.packed_rows import PackedRows
 from pllm.contracts.semantic_graph import StateResource, StateSelectionInputSource, TaskSymbol
+from pllm.contracts.tensor_layout import LayoutFieldId
+from pllm.contracts.write_contract import IN_PLACE, OVERWRITE, CopyOnly, WriteContract
 from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.state_execution import StateTaskContext
 from pllm.execution.step_capture import StepCapture
@@ -634,6 +636,26 @@ class FieldWriteExecutor:
     table: torch.Tensor | None = None
     rows: torch.Tensor | None = None
     staging: PinnedStaging = dataclass_field(default_factory=PinnedStaging)
+    write_contract: WriteContract | None = None
+
+    def contract_for(self, shapes: tuple[tuple[int, ...], ...]) -> WriteContract:
+        """Only a full physical field is an overwrite; logical slices preserve the rest of their page."""
+        return WriteContract(
+            tuple(
+                (
+                    field,
+                    OVERWRITE
+                    if all(
+                        view.offset == 0 and math.prod(view.shape) == math.prod(shapes[field])
+                        for view in self.writer.fields
+                        if view.field == field
+                    )
+                    else IN_PLACE,
+                )
+                for field in dict.fromkeys(view.field for view in self.writer.fields)
+            ),
+            resource=self.writer.resource,
+        )
 
     def resident(self, capture_bytes: int) -> int:
         """Reserve graph residency; import stores need only their table and staged values."""
@@ -662,7 +684,16 @@ class FieldWriteExecutor:
         batch, updated = self._stage(batch, selected, values)
         table = self.table
         assert table is not None
-        slots = context.owned_write_slots(batch.selection.refs.take(updated), copy_fields=None)
+        contract = self.write_contract
+        assert contract is not None
+        fields = tuple(LayoutFieldId(int(field)) for field, _ in contract.fields)
+        # Every selected full field is stored below, so no deferred claim is needed. Partial fields
+        # inherit their entire source page before the slice store; other fields remain shared.
+        copies = tuple(LayoutFieldId(int(field)) for field, mode in contract.fields if mode.requires_pre_copy)
+        write = context.prepare_owned_write(
+            batch.selection.refs.take(updated), fields=(fields,) * len(updated), copy_fields=CopyOnly(copies)
+        )
+        slots = context.arena.slot_matrix(write, write.after_refs)[1]
         with self.staging.fill(table) as destinations:
             destinations.fill(-1)
             destinations[:, : len(updated)] = slots[:, [view.field for view in writer.fields]].T
@@ -689,7 +720,9 @@ class FieldWriteExecutor:
         parent = batch
         if any(group.resource == self.writer.resource for group in batch.selection.groups):
             batch = batch.for_resource(self.writer.resource)
-        updated = tuple(batch.selection.refs.positions(parent.selection.refs.take(selected)).tolist())
+        updated: tuple[int, ...] = tuple(batch.selection.refs.positions(parent.selection.refs.take(selected)).tolist())
+        if self.write_contract is None:
+            self.write_contract = self.contract_for(tuple(tuple(field.shape) for field in batch.roots[updated[0]]))
         states = len(batch.roots) if self.capture is None else self.capture.states
         if not self.buffers or len(self.buffers[0]) != states:
             self.buffers = tuple(value.new_zeros((states, *value.shape[1:])) for value in values)

@@ -49,6 +49,7 @@ from pllm.contracts.tensor_layout import TensorDType
 from pllm.execution.compile_facts import BackendCompileFacts
 from pllm.execution.cuda_stream import CudaStreamReadiness
 from pllm.execution.ptts.page_bundle_planning import PageBundleProviderFacts
+from pllm.execution.residual_state import check_chunk_rule_equivalence as check_chunk_rule_equivalence
 from pllm.execution.runtime_facts import model_timeline
 from pllm.execution.state_execution import StateExecution
 from pllm.execution.step_input import StepInput
@@ -217,6 +218,7 @@ def run_guided_step(
 
 
 __all__ = [
+    "check_chunk_rule_equivalence",
     "CheckResult",
     "DistanceSummary",
     "DistributionResult",

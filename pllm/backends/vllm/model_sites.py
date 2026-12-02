@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 import torch
 from torch import Tensor
+from torch.utils._pytree import tree_leaves, tree_map
 from vllm.model_executor.layers.linear import LinearBase
 
 from pllm.backends.vllm.activation import VllmActivationPatch
@@ -42,11 +43,14 @@ from pllm.execution.model_sites import (
     ResidualRewrite,
     ResultInput,
     StateInput,
+    TensorTree,
     position,
     state_inputs,
 )
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.request_state import RequestStateDirectory
+from pllm.execution.residual_state import StepMemory
+from pllm.execution.residual_state_schedule import StepMemorySchedule
 from pllm.execution.site_memory import SiteMemorySchedule
 from pllm.execution.state_execution import StateTaskContext
 
@@ -131,15 +135,14 @@ class ModelSites:
         self.wave_inverse = torch.full((rows,), -1, dtype=torch.long, device=weight.device)
         self.state_inputs = state_inputs(rewrites, attention_program)
         self._memories = {
-            rewrite.name: SiteMemorySchedule(rewrite, arena, requests, rows)
+            (rewrite.name, rewrite.places[0]): (
+                StepMemorySchedule if isinstance(rewrite.memory, StepMemory) else SiteMemorySchedule
+            )(rewrite, arena, requests, rows)
             for rewrite in rewrites
             if rewrite.memory is not None
         }
         self._result_sources = tuple(dict.fromkeys(source for rewrite in rewrites for source in rewrite.results))
-        self.result_values = {
-            source: torch.zeros((rows, *source.shape), device=weight.device, dtype=source.dtype)
-            for source in self._result_sources
-        }
+        self.result_values = {source: source.allocate(rows, weight.device) for source in self._result_sources}
         self._prefetch = _prefetch_events(self._result_sources, arena)
         self.state_values: dict[StateInput, Tensor] = {}
         for source in self.state_inputs:
@@ -274,14 +277,26 @@ class ModelSites:
 
     def run_hook(self, hook: int, inputs: list[Tensor], outputs: list[Tensor]) -> None:
         """Keep orchestration opaque to Dynamo; declare only scratch and private pools writable."""
-        reads = [self._requests_of, self.wave_inverse, *self.state_values.values(), *self.result_values.values()]
-        writes = [*self.earlier_values.values()]
+        reads = [self._requests_of, self.wave_inverse, *self.state_values.values(), *tree_leaves(self.result_values)]
+        writes = [
+            *self.earlier_values.values(),
+            *tree_leaves([self.result_values[s] for s in self._result_sources if s.producer is not None]),
+        ]
         if self._activation is not None:
             reads.extend(self._activation.read_buffers)
             writes.extend(self._activation.write_buffers)
         for memory in self._memories.values():
             reads.extend((memory.table, memory.rows))
-            writes.extend(memory.pools)
+            if isinstance(memory.memory, StepMemory):
+                assert memory.memory.recurrence is not None
+                changed = dict(memory.memory.recurrence.write_contract.fields)
+                for (name, _), pool in zip(memory.memory.fields, memory.pools, strict=True):
+                    (writes if name in changed else reads).append(pool)
+            elif memory.memory.carry_written:
+                writes.extend(memory.pools)
+            else:
+                reads.append(memory.pools[0])
+                writes.extend(memory.pools[1:])
         model_site(inputs, outputs, reads, writes, hook)
 
     def _install(self, module: torch.nn.Module, hook: Forward) -> None:
@@ -297,14 +312,18 @@ class ModelSites:
         if not self.needs_step:
             return
         for source in self._result_sources:
+            if source.producer is not None:
+                continue
             value = context.results[source.task, "value"]
+            target = self.result_values[source]
+            assert isinstance(target, Tensor)
             if source in self._prefetch:
                 assert context.prefetch_stream is not None
                 with torch.cuda.stream(context.prefetch_stream):
-                    self.result_values[source][: len(value)].copy_(value)
+                    target[: len(value)].copy_(value)
                     self._prefetch[source].record(context.prefetch_stream)
             else:
-                self.result_values[source][: len(value)].copy_(value)
+                target[: len(value)].copy_(value)
         requests = tuple(dict.fromkeys(row.identity for row in rows.rows))
         # Each packed row's index into `requests`, the order request state is staged in below.
         index = {identity: position for position, identity in enumerate(requests)}
@@ -324,8 +343,10 @@ class ModelSites:
 
     def remember(self, rewrite: ResidualRewrite, stream: Tensor, branch: Tensor) -> Tensor:
         """Advance private PTTS memory through device-counted request buckets."""
-        memory = self._memories[rewrite.name]
-        invariants = tuple(self.state(source) for source in memory.memory.invariants(rewrite))
+        memory = self._memories[rewrite.name, rewrite.places[0]]
+        invariants: tuple[TensorTree, ...] = tuple(self.state(source) for source in memory.memory.invariants(rewrite))
+        if isinstance(memory.memory, StepMemory):
+            invariants = (*invariants, *(self.result(source) for source in rewrite.results))
         return memory(stream, branch, invariants)
 
     def current_rows(self, values: Tensor) -> Tensor:
@@ -336,10 +357,10 @@ class ModelSites:
         staged = self.state_values[source]
         return staged.index_select(0, self.current_rows(self._requests_of)) if source.request else staged
 
-    def result(self, source: ResultInput) -> Tensor:
+    def result(self, source: ResultInput) -> TensorTree:
         if source in self._prefetch:
             torch.cuda.current_stream().wait_event(self._prefetch[source])
-        return self.current_rows(self.result_values[source])
+        return tree_map(self.current_rows, self.result_values[source])
 
     def earlier(self, source: EarlierInput) -> Tensor:
         return self.current_rows(self.earlier_values[source])
@@ -366,6 +387,15 @@ class ModelSites:
     def keep(self, source: EarlierInput, values: Tensor) -> None:
         """Copy the current rows' value at an earlier place for methods later in this forward."""
         self.store_rows(self.earlier_values[source], values)
+
+    def produce(self, place: Place | None) -> None:
+        """Evaluate auxiliary results after the source residual has been retained."""
+        if place is None or place[0] != "mlp":
+            return
+        for source in self._result_sources:
+            producer = source.producer
+            if producer is not None and producer.source_layer == place[1]:
+                tree_map(self.store_rows, self.result_values[source], producer.call(self))
 
     def frozen(self, start: int, stop: int, hidden: Tensor) -> None:
         """Seed skipped layers' readouts with the frozen stream before computed rows overwrite them."""
@@ -503,6 +533,8 @@ class SublayerBoundary:
                 self._normalize(normed, torch.zeros_like(normed))
         for source in self.keeps:
             self.sites.keep(source, residual)
+        if self.before is not None:
+            self.sites.produce(self.before)
 
     def _normalize(self, branch: Tensor, stream: Tensor) -> None:
         normed, residual = self.norm(branch, stream)
@@ -579,6 +611,7 @@ class SublayerBoundary:
         """Publish a completed stream even when a slice ends before the next norm runs."""
         for source in self.keeps:
             self.sites.keep(source, stream)
+        self.sites.produce(self.before)
         residual = self.taps[1]
         if residual is not None:
             residual.copy(stream)

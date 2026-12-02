@@ -613,6 +613,9 @@ def test_layer_route_aot_functionalization_and_unvisited_tap_provenance_cpu() ->
 
             model_site(inputs, outputs, [self._requests_of], [], hook)
 
+        def produce(self, place: object) -> None:
+            return None
+
     dummy = DummySites()
     boundary = SublayerBoundary(
         dummy,  # type: ignore[arg-type]

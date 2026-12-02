@@ -8,10 +8,12 @@ norm modules and value projections and asks `SiteValues` for their inputs at eve
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from math import prod
 from typing import TYPE_CHECKING, Literal, Protocol
 
 import torch
+from torch.utils._pytree import tree_leaves, tree_map
 
 from pllm.contracts.parameter_overlay import FieldView
 from pllm.contracts.semantic_graph import StateResource, TaskSymbol
@@ -20,12 +22,15 @@ from pllm.execution.overlay_task import ChunkUpdate
 
 if TYPE_CHECKING:
     from pllm.execution.attention_methods import AttentionProgram
+    from pllm.execution.residual_state import StepMemory
 
 # Where a method applies: one sublayer's residual add (attention or MLP), both of a layer's adds, the value rows
 # attention reads and caches, or the stream entering the model's final norm.
 Site = Literal["attention", "mlp", "both", "value", "final"]
 # One owned place: the residual add after a layer's attention or MLP, a layer's value rows, or the final stream.
 Place = tuple[Literal["attention", "mlp", "value", "final"], int]
+# A tensor or nested container of tensors returned by an auxiliary producer or pre-forward task.
+TensorTree = torch.Tensor | tuple["TensorTree", ...] | list["TensorTree"] | dict[str, "TensorTree"]
 
 
 class SiteValues(Protocol):
@@ -34,7 +39,7 @@ class SiteValues(Protocol):
 
     def state(self, source: StateInput) -> torch.Tensor: ...
     def earlier(self, source: EarlierInput) -> torch.Tensor: ...
-    def result(self, source: ResultInput) -> torch.Tensor: ...
+    def result(self, source: ResultInput) -> TensorTree: ...
     def patch(self, source: PatchInput, layer: int) -> Callable[[torch.Tensor], torch.Tensor]: ...
     def patch_into(self, source: PatchInput, layer: int, target: torch.Tensor) -> None: ...
 
@@ -105,14 +110,45 @@ def activation_write(x: torch.Tensor, y: torch.Tensor, patch: Callable[[torch.Te
 
 @dataclass(frozen=True, slots=True)
 class ResultInput:
-    """A read-only method's pre-forward result, aligned to the model's scheduled rows."""
+    """A read-only pre-forward or earlier-layer result, aligned to scheduled rows."""
 
     task: TaskSymbol
     shape: tuple[int, ...] = ()
     dtype: torch.dtype = torch.float32
+    producer: LayerComputation | None = None
+    template: TensorTree | None = field(default=None, compare=False, hash=False, repr=False)
 
-    def value(self, values: SiteValues, depth: int) -> torch.Tensor:
+    @property
+    def row_bytes(self) -> int:
+        if self.template is None:
+            return prod(self.shape) * self.dtype.itemsize
+        return sum(value.numel() * value.element_size() for value in tree_leaves(self.template))
+
+    def allocate(self, rows: int, device: torch.device | str) -> TensorTree:
+        """Allocate token buffers with the auxiliary result's tensor structure."""
+        if self.template is None:
+            return torch.zeros((rows, *self.shape), dtype=self.dtype, device=device)
+
+        def allocate_tensor(value: torch.Tensor) -> torch.Tensor:
+            return torch.zeros((rows, *value.shape[1:]), dtype=value.dtype, device=device)
+
+        return tree_map(allocate_tensor, self.template)
+
+    def value(self, values: SiteValues, depth: int) -> TensorTree:
         return values.result(self)
+
+
+@dataclass(frozen=True, slots=True)
+class LayerComputation:
+    """A pure auxiliary evaluated after its source layer, once per scheduled row batch."""
+
+    function: Callable[..., TensorTree]
+    inputs: tuple[tuple[str, StateInput | EarlierInput | DepthInput], ...]
+    source_layer: int
+    target_layer: int
+
+    def call(self, values: SiteValues) -> TensorTree:
+        return self.function(**{name: source.value(values, self.source_layer) for name, source in self.inputs})
 
 
 SiteInput = StateInput | DepthInput | EarlierInput | PatchInput | ResultInput
@@ -153,7 +189,7 @@ class ResidualRewrite:
     read_inputs: tuple[tuple[str, SiteInput], ...] = ()
     streams: int = 1
     # A stateful method's per-request memory; its write then returns (stream, next carry) for one chunk.
-    memory: SiteMemory | None = None
+    memory: SiteMemory | StepMemory | None = None
 
     def depth(self, place: Place) -> int:
         kind, layer = place
@@ -175,13 +211,27 @@ class ResidualRewrite:
 
     @property
     def results(self) -> tuple[ResultInput, ...]:
-        """The pre-forward values the write or read method consumes."""
+        """The pre-forward and earlier-layer values the write or read method consumes."""
         return tuple(source for _, source in (*self.inputs, *self.read_inputs) if isinstance(source, ResultInput))
 
     @property
     def earlier(self) -> tuple[EarlierInput, ...]:
         """Every earlier value of the forward the methods read; the backend keeps a copy of each."""
-        return tuple(source for _, source in (*self.inputs, *self.read_inputs) if isinstance(source, EarlierInput))
+        return (
+            tuple(source for _, source in (*self.inputs, *self.read_inputs) if isinstance(source, EarlierInput))
+            + tuple(
+                source
+                for result in self.results
+                if result.producer is not None
+                for _, source in result.producer.inputs
+                if isinstance(source, EarlierInput)
+            )
+            + tuple(
+                EarlierInput("residual", result.producer.source_layer)
+                for result in self.results
+                if result.producer is not None
+            )
+        )
 
     def check_order(self) -> None:
         """A method reads only values the forward has computed before it runs at each of its places."""
@@ -211,6 +261,12 @@ class SiteMemory:
     # The fields of the unfinished chunk: its streams, branch outputs and length.
     pending: tuple[FieldView, FieldView, FieldView]
     chunk: int
+    field_name: str = "carry"
+    carry_written: bool = True
+
+    @property
+    def carries(self) -> tuple[StateInput, ...]:
+        return (self.carry,)
 
     def invariants(self, rewrite: ResidualRewrite) -> tuple[StateInput, ...]:
         """The instance state the method reads besides its carry, passed to every chunk unchanged."""
@@ -241,6 +297,10 @@ class MemoryStep:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         values = _ChunkValues(self.memory.carry, carry, dict(zip(self.invariants, invariants, strict=True)))
         stream, updated = self.rewrite.call_write(self.place, values, x, y)
+        if isinstance(updated, dict):
+            from pllm.execution.residual_state import merge_state
+
+            updated = merge_state({self.memory.field_name: carry}, updated)[self.memory.field_name]
         return updated, stream
 
 
@@ -258,7 +318,7 @@ class _ChunkValues:
     def earlier(self, source: EarlierInput) -> torch.Tensor:
         raise AssertionError("stateful custom residuals read no earlier values")
 
-    def result(self, source: ResultInput) -> torch.Tensor:
+    def result(self, source: ResultInput) -> TensorTree:
         raise AssertionError("stateful custom residuals read no method results")
 
     def patch(self, source: PatchInput, layer: int) -> Callable[[torch.Tensor], torch.Tensor]:
@@ -327,13 +387,21 @@ def state_inputs(
     rewrites: tuple[ResidualRewrite, ...], attention_program: AttentionProgram | None
 ) -> tuple[StateInput, ...]:
     """The states residual methods and attention methods read, excluding request memories' own carries."""
-    carries = {rewrite.memory.carry for rewrite in rewrites if rewrite.memory is not None}
+    carries = {source for rewrite in rewrites if rewrite.memory is not None for source in rewrite.memory.carries}
     sources = [
         source
         for rewrite in rewrites
         for _, source in (*rewrite.inputs, *rewrite.read_inputs)
         if isinstance(source, StateInput) and source not in carries
     ]
+    sources.extend(
+        source
+        for rewrite in rewrites
+        for result in rewrite.results
+        if result.producer is not None
+        for _, source in result.producer.inputs
+        if isinstance(source, StateInput)
+    )
     if attention_program is not None:
         sources.extend(
             source

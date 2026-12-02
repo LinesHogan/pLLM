@@ -17,6 +17,9 @@ from pllm.config import (
     KVOffload as KVOffload,
     ModelConfig as ModelConfig,
 )
+from pllm.contracts.write_contract import (
+    op_contract as op_contract,
+)
 from pllm.execution.declaration import Dimensions as Dimensions
 from pllm.execution.scan import scan as scan
 from pllm.explanation import explain as explain
@@ -57,6 +60,7 @@ from pllm.usage import (
     layer_logits as layer_logits,
     module as module,
     on as on,
+    on_layer as on_layer,
     operand as operand,
     parameter as parameter,
     residual as residual,
@@ -108,6 +112,7 @@ def make_async_llm(config: ModelConfig, *, workload: Workload | None = None) -> 
 
 
 __all__ = [
+    "op_contract",
     "make_llm",
     "make_async_llm",
     "explain",
@@ -115,6 +120,7 @@ __all__ = [
     "custom_forward",
     "cfg",
     "custom_residual",
+    "on_layer",
     "custom_attention",
     "attention",
     "depth",

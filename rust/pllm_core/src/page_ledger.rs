@@ -108,6 +108,7 @@ struct Pages {
     slots: Vec<i64>,
     generations: Vec<i64>,
     readiness: Vec<i64>,
+    mutated: Vec<bool>,
     written: Option<Vec<bool>>,
     // The fields these pages hold; a pin holds only its table's pinned fields.
     held: Vec<bool>,
@@ -143,6 +144,12 @@ impl Pages {
 struct Write {
     targets: Vec<Pages>,
     sources: Vec<Pages>,
+}
+
+fn reused_slot(src: &Pages, dst: &Pages, row_idx: usize, field: usize, width: usize) -> Option<i64> {
+    let idx = row_idx * width + field;
+    let written = dst.written.as_ref()?;
+    (written[idx] && src.slots[idx] == dst.slots[idx]).then_some(src.slots[idx])
 }
 
 struct Pin {
@@ -211,6 +218,7 @@ impl Arena {
                     slots: Vec::new(),
                     generations: Vec::new(),
                     readiness: Vec::new(),
+                    mutated: Vec::new(),
                     written: None,
                     held: vec![true; table.pinned.len()],
                 };
@@ -242,6 +250,7 @@ impl Arena {
             group.slots.extend_from_slice(&entry.slots);
             group.generations.extend_from_slice(&entry.generations);
             group.readiness.push(entry.readiness);
+            group.mutated.push(false);
         } else {
             assert!(!latest);
             let (held, position) = self
@@ -259,6 +268,9 @@ impl Arena {
             group
                 .readiness
                 .push(held.readiness.get(position).copied().unwrap_or(0));
+            group
+                .mutated
+                .push(held.mutated.get(position).copied().unwrap_or(false));
         }
     }
 
@@ -376,42 +388,85 @@ impl Arena {
         Ok(())
     }
 
+    fn owner_pin_hold(&self, owner_pin: Option<i64>, resource: usize, field: usize, slot: i64) -> i64 {
+        let Some(pin) = owner_pin.and_then(|id| self.pins.get(&id)) else {
+            return 0;
+        };
+        let mut count = 0i64;
+        for group in &pin.pages {
+            if group.resource != resource || !group.held[field] {
+                continue;
+            }
+            let width = group.held.len();
+            for row in 0..group.rows.len() {
+                if group.slots[row * width + field] == slot {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn can_reuse_in_place(
+        &self,
+        pool: &Pool,
+        owner_pin: Option<i64>,
+        resource: usize,
+        field: usize,
+        slot: i64,
+    ) -> bool {
+        let own = self.owner_pin_hold(owner_pin, resource, field, slot);
+        own <= 1 && pool.holder_count(field, slot as usize) == 1 + own
+    }
+
     fn prepare_transition(
         &mut self,
         pools: &mut [&mut Pool],
         refs: &Refs<'_>,
         fields: Option<(&[i64], &[i64])>,
         copy_fields: Option<&[i64]>,
+        in_place_fields: &[i64],
+        owner_pin: Option<i64>,
     ) -> PyResult<Prepared> {
         let sources = self.select(refs, true);
         let masks = self.write_masks(&sources, refs, fields);
+        let mut reusables = Vec::with_capacity(sources.len());
         for (group, mask) in sources.iter().zip(&masks) {
             let pool = &pools[group.resource];
             assert!(group
                 .rows
                 .iter()
                 .all(|&row| !self.tables[group.resource].rows[row].writing));
+            let mut reusable = vec![false; mask.len()];
             for field in 0..pool.width {
-                let count = mask
-                    .iter()
-                    .skip(field)
-                    .step_by(pool.width)
-                    .filter(|&&v| v)
-                    .count();
+                let allow = in_place_fields.contains(&(field as i64));
+                let mut count = 0usize;
+                for i in (field..mask.len()).step_by(pool.width) {
+                    if !mask[i] {
+                        continue;
+                    }
+                    if allow && self.can_reuse_in_place(pool, owner_pin, group.resource, field, group.slots[i]) {
+                        reusable[i] = true;
+                    } else {
+                        count += 1;
+                    }
+                }
                 if pool.free_count(field) < count {
                     return Err(PageCapacity::new_err(
                         "page capacity is unavailable without waiting",
                     ));
                 }
             }
+            reusables.push(reusable);
         }
         let mut targets = Vec::new();
         let mut waits = Vec::new();
-        for (group, mask) in sources.iter().zip(masks) {
+        for ((group, mask), reusable) in sources.iter().zip(masks).zip(reusables) {
             let resource = group.resource;
             targets.push(transition_pages(
                 group,
                 mask,
+                &reusable,
                 &mut self.tables[resource],
                 pools[resource],
                 &mut waits,
@@ -475,11 +530,48 @@ impl Arena {
         }
     }
 
+    fn for_held_slot_mut(
+        &mut self,
+        resource: usize,
+        field: usize,
+        slot: i64,
+        mut apply: impl FnMut(&mut Pages, usize),
+    ) {
+        for group in self
+            .pins
+            .values_mut()
+            .flat_map(|pin| &mut pin.pages)
+            .chain(self.releases.values_mut().flat_map(|rel| &mut rel.pages))
+        {
+            if group.resource != resource || !group.held[field] {
+                continue;
+            }
+            let width = group.held.len();
+            for pos in 0..group.refs.len() {
+                if group.slots[pos * width + field] == slot {
+                    apply(group, pos);
+                }
+            }
+        }
+    }
+
     fn publish(&mut self, pools: &mut [&mut Pool], id: i64, completion: i64) {
         let write = self
             .writes
             .remove(&id)
             .expect("publish each issued write once");
+        for (src, dst) in write.sources.iter().zip(&write.targets) {
+            let width = pools[src.resource].width;
+            for i in 0..src.rows.len() {
+                for field in 0..width {
+                    if let Some(slot) = reused_slot(src, dst, i, field, width) {
+                        self.for_held_slot_mut(src.resource, field, slot, |group, pos| {
+                            group.mutated[pos] = true;
+                        });
+                    }
+                }
+            }
+        }
         for target in &write.targets {
             let table = &mut self.tables[target.resource];
             target.hold(table, pools[target.resource]);
@@ -513,6 +605,25 @@ impl Arena {
             .writes
             .remove(&id)
             .expect("abort each issued write once");
+        if completion != 0 {
+            for (src, dst) in write.sources.iter().zip(&write.targets) {
+                let width = pools[src.resource].width;
+                for (i, &row) in src.rows.iter().enumerate() {
+                    let mut any_reused = false;
+                    for field in 0..width {
+                        if let Some(slot) = reused_slot(src, dst, i, field, width) {
+                            any_reused = true;
+                            self.for_held_slot_mut(src.resource, field, slot, |group, pos| {
+                                group.readiness[pos] = completion;
+                            });
+                        }
+                    }
+                    if any_reused {
+                        self.tables[src.resource].rows[row].readiness = completion;
+                    }
+                }
+            }
+        }
         for group in write.targets.iter().chain(&write.sources) {
             for &row in &group.rows {
                 self.tables[group.resource].rows[row].writing = false;
@@ -525,10 +636,62 @@ impl Arena {
         }
     }
 
-    fn pin(&mut self, pools: &mut [&mut Pool], refs: &Refs<'_>, stream: i64) -> (i64, Vec<i64>) {
+    fn has_in_place_write(&self, resource: usize, row: usize, slot: i64, field: usize) -> bool {
+        self.writes.values().any(|write| {
+            write
+                .sources
+                .iter()
+                .zip(&write.targets)
+                .filter(|(src, _)| src.resource == resource)
+                .any(|(src, dst)| {
+                    let Some(written) = dst.written.as_ref() else {
+                        return false;
+                    };
+                    let width = src.held.len();
+                    src.rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &r)| r == row)
+                        .any(|(i, _)| {
+                            let idx = i * width + field;
+                            written[idx] && src.slots[idx] == slot && dst.slots[idx] == slot
+                        })
+                })
+        })
+    }
+
+    fn pin(
+        &mut self,
+        pools: &mut [&mut Pool],
+        refs: &Refs<'_>,
+        stream: i64,
+    ) -> PyResult<(i64, Vec<i64>)> {
         let mut groups = self.select(refs, false);
         for group in &mut groups {
-            group.held.clone_from(&self.tables[group.resource].pinned);
+            if group.mutated.iter().any(|&m| m) {
+                return Err(PyRuntimeError::new_err(
+                    "cannot pin an earlier version whose slot was reused in place",
+                ));
+            }
+            let pinned = &self.tables[group.resource].pinned;
+            let width = pinned.len();
+            for (i, &row) in group.rows.iter().enumerate() {
+                for (field, &is_pinned) in pinned.iter().enumerate() {
+                    if is_pinned
+                        && self.has_in_place_write(
+                            group.resource,
+                            row,
+                            group.slots[i * width + field],
+                            field,
+                        )
+                    {
+                        return Err(PyRuntimeError::new_err(
+                            "cannot pin a version while an in-place write is modifying its slot",
+                        ));
+                    }
+                }
+            }
+            group.held.clone_from(pinned);
         }
         let events = unique_events(groups.iter().flat_map(|p| p.readiness.iter().copied()));
         for group in &groups {
@@ -543,7 +706,7 @@ impl Arena {
                 stream,
             },
         );
-        (id, events)
+        Ok((id, events))
     }
 
     fn release_pin(
@@ -676,6 +839,7 @@ fn admit_pages(
         resource,
         slots: vec![0; refs.len() * pool.width],
         generations: vec![0; refs.len() * pool.width],
+        mutated: vec![false; refs.len()],
         written: Some(vec![true; refs.len() * pool.width]),
         held: vec![true; pool.width],
         refs,
@@ -696,6 +860,7 @@ fn admit_pages(
 fn transition_pages(
     source: &Pages,
     mask: Vec<bool>,
+    reusable: &[bool],
     table: &mut Table,
     pool: &mut Pool,
     waits: &mut Vec<i64>,
@@ -706,10 +871,15 @@ fn transition_pages(
         state.version += 1;
     }
     for field in 0..pool.width {
-        let indices: Vec<_> = (0..source.rows.len())
+        // Decide before taking the transition's own source and target holds.
+        let (reused, indices): (Vec<_>, Vec<_>) = (0..source.rows.len())
             .map(|i| i * pool.width + field)
             .filter(|&i| mask[i])
-            .collect();
+            .partition(|&i| reusable[i]);
+        // The cloned target already has the source slot and generation.
+        let reused_slots: Vec<_> = reused.iter().map(|&i| source.slots[i]).collect();
+        waits.extend(pool.slot_events(field, &reused_slots));
+        pool.share(field, &reused_slots);
         let (slots, generations, events) = pool.allocate(field, indices.len())?;
         waits.extend(events);
         for ((&index, &slot), &generation) in indices.iter().zip(&slots).zip(&generations) {
@@ -927,7 +1097,7 @@ impl PageLedger {
         Ok(self.prepared(py, prepared))
     }
 
-    #[pyo3(signature = (refs, fields, copy_fields, completed))]
+    #[pyo3(signature = (refs, fields, copy_fields, completed, in_place_fields=None, owner_pin=None))]
     fn prepare_transition<'py>(
         &mut self,
         py: Python<'py>,
@@ -935,7 +1105,14 @@ impl PageLedger {
         fields: Option<(PyReadonlyArray1<'py, i64>, PyReadonlyArray1<'py, i64>)>,
         copy_fields: Option<PyReadonlyArray1<'py, i64>>,
         completed: PyReadonlyArray1<'py, i64>,
+        in_place_fields: Option<PyReadonlyArray1<'py, i64>>,
+        owner_pin: Option<i64>,
     ) -> PyResult<PreparedOutput<'py>> {
+        let in_place_fields = in_place_fields
+            .as_ref()
+            .map(column)
+            .transpose()?
+            .unwrap_or(&[]);
         let refs = Refs::read(&refs)?;
         let fields = fields
             .as_ref()
@@ -948,7 +1125,7 @@ impl PageLedger {
                 for pool in pools.iter_mut() {
                     pool.collect(completed);
                 }
-                arena.prepare_transition(pools, &refs, fields, copy_fields)
+                arena.prepare_transition(pools, &refs, fields, copy_fields, in_place_fields, owner_pin)
             })
         })?;
         Ok(self.prepared(py, prepared))
@@ -986,7 +1163,7 @@ impl PageLedger {
         let refs = Refs::read(&refs)?;
         let (id, waits) = self.with_pools(py, |arena, pools| {
             py.allow_threads(|| arena.pin(pools, &refs, stream))
-        });
+        })?;
         Ok((id, waits.into_pyarray(py)))
     }
 
@@ -1188,6 +1365,7 @@ impl PageLedger {
                             .flat_map(|&r| t.rows[r].generations.iter().copied())
                             .collect(),
                         readiness: rows.iter().map(|&r| t.rows[r].readiness).collect(),
+                        mutated: vec![false; rows.len()],
                         rows,
                         written: None,
                         held: vec![true; t.pinned.len()],
@@ -1220,4 +1398,210 @@ impl PageLedger {
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PageLedger>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(pinned: bool, capacity: usize) -> (Arena, Pool) {
+        let mut arena = Arena {
+            tables: vec![Table {
+                layout: 0,
+                max_lineages: 2,
+                mutable: false,
+                pinned: vec![pinned],
+                rows: (0..capacity).map(|_| Row::default()).collect(),
+                row_of: HashMap::new(),
+            }],
+            writes: BTreeMap::new(),
+            pins: BTreeMap::new(),
+            releases: BTreeMap::new(),
+            next_lineage: 1,
+            next_operation: 1,
+            next_pin: 1,
+            next_release: 1,
+            admission_failures: 0,
+        };
+        let mut pool = Pool::new(vec![capacity]);
+        let admission = arena.prepare_admission(&mut [&mut pool], &[0]).unwrap();
+        arena.publish(&mut [&mut pool], admission.id, 0);
+        (arena, pool)
+    }
+
+    fn refs(version: &[i64]) -> Refs<'_> {
+        Refs {
+            layouts: &[0],
+            lineages: &[1],
+            versions: version,
+            rows: None,
+        }
+    }
+
+    #[test]
+    fn sole_owner_reuse_balances_publish_abort_and_waits_without_free_capacity() {
+        let (mut arena, mut pool) = fixture(true, 1);
+        let slot = arena.tables[0].rows[0].slots[0];
+        let generation = arena.tables[0].rows[0].generations[0];
+        for (version, abort, completion) in [(0, false, 11), (1, true, 12), (1, false, 13)] {
+            let prepared = arena
+                .prepare_transition(&mut [&mut pool], &refs(&[version]), None, None, &[0], None)
+                .unwrap();
+            assert_eq!(prepared.copies.len(), 1);
+            assert_eq!(prepared.copies[0].source, vec![slot]);
+            assert_eq!(prepared.copies[0].target, vec![slot]);
+            assert_eq!(
+                arena.writes[&prepared.id].targets[0].generations,
+                vec![generation]
+            );
+            if completion > 11 {
+                assert!(prepared.waits.contains(&(completion - 1)));
+            }
+            assert!(!pool.is_sole_owner(0, slot as usize));
+            if abort {
+                arena.abort(&mut [&mut pool], prepared.id, completion);
+                let (reader, waits) = arena
+                    .pin(&mut [&mut pool], &refs(&[version]), 99)
+                    .unwrap();
+                assert!(waits.contains(&completion));
+                arena.release_pin(&mut [&mut pool], reader, 0, false, 99);
+            } else {
+                arena.publish(&mut [&mut pool], prepared.id, completion);
+            }
+            assert!(pool.is_sole_owner(0, slot as usize));
+            assert_eq!(pool.free_count(0), 0);
+            assert_eq!(arena.tables[0].rows[0].owners, 1);
+            assert_eq!(arena.tables[0].rows[0].generations, vec![generation]);
+        }
+    }
+
+    #[test]
+    fn exact_reader_pin_forks_but_writer_only_pin_allows_reuse() {
+        for pinned in [true, false] {
+            let (mut arena, mut pool) = fixture(pinned, 3);
+            let slot = arena.tables[0].rows[0].slots[0];
+            let (pin, _) = arena.pin(&mut [&mut pool], &refs(&[0]), 0).unwrap();
+            let prepared = arena
+                .prepare_transition(&mut [&mut pool], &refs(&[0]), None, None, &[0], None)
+                .unwrap();
+            assert_eq!(prepared.copies[0].source == prepared.copies[0].target, !pinned);
+            arena.publish(&mut [&mut pool], prepared.id, 0);
+            arena.release_pin(&mut [&mut pool], pin, 0, false, 0);
+            let current = arena.tables[0].rows[0].slots[0];
+            assert_eq!(current == slot, !pinned);
+            assert!(pool.is_sole_owner(0, current as usize));
+            assert_eq!(pool.free_count(0), 2);
+        }
+    }
+
+    #[test]
+    fn owner_pin_allows_reuse_unless_external_pin_also_holds() {
+        let (mut arena, mut pool) = fixture(true, 3);
+        let slot = arena.tables[0].rows[0].slots[0];
+        let generation = arena.tables[0].rows[0].generations[0];
+        let (owner_pin, _) = arena.pin(&mut [&mut pool], &refs(&[0]), 0).unwrap();
+        let prepared = arena
+            .prepare_transition(&mut [&mut pool], &refs(&[0]), None, None, &[0], Some(owner_pin))
+            .unwrap();
+        assert_eq!(prepared.copies[0].source, vec![slot]);
+        assert_eq!(prepared.copies[0].target, vec![slot]);
+        assert!(arena.pin(&mut [&mut pool], &refs(&[0]), 0).is_err());
+        arena.publish(&mut [&mut pool], prepared.id, 0);
+        // Even after publication, the overwritten v0 held by owner_pin cannot be re-pinned.
+        assert!(arena.pin(&mut [&mut pool], &refs(&[0]), 0).is_err());
+        arena.release_pin(&mut [&mut pool], owner_pin, 0, false, 0);
+        assert!(pool.is_sole_owner(0, slot as usize));
+        assert_eq!(arena.tables[0].rows[0].generations, vec![generation]);
+
+        let (owner_pin_2, _) = arena.pin(&mut [&mut pool], &refs(&[1]), 0).unwrap();
+        let (external_pin, _) = arena.pin(&mut [&mut pool], &refs(&[1]), 0).unwrap();
+        let forked = arena
+            .prepare_transition(&mut [&mut pool], &refs(&[1]), None, None, &[0], Some(owner_pin_2))
+            .unwrap();
+        assert_ne!(forked.copies[0].source, forked.copies[0].target);
+        arena.publish(&mut [&mut pool], forked.id, 0);
+        arena.release_pin(&mut [&mut pool], owner_pin_2, 0, false, 0);
+        arena.release_pin(&mut [&mut pool], external_pin, 0, false, 0);
+        assert_eq!(pool.free_count(0), 2);
+    }
+
+    #[test]
+    fn historical_pin_tracks_slot_mutation_across_unchanged_version_and_abort_fences() {
+        // Case 1: v0 pinned -> v1 leaves field unchanged -> v2 reuses physical slot in place -> v0 cannot be re-pinned.
+        let (mut arena, mut pool) = fixture(true, 3);
+        let (pin_v0, _) = arena.pin(&mut [&mut pool], &refs(&[0]), 1).unwrap();
+        let noop_v1 = arena
+            .prepare_transition(
+                &mut [&mut pool],
+                &refs(&[0]),
+                Some((&[0, 0], &[])),
+                None,
+                &[],
+                None,
+            )
+            .unwrap();
+        arena.publish(&mut [&mut pool], noop_v1.id, 11);
+        let reuse_v2 = arena
+            .prepare_transition(
+                &mut [&mut pool],
+                &refs(&[1]),
+                None,
+                None,
+                &[0],
+                Some(pin_v0),
+            )
+            .unwrap();
+        assert_eq!(reuse_v2.copies[0].source, reuse_v2.copies[0].target);
+        arena.publish(&mut [&mut pool], reuse_v2.id, 12);
+        assert!(arena.pin(&mut [&mut pool], &refs(&[0]), 2).is_err());
+        arena.release_pin(&mut [&mut pool], pin_v0, 0, false, 1);
+
+        // Case 2: v0 pinned -> in-place write aborted with event 22 -> COW publishes v1 -> pin(v0) still waits on 22.
+        let (mut arena2, mut pool2) = fixture(true, 3);
+        let (hold_v0, _) = arena2.pin(&mut [&mut pool2], &refs(&[0]), 1).unwrap();
+        let aborted = arena2
+            .prepare_transition(
+                &mut [&mut pool2],
+                &refs(&[0]),
+                None,
+                None,
+                &[0],
+                Some(hold_v0),
+            )
+            .unwrap();
+        arena2.abort(&mut [&mut pool2], aborted.id, 22);
+        let cow = arena2
+            .prepare_transition(&mut [&mut pool2], &refs(&[0]), None, None, &[], None)
+            .unwrap();
+        arena2.publish(&mut [&mut pool2], cow.id, 33);
+        let (late_v0, waits) = arena2.pin(&mut [&mut pool2], &refs(&[0]), 4).unwrap();
+        assert!(waits.contains(&22));
+        arena2.release_pin(&mut [&mut pool2], late_v0, 0, false, 4);
+        arena2.release_pin(&mut [&mut pool2], hold_v0, 0, false, 1);
+    }
+
+    #[test]
+    fn shared_lineage_forks_while_an_unshared_row_reuses() {
+        let (mut arena, mut pool) = fixture(true, 4);
+        let admission = arena.prepare_admission(&mut [&mut pool], &[0]).unwrap();
+        arena.publish(&mut [&mut pool], admission.id, 0);
+        let old = arena.tables[0].rows[1].slots[0];
+        let shared = arena.tables[0].rows[0].slots[0];
+        pool.release(&[old], &[true], 0);
+        pool.share(0, &[shared]);
+        arena.tables[0].rows[1].slots[0] = shared;
+        arena.tables[0].rows[1].generations[0] = arena.tables[0].rows[0].generations[0];
+        let prepared = arena
+            .prepare_transition(&mut [&mut pool], &refs(&[0]), None, None, &[0], None)
+            .unwrap();
+        assert_ne!(prepared.copies[0].source, prepared.copies[0].target);
+        arena.publish(&mut [&mut pool], prepared.id, 0);
+        assert!(pool.is_sole_owner(0, shared as usize));
+        let next = arena
+            .prepare_transition(&mut [&mut pool], &refs(&[1]), None, None, &[0], None)
+            .unwrap();
+        assert_eq!(next.copies[0].source, next.copies[0].target);
+        arena.abort(&mut [&mut pool], next.id, 0);
+        assert_eq!(pool.free_count(0), 2);
+    }
 }

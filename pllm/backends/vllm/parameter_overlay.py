@@ -350,7 +350,9 @@ class ProjectionReader:
         self.decode: DecodeOverlay | None = None
         self.programs: dict[int, Callable[..., tuple[torch.Tensor, ...]]] = {}
         ports = (requests if math is not None else rows) if pinned and not static_instance else 0
-        self.pools = [view.read(arena.field_pool(binding.resource, view.field), pooled=True) for view in binding.fields]
+        self.pools = [
+            view.read(arena.pools[binding.resource].dense_pool(view.field), pooled=True) for view in binding.fields
+        ]
         if static_instance:
             self.table = torch.zeros(1 if install_hook else 0, device=embedding.device, dtype=torch.long)
         else:
@@ -827,7 +829,7 @@ class ParameterOverlay:
             pools = storage.leased_tensors[target * width : (target + 1) * width]
             invariants = {
                 name: (
-                    view := views[target].read(arena.field_pool(resource, views[target].field), pooled=True)[0],
+                    view := views[target].read(arena.pools[resource].dense_pool(views[target].field), pooled=True)[0],
                     view if resource in immutable else view.clone(),
                 )[1]
                 for name, (resource, views) in math.invariants.items()

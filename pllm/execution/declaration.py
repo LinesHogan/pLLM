@@ -101,6 +101,8 @@ class LayoutField:
     dtype: TensorDType | Callable[[Dimensions], TensorDType] = TensorDType.FLOAT32
     alignment: int = 16
     shard: FieldShard | None = None
+    sparse_dim: int | None = None
+    dense: bool = False
 
 
 @dataclass(frozen=True, slots=True)

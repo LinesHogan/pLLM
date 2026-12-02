@@ -100,14 +100,14 @@ host copy volume).
 ### `pllm.residual`
 
 ```text
-pllm.residual(layer: 'int | Callable[[Any], int]', *, after: "Literal['layer', 'attention']" = 'layer', tokens: "Literal['decode', 'prefill', 'all']" = 'decode') -> 'Any'
+pllm.residual(layer: 'int | Callable[[Any], int] | None' = None, *, after: "Literal['layer', 'attention']" = 'layer', tokens: "Literal['decode', 'prefill', 'all']" = 'decode') -> 'Any'
 ```
 
 The residual stream after decoder layer `layer` (negative from the end): the embedding plus every earlier
 sublayer's output, which the next sublayer normalizes. This is what steering vectors, sparse autoencoders and the
 logit lens read; pllm.hidden(layer) is only the layer's MLP output before it is added to this stream.
 after="attention" reads the stream between the layer's attention and its MLP. Rows are chosen by `tokens` as in
-pllm.hidden.
+pllm.hidden. Inside @pllm.on_layer, omit layer to read the source layer's stream for every scheduled token.
 
 ### `pllm.final_hidden`
 
@@ -303,7 +303,7 @@ One model-hidden vector per KV allocation block, initialized at token zero.
 ### `pllm.Field`
 
 ```text
-pllm.Field(shape: 'tuple[int, ...] | Callable[[int, int], tuple[int, ...]]', dtype: "torch.dtype | Literal['auto']" = 'auto')
+pllm.Field(shape: 'tuple[int, ...] | Callable[[int, int], tuple[int, ...]]', dtype: "torch.dtype | Literal['auto']" = 'auto', sparse_dim: 'int | None' = None, dense: 'bool' = False)
 ```
 
 A state field with an explicit dtype, or a shape computed from a projection's (in_features, out_features);
@@ -439,6 +439,17 @@ pllm.write(*, state: 'str', fields: 'tuple[str, ...]') -> 'Callable[[F], F]'
 ```
 
 Atomically publish a tuple of computed fields; request values have a leading request axis.
+
+### `pllm.op_contract`
+
+```text
+pllm.op_contract(*, writes: 'WriteKind | Mapping[str, WriteKind]', when: 'str | None' = None, dim: 'int' = 0, max_writes: 'int | None' = None) -> 'Callable[[Callable[P, R]], Callable[P, R]]'
+```
+
+Declare expert write obligations without tracing or changing execution.
+
+Only declare overwrite when every touched field is fully replaced. ``when`` is
+metadata, not a Python conditional; decorating a function does not skip its calls.
 
 ### `pllm.train`
 
@@ -622,7 +633,7 @@ including a short final chunk with ``flush="prompt_end"``.
 ### `pllm.custom_residual`
 
 ```text
-pllm.custom_residual(*, site: 'Site', layers: 'tuple[int, ...] | Callable[[Any], tuple[int, ...]] | None' = None, read: 'str' = '', streams: 'int | Callable[[Any], int]' = 1, state: 'str' = '', chunk: 'int | Callable[[Any], int] | None' = None) -> 'Callable[[F], F]'
+pllm.custom_residual(*, site: 'Site', layers: 'tuple[int, ...] | Callable[[Any], tuple[int, ...]] | None' = None, read: 'str' = '', streams: 'int | Callable[[Any], int]' = 1, state: 'str', chunk: 'int | Callable[[Any], int] | None' = None) -> 'Callable[[Callable[P, R]], StatefulResidual[P, R]]'
 ```
 
 Own the residual update at `site` of `layers` (default: every layer) with this method.
@@ -636,10 +647,28 @@ embedding to a "final" method that collapses it. After the site tensors, methods
 pllm.depth(), pllm.value(layer) and pllm.residual(layer) (the same token, earlier in this forward). Tensors are in the
 model dtype; compute in float32 inside the method when needed.
 
-With `state` (a pllm.RequestState with one field) and `chunk`, the method is a stateful sublayer at one site: it
+With `state` alone, run one token at a time and return (stream, {field: next_value}).
+Omitted fields retain their storage. Attach @method.chunk_rule(chunk=K) to a
+second method with the same marker signature to process full prefill chunks;
+tails and decode always run the single-token method. Fields may have different dtypes.
+Use one target site per declared state.
+
+With `state` and explicit legacy `chunk`, the method is a stateful sublayer at one site: it
 sees one chunk of one request, `write(x, y, carry=pllm.parameter(state, ...), ...) -> (stream, next carry)`,
 where every row reads the carry its chunk started with and a chunk's update applies once its last row has run.
 Each row's stream should depend only on that row and the carry.
+
+### `pllm.on_layer`
+
+```text
+pllm.on_layer(*, layers: 'tuple[int, ...] | Callable[[Any], tuple[int, ...]]', offset: 'int | Callable[[Any], int]') -> 'Callable[[F], F]'
+```
+
+Compute a pure auxiliary result after layer target + offset for each target in layers.
+
+offset must be negative and each source layer nonnegative. Read the source stream
+with pllm.residual(), instance modules/parameters and pllm.depth(). Consumers use
+pllm.result(method_name) at the target layer. Results cover every scheduled token.
 
 ### `pllm.custom_attention`
 
@@ -944,6 +973,19 @@ Composites also compare each field component with its standalone outputs, bitwis
 Pass neutral= with disabled author settings to check zero additive logits, absent guidance and residual methods
 that return the base residual; neutral model effects the CPU harness does not execute are reported as skips.
 Model execution, host inputs and shared training exceptions are reported as explicit skips.
+
+### `pllm.testing.check_chunk_rule_equivalence`
+
+```text
+pllm.testing.check_chunk_rule_equivalence(step: 'Callable[..., StepResult]', step_chunk: 'Callable[..., StepResult]', x: 'torch.Tensor', y: 'torch.Tensor', *, state: 'Mapping[str, torch.Tensor]', inputs: 'Mapping[str, Any] | None' = None, rtol: 'float' = 1e-05, atol: 'float' = 1e-06) -> 'None'
+```
+
+Compare K token calls with one chunk call on CPU, including every terminal field.
+
+x and y contain exactly K rows. State keys name method arguments and returned
+fields. For aliases, use small wrappers mapping argument names to field names.
+Inputs are invariant keyword arguments. Samples are cloned before each path.
+This checks the supplied examples, not all possible values or chunk lengths.
 
 ### `pllm.testing.check_on_gpu`
 

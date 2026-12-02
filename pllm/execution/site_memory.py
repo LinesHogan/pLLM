@@ -17,9 +17,10 @@ from pllm.contracts.packed_rows import PackedPhaseRowBatch
 from pllm.contracts.state_ref import StateRef
 from pllm.execution.cuda_graph import device_branch
 from pllm.execution.cuda_stream import PinnedStaging
-from pllm.execution.model_sites import ResidualRewrite
+from pllm.execution.model_sites import ResidualRewrite, SiteMemory, TensorTree
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.state_refs import StateRefs
+from pllm.execution.residual_state import StepMemory
 from pllm.execution.scan_execution import PreparedScan
 from pllm.execution.state_execution import StateTaskContext
 from pllm.execution.torch_private import compile_math, compiling_method
@@ -28,7 +29,7 @@ from pllm.kernels.page_copy import copy_pages
 _FIELDS = ("carry", "_pending_rows_x", "_pending_rows_y", "_pending_length")
 
 
-def _request_spans(rows: PackedPhaseRowBatch) -> tuple[tuple[int, int], ...]:
+def request_spans(rows: PackedPhaseRowBatch) -> tuple[tuple[int, int], ...]:
     if not rows.total_rows:
         return ()
     identities = rows.identity_indices
@@ -44,8 +45,8 @@ class SiteMemorySchedule:
 
     def __init__(self, rewrite: ResidualRewrite, arena: PageBundleArena, requests: int, rows: int) -> None:
         memory = rewrite.memory
-        assert memory is not None
-        self.memory = memory
+        assert isinstance(memory, SiteMemory)
+        self.memory: SiteMemory | StepMemory = memory
         self.name = rewrite.name
         self.numerics = arena.plan.timeline.tensor_policy.allow_numerical_transforms
         self.update = memory.update(rewrite, rewrite.places[0])
@@ -67,7 +68,7 @@ class SiteMemorySchedule:
         assert write is not None
         selection = context.selection.for_resource(resource)
         indices = dict(zip((row.identity for row in context.selection.rows), selection.state_indices, strict=True))
-        spans = _request_spans(rows)
+        spans = request_spans(rows)
         packed: dict[StateRef, list[int]] = {}
         for start, end in spans:
             ref = selection.refs[int(indices[rows.identity(start)])]
@@ -84,7 +85,7 @@ class SiteMemorySchedule:
         with self.row_staging.fill(self.rows) as host:
             host[: sum(self._counts)] = tuple(i for group in packed.values() for i in group)
 
-    def __call__(self, stream: Tensor, branch: Tensor, invariants: tuple[Tensor, ...]) -> Tensor:
+    def __call__(self, stream: Tensor, branch: Tensor, invariants: tuple[TensorTree, ...]) -> Tensor:
         # Buckets overwrite every live row; padded model lanes have no consumer.
         written = torch.empty_like(stream)
         table = self.table[:, : min(len(stream), self.table.shape[1])]
@@ -104,7 +105,7 @@ class SiteMemorySchedule:
         stream: Tensor,
         branch: Tensor,
         written: Tensor,
-        invariants: tuple[Tensor, ...],
+        invariants: tuple[TensorTree, ...],
     ) -> None:
         """Compact bounded request spans; one-row decode skips all wider buckets."""
         lengths = table[1]
@@ -174,9 +175,13 @@ class SiteMemorySchedule:
         stream: Tensor,
         branch: Tensor,
         written: Tensor,
-        invariants: tuple[Tensor, ...],
+        invariants: tuple[TensorTree, ...],
     ) -> None:
         """Gather compacted requests, scan padded rows, and scatter only active outputs and writes."""
+        invariant_tensors: list[Tensor] = []
+        for value in invariants:
+            assert isinstance(value, Tensor)
+            invariant_tensors.append(value)
         fields = {
             name: pool.index_select(0, slots) for name, pool, slots in zip(_FIELDS, self.pools, table[2:], strict=True)
         }
@@ -186,9 +191,11 @@ class SiteMemorySchedule:
         valid = torch.arange(width, device=stream.device)[None] < count[:, None]
         indices = self.rows.index_select(0, positions.clamp_max(len(stream) - 1).flatten())
         x, y = (value.index_select(0, indices).view(len(active), width, -1) for value in (stream, branch))
-        fields, output = self.compute(fields, x, y, count, invariants)
+        fields, output = self.compute(fields, x, y, count, tuple(invariant_tensors))
         sources = torch.arange(len(active), device=stream.device)
         for name, pool, slots in zip(_FIELDS, self.pools, table[2:], strict=True):
+            if name == "carry" and isinstance(self.memory, SiteMemory) and not self.memory.carry_written:
+                continue
             copy_pages(fields[name], pool, sources, slots.masked_fill(~active, -1))
         copy_pages(
             output.flatten(0, 1),

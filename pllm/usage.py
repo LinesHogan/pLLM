@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import KW_ONLY, dataclass, field, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar, get_args, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Concatenate, Literal, ParamSpec, Protocol, TypeVar, get_args, overload
 
 import torch
 
@@ -26,6 +26,9 @@ from pllm.contracts.request_identity import RequestKeyField, ordered_key_fields
 from pllm.contracts.sampler import SamplerStage
 from pllm.contracts.semantic_graph import StateScope
 from pllm.contracts.visibility import VisibilityKind
+from pllm.contracts.write_contract import (
+    op_contract as op_contract,
+)
 from pllm.execution.attention_methods import Fact
 from pllm.execution.binding_base import SGD as SGD, Field as Field
 from pllm.execution.declaration import Shape, When
@@ -36,6 +39,7 @@ from pllm.execution.method_effects import (
     Effect,
     Export,
     Gradient,
+    OnLayer,
     Sampler,
     Train,
     TrainInForward,
@@ -86,7 +90,10 @@ from pllm.kernels.adamw import AdamWConfig
 if TYPE_CHECKING:
     from pllm.execution.workload_lowering import WorkloadContext
 
-F = TypeVar("F", bound=Callable[..., torch.Tensor | tuple[torch.Tensor, ...] | UpdateOutput | None])
+F = TypeVar("F", bound=Callable[..., Any])
+P = ParamSpec("P")
+R = TypeVar("R", covariant=True)
+Q = ParamSpec("Q")
 C = TypeVar("C")
 L = TypeVar("L", bound=str)
 # How an adapter's fields change a projection: a dense (out_features, in_features) delta, low-rank factors
@@ -137,7 +144,7 @@ def hidden(layer: int | Callable[[Any], int] = 0, *, tokens: Literal["decode", "
 
 
 def residual(
-    layer: int | Callable[[Any], int],
+    layer: int | Callable[[Any], int] | None = None,
     *,
     after: Literal["layer", "attention"] = "layer",
     tokens: Literal["decode", "prefill", "all"] = "decode",
@@ -146,9 +153,15 @@ def residual(
     sublayer's output, which the next sublayer normalizes. This is what steering vectors, sparse autoencoders and the
     logit lens read; pllm.hidden(layer) is only the layer's MLP output before it is added to this stream.
     after="attention" reads the stream between the layer's attention and its MLP. Rows are chosen by `tokens` as in
-    pllm.hidden."""
+    pllm.hidden. Inside @pllm.on_layer, omit layer to read the source layer's stream for every scheduled token."""
     if after not in ("layer", "attention"):
         raise ValueError(f'pllm.residual(after={after!r}): use "layer" or "attention"')
+    if layer is None:
+        from pllm.execution.method_inputs import CurrentResidual
+
+        if after != "layer" or tokens != "decode":
+            raise ValueError("pllm.residual() in on_layer takes no row or sublayer options")
+        return CurrentResidual()
     site, phase = HiddenSite.RESIDUAL if after == "layer" else HiddenSite.ATTENTION_RESIDUAL, HiddenPhase(tokens)
     return _Deferred(lambda owner: Hidden(_setting(layer, owner, int), site, phase))
 
@@ -873,6 +886,46 @@ def custom_attention(
     )
 
 
+class StatefulResidual(Protocol[P, R]):
+    """A signature-preserving residual method with an attached prefill chunk rule."""
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R: ...
+
+    def chunk_rule(self, *, chunk: int | Callable[[Any], int]) -> Callable[[F], F]: ...
+
+    @overload
+    def __get__(self, instance: None, owner: type[Any] | None = None) -> StatefulResidual[P, R]: ...
+
+    @overload
+    def __get__(
+        self: StatefulResidual[Concatenate[Any, Q], R], instance: object, owner: type[Any] | None = None
+    ) -> StatefulResidual[Q, R]: ...
+
+
+@overload
+def custom_residual(
+    *,
+    site: Site,
+    layers: tuple[int, ...] | Callable[[Any], tuple[int, ...]] | None = None,
+    read: str = "",
+    streams: int | Callable[[Any], int] = 1,
+    state: Literal[""] = "",
+    chunk: int | Callable[[Any], int] | None = None,
+) -> Callable[[F], F]: ...
+
+
+@overload
+def custom_residual(
+    *,
+    site: Site,
+    layers: tuple[int, ...] | Callable[[Any], tuple[int, ...]] | None = None,
+    read: str = "",
+    streams: int | Callable[[Any], int] = 1,
+    state: str,
+    chunk: int | Callable[[Any], int] | None = None,
+) -> Callable[[Callable[P, R]], StatefulResidual[P, R]]: ...
+
+
 def custom_residual(
     *,
     site: Site,
@@ -893,14 +946,20 @@ def custom_residual(
     pllm.depth(), pllm.value(layer) and pllm.residual(layer) (the same token, earlier in this forward). Tensors are in the
     model dtype; compute in float32 inside the method when needed.
 
-    With `state` (a pllm.RequestState with one field) and `chunk`, the method is a stateful sublayer at one site: it
+    With `state` alone, run one token at a time and return (stream, {field: next_value}).
+    Omitted fields retain their storage. Attach @method.chunk_rule(chunk=K) to a
+    second method with the same marker signature to process full prefill chunks;
+    tails and decode always run the single-token method. Fields may have different dtypes.
+    Use one target site per declared state.
+
+    With `state` and explicit legacy `chunk`, the method is a stateful sublayer at one site: it
     sees one chunk of one request, `write(x, y, carry=pllm.parameter(state, ...), ...) -> (stream, next carry)`,
     where every row reads the carry its chunk started with and a chunk's update applies once its last row has run.
     Each row's stream should depend only on that row and the carry.
     """
     if site not in SITE_TENSORS:
         raise ValueError(f"@pllm.custom_residual(site={site!r}): use one of {', '.join(map(repr, SITE_TENSORS))}")
-    return _mark(
+    mark = _mark(
         effect=lambda owner: CustomResidual(
             site=site,
             layers=None if layers is None else _setting(layers, owner, tuple),
@@ -910,6 +969,42 @@ def custom_residual(
             chunk=None if chunk is None else _setting(chunk, owner, int),
         )
     )
+
+    def decorate(fn: F) -> F:
+        mark(fn)
+
+        def chunk_rule(*, chunk: int | Callable[[Any], int]) -> Callable[[F], F]:
+            if not state or chunk is None:
+                raise ValueError("chunk_rule needs a stateful custom residual")
+
+            def attach(rule: F) -> F:
+                if getattr(fn, "__pllm_chunk_rule__", None) is not None:
+                    raise ValueError("chunk_rule is already attached")
+
+                def resolve(owner: Any) -> int:
+                    return _setting(chunk, owner, int)
+
+                setattr(fn, "__pllm_chunk_rule__", (rule.__name__, resolve))
+                return rule
+
+            return attach
+
+        setattr(fn, "chunk_rule", chunk_rule)
+        return fn
+
+    return decorate
+
+
+def on_layer(
+    *, layers: tuple[int, ...] | Callable[[Any], tuple[int, ...]], offset: int | Callable[[Any], int]
+) -> Callable[[F], F]:
+    """Compute a pure auxiliary result after layer target + offset for each target in layers.
+
+    offset must be negative and each source layer nonnegative. Read the source stream
+    with pllm.residual(), instance modules/parameters and pllm.depth(). Consumers use
+    pllm.result(method_name) at the target layer. Results cover every scheduled token.
+    """
+    return _mark(effect=lambda owner: OnLayer(layers=_layers(layers, owner), offset=_setting(offset, owner, int)))
 
 
 @overload
@@ -1037,6 +1132,7 @@ def _mark(
 
 
 __all__ = [
+    "op_contract",
     "custom_forward",
     "cfg",
     "Phase",
@@ -1073,6 +1169,7 @@ __all__ = [
     "Imported",
     "train_in_forward",
     "custom_residual",
+    "on_layer",
     "depth",
     "value",
     "Field",

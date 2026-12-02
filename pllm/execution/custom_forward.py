@@ -14,6 +14,7 @@ import torch
 from pllm.contracts.backend_attachment import CausalModelDomain
 from pllm.contracts.packed_rows import PackedPhaseRow
 from pllm.contracts.semantic_graph import ImplementationId, SemanticTask, TaskId, TokenProgramEffect
+from pllm.contracts.write_contract import CopyAll
 from pllm.execution.model_sites import StateInput
 from pllm.execution.overlay_task import OverlayTransition, ProgramOverlay
 from pllm.execution.position_state import PositionBuffers
@@ -170,9 +171,9 @@ class CustomForwardTask:
         if self.operation is not None:
             # The program overlay stages and restores whole roots, so every field takes a private page; sharing
             # unchanged chunk carries applies to ordinary forwards only.
-            return replace(self.operation, body=self._overlay_body, select_fields=None, copy_fields=None).execute(
-                context
-            )
+            return replace(
+                self.operation, body=self._overlay_body, select_fields=None, copy_policy=CopyAll(), write_contract=None
+            ).execute(context)
         self.run(context)
         return {}
 

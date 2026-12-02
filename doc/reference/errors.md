@@ -111,7 +111,7 @@ pLLM 在构建负载时（`pllm.explain`、`pllm.make_llm`、`pllm.testing.check
 | `PositionState is read and written by layers.load/save inside a @pllm.custom_forward method` | 位置状态只在 custom forward 里有意义 | 加一个 custom forward，或去掉它 |
 | `layer ... already has a custom residual (...); one method owns a sublayer's residual update` | 一个子层的残差更新只由一个方法决定 | 合并成一个方法 |
 | `@pllm.custom_residual rewrites every row of its sites: remove rows= and @pllm.differentiate` | 残差改写作用于这一层的每一行 | 在方法里用掩码 |
-| `@pllm.custom_residual(state=...) needs one attention or MLP site of one layer, chunk=, and a pllm.RequestState with one field, its carry, and no optimizer` | 带状态的子层每个请求一份携带量、按块更新 | 按报错补齐声明 |
+| `@pllm.custom_residual(state=...) needs one attention or MLP site of one layer, chunk=, and a nonempty pllm.RequestState without an optimizer` | 带状态的子层在单个注意力或 MLP 位置按请求保存状态 | 使用单个目标位置以及非空、无优化器的 `pllm.RequestState` |
 | `... advances its memory once per token, but a @pllm.custom_forward may run its layer several times or not at all per token; drop state= or the custom forward` | 带状态的子层每个 token 必须恰好经过一次 | 分成两个负载，或在 custom forward 里用 `pllm.PositionState` 保存记忆 |
 | `...: take the site tensors ... first, without defaults, then markers` | 位置张量由 pLLM 按顺序传入 | 先写 `x, y`（或 `v`），再写带默认值的输入 |
 | `...: take q and kv first, without defaults, then markers` | query 和分页 KV 由 pLLM 按顺序传入 | 先写 `q, kv` |

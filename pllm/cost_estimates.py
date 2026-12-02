@@ -15,11 +15,14 @@ from pllm.contracts.sampler import SamplerStage
 from pllm.contracts.semantic_graph import (
     HiddenInputSource,
     StateEffectKind,
+    StateResource,
     StateScope,
     StateSelectionInputSource,
     TaskSymbol,
 )
+from pllm.contracts.write_contract import CopyAll, CopyOnly, DeferCopies
 from pllm.execution.compile_facts import BackendCompileFacts
+from pllm.execution.residual_state import StepMemory
 from pllm.execution.task_memory import example, meta_site_arguments, producers_first, task_example
 from pllm.execution.tensor_declaration import TensorDeclaration
 from pllm.execution.tensor_program import TensorBatch, TensorOperation
@@ -78,7 +81,13 @@ def _estimate_ops(
     """Add model-site math that task tracing leaves to the native model driver."""
     kwargs = meta_site_arguments(binding, facts)
     for rewrite in binding.sites.rewrites:
-        rows = facts.max_admitted_lineages if rewrite.memory is None else rewrite.memory.chunk
+        rows = (
+            facts.max_admitted_lineages
+            if rewrite.memory is None
+            else 1
+            if isinstance(rewrite.memory, StepMemory) and not rewrite.memory.buffered
+            else rewrite.memory.chunk
+        )
         x = torch.empty((rows, facts.probe.hidden_size), dtype=facts.probe.tensor_dtype.torch, device="meta")
         stream = x if rewrite.streams == 1 else x.unsqueeze(1).expand(-1, rewrite.streams, -1)
         for name, function, args in (
@@ -179,6 +188,55 @@ class CostEstimate:
         "estimate: matmuls, logical bytes and source kernels per decode step; ignores cache reuse and task-body fusion"
     )
 
+    # Payload copied before the body, counted once (one read plus one write per byte).
+    # Separate from logical body traffic above; deferred publication copies are not included.
+    pre_copy_bytes_estimate: int = 0
+    avoided_pre_copy_bytes_estimate: int = 0
+
+
+def _pre_copy_bytes(
+    binding: TensorDeclaration, facts: BackendCompileFacts, symbol: TaskSymbol, operation: TensorOperation
+) -> tuple[int, int]:
+    """Bound preservation traffic from actual field shapes, excluding allocator padding.
+
+    Counts assume every admitted request writes on this decode step. Deferred copies
+    can still occur at publication; zero here is not a claim of zero total traffic.
+    """
+    task = binding.tensor_tasks.get(symbol)
+    if task is not None and task.phase is HiddenPhase.PREFILL:
+        return 0, 0
+    if operation.mode == "read" and operation.write_contract is None:
+        return 0, 0
+    declaration = next(task for task in binding.graph.tasks if task.symbol == symbol)
+    resources = {
+        effect.resource
+        for effect in declaration.effects
+        if effect.kind not in (StateEffectKind.READ, StateEffectKind.PUBLISH)
+    }
+    if operation.write_contract is not None and operation.write_contract.resource:
+        resources.add(StateResource(operation.write_contract.resource))
+    if operation.resource:
+        resources.add(operation.resource)
+    scopes = {str(state.resource): state.scope for state in binding.graph.states}
+    copies = operation.copy_policy
+    total = copied = 0
+    for item in binding.layouts.layouts:
+        if item.resource not in resources:
+            continue
+        roots = facts.max_admitted_lineages if scopes[item.resource] is StateScope.REQUEST else 1
+        for field in item.layout.fields:
+            if (
+                operation.mode == "read"
+                and operation.write_contract is not None
+                and not any(key == field.field_id for key, _ in operation.write_contract.fields)
+            ):
+                continue
+            size = roots * prod(field.shape) * field.dtype.itemsize
+            total += size
+            if isinstance(copies, CopyAll) or isinstance(copies, CopyOnly) and field.field_id in copies.fields:
+                copied += size
+    return copied, total - copied
+
 
 def _traffic(binding: TensorDeclaration, facts: BackendCompileFacts, symbol: TaskSymbol) -> tuple[int, int]:
     task = next(task for task in binding.graph.tasks if task.symbol == symbol)
@@ -217,12 +275,16 @@ def _traffic(binding: TensorDeclaration, facts: BackendCompileFacts, symbol: Tas
 
 
 def _copy_kernels(operation: TensorOperation, batch: TensorBatch) -> int:
-    if operation.mode == "read" or operation.copy_fields in ((), "defer"):
+    """Count eager COW pre-copies only; deferred inheritance is paid when an unclaimed page is read/published."""
+    copies = operation.copy_policy
+    if (operation.mode == "read" and operation.write_contract is None) or copies in (CopyOnly(()), DeferCopies()):
         return 0
     batch = operation.scoped(batch)
+    if operation.write_contract is not None and operation.write_contract.resource:
+        batch = batch.for_resource(StateResource(operation.write_contract.resource))
     with KernelCountMode() as counter:
         for field in range(len(batch.roots[0]) if batch.roots else 0):
-            if isinstance(operation.copy_fields, tuple) and field not in operation.copy_fields:
+            if isinstance(copies, CopyOnly) and field not in copies.fields:
                 continue
             pool, slots = batch.field_slots(field)
             indices = torch.empty(len(slots), dtype=torch.long, device="meta")
@@ -384,6 +446,9 @@ def estimate_tasks(
                     * padded_vocab_size
                 )
                 projected_routes.update(routed_logit_sources)
+        pre_copy, avoided_pre_copy = (
+            _pre_copy_bytes(binding, facts, symbol, operation) if isinstance(operation, TensorOperation) else (0, 0)
+        )
         estimates[symbol] = CostEstimate(
             facts.max_admitted_lineages,
             sum(
@@ -405,6 +470,8 @@ def estimate_tasks(
                 (0 if symbol not in executables else _copy_kernels(executables[symbol], batch))
                 + _sampler_kernels(binding, facts, symbol, batch, projected_layers, padded_vocab_size, copies_logits)
             ),
+            pre_copy_bytes_estimate=pre_copy,
+            avoided_pre_copy_bytes_estimate=avoided_pre_copy,
         )
     ops, model_kernels = _estimate_ops(binding, facts, calls)
     return estimates, ops, model_kernels
