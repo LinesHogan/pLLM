@@ -66,7 +66,12 @@ def has_dense_read(graph: GraphModule, placeholder: Node, dim: int, *, identity_
         # field straight through its own output does not materialize its rows.
         if user.op == "output" and identity_return and sum(v is placeholder for v in tree_leaves(args)) == 1:
             continue
-        if user.op != "call_function" or not args or args[0] is not placeholder:
+        if (
+            user.op != "call_function"
+            or not args
+            or args[0] is not placeholder
+            or any(arg is placeholder for arg in tree_leaves((args[1:], user.kwargs)))
+        ):
             return True
         if target in ("aten.index_select.default", "aten.index_copy.default"):
             if (
@@ -75,14 +80,13 @@ def has_dense_read(graph: GraphModule, placeholder: Node, dim: int, *, identity_
                 and sample is not None
                 and sample.ndim
                 and args[1] % sample.ndim == dim % sample.ndim
-                and all(arg is not placeholder for arg in args[1:])
             ):
                 continue
         if target in ("aten.index.Tensor", "aten.index_put.default") and len(args) > 1:
             indices = args[1]
             if isinstance(indices, (tuple, list)):
                 axes = tuple(i for i, index in enumerate(indices) if index is not None)
-                if axes == (dim,) and all(arg is not placeholder for arg in args[1:]):
+                if axes == (dim,):
                     continue
         return True
     return False

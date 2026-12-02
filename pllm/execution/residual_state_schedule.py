@@ -312,7 +312,9 @@ class StepMemorySchedule(SiteMemorySchedule):
         src = torch.stack(tuple(table[2 + index] for index in order))
         destinations = self.destination_slots(table)
         dst = torch.stack(tuple(destinations[index] for index in order)).masked_fill(~active[None], -1)
-        indices = self.rows.index_select(0, table[0].clamp_max(len(self.rows) - 1))
+        active = (dst >= 0).any(dim=0)
+        positions = table[0].masked_fill(~active, 0).clamp_max(len(self.rows) - 1)
+        indices = self.rows.index_select(0, positions).masked_fill(~active, 0)
         inputs: list[Tensor] = [value.index_select(0, indices).unsqueeze(1) for value in (stream, branch)]
         sources = (*memory.invariants(self.rewrite), *self.rewrite.results)
         for source, value in zip(sources, invariants, strict=True):
@@ -331,6 +333,9 @@ class StepMemorySchedule(SiteMemorySchedule):
         )
         tensors: list[Tensor] = []
         for output in outputs:
+            if output is None:
+                tensors.append(torch.zeros_like(stream[:1]))
+                continue
             if not isinstance(output, Tensor):
                 raise TypeError("gated residual readout must return a tensor")
             tensors.append(output)

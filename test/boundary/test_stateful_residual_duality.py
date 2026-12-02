@@ -151,6 +151,24 @@ def test_chunk_dispatch_tail_decode_and_equivalence() -> None:
         testing.check_chunk_rule_equivalence(owner.step, buggy, x[:4], y[:4], state=state)
 
 
+def test_chunk_equivalence_owns_cross_field_replacements() -> None:
+    def token(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch.Tensor):
+        b.add_(1)
+        return x + a, {"a": b}
+
+    def chunk(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch.Tensor):
+        return x + torch.stack((a, b + 1)), {"a": b + 2, "b": b + 2}
+
+    def bad_chunk(x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch.Tensor):
+        return x + torch.stack((a, b + 2)), {"a": b + 2, "b": b + 2}
+
+    x = torch.zeros(2, 1)
+    state = {"a": torch.zeros(1), "b": torch.zeros(1)}
+    testing.check_chunk_rule_equivalence(token, chunk, x, x, state=state)
+    with pytest.raises(AssertionError, match="chunk_rule equivalence failed"):
+        testing.check_chunk_rule_equivalence(token, bad_chunk, x, x, state=state)
+
+
 class EarlyRouter(CoupledFields):
     memory_late = pllm.RequestState({"a": lambda d: (d.hidden_size,)})
 

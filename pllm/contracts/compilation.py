@@ -25,6 +25,7 @@ class PlanBundle:
     states: StateRepresentationDecision
     tensor_layout_request: TensorLayoutRequest
     tensor_layout_decision: TensorLayoutDecision
+    sparse_step_entries: tuple[tuple[str, int, int], ...] = ()
 
     def scheduled(self, symbol: TaskSymbol) -> PhysicalTask:
         """Where the plan placed the declared task `symbol`."""

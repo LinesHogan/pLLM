@@ -1434,7 +1434,8 @@ class _SparseFieldTensor(torch.Tensor):
         if func == torch.ops.aten.index.Tensor:
             ids = _single_axis_ids(args[1], pool.dim)
             if ids is not None:
-                return pool.read_entries(value.cell.sync(), pool.normalize_ids(ids, negative=True)).movedim(0, pool.dim)
+                entries = pool.read_entries(value.cell.sync(), pool.normalize_ids(ids, negative=True))
+                return entries.movedim(0, pool.dim).contiguous()
         return None
 
     @classmethod
@@ -1446,7 +1447,9 @@ class _SparseFieldTensor(torch.Tensor):
             if cast(int, args[1]) % value.ndim != pool.dim:
                 return None
             ids, source = cast(torch.Tensor, args[2]), cast(torch.Tensor, args[3])
-            updated = pool.write_entries(value.cell.sync(), ids, source.movedim(pool.dim, 0))
+            updated = pool.write_entries(
+                value.cell.sync(), ids.reshape(1) if ids.ndim == 0 else ids, source.movedim(pool.dim, 0)
+            )
             if func == torch.ops.aten.index_copy_.default:
                 value.cell.set_version(updated)
                 return value

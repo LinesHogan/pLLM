@@ -25,6 +25,7 @@ from pllm.contracts.hidden_locator import HiddenPhase
 from pllm.contracts.semantic_graph import AnchorId, SchedulerTimeline, SemanticGraph, TaskId
 from pllm.contracts.tensor_policy import TensorPolicy
 from pllm.contracts.visibility import VisibilitySource
+from pllm.contracts.write_contract import IndexedSparseWrite
 from pllm.execution.backend_attachment import (
     attachment_buffer_bytes,
     bind_backend_attachment,
@@ -279,6 +280,14 @@ class Workload:
             facts.providers,
             facts.max_admitted_lineages,
             facts.state_page_budget_bytes,
+            sparse_step_entries=tuple(
+                (resource, field, facts.probe.max_packed_rows * mode.max_writes)
+                for (resource, field), decision in declaration.layout_decisions.items()
+                if facts.device.type == "cuda"
+                and decision.resolved_sparse_dim is not None
+                and isinstance(mode := decision.inferred_mode, IndexedSparseWrite)
+                and mode.max_writes is not None
+            ),
         )
         return bind_backend_attachment(
             plan, facts.probe, replace(attachment, guidance_capacity=facts.guidance_capacity)

@@ -74,6 +74,16 @@ def _value_nodes(nodes: tuple[Node, ...]) -> set[Node]:
     return live
 
 
+_INTEGER_DTYPES = {
+    torch.uint8,
+    torch.uint16,
+    torch.uint32,
+    torch.uint64,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+}
 _LINEAR_DIV = (torch.ops.aten.div.Tensor, torch.ops.aten.div.Scalar)
 
 
@@ -97,15 +107,11 @@ def _partial_role(name: str, a: Node, roles: Mapping[Node, ShardRole]) -> Litera
             return "partial"
         return None
     if name == "sum" and len(tensor_inputs) == 1 and isinstance(input_roles[0], int):
-        dims = a.args[1] if len(a.args) > 1 else None
+        total: torch.Tensor = a.meta["val"]
+        if not (total.is_floating_point() or total.dtype in _INTEGER_DTYPES):
+            return None
         val: torch.Tensor = tensor_inputs[0].meta["val"]
-        axes: tuple[int, ...] = (
-            tuple(range(val.ndim))
-            if dims is None
-            else tuple(d % val.ndim for d in dims if isinstance(d, int))
-            if isinstance(dims, (tuple, list))
-            else ()
-        )
+        axes = _selected_dimensions(a, val.ndim) or range(val.ndim)
         return "partial" if input_roles[0] in axes else None
     if not any(role == "partial" for role in input_roles) or any(isinstance(role, int) for role in input_roles):
         return None
@@ -179,8 +185,8 @@ _PARTITIONS = {"split", "split_with_sizes", "chunk", "unbind"}
 _DIMENSIONAL_TUPLES = _PARTITIONS | {"min", "max", "var_mean", "sort", "topk"}
 
 
-def _selected_dimensions(node: Node) -> tuple[int, ...]:
-    """Read the overload's dim argument, including keyword-only and default dimensions."""
+def _selected_dimensions(node: Node, ndim: int) -> tuple[int, ...]:
+    """Normalize the overload's positional, keyword-only or default dim against the input rank."""
     op = node.target
     assert isinstance(op, OpOverload)
     for index, parameter in enumerate(op._schema.arguments):  # pyright: ignore[reportPrivateUsage]
@@ -189,9 +195,13 @@ def _selected_dimensions(node: Node) -> tuple[int, ...]:
                 node.args[index] if index < len(node.args) else node.kwargs.get("dim", parameter.default_value)
             )
             if isinstance(dim, int):
-                return (dim,)
+                return (dim % ndim,)
             if isinstance(dim, (list, tuple)):
-                return tuple(d for d in dim if isinstance(d, int))
+                axes = tuple(d % ndim for d in dim if isinstance(d, int))
+                if len(axes) == len(dim):
+                    return axes
+            if dim is not None:
+                raise _reject(str(node.target))
     return ()
 
 
@@ -220,8 +230,8 @@ def _tuple_roles(node: Node, axes: tuple[int | None, ...], roles: Mapping[Node, 
             raise _reject(label)
     else:
         # These operators inspect, partition or reorder the entire selected dimension.
-        dims = _selected_dimensions(node) if name in _DIMENSIONAL_TUPLES else ()
-        if not dims or role in (d % value.ndim for d in dims):
+        dims = _selected_dimensions(node, value.ndim) if name in _DIMENSIONAL_TUPLES else ()
+        if not dims or role in dims:
             raise _reject(label)
     if any(axis is None for axis in axes):
         raise _reject(label)
@@ -280,15 +290,16 @@ def _tensor_role(
             source_value: torch.Tensor = source.meta["val"]
             if axis != source_axis + value.ndim - source_value.ndim:
                 raise _reject(label)
-    elif (
+    elif name == "slice" and inputs:
+        tensor = inputs[0].meta["val"]
+        full_slice = a.args[2:] == (0, 9223372036854775807)
+        if roles[inputs[0]] in _selected_dimensions(a, tensor.ndim) and not full_slice:
+            raise _reject(label)
+    elif not (
         name in _STRUCTURAL
-        or name in ("mm", "bmm", "addmm", "sum", "mean", "slice", "copy_")
+        or name in ("mm", "bmm", "addmm", "sum", "mean", "copy_", "zeros", "ones", "full")
         or torch.Tag.pointwise in op.tags
     ):
-        if name == "slice" and inputs and a.args[1] == roles[inputs[0]]:
-            if a.args[2:] != (0, 9223372036854775807):
-                raise _reject(label)
-    elif name not in ("zeros", "zeros_like", "ones", "ones_like", "full", "full_like"):
         raise _reject(label)
     return axis
 

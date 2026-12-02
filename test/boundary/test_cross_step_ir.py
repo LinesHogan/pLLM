@@ -130,6 +130,9 @@ def test_per_lane_heavy_skip_inheritance_and_untouched_pools(negate: bool) -> No
     assert len(calls) == 2  # Unissued destinations skip the heavy branch.
     assert len(predicates) == 3 and all(predicates)  # Two heavy branches, one carry branch.
     for lane, (output, states) in enumerate(expected):
+        if dst[0, lane] < 0:
+            assert outputs[lane] is None
+            continue
         assert torch.equal(
             cast(torch.Tensor, outputs[lane]).contiguous().view(torch.uint8), output.contiguous().view(torch.uint8)
         )
@@ -141,6 +144,27 @@ def test_per_lane_heavy_skip_inheritance_and_untouched_pools(negate: bool) -> No
     assert torch.equal(pools["memory"][8:], before["memory"][8:])
     assert torch.equal(pools["statistic"], before["statistic"])
     assert torch.equal(pools["untouched"], before["untouched"])
+
+
+@pytest.mark.parametrize("indexed", ["readout", "gate", "heavy"])
+def test_inactive_lane_skips_indexed_operands_even_during_speculation(indexed: str) -> None:
+    def readout(i: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        return x.index_select(0, i) if indexed == "readout" else x
+
+    def gate(i: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        return (x.index_select(0, i) if indexed == "gate" else x).sum() > 0
+
+    def heavy(i: torch.Tensor, x: torch.Tensor) -> dict[FieldKey, torch.Tensor]:
+        return {"i": x.index_select(0, i).long() if indexed == "heavy" else i + 1}
+
+    transition = GatedTransition(gate, readout, heavy, ("i",), WriteContract((("i", OVERWRITE),)))
+    pool = torch.tensor([[0], [99], [-1]])
+    outputs = execute_gated_transition(
+        transition, {"i": pool}, torch.tensor([[0, 1]]), torch.tensor([[2, -1]]), (torch.ones(2, 1),), speculative=True
+    )
+    torch.testing.assert_close(outputs[0], torch.ones(1))
+    assert outputs[1] is None
+    assert pool.tolist() == [[0], [99], [1]]
 
 
 def _cyclic(

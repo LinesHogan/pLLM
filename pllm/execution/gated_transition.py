@@ -7,6 +7,7 @@ compile-time extraction; this module only gathers, branches and stores at runtim
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -34,6 +35,7 @@ def execute_gated_transition(
     executor completes each claim with either an overwrite or complementary carry.
     It never stores untouched fields. Source gathers precede every destination write.
 
+    Unissued lanes return None in eager execution and have no usable readout on replay.
     CPU execution checks predicates explicitly. CUDA capture records IF nodes;
     uncaptured CUDA warmup runs both bodies with masked stores, as device_branch
     requires. Black boxes must be safe for warmup and must not mutate pooled state.
@@ -46,24 +48,28 @@ def execute_gated_transition(
         raise ValueError("inputs must have a leading lane axis")
     if any(mode != OVERWRITE for _, mode in transition.contract.fields):
         raise ValueError("gated execution requires whole-field overwrite contracts")
-    snapshots = tuple(pools[key].index_select(0, src[i]) for i, key in enumerate(fields))
-    arguments = tuple(tuple(t[lane] for t in (*snapshots, *inputs)) for lane in range(lanes))
-    outputs = tuple(transition.readout(*args) for args in arguments)
-    gates: list[torch.Tensor] = []
-    for args in arguments:
-        gate = transition.gate(*args)
-        if (
-            not isinstance(gate, torch.Tensor)  # pyright: ignore[reportUnnecessaryIsInstance]
-            or gate.dtype != torch.bool
-            or gate.numel() != 1
-        ):
-            raise ValueError("each lane gate must be a scalar boolean tensor")
-        gates.append(gate)
+    active = (dst >= 0).any(dim=0)
+    capturing = dst.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    issued = None if capturing or dst.is_meta else active.cpu()
+    sources = src.masked_fill(~active, 0)
+    snapshots = tuple(pools[key].index_select(0, sources[i]) for i, key in enumerate(fields))
     positions = {key: i for i, key in enumerate(fields)}
-    for lane, (args, gate) in enumerate(zip(arguments, gates, strict=True)):
-        # A context manager cannot skip a Python body on CPU. Never read a CUDA
-        # or meta predicate on the host; capture and warmup follow device_branch semantics.
-        gate = gate & (dst[:, lane] >= 0).any()
+    outputs: list[Any] = []
+    for lane in range(lanes):
+        if issued is not None and not issued[lane].item():
+            outputs.append(None)
+            continue
+        args = tuple(t[lane] for t in (*snapshots, *inputs))
+        with device_branch(active[lane], share_stream=True) if capturing else nullcontext():
+            outputs.append(transition.readout(*args))
+            gate = transition.gate(*args)
+            if (
+                not isinstance(gate, torch.Tensor)  # pyright: ignore[reportUnnecessaryIsInstance]
+                or gate.dtype != torch.bool
+                or gate.numel() != 1
+            ):
+                raise ValueError("each lane gate must be a scalar boolean tensor")
+        gate = gate & active[lane]
         if speculative or gate.is_cuda or gate.is_meta or bool(gate):
             with device_branch(gate, share_stream=True):
                 values = _heavy_values(transition.heavy(*args))
@@ -88,7 +94,7 @@ def execute_gated_transition(
                         torch.full_like(destination, lane),
                         destination.masked_fill(~inherit, -1),
                     )
-    return outputs
+    return tuple(outputs)
 
 
 def _heavy_values(value: Mapping[FieldKey, torch.Tensor]) -> dict[FieldKey, torch.Tensor]:

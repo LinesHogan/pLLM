@@ -22,6 +22,13 @@ def _select_weight(x, w, base):
     return (n if x.shape[-1] == 4 else w), x @ n.T
 
 
+def _slice_shard(x, w, base):
+    def cut(t):
+        return torch.ops.aten.slice.Tensor(t, -1, -8, -3, 3)
+
+    return w, cut(x) @ cut(w).T
+
+
 @pytest.mark.parametrize(
     ("update", "operation"),
     [
@@ -29,6 +36,8 @@ def _select_weight(x, w, base):
         (lambda x, w, base: (w, (x @ w.T).int().float()), "aten._to_copy"),
         (lambda x, w, base: (w, (x @ w.T).bool().float()), "aten._to_copy"),
         (lambda x, w, base: (w + x.sort(dim=-1, stable=True).values[0:1], x @ w.T), "aten.sort"),
+        (lambda x, w, base: (w, x.sum(-1, keepdim=True, dtype=torch.bool) * torch.ones_like(x @ w.T)), "aten.sum"),
+        (_slice_shard, "aten.slice"),
         (_select_weight, "output"),
         (lambda x, w, base: ((w if x.shape[-1] == 8 else base), x.float() @ w.T), "output"),
         (
@@ -45,6 +54,7 @@ def test_rejects_nonlocal_row_update(update, operation):
 @pytest.mark.parametrize(
     "local_row",
     [
+        lambda x: torch.ops.aten.slice.Tensor(x, -2, 0, 1),
         lambda x: x.max(dim=0).values,
         lambda x: torch.native_layer_norm(x.T, (3,), None, None, 1e-5)[0].T[0:1],
         lambda x: torch.var_mean(x, dim=0)[1],

@@ -423,21 +423,27 @@ def test_cuda_graph_append_replays_reuse_and_fork_with_fixed_tables() -> None:
     destinations = sources.clone()
     lengths = sources.clone()
     generations = sources.clone()
-    append_tail(pool, rows, bounds, sources, destinations, lengths, generations)
+    sequence = sources.clone()
+    last_write = torch.zeros(2, dtype=torch.long, device="cuda")
+    append_tail(pool, rows, bounds, sources, destinations, lengths, generations, last_write, sequence)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        append_tail(pool, rows, bounds, sources, destinations, lengths, generations)
+        append_tail(pool, rows, bounds, sources, destinations, lengths, generations, last_write, sequence)
     for length in range(3):
+        sequence.fill_(length + 1)
         lengths.fill_(length)
         rows.fill_(length + 1)
         graph.replay()
+        assert last_write.tolist() == [length + 1, 0]
     expected = torch.tensor([[1.0] * 3, [2.0] * 3, [3.0] * 3, [0.0] * 3], device="cuda")
     torch.testing.assert_close(pool[0], expected)
     destinations.fill_(1)
+    sequence.fill_(4)
     lengths.fill_(3)
     rows.fill_(4)
     graph.replay()
+    assert last_write.tolist() == [3, 4]
     torch.testing.assert_close(pool[0], expected)
     torch.testing.assert_close(pool[1, :3], expected[:3])
     torch.testing.assert_close(pool[1, 3], torch.full((3,), 4.0, device="cuda"))
@@ -559,6 +565,44 @@ def test_reused_tail_needs_a_private_length(reuse_length: bool) -> None:
     with pytest.raises(ValueError, match="private _pending_length"):
         prepare_decode(arena, decode, write)
     arena.abort(write)
+    arena.retire(refs)
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_raw_field_slots_rejects_reused_tail(lazy: bool) -> None:
+    arena, _ = arena_and_math()
+    admission = arena.prepare_admission((RESOURCE,))
+    arena.write_field(admission, 0, TAIL).fill_(91)
+    refs = arena.publish(admission).after_refs
+    write = arena.prepare_transition(refs, fields=((TAIL, LEN),), copy_fields="defer", in_place_fields=(TAIL,))
+    with pytest.raises(ValueError, match="rollback-guarded append"):
+        if lazy:
+            arena.lazy_roots((write,), np.array([0]), write.after_refs).field_slots(TAIL)
+        else:
+            arena.field_slots((write,), write.after_refs, TAIL)
+    arena.abort(write)
+    pin = arena.pin_exact(refs)
+    assert torch.equal(arena.snapshot(pin, refs[0])[TAIL], torch.full((4, 3), 91.0))
+    arena.wait_release(arena.release_pin(pin))
+    arena.retire(refs)
+
+
+@pytest.mark.parametrize("masked_append", [False, True])
+def test_aborting_unexecuted_decode_preserves_raw_tail_suffix(masked_append: bool) -> None:
+    arena, math = arena_and_math()
+    admission = arena.prepare_admission((RESOURCE,))
+    arena.write_field(admission, 0, TAIL).fill_(91)
+    arena.write_field(admission, 0, LEN).fill_(1)
+    refs = arena.publish(admission).after_refs
+    decode = cpu_decode(arena, math, 1)
+    write = arena.prepare_transition(refs, fields=((TAIL, LEN),), copy_fields="defer", in_place_fields=(TAIL,))
+    prepare_decode(arena, decode, write)
+    if masked_append:
+        decode.append(TAIL, slice(0, 1), torch.ones(1, 3), torch.tensor([-1]))
+    arena.abort(write)
+    pin = arena.pin_exact(refs)
+    assert torch.equal(arena.snapshot(pin, refs[0])[TAIL], torch.full((4, 3), 91.0))
+    arena.wait_release(arena.release_pin(pin))
     arena.retire(refs)
 
 

@@ -139,6 +139,12 @@ def lower_sparse_step(analysis: TransitionAnalysis, names: tuple[str, ...]) -> S
         if updated.target == torch.ops.aten.index_put.default:
             advanced.add(name)
         for user in incoming.users:
+            if (
+                not user.args
+                or user.args[0] is not incoming
+                or any(value is incoming for value in tree_leaves((user.args[1:], user.kwargs)))
+            ):
+                return None
             if user is updated:
                 continue
             if user.target not in (torch.ops.aten.index_select.default, torch.ops.aten.index.Tensor):

@@ -135,8 +135,7 @@ class StepMemory:
                 rewrite, place, state, x[start : start + width], y[start : start + width], inputs, chunk=chunk
             )
             outputs.append(output.clone())
-            # Each logical field owns its replacement before the next mutable invocation.
-            state = {name: value if value is state[name] else value.clone() for name, value in updated.items()}
+            state = _own_replacements(state, updated)
             start += width
         return torch.cat(outputs) if outputs else x[:0], state
 
@@ -213,6 +212,11 @@ def merge_state(state: dict[str, torch.Tensor], updates: StepUpdates) -> dict[st
     return merged
 
 
+def _own_replacements(state: dict[str, torch.Tensor], updated: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Give each replaced field its own tensor before the next mutable invocation."""
+    return {name: value if value is state[name] else value.clone() for name, value in updated.items()}
+
+
 def check_chunk_rule_equivalence(
     step: Callable[..., StepResult],
     step_chunk: Callable[..., StepResult],
@@ -244,7 +248,7 @@ def check_chunk_rule_equivalence(
     kwargs = clone_inputs()
     for i in range(len(x)):
         output, updates = step(x[i : i + 1].clone(), y[i : i + 1].clone(), **sequential, **kwargs)
-        sequential = merge_state(sequential, updates)
+        sequential = _own_replacements(sequential, merge_state(sequential, updates))
         outputs.append(output.clone())
     chunk_state = {k: v.clone() for k, v in state.items()}
     output, updates = step_chunk(x.clone(), y.clone(), **chunk_state, **clone_inputs())

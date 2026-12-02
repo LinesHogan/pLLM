@@ -156,6 +156,19 @@ def test_fx_read_uses_include_dense_consumers(dense: bool) -> None:
     assert has_dense_read(analysis.source, placeholder, 1)
 
 
+def test_sparse_write_using_state_as_index_requires_dense_storage() -> None:
+    from pllm.execution.sparse_step import lower_sparse_step
+
+    def step(s: torch.Tensor, x: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        return x, {"s": s.index_put((s,), x)}
+
+    analysis = analyze_pure_transition(step, (torch.tensor([0]), torch.tensor([7])), state_fields=("s",))
+    assert analysis.source is not None
+    incoming = next(node for node in analysis.source.graph.nodes if node.op == "placeholder")
+    assert has_dense_read(analysis.source, incoming, 0)
+    assert lower_sparse_step(analysis, ("s",)) is None
+
+
 def describe(mode: FieldWriteMode) -> str:
     match mode:
         case InPlaceWrite():

@@ -103,6 +103,37 @@ def test_axis_views_duplicate_ids_and_dense_fallback(dim: int) -> None:
     assert pool.dense_fallbacks == 1 and pool.written_entries == 2 + pool.count
 
 
+def test_nonleading_advanced_index_can_flatten_as_dense_view() -> None:
+    dense = torch.arange(32).reshape(4, 8, 1)
+    pool = SparseFieldPool(dense, 1)
+    bank = sparse_tensor(pool.initial_version())
+    ids = torch.tensor([2, 0])
+    result = bank[:, ids]
+    expected = dense[:, ids]
+    assert result.stride() == expected.stride()
+    torch.testing.assert_close(result.view(-1), expected.view(-1))
+    assert pool.materialized_entries == 0
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_scalar_index_copy_on_sparse_axis(in_place: bool) -> None:
+    dense = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    pool = SparseFieldPool(dense, 1)
+    bank = sparse_tensor(pool.initial_version())
+    index, source = torch.tensor(1), torch.ones(2, 1)
+    result = bank.index_copy_(1, index, source) if in_place else bank.index_copy(1, index, source)
+    version = sparse_version(result)
+    assert version is not None and pool.written_entries == 1 and pool.materialized_entries == 0
+    expected = dense.index_copy(1, index, source)
+    torch.testing.assert_close(pool.materialize(version), expected)
+    if in_place:
+        assert result is bank
+    else:
+        before = sparse_version(bank)
+        assert before is not None
+        torch.testing.assert_close(pool.materialize(before), dense)
+
+
 @pytest.mark.parametrize("put", [False, True])
 def test_ordinary_pytorch_ops_and_fx(put: bool) -> None:
     initial = torch.arange(512, dtype=torch.float32).reshape(128, 4)
@@ -593,7 +624,7 @@ def test_cuda_provider_plan_reserves_sparse_entry_pool_bytes() -> None:
     assert sparse_entry_bytes(dense_field, 8) == 0
     extra = sparse_entry_bytes(sparse_field, 8)
     assert extra > 0
-    assert extra == (max((8 + 4) * 64 + 128, 256) * 128 * 4) + (8 * 128 * 8)
+    assert extra == ((8 * 128 + 1 + 512) * 128 * 4) + (8 * 128 * 8)
     assert page_stride_bytes(sparse_field) * 8 + extra > page_stride_bytes(dense_field) * 8
 
 

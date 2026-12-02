@@ -93,8 +93,9 @@ class DeferredCopies:
         """Find the committed slot for rollback of a write containing reused pages."""
         return self._sources.get((resource, field), {}).get(destination, -1)
 
-    def check_raw_field(self, root: PageBundle, field: int) -> None:
-        if root.slots[field] in self.reused_slots.get((root.resource, field), ()):
+    def check_raw_slots(self, resource: str, field: int, slots: Slots) -> None:
+        reused = self.reused_slots.get((resource, field))
+        if reused and not set(reused).isdisjoint(slots):
             raise ValueError("reused in-place slots require rollback-guarded append or copy-on-write")
 
     def slots(self, resource: str, field: int, slot: int, writing: bool) -> tuple[int, int]:
@@ -243,6 +244,7 @@ class LazyRoots(Sequence[tuple[torch.Tensor, ...]]):
                 if not len(selected):
                     continue
                 if token.deferred is not None:
+                    token.deferred.check_raw_slots(resource, field, selected)
                     self._arena.materialize(token, (resource, field, selected))
                 generations = self._arena.write_generations(token, resource, self._refs.take(rows))
                 self._arena.pools[resource].invalidate_tail(field, selected, generations[:, field])
@@ -365,6 +367,7 @@ class PageBundleArena:
                 host=bool(selected.host_bytes),
                 map_host=map_host,
                 writer_fields=states[resource].writer_fields,
+                step_entries={field: count for name, field, count in plan.sparse_step_entries if name == resource},
             )
         self._indirect_pools = tuple(pools for pools in self.pools.values() if pools.sparse or pools.sparse_entries)
         self.resource_names = tuple(self._plans)
@@ -687,7 +690,7 @@ class PageBundleArena:
         if writable is None or field not in writable:
             raise ValueError("raw writable access requires ownership of the requested field")
         if token.deferred is not None:
-            token.deferred.check_raw_field(root, field)
+            token.deferred.check_raw_slots(root.resource, field, root.slots[field : field + 1])
             self.materialize(token)
         return self.pools[root.resource].tensor(field, root.pages[field])
 
@@ -862,7 +865,7 @@ class PageBundleArena:
     def _check_raw_root(token: PageWrite, root: PageBundle, writable: frozenset[int] | None) -> None:
         if token.deferred is not None:
             for field in range(len(root.slots)):
-                token.deferred.check_raw_field(root, field)
+                token.deferred.check_raw_slots(root.resource, field, root.slots[field : field + 1])
         if writable is None or len(writable) != len(root.slots):
             raise ValueError("raw writable roots require ownership of every field")
 

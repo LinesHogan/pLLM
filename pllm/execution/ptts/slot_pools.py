@@ -6,7 +6,7 @@ PageBundleArena and vLLM hidden-row capture share the same numeric pool implemen
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from math import prod
 
@@ -17,7 +17,7 @@ import torch
 from pllm import _core
 from pllm.contracts.tensor_layout import TensorFieldSpec, TensorLayoutSpec
 from pllm.execution.admission import WindowBackpressure
-from pllm.execution.ptts.page_bundle_planning import page_stride_bytes, sparse_entry_capacity
+from pllm.execution.ptts.page_bundle_planning import DEFAULT_STEP_ENTRIES, page_stride_bytes, sparse_entry_capacity
 from pllm.execution.ptts.page_events import PageEvents as PageEvents
 from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool
 from pllm.execution.sparse_field import SparseFieldPool, sparse_allocations, sparse_tensor, sparse_version
@@ -89,6 +89,7 @@ class SlotPools:
         host: bool = False,
         map_host: Callable[[torch.Tensor], torch.Tensor] | None = None,
         writer_fields: tuple[int, ...] = (),
+        step_entries: Mapping[int, int] = {},
     ) -> None:
         self.capacities = capacities
         self.layout = layout
@@ -128,7 +129,7 @@ class SlotPools:
                     field.shape,
                     field.sparse_dim,
                     capacity,
-                    sparse_entry_capacity(capacity, count),
+                    sparse_entry_capacity(capacity, count, step_entries.get(index, DEFAULT_STEP_ENTRIES)),
                     dtype=field.dtype.torch,
                     device=device,
                 )
@@ -277,13 +278,12 @@ class SlotPools:
     def sparse_view(self, field: int, slot: int, *, writable: bool = True) -> torch.Tensor:
         """Borrow a private page handle after the caller has authorized its slot."""
         if field in self.sparse_entries:
-            if not writable:
-                entries = self.sparse_entries[field]
-                entries.order()
-                slots = torch.tensor([slot], dtype=torch.long, device=entries.entries.device)
-                return entries.materialize(slots)[0]
-            # A borrowed tensor must preserve writes through the view.
-            return self.dense_pool(field)[slot]
+            if writable:
+                raise ValueError("sparse-entry fields require writable_roots(initialize=True) or sparse step execution")
+            entries = self.sparse_entries[field]
+            entries.order()
+            slots = torch.tensor([slot], dtype=torch.long, device=entries.entries.device)
+            return entries.materialize(slots)[0]
         if field not in self.sparse:
             return self.leased_tensors[field][slot]
         key = field, slot
@@ -305,25 +305,17 @@ class SlotPools:
 
     def dense_pool(self, field: int) -> torch.Tensor:
         """Materialize a field before handing its stable storage to dense kernels."""
-        if field not in self.sparse_entries and field not in self.sparse:
+        if field in self.sparse_entries:
+            raise ValueError("sparse-entry fields require writable_roots(initialize=True) or sparse step execution")
+        if field not in self.sparse:
             return self.leased_tensors[field]
         dense = _dense_slab(self.layout.fields[field], self.capacities[field], self.leased_tensors[field].device)
-        if field in self.sparse_entries:
-            pool = self.sparse_entries[field]
-            live = pool.live_slots
-            pool.order()
-            if live:
-                slots = torch.tensor(live, dtype=torch.int64, device=pool.entries.device)
-                dense.index_copy_(0, slots, pool.materialize(slots))
-                pool.release_slots(live)
-            del self.sparse_entries[field]
-        if field in self.sparse:
-            for (index, slot), value in tuple(self._sparse_pages.items()):
-                if index == field:
-                    if slot >= 0:
-                        dense[slot].copy_(value)
-                    del self._sparse_pages[index, slot]
-            del self.sparse[field]
+        for (index, slot), value in tuple(self._sparse_pages.items()):
+            if index == field:
+                if slot >= 0:
+                    dense[slot].copy_(value)
+                del self._sparse_pages[index, slot]
+        del self.sparse[field]
         self.leased_tensors = (*self.leased_tensors[:field], dense, *self.leased_tensors[field + 1 :])
         return dense
 

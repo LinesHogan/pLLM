@@ -139,7 +139,7 @@ def _check_warmup(
     def closed(*args: torch.Tensor) -> torch.Tensor:
         return torch.tensor(False)
 
-    execute_gated_transition(replace(gated, gate=closed), pools, slots, slots - 1, tuple(args), speculative=True)
+    execute_gated_transition(replace(gated, gate=closed), pools, slots, slots, tuple(args), speculative=True)
     for key, pool in pools.items():
         torch.testing.assert_close(pool[0], state[str(key)], rtol=0, atol=0, equal_nan=True)
 

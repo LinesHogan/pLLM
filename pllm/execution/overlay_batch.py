@@ -67,16 +67,24 @@ def _restore_tail(
     lengths: torch.Tensor,
     length_slots: tuple[int, ...],
     bounds: TailBounds | None,
+    touched: tuple[torch.Tensor, int] | None = None,
 ) -> None:
     """Clear the speculative suffix using the immutable source length, including after graph replay."""
     slot_ids = torch.tensor(slots, device=pool.device)
-    keep_len = lengths.index_select(0, torch.tensor(length_slots, device=pool.device))
+    length_ids = torch.tensor(length_slots, device=pool.device)
+    if touched is not None:
+        last_write, sequence = touched
+        changed = last_write.index_select(0, slot_ids) == sequence
+        slot_ids, length_ids = slot_ids[changed], length_ids[changed]
+        if not slot_ids.numel():
+            return
+    keep_len = lengths.index_select(0, length_ids)
     positions = torch.arange(pool.shape[1], device=pool.device)
     clear = positions[None, :] >= keep_len[:, None]
     clear = clear.reshape(*clear.shape, *((1,) * (pool.ndim - 2)))
     pool[slot_ids] = pool.index_select(0, slot_ids).masked_fill(clear, 0)
     if bounds is not None:
-        bounds.invalidate_device(slots)
+        bounds.values[slot_ids, 0] = -2
 
 
 def _guard_reused_tails(
@@ -89,6 +97,7 @@ def _guard_reused_tails(
     tail_fields: tuple[int, ...],
     *,
     tiled: bool = False,
+    decode: DecodeOverlay | None = None,
 ) -> None:
     """Bind each reused prefix destination to its committed length before enqueuing the write."""
     deferred = batch.deferred
@@ -117,7 +126,10 @@ def _guard_reused_tails(
             slot_ids = torch.tensor(slots, device=pool.device)
             restore = partial(_restore_tile, pool, slot_ids, pool.index_select(0, slot_ids), slots, bounds.get(field))
         else:
-            restore = partial(_restore_tail, pool, slots, pools[length_field], source_lengths, bounds.get(field))
+            touched = (decode.last_tail_write[field], decode.write_sequence) if decode is not None else None
+            restore = partial(
+                _restore_tail, pool, slots, pools[length_field], source_lengths, bounds.get(field), touched
+            )
         deferred.abort_callbacks.append(restore)
 
 
@@ -495,8 +507,14 @@ class DecodeOverlay:
         width = len(pools)
         self.tail_fields = _tail_fields(math)
         self.tail_bounds = {i: track_tail(target * width + i) for i in self.tail_fields}
+        self.write_sequence = 0
+        # Graph replay bypasses Python. Each tail records the staged write number at the destination;
+        # the final slot absorbs masked lanes with destination -1.
+        self.last_tail_write = {
+            i: torch.zeros(len(pools[i]) + 1, device=pools[i].device, dtype=torch.long) for i in self.tail_fields
+        }
         self.table = torch.zeros(
-            (2 * width + len(self.tail_fields) + 1, requests), device=pools[0].device, dtype=torch.long
+            (2 * width + len(self.tail_fields) + 2, requests), device=pools[0].device, dtype=torch.long
         )
         self.table[width : 2 * width].fill_(-1)
         self.source = self.table.new_zeros((1,))
@@ -517,6 +535,7 @@ class DecodeOverlay:
             *self.pools,
             self.table,
             *(bounds.values for bounds in self.tail_bounds.values()),
+            *self.last_tail_write.values(),
             *(self.invariants[name] for name in self.mutable_invariants),
         ]
 
@@ -539,6 +558,8 @@ class DecodeOverlay:
         }
         _, slots = batch.slot_matrix()
         self.host[width : 2 * width] = -1
+        self.write_sequence += 1
+        self.host[-2] = self.write_sequence
         self.host[-1, : len(identities)] = 1
         for i in range(width):
             field_id = self.target * width + i
@@ -548,7 +569,7 @@ class DecodeOverlay:
                     field_id, int(slots[index, field_id]), True
                 )
         if generations is None:
-            self.host[2 * width : -1] = -1
+            self.host[2 * width : -2] = -1
         else:
             states = [indices[identity] for identity in identities]
             for j, field in enumerate(self.tail_fields):
@@ -564,6 +585,7 @@ class DecodeOverlay:
             batch,
             self.tail_bounds,
             self.tail_fields,
+            decode=self,
         )
         self.staging.copy_to(self.table)
         if self.mutable_invariants:
@@ -618,6 +640,8 @@ class DecodeOverlay:
         """Write only issued destinations, leaving shared carries and padding untouched."""
         width = len(self.pools)
         destinations = self.table[width : 2 * width, index : index + 1].masked_fill(~active, -1)
+        for field, last_write in self.last_tail_write.items():
+            last_write[destinations[field]] = self.table[-2, index : index + 1]
         store_fields(
             self.math.buffers,
             self.pools,
@@ -639,6 +663,8 @@ class DecodeOverlay:
             self.table[width + field, lanes],
             lengths,
             self.table[2 * width + slot, lanes],
+            self.last_tail_write[field],
+            self.table[-2, lanes],
         )
 
     def inherit_carry(self, field: int, lanes: slice, complete: torch.Tensor) -> None:

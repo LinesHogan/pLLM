@@ -1,5 +1,6 @@
 """Cold physical capacity facts for the shared CPU/CUDA PageBundle arena."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from math import prod
@@ -35,6 +36,8 @@ def compile_page_bundle_plan(
     providers: tuple["PageBundleProviderFacts", ...],
     max_admitted_lineages: int,
     state_page_budget_bytes: int,
+    *,
+    sparse_step_entries: tuple[tuple[str, int, int], ...] = (),
 ) -> PlanBundle:
     """Compile original declarations once; all choices remain Rust-owned.
 
@@ -44,11 +47,13 @@ def compile_page_bundle_plan(
     """
     graph, layouts = declaration
     layout_decision = intern_tensor_layouts(layouts)
-    request = partial(_state_request, graph, layouts, layout_decision, providers, max_admitted_lineages)
+    request = partial(
+        _state_request, graph, layouts, layout_decision, providers, max_admitted_lineages, sparse_step_entries
+    )
     _, unbudgeted = compile_state_schedule(graph, replace(timeline, execution_peak_budget_bytes=None), request(0, 0))
     history = max((task.read_distance for task in unbudgeted.tasks), default=0)
     states, schedule = compile_state_schedule(graph, timeline, request(history, state_page_budget_bytes))
-    return PlanBundle(graph, timeline, schedule, states, layouts, layout_decision)
+    return PlanBundle(graph, timeline, schedule, states, layouts, layout_decision, sparse_step_entries)
 
 
 def _state_request(
@@ -57,6 +62,7 @@ def _state_request(
     layout_decision: TensorLayoutDecision,
     providers: tuple["PageBundleProviderFacts", ...],
     max_admitted_lineages: int,
+    sparse_step_entries: tuple[tuple[str, int, int], ...],
     history: int,
     state_page_budget_bytes: int,
 ) -> StateRepresentationRequest:
@@ -69,6 +75,7 @@ def _state_request(
             max_admitted_lineages=max_admitted_lineages,
             graph=graph,
             history=history,
+            step_entries={field: count for name, field, count in sparse_step_entries if name == entry.resource},
         )
         for entry, binding in zip(layouts.layouts, layout_decision.bindings, strict=True)
         for provider in providers
@@ -97,18 +104,22 @@ def page_stride_bytes(field: TensorFieldSpec) -> int:
     return (size + field.alignment_bytes - 1) // field.alignment_bytes * field.alignment_bytes
 
 
-def sparse_entry_capacity(slot_capacity: int, count: int) -> int:
-    """Entry pool size for a CUDA sparse field with `slot_capacity` version pages and `count` entries."""
-    return max((slot_capacity + 4) * min(count, 64) + count, count * 2)
+# Standalone pools without a specialized workload reserve a 512-write prefill.
+DEFAULT_STEP_ENTRIES = 512
 
 
-def sparse_entry_bytes(field: TensorFieldSpec, slot_capacity: int) -> int:
+def sparse_entry_capacity(slot_capacity: int, count: int, step_entries: int = DEFAULT_STEP_ENTRIES) -> int:
+    """Reserve all live maps' payloads, the shared zero and one packed step's new entries."""
+    return slot_capacity * count + 1 + step_entries
+
+
+def sparse_entry_bytes(field: TensorFieldSpec, slot_capacity: int, step_entries: int = DEFAULT_STEP_ENTRIES) -> int:
     """Device bytes reserved by `SparseEntryPool` (entry payloads plus int64 entry map)."""
     if field.sparse_dim is None:
         return 0
     count = field.shape[field.sparse_dim]
     entry_elements = prod(size for axis, size in enumerate(field.shape) if axis != field.sparse_dim)
-    payload_bytes = sparse_entry_capacity(slot_capacity, count) * entry_elements * field.dtype.itemsize
+    payload_bytes = sparse_entry_capacity(slot_capacity, count, step_entries) * entry_elements * field.dtype.itemsize
     map_bytes = slot_capacity * count * 8
     return payload_bytes + map_bytes
 
@@ -121,9 +132,15 @@ def sparse_cpu_bytes(field: TensorFieldSpec, pages: int) -> int:
     return max((pages + 4) * count, 1) * entry_size + (pages + 1) * count * 8
 
 
-def field_reservation(field: TensorFieldSpec, pages: int, device: StateDeviceKind, host: bool) -> int:
+def field_reservation(
+    field: TensorFieldSpec, pages: int, device: StateDeviceKind, host: bool, step_entries: int
+) -> int:
     if field.sparse_dim is not None and not host:
-        return sparse_entry_bytes(field, pages) if device is StateDeviceKind.CUDA else sparse_cpu_bytes(field, pages)
+        return (
+            sparse_entry_bytes(field, pages, step_entries)
+            if device is StateDeviceKind.CUDA
+            else sparse_cpu_bytes(field, pages)
+        )
     return pages * page_stride_bytes(field) + max(field.alignment_bytes - field.dtype.itemsize, 0)
 
 
@@ -172,6 +189,7 @@ class PageBundleProviderFacts:
         max_admitted_lineages: int,
         graph: SemanticGraph,
         history: int,
+        step_entries: Mapping[int, int] = {},
     ) -> StateProviderPlan:
         """Reserve every version one state can hold at once, so a transition never waits for a page.
 
@@ -202,7 +220,13 @@ class PageBundleProviderFacts:
             for field in range(len(layout.fields))
         )
         reserved_bytes = sum(
-            field_reservation(field, pages, self.device_kind, state.placement == "host")
+            field_reservation(
+                field,
+                pages,
+                self.device_kind,
+                state.placement == "host",
+                step_entries.get(field.field_id, DEFAULT_STEP_ENTRIES),
+            )
             for pages, field in zip(capacities, layout.fields, strict=True)
         )
         return StateProviderPlan(

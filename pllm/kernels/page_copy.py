@@ -74,6 +74,8 @@ def _append_tail(
     destinations: torch.Tensor,
     lengths: torch.Tensor,
     generations: torch.Tensor,
+    last_write: torch.Tensor | None,
+    sequences: torch.Tensor | None,
     capacity: int,
     page_stride: tl.constexpr,
     row_stride: tl.constexpr,
@@ -86,6 +88,9 @@ def _append_tail(
     src = tl.load(sources + lane)
     length = tl.load(lengths + lane)
     if (dst >= 0) & (src >= 0) & (length >= 0) & (length < capacity):
+        if last_write is not None and sequences is not None:
+            if tl.program_id(0) == 0:
+                tl.store(last_write + dst, tl.load(sequences + lane))
         gen = tl.load(generations + lane)
         prev_gen = tl.load(bounds + dst * 2)
         prev_dirty = tl.load(bounds + dst * 2 + 1)
@@ -145,7 +150,7 @@ def _launch_commit_tail_bounds(
     _commit_tail_bounds[(len(destinations),)](bounds, sources, destinations, lengths, generations, capacity)
 
 
-@torch.library.custom_op("pllm::append_tail", mutates_args={"pool", "bounds"})
+@torch.library.custom_op("pllm::append_tail", mutates_args={"pool", "bounds", "last_write"})
 def append_tail(
     pool: torch.Tensor,
     rows: torch.Tensor,
@@ -154,6 +159,8 @@ def append_tail(
     destinations: torch.Tensor,
     lengths: torch.Tensor,
     generations: torch.Tensor,
+    last_write: torch.Tensor | None = None,
+    sequences: torch.Tensor | None = None,
 ) -> None:
     """Inherit the live prefix, append one row, clear stale recycled rows and record the new dirty bound."""
     if len(rows) == 0:
@@ -162,6 +169,8 @@ def append_tail(
     if not pool.is_cuda:
         active = (destinations >= 0) & (sources >= 0) & (lengths >= 0) & (lengths < capacity)
         src, dst = sources[active], destinations[active]
+        if last_write is not None and sequences is not None:
+            last_write[dst] = sequences[active]
         gen, length = generations[active], lengths[active]
         prev_gen, prev_dirty = bounds[dst, 0], bounds[dst, 1]
         dirty = torch.where((gen >= 0) & ((prev_gen == gen - 1) | (prev_gen == gen)), prev_dirty, capacity)
@@ -185,6 +194,8 @@ def append_tail(
         destinations_c,
         lengths_c,
         generations_c,
+        last_write,
+        sequences.contiguous() if sequences is not None else None,
         capacity,
         pool.stride(0),
         rows.stride(0),

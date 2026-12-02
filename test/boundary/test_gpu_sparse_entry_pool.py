@@ -20,6 +20,7 @@ from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType, TensorField
 from pllm.execution.cuda_graph import conditional_graph_pool
 from pllm.execution.declaration import Dimensions
 from pllm.execution.model_sites import ResidualRewrite
+from pllm.execution.ptts.page_bundle_planning import sparse_entry_capacity
 from pllm.execution.ptts.slot_pools import PageSlot, SlotPools
 from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool
 from pllm.execution.residual_state import StepMemory
@@ -274,6 +275,18 @@ def test_schedule_inactive_lane_masks_state_and_output() -> None:
     assert torch.equal(written[0], torch.full((3,), -77.0))
 
 
+def test_gated_bucket_skips_unissued_lane_with_stale_indices() -> None:
+    schedule, _ = _schedule(torch.device("cpu"), False)
+    schedule.table[-1, 1] = -1
+    schedule.table[2, 1] = 99
+    schedule.rows[1] = 99
+    x = torch.ones((3, 3))
+    written = torch.full_like(x, -77)
+    schedule.bucket(schedule.table, torch.ones(3, dtype=torch.bool), 1, x, x, written, ())
+    torch.testing.assert_close(written[0], torch.full((3,), -77.0))
+    torch.testing.assert_close(written[1:], x[1:] * 2 + schedule.pools[0][[2, 0]])
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("in_place", [False, True])
 def test_sparse_cuda_graph_replay_and_async_commit(in_place: bool) -> None:
@@ -319,22 +332,22 @@ def test_sparse_cuda_graph_replay_and_async_commit(in_place: bool) -> None:
 
 
 @pytest.mark.gpu
-def test_slot_pools_cuda_bounded_capacity_and_dense_fallback() -> None:
+def test_slot_pools_cuda_bounded_capacity_and_materialization() -> None:
     device = _device("cuda:0")
     layout = TensorLayoutSpec("test", (TensorFieldSpec(LayoutFieldId(0), (128, 3), TensorDType.FLOAT32, 16, 0),))
     storage = SlotPools(layout, (8,), device)
     pool = storage.sparse_entries[0]
-    assert pool.entry_capacity == (8 + 4) * 64 + 128
+    assert pool.entry_capacity == sparse_entry_capacity(8, 128)
     pool.init_zero_slots([0])
     expected = torch.arange(384, dtype=torch.float32, device=device).reshape(128, 3)
     pool.init_dense_slot(1, expected)
     storage.record_stream(torch.cuda.current_stream(device))
-    borrowed = storage.sparse_view(0, 1)
-    dense = storage.dense_pool(0)
-    assert borrowed.data_ptr() == dense[1].data_ptr()
-    assert not storage.sparse_entries
+    with pytest.raises(ValueError, match="sparse step"):
+        storage.dense_pool(0)
+    dense = pool.materialize(torch.tensor([0, 1], device=device))
+    assert storage.sparse_entries[0] is pool
     assert torch.equal(dense[1], expected)
-    assert torch.count_nonzero(dense[0]) == 0 and pool.free_entries == pool.entry_capacity
+    assert torch.count_nonzero(dense[0]) == 0
 
 
 @pytest.mark.gpu
@@ -626,6 +639,67 @@ def test_sparse_step_memory_graph_through_publication_and_retirement() -> None:
         assert storage.sparse_entries[0] is pool and pool.free_entries == pool.entry_capacity
 
 
+def test_sparse_prefill_plan_funds_every_packed_row_write() -> None:
+    from pllm.execution.ptts.page_bundle_planning import sparse_entry_bytes
+    from pllm.testing import backend_facts
+
+    class TwoWrites(_IndexedResidual):
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(
+            self, x: torch.Tensor, y: torch.Tensor, bank: torch.Tensor = pllm.parameter("memory", "bank")
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            ids = x[0, :2].long().remainder(8)
+            values = bank.index_select(0, ids) + y
+            return x + values.sum(), {"bank": bank.index_copy(0, ids, values)}
+
+    facts = backend_facts(3, device="cuda", layer_count=1, max_rows=513, memory_bytes=1 << 20)
+    workload = TwoWrites()
+    plan = workload.plan_backend(facts, workload.build(facts)).plan
+    (provider,) = plan.states.plans
+    field = plan.tensor_layout_request.layouts[0].layout.fields[0]
+    assert plan.sparse_step_entries == (("memory", 0, 1026),)
+    assert provider.reserved_bytes == sparse_entry_bytes(field, provider.page_capacities[0], 1026)
+
+
+def test_sparse_prefill_reserves_shared_zero_and_all_step_leases() -> None:
+    pool = SparseEntryPool((128, 128), 0, 2, sparse_entry_capacity(2, 128))
+    pool.init_zero_slots([0])
+    plan = pool.prepare_step_into(pool.step_buffers(512, 1), [0] + [1] * 511, [1] * 512, sequential=True)
+    assert len(plan.allocated) == 512
+    pool.abort_step(plan)
+    pool.release_slots([0])
+    assert pool.free_entries == pool.entry_capacity
+
+
+def test_sparse_entry_arena_rejects_raw_writes(device_name: str) -> None:
+    from pllm.testing import backend_facts, compile_execution
+
+    device = _device(device_name)
+    facts = backend_facts(3, device=str(device), layer_count=1, max_rows=2, pages=4, memory_bytes=1 << 20)
+    stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
+    with compile_execution(_IndexedResidual(), facts, stream) as execution:
+        arena = execution.arena
+        storage = arena.pools["memory"]
+        # Use the same entry-backed writer on workers without CUDA.
+        pool = (
+            storage.sparse_entries[0]
+            if device.type == "cuda"
+            else SparseEntryPool((8, 3), 0, storage.capacities[0], 64)
+        )
+        with patch.dict(storage.sparse_entries, {0: pool}):
+            token = arena.prepare_admission(("memory",), stream)
+            with pytest.raises(ValueError, match="initialize=True"):
+                arena.writable_roots(token)
+            with pytest.raises(ValueError, match="sparse step"):
+                arena.write_field(token, 0, LayoutFieldId(0))
+            assert storage.sparse_entries[0] is pool
+            (root,) = arena.writable_roots(token, initialize=True)
+            root[0].fill_(7)
+            arena.publish(token)
+            torch.testing.assert_close(pool.materialize(torch.tensor(pool.live_slots, device=device))[0], root[0])
+        arena.retire(token.after_refs)
+
+
 def test_sparse_staging_rollback_and_reuse() -> None:
     pool = SparseEntryPool((3, 2), 0, 2, 8)
     start = torch.arange(6, dtype=torch.float32).view(3, 2)
@@ -705,9 +779,10 @@ def test_sparse_arena_reserves_only_entry_slab_and_maps(device_name: str) -> Non
         _, slots = arena.slot_matrix(admission, admission.after_refs)
         arena.publish(admission)
         assert bool(pools.sparse or pools.sparse_entries)
-        dense = pools.tensors[0]
-        assert dense.shape == (pages, 8, 3)
-        torch.testing.assert_close(dense[int(slots[0, 0]), 3], torch.full((3,), 7.0, device=device))
-        assert dense[int(slots[1, 0])].count_nonzero() == 0
-        assert not pools.sparse and not pools.sparse_entries
+        if device.type == "cuda":
+            dense = pools.sparse_entries[0].materialize(torch.as_tensor(slots[:, 0], device=device))
+        else:
+            dense = pools.tensors[0][torch.as_tensor(slots[:, 0])]
+        torch.testing.assert_close(dense[0, 3], torch.full((3,), 7.0, device=device))
+        assert dense[1].count_nonzero() == 0
         arena.retire(admission.after_refs)
