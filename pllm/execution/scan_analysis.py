@@ -13,7 +13,7 @@ from torch.fx import Graph, GraphModule, Node
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.node import Argument, Target
 
-from pllm.execution.torch_private import disable_current_modes, fx_graph_cse
+from pllm.execution.torch_private import disable_current_modes, fx_graph_cse, needs_serial_scan
 
 ChunkResult = TypeVar("ChunkResult")
 
@@ -446,7 +446,7 @@ def functional_graph(step: Callable[..., tuple[torch.Tensor, torch.Tensor]], spe
             torch.empty_strided(shape, stride, dtype=dtype, device=device) for shape, stride, dtype, device in specs
         )
         source = make_fx(lambda *args: step(*args), tracing_mode="fake")(*samples)
-        if any(value.requires_grad for value in (*source.parameters(), *source.buffers())):
+        if any(value.requires_grad or needs_serial_scan(value) for value in (*source.parameters(), *source.buffers())):
             return None
         for node in source.graph.nodes:
             if node.op == "call_function":

@@ -556,7 +556,7 @@ class DecodeOverlay:
         src, dst = self.table[field, lanes], self.table[len(self.pools) + field, lanes]
         inherit = ~complete & (dst >= 0) & (src != dst)
         masked_dst = dst.masked_fill(~inherit, -1)
-        with device_branch(inherit.any()):
+        with device_branch(inherit.any(), share_stream=True):
             copy_pages(self.pools[field], self.pools[field], src, masked_dst)
 
     def tail(self, index: int, name: str) -> torch.Tensor:

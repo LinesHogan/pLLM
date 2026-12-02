@@ -45,8 +45,6 @@ from pllm.execution.torch_private import (
     publish_carry,
     same_carry_view,
     scan_storage,
-    tensor_has_overlap,
-    tracks_autograd,
 )
 from pllm.kernels.page_copy import chunk_capacity, prepend_rows
 
@@ -195,6 +193,8 @@ class ChunkUpdate:
         )
 
     def _readout(self, *samples: torch.Tensor) -> Callable[..., torch.Tensor] | None:
+        if torch.compiler.is_compiling() or any(needs_serial_scan(t) for t in samples):
+            return None
         return chunk_readout(self.step, tuple((t.shape, t.stride(), t.dtype, t.device) for t in samples))
 
     def contiguous(
@@ -209,7 +209,7 @@ class ChunkUpdate:
         pending = offset % self.chunk
         total = pending + len(values[columns[0]])
         full = total // self.chunk * self.chunk
-        guarded = tensor_has_overlap(values[carry]) and tracks_autograd(values[carry])
+        guarded = torch.compiler.is_compiling() or any(needs_serial_scan(values[name]) for name in columns)
         readout = None if guarded else self.readout(values)
         # A selected (non-serial) scan is specialized for a device-counted capacity shape.
         if readout is None or (full and plan.analysis is not None):

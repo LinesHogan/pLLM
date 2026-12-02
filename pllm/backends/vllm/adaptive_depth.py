@@ -102,7 +102,7 @@ class AdaptiveSlice:
         owner = self.wave.custom_forward
         if owner.sites is not None:
             owner.sites.frozen(step.start, step.stop, hidden)
-        with device_branch(count == width):
+        with device_branch(count == width, share_stream=True):
             with owner.sites_rows(self.wave.indices[0]) as stream:
                 full = execute_segment(step, hidden, self.wave.layer, stream)
                 for destination, value in zip(output, full, strict=True):
@@ -115,7 +115,7 @@ class AdaptiveSlice:
                     order = torch.argsort(~active.flatten(), stable=True)
                     lower = 0
                     for size in self.widths:
-                        with device_branch((count > lower) & (count <= size)):
+                        with device_branch((count > lower) & (count <= size), share_stream=True):
                             self.compact(step, hidden, active, order[:size], output)
                         lower = size
         return output

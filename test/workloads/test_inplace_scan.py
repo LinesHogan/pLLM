@@ -485,6 +485,39 @@ def test_forward_dual_carry_keeps_serial_scan_and_tangent():
         torch.testing.assert_close(torch.autograd.forward_ad.unpack_dual(updated).tangent, torch.tensor([2.0, 3.0]))
 
 
+def test_functional_graph_rejects_transformed_captures():
+    from pllm.execution.scan_analysis import functional_graph
+
+    weight = torch.ones(1)
+    specs = ((weight.shape, weight.stride(), weight.dtype, weight.device),) * 2
+
+    def check_capture(captured):
+        assert not captured.requires_grad
+        assert functional_graph(lambda w, x: (w + captured, x + w), specs) is None
+        return captured
+
+    with torch.autograd.forward_ad.dual_level():
+        check_capture(torch.autograd.forward_ad.make_dual(weight, torch.ones_like(weight)))
+    torch.vmap(check_capture)(weight.unsqueeze(0))
+
+
+def test_scan_with_only_valid_rows_mapped(monkeypatch):
+    context = ScanContext(TensorPolicy(True), 2, torch.device("cuda"), blas_workspace_bytes=0)
+
+    def run(w, x, count):
+        return pllm.scan(lambda w, x: (w + x.sum(0), x + w), carry=w, over=(x,), chunk=1, valid_rows=count)
+
+    def reject_specialization(*args, **kwargs):
+        pytest.fail("mapped valid_rows must use the serial scan")
+
+    monkeypatch.setattr(context, "specialize", reject_specialization)
+    mapped = torch.vmap(run, in_dims=(None, None, 0))
+    state, reads = context.bind(mapped)(torch.tensor(1.0), torch.tensor([2.0, 3.0]), torch.tensor([0, 1, 2]))
+    assert state.tolist() == [1, 3, 6]
+    assert reads[0].flatten().tolist() == [3, 3, 3]
+    assert reads[1].flatten().tolist() == [4, 6, 6]
+
+
 def test_chunk_prepare_checks_row_autograd_before_sampling():
     chunk = ChunkUpdate(lambda w, x: (w + x.sum(0), x + w), 2, ("w", "x"))
     context = ScanContext(TensorPolicy(True), 4, torch.device("cuda"), blas_workspace_bytes=0)
@@ -958,6 +991,55 @@ def test_contiguous_chunk_materializes_exclusive_readout_before_publishing():
     result = chunk.contiguous(values, chunk.prepare(values), 0, {**values, "w": source.T})
     torch.testing.assert_close(result.output, expected, atol=0, rtol=0)
     torch.testing.assert_close(source.T, expected + 10, atol=0, rtol=0)
+
+
+class _SevenfoldBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, value):
+        return value.clone()
+
+    @staticmethod
+    def backward(ctx, grad):
+        return 7 * grad
+
+
+@pytest.mark.parametrize("operand", ("w", "x", "bias"))
+def test_contiguous_tail_preserves_custom_backward(operand):
+    def step(w, x, bias):
+        return w + 1, _SevenfoldBackward.apply(w + x + bias)
+
+    chunk = ChunkUpdate(step, 2, ("w", "x"), ("bias",))
+    values = {
+        "w": torch.ones(1),
+        "x": torch.ones(1),
+        "bias": torch.ones(1),
+        "_pending_rows_x": torch.zeros(2),
+        "_pending_length": torch.tensor(0),
+    }
+    leaf = values[operand].requires_grad_()
+    result = chunk.contiguous(values, chunk.prepare(values), 0)
+    assert torch.autograd.grad(result.output.sum(), leaf)[0].item() == 7.0
+
+
+def test_contiguous_tail_preserves_custom_backward_on_updated_carry():
+    weight = torch.tensor(2.0)
+
+    def step(w, x):
+        return w + weight, x + _SevenfoldBackward.apply(w)
+
+    chunk = ChunkUpdate(step, 2, ("w", "x"))
+    values = {
+        "w": torch.tensor(1.0),
+        "x": torch.ones(3),
+        "_pending_rows_x": torch.zeros(2),
+        "_pending_length": torch.tensor(0),
+    }
+    # A readout prepared while the weight is frozen remains cached when it starts training.
+    assert chunk.readout(values) is not None
+    weight.requires_grad_()
+    result = chunk.contiguous(values, chunk.prepare(values), 0)
+    assert result.output.tolist() == [2, 2, 4]
+    assert torch.autograd.grad(result.output[-1], weight)[0].item() == 7.0
 
 
 def test_incomplete_contiguous_tail_reads_differentiable_carry():

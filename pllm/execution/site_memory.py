@@ -92,7 +92,7 @@ class SiteMemorySchedule:
         self.buckets(table, (1,), 0, stream, branch, written, invariants)
         if len(stream) > 1:
             # One shared conditional keeps library scratch bounded across capture sizes.
-            with device_branch((table[1] > 1).any()):
+            with device_branch((table[1] > 1).any(), share_stream=True):
                 self.buckets(table, widths[1:], 1, stream, branch, written, invariants)
         return written
 

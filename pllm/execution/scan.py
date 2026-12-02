@@ -353,6 +353,7 @@ def prepare_scan(
         and len(over[0]) % chunk == 0
         and all(t.layout == torch.strided and not t.is_nested for t in inputs)
         and carry.is_contiguous()
+        and (valid_rows is None or not needs_serial_scan(valid_rows))
         and not any(needs_serial_scan(t) for t in inputs)
         and len({scan_storage(t) for t in inputs}) == 1 + len(over) + len(invariants)
     ):
