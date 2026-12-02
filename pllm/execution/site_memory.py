@@ -49,7 +49,7 @@ class SiteMemorySchedule:
         self.name = rewrite.name
         self.numerics = arena.plan.timeline.tensor_policy.allow_numerical_transforms
         self.update = memory.update(rewrite, rewrite.places[0])
-        self.views = (memory.carry.view, *memory.pending)
+        self.views = memory.views
         self.pools = tuple(
             view.read(arena.field_pool(memory.carry.resource, view.field), pooled=True) for view in self.views
         )

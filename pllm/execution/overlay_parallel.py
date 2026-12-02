@@ -38,7 +38,14 @@ def _reject(operation: str) -> ValueError:
 
 def _shape_factory(node: Node) -> bool:
     """Factories borrow shape/device metadata without consuming the source's values."""
-    return str(node.target).startswith(("aten.new_", "aten.zeros_like", "aten.ones_like", "aten.full_like"))
+    return str(node.target) in {
+        "aten.new_zeros.default",
+        "aten.new_ones.default",
+        "aten.new_full.default",
+        "aten.zeros_like.default",
+        "aten.ones_like.default",
+        "aten.full_like.default",
+    }
 
 
 def _live_nodes(nodes: tuple[Node, ...]) -> tuple[Node, ...]:
@@ -92,22 +99,50 @@ def _element_axes(
     return tuple(placements)
 
 
-def _check_tensor(a: Node, b: Node, value: torch.Tensor, axis: int | None, axes: Mapping[Node, int | None]) -> None:
+def _check_arguments(a: Node, b: Node, axis: int | None, size: int) -> None:
+    """Only an explicit result shape can vary, and only along the result's shard axis."""
+    label = str(a.target)
+    if len(a.args) != len(b.args) or a.kwargs.keys() != b.kwargs.keys():
+        raise _reject(label)
+    op = a.target
+    if not isinstance(op, OpOverload):
+        raise _reject(label)
+    schema = op._schema.arguments  # pyright: ignore[reportPrivateUsage]
+    arguments = [(schema[i].name, x, y) for i, (x, y) in enumerate(zip(a.args, b.args, strict=True))]
+    arguments.extend((key, x, b.kwargs[key]) for key, x in a.kwargs.items())
+    for name, x, y in arguments:
+        if repr(x) == repr(y):
+            continue
+        if (
+            name in ("shape", "size")
+            and axis is not None
+            and isinstance(x, (tuple, list))
+            and isinstance(y, (tuple, list))
+            and len(x) == len(y)
+            and axis < len(x)
+            and isinstance(width := y[axis], int)
+            and x[axis] == width * size
+            and x[:axis] == y[:axis]
+            and x[axis + 1 :] == y[axis + 1 :]
+        ):
+            continue
+        raise _reject(label)
+
+
+def _check_tensor(
+    a: Node, b: Node, value: torch.Tensor, axis: int | None, axes: Mapping[Node, int | None], size: int
+) -> None:
     """Check a single tensor result against its operands' shard axes."""
     op = a.target
     label = str(op)
     structural = {"t", "transpose", "permute", "unsqueeze", "squeeze", "detach", "clone", "alias", "_to_copy"}
     if a.op != "call_function":
         return
+    _check_arguments(a, b, axis, size)
     if _shape_factory(a):
-        start = 2 if str(a.target).startswith("aten.new_") else 1
-        if str(a.args[start:]) != str(b.args[start:]) or str(a.kwargs) != str(b.kwargs):
-            raise _reject(label)
         return
     inputs = tuple(node for node in a.all_input_nodes if axes[node] is not None)
     if not inputs and axis is None:
-        if str(a.args) != str(b.args) or str(a.kwargs) != str(b.kwargs):
-            raise _reject(label)
         return
     if not isinstance(op, OpOverload):
         raise _reject(label)
@@ -131,15 +166,11 @@ def _check_tensor(a: Node, b: Node, value: torch.Tensor, axis: int | None, axes:
             source_value: torch.Tensor = source.meta["val"]
             if axis != source_axis + value.ndim - source_value.ndim:
                 raise _reject(label)
-        if a.args[2:] != b.args[2:] or a.kwargs != b.kwargs:
-            raise _reject(label)
     elif (
         name in structural
         or name in ("mm", "bmm", "addmm", "sum", "mean", "slice", "copy_")
         or torch.Tag.pointwise in op.tags
     ):
-        if str(a.args) != str(b.args) or str(a.kwargs) != str(b.kwargs):
-            raise _reject(label)
         if name == "slice" and inputs and a.args[1] == axes[inputs[0]]:
             if a.args[2:] != (0, 9223372036854775807):
                 raise _reject(label)
@@ -191,7 +222,7 @@ def _check_graphs(whole: tuple[Node, ...], local: tuple[Node, ...], size: int) -
             raise _reject(label)
         axis = _axis(value, part, size)
         axes[a] = axis
-        _check_tensor(a, b, value, axis, axes)
+        _check_tensor(a, b, value, axis, axes, size)
 
 
 @dataclass(frozen=True)

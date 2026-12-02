@@ -1,6 +1,7 @@
 """Custom projection identities carried by workload declarations and worker-process cache keys."""
 
 from dataclasses import dataclass
+from functools import partial
 
 import pytest
 import torch
@@ -81,11 +82,66 @@ def test_operator_receiver_identity_uses_configuration():
         def __call__(self, hidden):
             return hidden
 
+        def __repr__(self):
+            return f"Op({id(self):#x})"
+
     for operator in (lambda scale: Scale(scale).apply, Scale, lambda scale: torch.nn.LeakyReLU(scale).forward):
         assert custom_operator_id(operator(1)) == custom_operator_id(operator(1))
         assert custom_operator_id(operator(1)) != custom_operator_id(operator(2))
     assert custom_operator_id(ConfiguredScale({"a": 1, "b": 2})) == custom_operator_id(
         ConfiguredScale({"b": 2, "a": 1})
     )
-    with pytest.raises(ValueError, match="dataclass.*function.*__repr__"):
-        custom_operator_id(Opaque())
+    first, second = Opaque(), Opaque()
+    assert custom_operator_id(first) == custom_operator_id(second)
+
+
+def test_callable_class_closure_and_function_global_constants():
+    def make(scale):
+        class Scale:
+            def __call__(self, h):
+                return h * scale
+
+        return Scale()
+
+    def global_scale(k):
+        namespace = {"__name__": "projection", "K": k}
+        exec("def apply(h): return h * K", namespace)
+        return namespace["apply"]
+
+    for factory in (make, global_scale):
+        assert custom_operator_id(factory(2)) == custom_operator_id(factory(2))
+        assert custom_operator_id(factory(2)) != custom_operator_id(factory(3))
+
+
+def test_partial_rejects_module_dependency():
+    def proj(h, w, *, owner):
+        return owner(h) + w
+
+    q = pllm.model.Projection("q_proj", 0)
+
+    class Captured(pllm.Workload):
+        weights = pllm.InstanceState({"w": ()})
+        adapter = pllm.model.Adapter(
+            "weights", (q,), factors=("w",), operator=partial(proj, owner=torch.nn.Linear(2, 2))
+        )
+
+    with pytest.raises(ValueError, match="cannot hold a module or tensor"):
+        Captured().build(backend_facts(2, targets={q: (2, 2)}))
+
+
+def test_reuse_bound_method_across_adapters():
+    class Offset:
+        def apply(self, h, w):
+            return h + w
+
+    op = Offset()
+    q, v = (pllm.model.Projection(name, 0) for name in ("q_proj", "v_proj"))
+
+    class SharedOperator(pllm.Workload):
+        q_weight = pllm.InstanceState({"w": ()})
+        v_weight = pllm.InstanceState({"w": ()})
+        q_delta = pllm.model.Adapter("q_weight", (q,), factors=("w",), operator=op.apply)
+        v_delta = pllm.model.Adapter("v_weight", (v,), factors=("w",), operator=op.apply)
+
+    operators = SharedOperator().build(backend_facts(2, targets={q: (2, 2), v: (2, 2)})).overlay_operators
+    assert list(operators.values()) == [op.apply]

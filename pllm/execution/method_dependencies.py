@@ -33,7 +33,11 @@ def _check(value: object, seen: set[int]) -> None:
     seen.add(id(value))
     if dispatcher_namespace(value) not in (None, "", "aten", "prims"):
         raise ValueError(OP_ACCESS)
-    if isinstance(value, MethodType):
+    if isinstance(value, partial):
+        _check(value.func, seen)
+        _check(value.args, seen)
+        _check(value.keywords, seen)
+    elif isinstance(value, MethodType):
         _check(value.__func__, seen)
     elif isinstance(value, FunctionType):
         closure = getclosurevars(value)
@@ -156,6 +160,15 @@ def operator_structure(value: object, ancestors: tuple[int, ...] = ()) -> object
             child(value.__code__),
             child(value.__defaults__),
             child(value.__kwdefaults__),
+            tuple(
+                (name, child(value.__globals__[name]))
+                for name in sorted(global_names(value.__code__))
+                if name in value.__globals__
+                and isinstance(
+                    value.__globals__[name],
+                    (type(None), str, bytes, int, float, complex, tuple, frozenset, Enum, torch.dtype, torch.device),
+                )
+            ),
             tuple(child(cell.cell_contents) for cell in value.__closure__ or ()),
         )
     if isinstance(value, CodeType):
@@ -195,7 +208,7 @@ def _configuration_structure(value: object, child: Callable[[object], object]) -
     if isinstance(value, (tuple, list, set, frozenset)):
         items = tuple(child(item) for item in cast(Collection[object], value))
         return (kind, tuple(sorted(items, key=repr)) if isinstance(value, (set, frozenset)) else items)
-    if is_dataclass(value):
+    if is_dataclass(value) and not callable(value):
         return (kind, tuple((field.name, child(getattr(value, field.name))) for field in fields(value)))
     if isinstance(value, partial):
         return (kind, child(value.func), child(value.args), child(value.keywords))
@@ -215,12 +228,15 @@ def _instance_structure(value: object, child: Callable[[object], object]) -> obj
         for name, descriptor in sorted(vars(base).items())
         if isinstance(descriptor, MemberDescriptorType) and hasattr(value, name)
     )
-    if state or slots:
+    if callable(value):
+        call = cls.__call__
+        implementation = child(call) if isinstance(call, FunctionType) else call.__qualname__
+        return (kind, implementation, child(state), slots)
+    if state or slots or cls.__repr__ is object.__repr__:
         return (kind, child(state), slots)
-    if cls.__repr__ is not object.__repr__:
-        representation = repr(value)
-        if not re.search(r" at 0x[0-9a-fA-F]+", representation):
-            return (kind, representation)
+    representation = repr(value)
+    if not re.search(r" at 0x[0-9a-fA-F]+", representation):
+        return (kind, representation)
     raise ValueError(
         f"custom projection operator cannot fingerprint {cls.__qualname__}; "
         "use a dataclass, a function, or a deterministic custom __repr__"

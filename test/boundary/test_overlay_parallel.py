@@ -31,13 +31,16 @@ def admit(read, operand="input"):
 @pytest.mark.parametrize(
     ("read", "operation"),
     (
+        (lambda x: torch.full(x.shape, x.shape[-1], device=x.device).unbind(0)[-1], "full"),
+        (lambda x: x.new_full(x.shape, x.shape[-1]).unbind(0)[-1], "new_full"),
+        (lambda x: torch.full_like(x, x.shape[-1]).unbind(0)[-1], "full_like"),
         (lambda x: x.max(dim=-1).values.sum(), "max"),
         (lambda x: torch.var_mean(x, dim=-1)[0].sum(), "var_mean"),
         (lambda x: x.topk(1, dim=-1).values.sum(), "topk"),
         (lambda x: x.unbind(0)[1].sum(), "sum"),
     ),
 )
-def test_rejects_feature_reductions(read, operation):
+def test_rejects_nonlocal_updates(read, operation):
     with pytest.raises(ValueError, match=rf"not shard-local at aten\.{operation}"):
         admit(read)
 
@@ -49,3 +52,7 @@ def test_preserves_feature_shard_when_selecting_rows(read):
 
 def test_allows_tuple_reduction_of_replicated_target():
     admit(lambda x: x.max(dim=-1).values.sum(), operand="target")
+
+
+def test_constant_fill_preserves_feature_shard():
+    admit(lambda x: torch.full(x.shape, 3, device=x.device).unbind(0)[-1])

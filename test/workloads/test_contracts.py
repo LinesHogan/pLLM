@@ -618,7 +618,7 @@ def test_host_batch_rejects_reduction_at_declaration(field) -> None:
 
 def test_custom_projection_requires_independent_rows(model_config):
     def coupled(h, weight):
-        return h - h.mean(0) + weight
+        return (h - h.mean(0) if len(h) > 2 else h) + weight
 
     class CoupledProjection(pllm.Workload):
         scale = pllm.InstanceState({"w": pllm.Field(())})
@@ -628,12 +628,16 @@ def test_custom_projection_requires_independent_rows(model_config):
         testing.check(CoupledProjection(), model_config)
 
 
-def test_request_projection_checks_distinct_slots_and_padding(model_config):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
+def test_request_projection_checks_distinct_slots_and_padding(model_config, dtype):
     def local(h, weight):
-        return h + weight
+        return h * weight.sqrt() if weight.is_floating_point() else h + weight
+
+    def initialize(fields, generator):
+        fields["w_0"].fill_(4)
 
     class RequestProjection(pllm.Workload):
-        scale = pllm.RequestState({"w": pllm.Field(())}, key_fields=("route",))
+        scale = pllm.RequestState({"w": pllm.Field((), dtype)}, key_fields=("route",), init=pllm.Computed(initialize))
         adapter = pllm.model.Adapter("scale", (pllm.model.Projection("q_proj", 0),), factors=("w",), operator=local)
 
     from pllm.execution.parameter_projection import projection_read
@@ -663,9 +667,9 @@ def test_immediate_chunk_readouts_require_prefix_causality(model_config):
     class NoncausalResidual(pllm.Workload):
         fast = pllm.RequestState({"w": (8,)})
 
-        @pllm.custom_residual(site="mlp", layers=(0,), state="fast", chunk=3)
+        @pllm.custom_residual(site="mlp", layers=(0,), state="fast", chunk=4)
         def mix(self, x, y, w=pllm.parameter("fast", "w")):
-            return x.sum().expand_as(x), w + y.sum(0)
+            return torch.cat((x[:1], x[2:3], x[2:])), w + y.sum(0)
 
     for workload in (NoncausalOverlay(), NoncausalResidual()):
         with pytest.raises(testing.ContractError, match=r"prefix causality.*future rows"):

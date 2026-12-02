@@ -1175,7 +1175,7 @@ def _check_prefix(
 ) -> None:
     """Keep a live prefix fixed while replacing the rest of the chunk with padding."""
     _, full = update.step(carry.clone(), *columns, *invariants)
-    for count in sorted({1, update.chunk - 1}):
+    for count in range(1, update.chunk):
         padded = tuple(torch.cat((column[:count], torch.zeros_like(column[count:]))) for column in columns)
         _, partial_chunk = update.step(carry.clone(), *padded, *invariants)
         _check_close(
@@ -1244,18 +1244,27 @@ def _check_close(actual: torch.Tensor, expected: torch.Tensor, message: str, dty
         raise ContractError((f"{message}: {error}",)) from error
 
 
+def _distinct_slots(weight: torch.Tensor) -> torch.Tensor:
+    if weight.is_floating_point():
+        # Keep the sign and avoid overflow even near the dtype's finite limits.
+        half = weight * 0.5
+        other = torch.where(weight == 0, 0.25, torch.where(half == 0, weight * 2, half))
+        return torch.stack((weight, other))
+    first, second = (False, True) if weight.dtype == torch.bool else (1, 2)
+    return torch.stack((torch.full_like(weight, first), torch.full_like(weight, second)))
+
+
 def _check_request_projection(
     name: str,
     fn: Callable[..., torch.Tensor],
     hidden: torch.Tensor,
     weights: tuple[torch.Tensor, ...],
     key_fields: tuple[RequestKeyField, ...],
-    single: torch.Tensor,
 ) -> None:
     # Each request owns a different slot. A repeated gather fills the unused row of its block.
     slots = {RequestStateKey.project(identity, key_fields): index for index, identity in enumerate(_IDS[:2])}
     indices = torch.tensor(tuple(slots.values()))[:, None].expand(-1, len(weights))
-    pools = tuple(torch.stack((w, -w if w.is_floating_point() else w)) for w in weights)
+    pools = tuple(_distinct_slots(w) for w in weights)
     (actual,) = projection_read(
         hidden[:3],
         indices,
@@ -1265,8 +1274,9 @@ def _check_request_projection(
         operator=ParameterOverlayOperator.CUSTOM,
         custom_operator=fn,
     )
+    first = fn(hidden[:2], *(pool[0] for pool in pools))
     second = fn(hidden[2:3], *(pool[1] for pool in pools))
-    expected = torch.cat((single, second, torch.zeros_like(second)))
+    expected = torch.cat((first, second, torch.zeros_like(second)))
     _check_close(actual, expected, f"[distinct state keys / padding] {name}", hidden.dtype)
 
 
@@ -1295,22 +1305,19 @@ def _check_custom_projection_operators(
         checked.add(key)
         gen = torch.Generator().manual_seed(facts.initialization_seed + len(checked))
         hidden = torch.randn((5, shape.input_size), generator=gen, dtype=dtype) * 0.25
-        weights = tuple(
-            torch.randn(w_shape, generator=gen, dtype=w_dtype) * 0.1
-            if w_dtype.is_floating_point
-            else torch.zeros(w_shape, dtype=w_dtype)
-            for w_shape, w_dtype in weight_specs
-        )
+        root = _initial_root(declaration, binding.resource, facts.initialization_seed)
+        weights = tuple(view.read(root[view.field]) for view in binding.fields)
         out = fn(hidden, *weights)
         perm = torch.tensor([3, 0, 4, 1, 2])
         out_perm = fn(hidden[perm], *weights)
         name = f"custom projection {binding.target}"
         _check_close(out_perm, out[perm], f"[row permutation] {name}", dtype)
-        single = torch.cat((fn(hidden[:1], *weights), fn(hidden[1:2], *weights)))
-        _check_close(fn(hidden[:2], *weights), single, f"[row locality] {name} mixes token rows", dtype)
+        single = torch.cat(tuple(fn(hidden[i : i + 1], *weights) for i in range(len(hidden))))
+        for batch, expected in ((out, single), (fn(hidden[:2], *weights), single[:2])):
+            _check_close(batch, expected, f"[row locality] {name} mixes token rows", dtype)
         state = states[StateResource(binding.resource)]
         if state.scope is StateScope.REQUEST:
-            _check_request_projection(name, fn, hidden, weights, state.key_fields, single)
+            _check_request_projection(name, fn, hidden, weights, state.key_fields)
         if device_equivalence:
             gpu_hidden = hidden.cuda()
             gpu_weights = tuple(w.cuda() for w in weights)

@@ -337,7 +337,7 @@ class WorkloadContext:
         if delta.custom_operator is not None:
             operator_id = custom_operator_id(delta.custom_operator)
             registered = self.binding.overlay_operators.setdefault(operator_id, delta.custom_operator)
-            if registered is not delta.custom_operator:
+            if registered != delta.custom_operator:
                 raise ValueError(
                     f"distinct custom projection operators share operator ID {operator_id}; "
                     "reuse the same callable or give each operator distinct configuration"
@@ -1024,7 +1024,12 @@ def _model_site_bytes(declaration: TensorDeclaration, facts: BackendCompileFacts
         rows * prod(source.shape) * source.dtype.itemsize
         for source in {source for rewrite in rewrites for source in rewrite.results}
     )
-    return row_tables + states + earlier + results
+    schedules = sum(
+        ((2 + len(memory.views)) * facts.max_admitted_lineages + rows) * torch.long.itemsize
+        for rewrite in rewrites
+        if (memory := rewrite.memory) is not None
+    )
+    return row_tables + states + earlier + results + schedules
 
 
 def reserve_resources(

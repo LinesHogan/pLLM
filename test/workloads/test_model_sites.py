@@ -87,13 +87,13 @@ class RetainedInputs(pllm.Workload):
         return x + y + earlier * s + b
 
 
-def test_planned_site_buffers_match_runtime_storage() -> None:
+@pytest.mark.parametrize("workload", [RetainedInputs(), FastWeightMemory()])
+def test_planned_site_buffers_match_runtime_storage(workload) -> None:
     from pllm.backends.vllm.architecture import sublayer_norms
     from pllm.backends.vllm.model_sites import ModelSites
 
     requests, rows = 3, 11
     facts = testing.backend_facts(WIDTH, layer_count=LAYERS, dtype=torch.float64, max_lineages=requests, max_rows=rows)
-    workload = RetainedInputs()
     declaration = workload.build(facts)
     timeline = reserve_resources(declaration, facts, pllm.ExecutionOptions())
     execution = testing.compile_execution(workload, facts)
@@ -102,6 +102,8 @@ def test_planned_site_buffers_match_runtime_storage() -> None:
     sites = ModelSites(decoder, execution.math.model_sites, None, None, rows, requests, execution.arena)
     try:
         buffers = (sites._requests_of, sites.wave_inverse, *sites.state_values.values(), *sites.earlier_values.values())
+        for schedule in sites._memories.values():
+            buffers += (schedule.table, schedule.rows)
         resident = declaration.template_bytes + sum(value.nbytes for value in buffers)
         assert timeline.reserved_bytes == (resident,) * len(timeline.anchors)
     finally:
