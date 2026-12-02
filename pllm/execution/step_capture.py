@@ -87,9 +87,11 @@ class StepCapture:
         """Capture when `key`, the input addresses and shapes the graph bakes in, changes; warmup never writes live
         destinations. The caller has called `order` before refilling the table and buffers."""
         if self.graph is None or self.key != key:
-            self._capture(body, table, destinations, buffers)
+            # Release the previous pool and its identity before allocating a replacement.
+            self.graph, self.key, self.resident_bytes = None, (), 0
+            graph, resident_bytes = self._capture(body, table, destinations, buffers)
             refill()
-        self.key = key
+            self.graph, self.key, self.resident_bytes = graph, key, resident_bytes
         assert self.graph is not None
         self.graph.replay()
 
@@ -105,12 +107,15 @@ class StepCapture:
         table: torch.Tensor,
         destinations: torch.Tensor,
         buffers: tuple[torch.Tensor, ...],
-    ) -> None:
-        # Release the invalidated pool before allocating its replacement.
-        self.graph = None
+    ) -> tuple[torch.cuda.CUDAGraph, int]:
         # Inactive destinations make warmup and capture read-only with respect to the arena.
         destinations.fill_(-1)
-        self.graph, _, pool = capture_graph(table.device, body)
-        # Maximum-shape tracing funds capture at build, so exceeding it is a framework bug.
-        self.resident_bytes = sum(value.untyped_storage().nbytes() for value in (table, *buffers)) + pool
-        assert self.resident_bytes <= self.budget.resident_bytes, (self.resident_bytes, self.budget.resident_bytes)
+        graph, _, pool = capture_graph(table.device, body)
+        resident_bytes = sum(value.untyped_storage().nbytes() for value in (table, *buffers)) + pool
+        if resident_bytes > self.budget.resident_bytes:
+            raise ValueError(
+                f"CUDA graph capture uses {resident_bytes} resident bytes, exceeding the budget of "
+                f"{self.budget.resident_bytes} bytes. Raise ExecutionOptions.cuda_graph_pool_budget_bytes "
+                "or check scratch allocations in opaque custom ops"
+            )
+        return graph, resident_bytes

@@ -69,7 +69,7 @@ from pllm.execution.method_inputs import (
     method_inputs,
 )
 from pllm.execution.model_effect_binding import declare_activation_patch, declare_custom_forward
-from pllm.execution.model_sites import StateInput
+from pllm.execution.model_sites import StateInput, state_inputs
 from pllm.execution.parameter_projection import custom_operator_id
 from pllm.execution.position_state import PositionState
 from pllm.execution.row_task_binding import declare_logits, declare_parameters, declare_tensor, validate_gradients
@@ -336,7 +336,12 @@ class WorkloadContext:
         operator_id = ""
         if delta.custom_operator is not None:
             operator_id = custom_operator_id(delta.custom_operator)
-            self.binding.overlay_operators[operator_id] = delta.custom_operator
+            registered = self.binding.overlay_operators.setdefault(operator_id, delta.custom_operator)
+            if registered is not delta.custom_operator:
+                raise ValueError(
+                    f"distinct custom projection operators share operator ID {operator_id}; "
+                    "reuse the same callable or give each operator distinct configuration"
+                )
         if delta.route is None:
             return delta.field_bindings(
                 lambda name: self.binding.field_views[delta.state, name], operator_id=operator_id
@@ -992,6 +997,36 @@ def finish_model_declaration(b: TensorDeclaration, facts: BackendCompileFacts) -
     b.configure_scans(facts)
 
 
+def _model_site_bytes(declaration: TensorDeclaration, facts: BackendCompileFacts) -> int:
+    """Size the fixed staging buffers allocated when the backend installs ModelSites."""
+    probe, rewrites = facts.probe, tuple(declaration.sites.rewrites)
+    forward_taps = declaration.graph.custom_forward_task is not None and bool(probe.hidden_resources)
+    if not (rewrites or declaration.attention.methods or forward_taps):
+        return 0
+
+    rows = probe.max_packed_rows
+    row_tables = 2 * rows * torch.long.itemsize
+    layouts = {item.resource: item.layout for item in declaration.layouts.layouts}
+    states = sum(
+        (facts.max_admitted_lineages if source.request else 1)
+        * prod(source.view.shape)
+        * layouts[source.resource].fields[source.view.field].dtype.itemsize
+        for source in state_inputs(rewrites, declaration.attention)
+    )
+    streams = max((rewrite.streams for rewrite in rewrites), default=1)
+    earlier = sum(
+        rows
+        * (probe.kv_heads * probe.head_dim if source.kind == "value" else streams * probe.hidden_size)
+        * probe.tensor_dtype.itemsize
+        for source in {source for rewrite in rewrites for source in rewrite.earlier}
+    )
+    results = sum(
+        rows * prod(source.shape) * source.dtype.itemsize
+        for source in {source for rewrite in rewrites for source in rewrite.results}
+    )
+    return row_tables + states + earlier + results
+
+
 def reserve_resources(
     declaration: TensorDeclaration, facts: BackendCompileFacts, options: ExecutionOptions
 ) -> SchedulerTimeline:
@@ -1005,15 +1040,7 @@ def reserve_resources(
         timeline = facts.timeline
     else:
         timeline = derive_resources(declaration, facts, options)
-    resident = (
-        declaration.template_bytes
-        + declaration.attention.storage_bytes
-        + facts.probe.max_packed_rows
-        * sum(
-            prod(source.shape) * source.dtype.itemsize
-            for source in {source for rewrite in declaration.sites.rewrites for source in rewrite.results}
-        )
-    )
+    resident = declaration.template_bytes + declaration.attention.storage_bytes + _model_site_bytes(declaration, facts)
     return replace(
         timeline,
         reserved_bytes=tuple(value + resident for value in (timeline.reserved_bytes or (0,) * len(timeline.anchors))),

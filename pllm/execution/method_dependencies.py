@@ -1,4 +1,4 @@
-"""Reject what a workload method may not depend on; workload reading checks each method and config value once.
+"""Inspect author-defined Python dependencies for workload validation and custom projection identities.
 
 Three rules remain: call a custom op through the object torch.library.custom_op returned (that object, not a
 `torch.ops` name, is what carries the op to worker processes), keep state in declared pLLM states instead of
@@ -7,16 +7,19 @@ setattr, and load modules and tensors through state initializers instead of capt
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import re
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import fields, is_dataclass
 from dis import Instruction, get_instructions
+from enum import Enum
+from functools import partial
 from inspect import getclosurevars
-from types import CodeType, FunctionType, MethodType
+from types import CodeType, FunctionType, MemberDescriptorType, MethodType, ModuleType
 from typing import cast
 
 import torch
 
-from pllm.execution.torch_private import dispatcher_namespace
+from pllm.execution.torch_private import CustomOpDef, custom_op, dispatcher_namespace
 
 
 def check_dependencies(value: object) -> None:
@@ -132,3 +135,93 @@ def _reject_setattr(function: FunctionType) -> None:
                 f"{function.__qualname__}: setattr() creates hidden mutable state; return the value instead, or "
                 "declare pllm.RequestState/pllm.InstanceState and return a state update"
             )
+
+
+def operator_structure(value: object, ancestors: tuple[int, ...] = ()) -> object:
+    """Describe code and captured data without interpreter addresses or mapping iteration order."""
+    if id(value) in ancestors:
+        return ("recursive", ancestors.index(id(value)))
+    child = partial(operator_structure, ancestors=(*ancestors, id(value)))
+    if isinstance(value, CustomOpDef):
+        op = custom_op(value)
+        assert op is not None
+        return ("custom_op", op.name, op.schema)
+    if isinstance(value, MethodType):
+        return ("method", child(value.__func__), child(value.__self__))
+    if isinstance(value, FunctionType):
+        return (
+            "function",
+            value.__module__,
+            value.__qualname__,
+            child(value.__code__),
+            child(value.__defaults__),
+            child(value.__kwdefaults__),
+            tuple(child(cell.cell_contents) for cell in value.__closure__ or ()),
+        )
+    if isinstance(value, CodeType):
+        return (
+            "code",
+            value.co_code,
+            value.co_names,
+            value.co_varnames,
+            value.co_freevars,
+            value.co_cellvars,
+            value.co_argcount,
+            value.co_posonlyargcount,
+            value.co_kwonlyargcount,
+            value.co_flags,
+            value.co_exceptiontable,
+            tuple(child(constant) for constant in value.co_consts),
+        )
+    return _configuration_structure(value, child)
+
+
+def _configuration_structure(value: object, child: Callable[[object], object]) -> object:
+    cls = type(value)
+    kind = (cls.__module__, cls.__qualname__)
+    if isinstance(value, Enum):
+        return (kind, value.name)
+    if value is None or value is Ellipsis or isinstance(value, (str, bytes, int, float, complex)):
+        return (kind, repr(value))
+    if isinstance(value, torch.Tensor):
+        return (kind, tuple(value.shape), str(value.dtype), str(value.device), str(value.layout))
+    if isinstance(value, type):
+        return ("type", value.__module__, value.__qualname__)
+    if isinstance(value, ModuleType):
+        return ("module", value.__name__)
+    if isinstance(value, Mapping):
+        items = cast(Mapping[object, object], value).items()
+        return (kind, tuple(sorted(((child(k), child(v)) for k, v in items), key=repr)))
+    if isinstance(value, (tuple, list, set, frozenset)):
+        items = tuple(child(item) for item in cast(Collection[object], value))
+        return (kind, tuple(sorted(items, key=repr)) if isinstance(value, (set, frozenset)) else items)
+    if is_dataclass(value):
+        return (kind, tuple((field.name, child(getattr(value, field.name))) for field in fields(value)))
+    if isinstance(value, partial):
+        return (kind, child(value.func), child(value.args), child(value.keywords))
+    return _instance_structure(value, child)
+
+
+def _instance_structure(value: object, child: Callable[[object], object]) -> object:
+    cls = type(value)
+    kind = (cls.__module__, cls.__qualname__)
+    try:
+        state = vars(value)
+    except TypeError:
+        state = {}
+    slots = tuple(
+        (base.__module__, base.__qualname__, name, child(descriptor.__get__(value, cls)))
+        for base in cls.__mro__
+        for name, descriptor in sorted(vars(base).items())
+        if isinstance(descriptor, MemberDescriptorType) and hasattr(value, name)
+    )
+    if state or slots:
+        return (kind, child(state), slots)
+    if cls.__repr__ is not object.__repr__:
+        representation = repr(value)
+        if not re.search(r" at 0x[0-9a-fA-F]+", representation):
+            return (kind, representation)
+    raise ValueError(
+        f"custom projection operator cannot fingerprint {cls.__qualname__}; "
+        "use a dataclass, a function, or a deterministic custom __repr__"
+    )

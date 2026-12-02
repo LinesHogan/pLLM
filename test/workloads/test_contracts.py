@@ -614,3 +614,59 @@ def test_host_batch_rejects_reduction_at_declaration(field) -> None:
         ValueError, match="host-batch training returns one scalar and owns its reduction; remove reduction="
     ):
         HostTrainer().build(facts)
+
+
+def test_custom_projection_requires_independent_rows(model_config):
+    def coupled(h, weight):
+        return h - h.mean(0) + weight
+
+    class CoupledProjection(pllm.Workload):
+        scale = pllm.InstanceState({"w": pllm.Field(())})
+        adapter = pllm.model.Adapter("scale", (pllm.model.Projection("q_proj", 0),), factors=("w",), operator=coupled)
+
+    with pytest.raises(testing.ContractError, match=r"row locality.*q_proj"):
+        testing.check(CoupledProjection(), model_config)
+
+
+def test_request_projection_checks_distinct_slots_and_padding(model_config):
+    def local(h, weight):
+        return h + weight
+
+    class RequestProjection(pllm.Workload):
+        scale = pllm.RequestState({"w": pllm.Field(())}, key_fields=("route",))
+        adapter = pllm.model.Adapter("scale", (pllm.model.Projection("q_proj", 0),), factors=("w",), operator=local)
+
+    from pllm.execution.parameter_projection import projection_read
+
+    def misrouted(hidden, slots, *args, **kwargs):
+        return projection_read(hidden, slots.flip((0,)), *args, **kwargs)
+
+    workload = RequestProjection()
+    assert "custom projection operator math / CPU schedules" in testing.check(workload, model_config).passed
+    with (
+        patch("pllm.testing_contracts.projection_read", misrouted),
+        pytest.raises(testing.ContractError, match="distinct state keys / padding"),
+    ):
+        testing.check(workload, model_config)
+
+
+def test_immediate_chunk_readouts_require_prefix_causality(model_config):
+    class NoncausalOverlay(pllm.Workload):
+        fast = pllm.RequestState({"w": pllm.Field(lambda inputs, outputs: (outputs, inputs))})
+
+        @pllm.train_in_forward(
+            state="fast", weight="w", targets=(pllm.model.Projection("q_proj", 0),), visibility="exact", chunk=3
+        )
+        def update(self, w=pllm.parameter("fast", "w"), x=pllm.operand("input")):
+            return w, x.sum().expand_as(x)
+
+    class NoncausalResidual(pllm.Workload):
+        fast = pllm.RequestState({"w": (8,)})
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="fast", chunk=3)
+        def mix(self, x, y, w=pllm.parameter("fast", "w")):
+            return x.sum().expand_as(x), w + y.sum(0)
+
+    for workload in (NoncausalOverlay(), NoncausalResidual()):
+        with pytest.raises(testing.ContractError, match=r"prefix causality.*future rows"):
+            testing.check(workload, model_config)

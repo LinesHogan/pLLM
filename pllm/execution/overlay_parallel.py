@@ -4,7 +4,8 @@ Authoring calls this with global and rank-local fake tensors. Only a conservativ
 set of ATen operations is admitted; execution adds no checks or collectives.
 """
 
-from collections.abc import Callable, Mapping
+import operator
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from math import prod
 
@@ -48,11 +49,109 @@ def _live_nodes(nodes: tuple[Node, ...]) -> tuple[Node, ...]:
     return tuple(node for node in nodes if node in live)
 
 
+_Element = torch.Tensor | int | float | None
+_Value = _Element | tuple[_Element, ...] | list[_Element]
+
+
+def _element_axes(
+    node: Node,
+    value: Sequence[_Element],
+    part: Sequence[_Element],
+    size: int,
+    axes: Mapping[Node, int | None],
+) -> tuple[int | None, ...]:
+    """Prove each result independently before a getitem may borrow its placement."""
+    label = str(node.target)
+    if len(value) != len(part):
+        raise _reject(label)
+    expected = None
+    if any(axes[source] is not None for source in node.all_input_nodes):
+        # Splitting along an unpartitioned dimension selects identical ranges on every rank.
+        if len(node.all_input_nodes) != 1 or label not in (
+            "aten.split.Tensor",
+            "aten.split_with_sizes.default",
+            "aten.unbind.int",
+        ):
+            raise _reject(label)
+        source = node.all_input_nodes[0]
+        axis = axes[source]
+        tensor: torch.Tensor = source.meta["val"]
+        dim_arg = 1 if label == "aten.unbind.int" else 2
+        dim = node.args[dim_arg] if len(node.args) > dim_arg else node.kwargs.get("dim", 0)
+        if axis is None or not isinstance(dim, int) or dim % tensor.ndim == axis:
+            raise _reject(label)
+        expected = axis - int(label == "aten.unbind.int" and dim % tensor.ndim < axis)
+    placements: list[int | None] = []
+    for element, shard in zip(value, part, strict=True):
+        if not isinstance(element, torch.Tensor) or not isinstance(shard, torch.Tensor):
+            raise _reject(label)
+        axis = _axis(element, shard, size)
+        if axis != expected:
+            raise _reject(label)
+        placements.append(axis)
+    return tuple(placements)
+
+
+def _check_tensor(a: Node, b: Node, value: torch.Tensor, axis: int | None, axes: Mapping[Node, int | None]) -> None:
+    """Check a single tensor result against its operands' shard axes."""
+    op = a.target
+    label = str(op)
+    structural = {"t", "transpose", "permute", "unsqueeze", "squeeze", "detach", "clone", "alias", "_to_copy"}
+    if a.op != "call_function":
+        return
+    if _shape_factory(a):
+        start = 2 if str(a.target).startswith("aten.new_") else 1
+        if str(a.args[start:]) != str(b.args[start:]) or str(a.kwargs) != str(b.kwargs):
+            raise _reject(label)
+        return
+    inputs = tuple(node for node in a.all_input_nodes if axes[node] is not None)
+    if not inputs and axis is None:
+        if str(a.args) != str(b.args) or str(a.kwargs) != str(b.kwargs):
+            raise _reject(label)
+        return
+    if not isinstance(op, OpOverload):
+        raise _reject(label)
+    name = label.split(".")[1]
+    if axis is None:
+        raise _reject(label)
+    if name in ("view", "_unsafe_view", "reshape"):
+        source = inputs[0] if inputs else None
+        if source is None:
+            raise _reject(label)
+        tensor: torch.Tensor = source.meta["val"]
+        source_axis = axes[source]
+        assert source_axis is not None
+        if prod(tensor.shape[:source_axis]) != prod(value.shape[:axis]):
+            raise _reject(label)
+    elif name == "expand":
+        # Autograd broadcasts replicated output gradients over each rank's output slice.
+        source = a.all_input_nodes[0]
+        source_axis = axes[source]
+        if source_axis is not None:
+            source_value: torch.Tensor = source.meta["val"]
+            if axis != source_axis + value.ndim - source_value.ndim:
+                raise _reject(label)
+        if a.args[2:] != b.args[2:] or a.kwargs != b.kwargs:
+            raise _reject(label)
+    elif (
+        name in structural
+        or name in ("mm", "bmm", "addmm", "sum", "mean", "slice", "copy_")
+        or torch.Tag.pointwise in op.tags
+    ):
+        if str(a.args) != str(b.args) or str(a.kwargs) != str(b.kwargs):
+            raise _reject(label)
+        if name == "slice" and inputs and a.args[1] == axes[inputs[0]]:
+            if a.args[2:] != (0, 9223372036854775807):
+                raise _reject(label)
+    elif name not in ("zeros", "zeros_like", "ones", "ones_like", "full", "full_like"):
+        raise _reject(label)
+
+
 def _check_graphs(whole: tuple[Node, ...], local: tuple[Node, ...], size: int) -> None:
     if len(whole) != len(local):
         raise _reject("shape-dependent control flow")
     axes: dict[Node, int | None] = {}
-    structural = {"t", "transpose", "permute", "unsqueeze", "squeeze", "detach", "clone", "alias", "_to_copy"}
+    elements: dict[Node, tuple[int | None, ...]] = {}
     for a, b in zip(whole, local, strict=True):
         label = str(a.target)
         op = a.target
@@ -65,60 +164,34 @@ def _check_graphs(whole: tuple[Node, ...], local: tuple[Node, ...], size: int) -
             )
         if isinstance(op, OpOverload) and torch.Tag.nondeterministic_seeded in op.tags:
             raise _reject("random updates; use deterministic shard-local math")
-        value: torch.Tensor | tuple[torch.Tensor, ...] | None = a.meta.get("val")
-        part: torch.Tensor | tuple[torch.Tensor, ...] | None = b.meta.get("val")
-        if not isinstance(value, torch.Tensor) or not isinstance(part, torch.Tensor):
+        if a.op == "output":
             continue
+        value: _Value = a.meta.get("val")
+        part: _Value = b.meta.get("val")
+        if op is operator.getitem and isinstance(source := a.args[0], Node) and source in elements:
+            index = a.args[1]
+            if (
+                not isinstance(index, int)
+                or str(a.args) != str(b.args)
+                or not isinstance(value, torch.Tensor)
+                or not isinstance(part, torch.Tensor)
+                or _axis(value, part, size) != elements[source][index]
+            ):
+                raise _reject(label)
+            axes[a] = elements[source][index]
+            continue
+        if any(source in elements for source in a.all_input_nodes):
+            raise _reject(label)
+        if isinstance(value, (tuple, list)) and isinstance(part, (tuple, list)):
+            if str(a.args) != str(b.args) or str(a.kwargs) != str(b.kwargs):
+                raise _reject(label)
+            elements[a] = _element_axes(a, value, part, size, axes)
+            continue
+        if not isinstance(value, torch.Tensor) or not isinstance(part, torch.Tensor):
+            raise _reject(label)
         axis = _axis(value, part, size)
         axes[a] = axis
-        if a.op != "call_function":
-            continue
-        if _shape_factory(a):
-            start = 2 if str(a.target).startswith("aten.new_") else 1
-            if str(a.args[start:]) != str(b.args[start:]) or str(a.kwargs) != str(b.kwargs):
-                raise _reject(label)
-            continue
-        inputs = tuple(node for node in a.all_input_nodes if axes.get(node) is not None)
-        if not inputs and axis is None:
-            if str(a.args) != str(b.args) or str(a.kwargs) != str(b.kwargs):
-                raise _reject(label)
-            continue
-        if not isinstance(op, OpOverload):
-            raise _reject(label)
-        name = label.split(".")[1]
-        if axis is None:
-            raise _reject(label)
-        if name in ("view", "_unsafe_view", "reshape"):
-            source = inputs[0] if inputs else None
-            if source is None:
-                raise _reject(label)
-            tensor: torch.Tensor = source.meta["val"]
-            source_axis = axes[source]
-            assert source_axis is not None
-            if prod(tensor.shape[:source_axis]) != prod(value.shape[:axis]):
-                raise _reject(label)
-        elif name == "expand":
-            # Autograd broadcasts replicated output gradients over each rank's output slice.
-            source = a.all_input_nodes[0]
-            source_axis = axes.get(source)
-            if source_axis is not None:
-                source_value: torch.Tensor = source.meta["val"]
-                if axis != source_axis + value.ndim - source_value.ndim:
-                    raise _reject(label)
-            if a.args[2:] != b.args[2:] or a.kwargs != b.kwargs:
-                raise _reject(label)
-        elif (
-            name in structural
-            or name in ("mm", "bmm", "addmm", "sum", "mean", "slice", "copy_")
-            or torch.Tag.pointwise in op.tags
-        ):
-            if str(a.args) != str(b.args) or str(a.kwargs) != str(b.kwargs):
-                raise _reject(label)
-            if name == "slice" and inputs and a.args[1] == axes[inputs[0]]:
-                if a.args[2:] != (0, 9223372036854775807):
-                    raise _reject(label)
-        elif name not in ("zeros", "zeros_like", "ones", "ones_like", "full", "full_like"):
-            raise _reject(label)
+        _check_tensor(a, b, value, axis, axes)
 
 
 @dataclass(frozen=True)
