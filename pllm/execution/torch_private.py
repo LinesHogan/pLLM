@@ -22,10 +22,17 @@ from uuid import UUID
 import torch
 import triton
 from torch import _decomp
-from torch._C._functorch import get_unwrapped, is_functorch_wrapped_tensor, maybe_get_bdim, maybe_get_level
+from torch._C._functorch import (
+    get_unwrapped,
+    is_batchedtensor,
+    is_functorch_wrapped_tensor,
+    maybe_get_bdim,
+    maybe_get_level,
+)
 from torch._dynamo import nonstrict_trace
 from torch._dynamo.comptime import ComptimeContext, comptime
 from torch._dynamo.convert_frame import _bytecode_hooks  # pyright: ignore[reportPrivateUsage]
+from torch._dynamo.exc import UserError, UserErrorType
 from torch._dynamo.guards import GuardBuilder, _get_closure_vars, install_guard  # pyright: ignore[reportPrivateUsage]
 from torch._dynamo.utils import CleanupManager
 from torch._dynamo.variables.builder import GraphArg
@@ -250,85 +257,64 @@ def _layout_has_overlap(shape: tuple[int, ...], strides: tuple[int, ...]) -> boo
     return bool(numel > span or len(relative_storage_offsets(shape, strides)) < numel)
 
 
-def _tensor_has_overlap(tensor: torch.Tensor) -> bool:
+@nonstrict_trace
+def tensor_has_overlap(tensor: torch.Tensor) -> bool:
+    """Check whether distinct logical indices address the same storage element."""
     shape, strides = tuple(tensor.shape), tuple(tensor.stride())
-    if is_fake(tensor):
+    if is_fake(_unwrapped(tensor)):
         # Dynamic dimensions are unhashable. Evaluate their predicates while tracing.
         return _layout_has_overlap.__wrapped__(shape, strides)
     return _layout_has_overlap(shape, strides)
 
 
-class _ViewAccumulator(Protocol):
-    variable: torch.Tensor | None
+def _tracks_autograd(value: torch.Tensor) -> bool:
+    while True:
+        if torch.is_grad_enabled() and value.requires_grad:
+            return True
+        # A batching layer has no unpack_dual rule. Its underlying tensor owns the tangent.
+        if not is_batchedtensor(value) and torch.autograd.forward_ad.unpack_dual(value).tangent is not None:  # pyright: ignore[reportUnknownMemberType]
+            return True
+        if not is_functorch_wrapped_tensor(value):
+            return False
+        value = get_unwrapped(value)
 
 
-class _NodeWithMetadata(Protocol):
-    metadata: dict[str, object]
+@nonstrict_trace
+def carry_versions(value: torch.Tensor) -> tuple[int, int]:
+    """Snapshot the version counters of a private carry and its forward tangent."""
+    tangent_version = -1
+    while True:
+        if not is_batchedtensor(value):
+            tangent = torch.autograd.forward_ad.unpack_dual(value).tangent  # pyright: ignore[reportUnknownMemberType]
+            if tangent is not None:
+                tangent_version = _unwrapped(tangent)._version
+        if not is_functorch_wrapped_tensor(value):
+            return value._version, tangent_version
+        value = get_unwrapped(value)
 
 
-# These native backwards map a view's logical indices back into its input.
-# A custom Function may return the same storage with an unrelated gradient map.
-_VIEW_BACKWARDS = frozenset(
-    "AliasBackward0 AsStridedBackward0 ChunkBackward0 ConjBackward0 DiagonalBackward0 ExpandBackward0 "
-    "NegViewBackward0 PermuteBackward0 ReshapeAliasBackward0 SelectBackward0 SliceBackward0 SplitBackward0 "
-    "SplitWithSizesBackward0 SqueezeBackward0 SqueezeBackward1 SqueezeBackward2 TBackward0 TransposeBackward0 "
-    "UnbindBackward0 UnfoldBackward0 UnsafeSplitBackward0 UnsafeSplitWithSizesBackward0 UnsqueezeBackward0 "
-    "ViewAsComplexBackward0 ViewAsRealBackward0 ViewBackward0".split()
+_OVERLAPPING_MUTATION = (
+    "ChunkUpdate cannot mutate an internally overlapping carry in place while autograd is active. "
+    "Clone the carry before scanning or return an out-of-place update."
 )
 
 
-def _logical_gradient_overlap(tensor: torch.Tensor) -> bool:
-    if tensor.is_leaf:
-        return _tensor_has_overlap(tensor)
-    fn = tensor.grad_fn
-    # The storage base can skip a custom backward or a view that became a leaf.
-    # It is evidence only if we reach its actual gradient edge through views.
-    base = tensor._base
-    output_nr = tensor.output_nr
-    fake = is_fake(tensor)
-    while fn is not None:
-        if fake:
-            metadata = cast(_NodeWithMetadata, fn).metadata
-            marker = metadata.get(f"pllm_overlapping_leaf_{output_nr}")
-            if isinstance(marker, bool):
-                return marker
-        if fn.name() == "torch::autograd::AccumulateGrad":
-            leaf = cast(_ViewAccumulator, fn).variable
-            if leaf is not None and leaf.layout == torch.strided and not leaf.is_nested:
-                return _tensor_has_overlap(leaf)
-            break
-        if base is not None and fn is base.grad_fn and output_nr == base.output_nr:
-            return base.layout != torch.strided or _tensor_has_overlap(base)
-        if (
-            isinstance(fn, torch.autograd.function.BackwardCFunction)
-            or fn.name() not in _VIEW_BACKWARDS
-            or len(fn.next_functions) != 1
-        ):
-            # A tensor with its own gradient edge can be the base for subsequent views.
-            # An opaque alias may bypass that base and route each coordinate separately.
-            return base is not None or fn is not tensor.grad_fn or _tensor_has_overlap(tensor)
-        fn, output_nr = fn.next_functions[0]
-    return True
+class _CarryMutationError(UserError, ValueError):
+    """A user error that Dynamo can propagate from a fullgraph trace."""
 
 
-def _gradient_overlap(tensor: torch.Tensor) -> bool | None:
-    """None means no functorch layer or underlying tensor tracks logical gradients."""
-    overlap = None
-    while True:
-        if tensor.requires_grad and tensor.layout == torch.strided and not tensor.is_nested:
-            if _logical_gradient_overlap(tensor):
-                return True
-            overlap = False
-        if not is_functorch_wrapped_tensor(tensor):
-            return overlap
-        tensor = get_unwrapped(tensor)
+def _reject_compiled_mutation(context: ComptimeContext) -> None:
+    raise _CarryMutationError(UserErrorType.INVALID_INPUT, _OVERLAPPING_MUTATION)
 
 
-def _overlapping_leaf(tensor: torch.Tensor) -> bool:
-    return _gradient_overlap(tensor) is True
+def reject_carry_mutation() -> None:
+    """Report an invalid authored step before a private update can be published."""
+    if torch.compiler.is_compiling():
+        comptime(_reject_compiled_mutation)
+    raise ValueError(_OVERLAPPING_MUTATION)
 
 
-def _install_view_guard(builder: GuardBuilderBase, guard: Guard, *, code: str) -> None:
+def _install_carry_guard(builder: GuardBuilderBase, guard: Guard, *, code: str) -> None:
     assert isinstance(builder, GuardBuilder)
     builder.add_python_lambda_leaf_guard_to_root(
         [code],
@@ -337,7 +323,7 @@ def _install_view_guard(builder: GuardBuilderBase, guard: Guard, *, code: str) -
             **_get_closure_vars(),
             "addresses": _carry_addresses_match,
             "layout": _input_storage_layout,
-            "_gradient_overlap": _gradient_overlap,
+            "tracks_autograd": _tracks_autograd,
         },
     )
 
@@ -351,52 +337,36 @@ def _tensor_inputs(context: ComptimeContext, roots: set[torch.fx.Node]) -> list[
     return [node.meta["grapharg"] for node in roots if isinstance(node.meta["example_value"], torch.Tensor)]
 
 
-def _mapped_view_overlap(node: torch.fx.Node) -> bool:
-    # A BatchedTensor passed to an already compiled function can lose all grad_fn
-    # information during fake conversion. Follow native views to a guarded input
-    # or a producer whose output layout we can inspect before those views.
-    while node.op == "call_method" and node.target in ("as_strided", "expand", "unfold", "view", "view_as"):
-        node = node.all_input_nodes[0]
-    if node.op == "placeholder":
-        arg: GraphArg = node.meta["grapharg"]
-        return _overlapping_leaf(cast(torch.Tensor, arg.example))
-    return _tensor_has_overlap(node.meta["example_value"])
+@nonstrict_trace
+def _traced_tracks_autograd(carry: torch.Tensor) -> bool:
+    return _tracks_autograd(carry) or vars(carry).get("pllm_input_tracks_ad") is True
 
 
-def _guard_leaf_inputs(context: ComptimeContext) -> None:
-    # Identically strided inputs can differ in whether the leaf already overlaps.
-    carry = cast(torch.fx.Proxy, context.get_local("carry").as_proxy())
-    mapped_grad_input = False
-    for arg in _tensor_inputs(context, {carry.node}):
+def _guard_input_autograd(context: ComptimeContext) -> None:
+    # Dynamo fake inputs omit externally attached tangents and the physical
+    # requires_grad flag of a BatchedTensor passed to an already compiled body.
+    node = cast(torch.fx.Proxy, context.get_local("carry").as_proxy()).node
+    current_level = cast(int, vars(torch.autograd.forward_ad)["_current_level"])
+    tracks = False
+    for arg in _tensor_inputs(context, {node}):
+        value = cast(torch.Tensor, arg.example)
+        if not is_functorch_wrapped_tensor(value) and current_level < 0:
+            continue
         source = arg.source
         assert source is not None
-        overlap = _gradient_overlap(cast(torch.Tensor, arg.example))
-        fake = cast(FakeTensor | None, arg.fake_tensor)  # pyright: ignore[reportUnknownMemberType]
-        if fake is not None and is_functorch_wrapped_tensor(fake) and overlap is not None:
-            mapped_grad_input = True
-        elif fake is not None and fake.grad_fn is not None:
-            # FakeTensor reconstructs the input's history. Record the guarded
-            # decision on that output edge for views formed inside the graph.
-            metadata = cast(_NodeWithMetadata, fake.grad_fn).metadata
-            metadata[f"pllm_overlapping_leaf_{fake.output_nr}"] = overlap is True
-        code = f"_gradient_overlap({source.name}) == {overlap!r}"
-        install_guard(source.make_guard(partial(_install_view_guard, code=code)))
-    if mapped_grad_input:
-        example: torch.Tensor = carry.node.meta["example_value"]
-        vars(example)["pllm_mapped_view_overlap"] = _mapped_view_overlap(carry.node)
+        active = _tracks_autograd(value)
+        code = f"tracks_autograd({source.name}) == {active!r}"
+        install_guard(source.make_guard(partial(_install_carry_guard, code=code)))
+        tracks |= active and not _tracks_autograd(cast(torch.Tensor, arg.fake_tensor))  # pyright: ignore[reportUnknownMemberType]
+    vars(node.meta["example_value"])["pllm_input_tracks_ad"] = tracks
 
 
-@nonstrict_trace
-def _traced_overlapping_leaf(carry: torch.Tensor) -> bool:
-    return (is_fake(carry) and vars(carry).get("pllm_mapped_view_overlap") is True) or _overlapping_leaf(carry)
-
-
-def overlapping_leaf(carry: torch.Tensor) -> bool:
-    """Check the root leaf for overlap before AOTAutograd flattens views into graph inputs."""
+def tracks_autograd(carry: torch.Tensor) -> bool:
+    """Check for reverse gradients or forward tangents at any mapped lane depth."""
     if torch.compiler.is_compiling():
-        comptime(_guard_leaf_inputs)
-        return _traced_overlapping_leaf(carry)
-    return _overlapping_leaf(carry)
+        comptime(_guard_input_autograd)
+        return _traced_tracks_autograd(carry)
+    return _tracks_autograd(carry)
 
 
 def _guard_carry_inputs(context: ComptimeContext) -> None:
@@ -427,7 +397,7 @@ def _guard_carry_inputs(context: ComptimeContext) -> None:
         if direct and len(values) == 2
         else f"layout({names}) == {_input_storage_layout(*values)!r}"
     )
-    install_guard(sources[0].make_guard(partial(_install_view_guard, code=code)))
+    install_guard(sources[0].make_guard(partial(_install_carry_guard, code=code)))
 
 
 def same_carry_view(source: torch.Tensor, target: torch.Tensor) -> bool:

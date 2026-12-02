@@ -34,7 +34,7 @@ from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.ptts.slot_pools import Slots
 from pllm.execution.scan import execute_scan, prepare_scan
 from pllm.execution.scan_analysis import chunk_readout
-from pllm.execution.scan_execution import PreparedScan, Step, clone_carry
+from pllm.execution.scan_execution import PreparedScan, Step, clone_carry, private_step
 from pllm.execution.tensor_frame import OverlayEntry, OverlayTargetResult, TensorFrame, Tensors, UpdateOutput
 from pllm.execution.tensor_program import PoolSGD, TaskOutput, TensorBatch, read_batch
 from pllm.execution.torch_private import (
@@ -45,6 +45,8 @@ from pllm.execution.torch_private import (
     publish_carry,
     same_carry_view,
     scan_storage,
+    tensor_has_overlap,
+    tracks_autograd,
 )
 from pllm.kernels.page_copy import chunk_capacity, prepend_rows
 
@@ -166,14 +168,13 @@ class ChunkUpdate:
             target = None
         tail_targets = tuple(dest[f"_pending_rows_{name}"] for name in columns)
         written_targets = (*tail_targets, dest["_pending_length"]) + (() if target is None else (target,))
-        source = _safe_autograd_input(values[carry], written_targets, carry=True)
         joined = tuple(_safe_autograd_input(row, written_targets) for row in joined)
         invariants = tuple(_safe_autograd_input(values[name], written_targets) for name in self.invariants)
-        updated, outputs = execute_scan(plan, source, joined, invariants, trained, preserve_source=True)
+        updated, outputs = execute_scan(plan, values[carry], joined, invariants, trained, preserve_source=True)
         # A single chunk needs no concatenation. Advanced indexing also supports
         # nested vmap lanes with symbolic batch sizes on this readout.
-        output = outputs[0][positions] if len(outputs) == 1 else torch.cat(outputs).index_select(0, positions)
-        if target is not None:
+        output = outputs[0][positions] if len(outputs) == 1 else torch.stack(outputs).flatten(0, 1)[positions]
+        if target is not None and not (updated is values[carry] and same_carry_view(updated, target)):
             publish_carry(target, updated)
         remaining = save_tail(tail_targets, joined, dest["_pending_length"], valid, trained)
         return UpdateOutput(
@@ -208,7 +209,8 @@ class ChunkUpdate:
         pending = offset % self.chunk
         total = pending + len(values[columns[0]])
         full = total // self.chunk * self.chunk
-        readout = self.readout(values)
+        guarded = tensor_has_overlap(values[carry]) and tracks_autograd(values[carry])
+        readout = None if guarded else self.readout(values)
         # A selected (non-serial) scan is specialized for a device-counted capacity shape.
         if readout is None or (full and plan.analysis is not None):
             count = values["_pending_length"].new_full((), len(values[columns[0]]))
@@ -245,12 +247,11 @@ class ChunkUpdate:
             tails = tuple(torch.zeros_like(tail) for tail in tail_targets)
             for tail, row in zip(tails, rows, strict=True):
                 tail[: total - full].copy_(row[full:])
-            tail_carry = _safe_autograd_input(updated, written_targets, carry=True)
-            readout = self._readout(tail_carry, *tails, *invariants)
+            readout = self._readout(updated, *tails, *invariants)
             tail_output = (
-                self.step(clone_carry(tail_carry), *tails, *invariants)[1]
+                private_step(self.step, updated, (*tails, *invariants), None)[1]
                 if readout is None
-                else readout(tail_carry, *tails, *invariants)
+                else readout(_safe_autograd_input(updated, written_targets, carry=True), *tails, *invariants)
             )
             outputs.append(tail_output[: total - full])
         output = torch.cat(outputs)[pending:]

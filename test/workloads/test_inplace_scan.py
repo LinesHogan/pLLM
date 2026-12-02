@@ -39,14 +39,12 @@ from pllm.execution.scan import ScanContext, ScanTemplate
 from pllm.execution.scan_analysis import analyze
 from pllm.execution.torch_private import (
     MemoryTrace,
-    _overlapping_leaf,
-    _tensor_has_overlap,
     captured_blas,
     conditional_node,
     cuda_graph_bindings,
     cuda_graph_pool_bytes,
     load_graph_extension,
-    overlapping_leaf,
+    tensor_has_overlap,
 )
 from pllm.testing import RequestIdentity, backend_facts
 from test.dense_update import DenseUpdate, DenseUpdateConfig
@@ -986,7 +984,7 @@ def test_incomplete_chunk_preserves_expanded_leaf_gradient():
 
 
 @pytest.mark.parametrize("rows", (1, 2), ids=("incomplete", "complete"))
-def test_counted_chunk_preserves_expanded_nonleaf_mutation(rows):
+def test_counted_chunk_rejects_expanded_nonleaf_mutation(rows):
     def step(w, x):
         w[0].add_(2)
         return w, x + w[1]
@@ -994,11 +992,9 @@ def test_counted_chunk_preserves_expanded_nonleaf_mutation(rows):
     chunk = ChunkUpdate(step, 2, ("w", "x"))
     base = torch.tensor([3.0], requires_grad=True)
     w = (base * 1).expand(2)
-    result = chunk(w=w, x=torch.zeros(rows), _pending_rows_x=torch.zeros(1), _pending_length=torch.tensor(0))
-    assert result.output.tolist() == [5.0] * rows
-    assert w.tolist() == ([3.0, 3.0] if rows == 1 else [5.0, 5.0])
-    result.output.sum().backward()
-    torch.testing.assert_close(base.grad, torch.tensor([float(rows)]), atol=0, rtol=0)
+    with pytest.raises(ValueError, match="internally overlapping carry"):
+        chunk(w=w, x=torch.zeros(rows), _pending_rows_x=torch.zeros(1), _pending_length=torch.tensor(0))
+    assert w.tolist() == [3.0, 3.0]
 
 
 @pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
@@ -1018,153 +1014,46 @@ def test_incomplete_counted_chunk_preserves_unfolded_leaf_gradient(backend, view
     torch.testing.assert_close(leaf.grad, torch.tensor([[0.0, 0.0], [1.0, 0.0]]), atol=0, rtol=0)
 
 
-def _expanded_carry_readout():
+def _mutate_first_coordinate(w):
     def step(w, x):
         w[0].mul_(2)
         return w, x + w[1].sum()
 
+    return _counted_readout(step, w)
+
+
+def _counted_readout(step, w):
     chunk = ChunkUpdate(step, 2, ("w", "x"))
-
-    def run(w):
-        values = {"w": w, "x": torch.zeros(1), "_pending_rows_x": torch.zeros(1), "_pending_length": torch.tensor(0)}
-        return chunk.counted(chunk.prepare(values), torch.tensor(1), values, complete=False).output
-
-    return run
+    values = {"w": w, "x": torch.zeros(1), "_pending_rows_x": torch.zeros(1), "_pending_length": torch.tensor(0)}
+    return chunk.counted(chunk.prepare(values), torch.tensor(1), values, complete=False).output.sum()
 
 
-@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
-def test_incomplete_counted_chunk_distinguishes_expanded_view_bases(backend):
-    run = _expanded_carry_readout()
-    scan = torch.compile(run, backend=backend, fullgraph=True, dynamic=True) if backend else run
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"))
+def test_expanded_carry_preserves_view_gradients_and_hooks(backend):
+    scan = _compile_counted(_read_second_coordinate, backend)
     base = torch.tensor([3.0], requires_grad=True)
-    output = scan(base.expand(2))
-    assert output.tolist() == [6.0]
-    output.sum().backward()
-    torch.testing.assert_close(base.grad, torch.tensor([2.0]), atol=0, rtol=0)
-
-    # Same input shape and stride, but this leaf already has independent logical gradients.
-    leaf = torch.tensor([3.0]).expand(2).detach().requires_grad_()
-    output = scan(leaf.view_as(leaf))
-    assert output.tolist() == [3.0]
-    output.sum().backward()
-    torch.testing.assert_close(leaf.grad, torch.tensor([0.0, 1.0]), atol=0, rtol=0)
-
-    # The same compiled callable must preserve the shared write for a view of a nonleaf.
-    base = torch.tensor([3.0], requires_grad=True)
-    output = scan((base * 1).expand(2))
-    assert output.tolist() == [6.0]
-    output.sum().backward()
-    torch.testing.assert_close(base.grad, torch.tensor([2.0]), atol=0, rtol=0)
+    w = base.expand(2)
+    (grad,) = torch.autograd.grad(scan(w), w)
+    torch.testing.assert_close(grad, torch.tensor([0.0, 1.0]))
+    handle = w.register_hook(lambda g: g * torch.tensor([1.0, 3.0]))
+    (grad,) = torch.autograd.grad(scan(w), base)
+    torch.testing.assert_close(grad, torch.tensor([3.0]))
+    handle.remove()
+    (grad,) = torch.autograd.grad(scan(w), base)
+    torch.testing.assert_close(grad, torch.tensor([1.0]))
 
 
-@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
-@pytest.mark.parametrize("layout", ("singleton", "interleaved"))
-def test_expanding_nonoverlapping_leaf_preserves_shared_write(layout, backend):
-    if layout == "singleton":
-        base = torch.tensor(3.0).expand(1).detach().requires_grad_()
-        w = base.expand(2)
-    else:
-        base = torch.full((8,), 3.0).as_strided((3, 2), (2, 3)).detach().requires_grad_()
-        w = base.expand(2, -1, -1)
-    assert not _tensor_has_overlap(base)
-
-    run = _expanded_carry_readout()
-    scan = torch.compile(run, backend=backend, fullgraph=True, dynamic=True) if backend else run
-    output = scan(w)
-    assert output.tolist() == [6.0 * base.numel()]
-    output.sum().backward()
-    torch.testing.assert_close(base.grad, torch.full_like(base, 2.0), atol=0, rtol=0)
-
-
-@pytest.mark.parametrize("backend", ("eager", "aot_eager"))
-@pytest.mark.parametrize("overlapping_first", (False, True), ids=("contiguous_first", "overlapping_first"))
-def test_compiled_expansion_guards_leaf_overlap_in_both_orders(backend, overlapping_first):
-    readout = _expanded_carry_readout()
-
-    def run(root):
-        return readout(root.expand(2))
-
-    scan = torch.compile(run, backend=backend, fullgraph=True, dynamic=True, isolate_recompiles=True)
-    for overlapping in (overlapping_first, not overlapping_first):
-        if overlapping:
-            leaf = torch.tensor([3.0]).expand(2, 1).detach().requires_grad_()
-            root = leaf[0]
-            expected_output, expected_grad = [3.0], [[1.0], [0.0]]
-        else:
-            root = leaf = torch.tensor([3.0], requires_grad=True)
-            expected_output, expected_grad = [6.0], [2.0]
-        output = scan(root)
-        assert output.tolist() == expected_output
-        output.sum().backward()
-        torch.testing.assert_close(leaf.grad, torch.tensor(expected_grad), atol=0, rtol=0)
-
-
-@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
-@pytest.mark.parametrize("overlapping_first", (False, True), ids=("contiguous_first", "overlapping_first"))
-@pytest.mark.parametrize("expand_inside", (False, True), ids=("view_input", "root_input"))
-def test_expanded_view_follows_autograd_leaf(backend, overlapping_first, expand_inside):
-    readout = _expanded_carry_readout()
-
-    def run(root):
-        return readout(root.expand(2))
-
-    run_scan = run if expand_inside else readout
-    scan = (
-        torch.compile(run_scan, backend=backend, fullgraph=True, dynamic=True, isolate_recompiles=True)
-        if backend
-        else run_scan
-    )
-    layouts = ("contiguous", "detached", "view")
-    for layout in reversed(layouts) if overlapping_first else layouts:
-        overlapping = layout != "contiguous"
-        root = torch.tensor([3.0])
-        if overlapping:
-            root = root.expand(2)
-            if layout == "detached":
-                root = root.detach()
-        root.requires_grad_()
-        w = root.expand(2)
-        assert _overlapping_leaf(root) == _overlapping_leaf(w) == overlapping
-        output = scan(root if expand_inside else w)
-        assert output.tolist() == ([3.0] if overlapping else [6.0])
-        output.sum().backward()
-        assert root.grad.tolist() == ([0.0, 1.0] if overlapping else [2.0])
-
-
-@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
-def test_expanded_view_keeps_leaf_when_storage_base_enables_grad(backend):
-    base = torch.tensor([3.0])
-    root = base.expand(2).requires_grad_()
-    w = root.expand(2)
-    run = _expanded_carry_readout()
-    scan = (
-        torch.compile(run, backend=backend, fullgraph=True, dynamic=True, isolate_recompiles=True) if backend else run
-    )
-
-    for base_requires_grad in (False, True):
-        base.requires_grad_(base_requires_grad)
-        assert _overlapping_leaf(w)
-        root.grad = None
-        output = scan(w)
-        assert output.tolist() == [3.0]
-        output.sum().backward()
-        torch.testing.assert_close(root.grad, torch.tensor([0.0, 1.0]), atol=0, rtol=0)
-
-
-@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
-@pytest.mark.parametrize("chunk", (torch.unsafe_chunk, torch.chunk), ids=("unsafe_chunk", "chunk"))
-def test_chunk_view_preserves_overlapping_leaf_gradient(backend, chunk):
-    root = torch.tensor([3.0]).expand(2).requires_grad_()
-    w = chunk(root, 1)[0]
-    assert _overlapping_leaf(w)
-    run = _expanded_carry_readout()
-    scan = (
-        torch.compile(run, backend=backend, fullgraph=True, dynamic=True, isolate_recompiles=True) if backend else run
-    )
-    output = scan(w)
-    assert output.tolist() == [3.0]
-    output.sum().backward()
-    torch.testing.assert_close(root.grad, torch.tensor([0.0, 1.0]), atol=0, rtol=0)
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"))
+def test_expanded_mutation_tracks_grad_mode_and_input(backend):
+    scan = _compile_counted(_mutate_first_coordinate, backend)
+    a = torch.tensor([3.0], requires_grad=True)
+    w = _Alias.apply(a).expand(2)
+    assert scan(w.detach()).item() == 6.0
+    for _ in range(2):
+        with pytest.raises(ValueError, match="internally overlapping carry"):
+            scan(w)
+        with torch.no_grad():
+            assert scan(w).item() == 6.0
 
 
 @pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
@@ -1172,14 +1061,14 @@ def test_view_of_second_unsafe_chunk_preserves_leaf_gradient(backend):
     root = torch.tensor([3.0]).expand(4).detach().requires_grad_()
     w = torch.unsafe_chunk(root, 2)[1]
     w2 = w.view_as(w)
-    readout = _expanded_carry_readout()
+    readout = _read_second_coordinate
     scan = (
         torch.compile(readout, backend=backend, fullgraph=True, dynamic=True, isolate_recompiles=True)
         if backend
         else readout
     )
     output = scan(w2)
-    assert output.tolist() == [3.0]
+    assert output.item() == 3.0
     output.sum().backward()
     torch.testing.assert_close(root.grad, torch.tensor([0.0, 0.0, 0.0, 1.0]), atol=0, rtol=0)
 
@@ -1188,37 +1077,20 @@ def test_view_of_second_unsafe_chunk_preserves_leaf_gradient(backend):
 def test_dense_carry_preserves_sparse_leaf_gradient(backend):
     sparse = torch.tensor([3.0, 4.0]).to_sparse().requires_grad_()
     w = sparse.to_dense()
-    readout = _expanded_carry_readout()
+    readout = _read_second_coordinate
     scan = (
         torch.compile(readout, backend=backend, fullgraph=True, dynamic=True, isolate_recompiles=True)
         if backend
         else readout
     )
     output = scan(w)
-    assert output.tolist() == [4.0]
+    assert output.item() == 4.0
     output.sum().backward()
     torch.testing.assert_close(sparse.grad.to_dense(), torch.tensor([0.0, 1.0]), atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
-def test_view_leaf_walk_stops_at_new_storage(backend):
-    def classify(base):
-        return (
-            overlapping_leaf((base * 2).expand(2)),
-            overlapping_leaf(torch.cat((base,))),
-            overlapping_leaf(base.expand(2)),
-        )
-
-    root = torch.tensor([3.0]).expand(2).requires_grad_()
-    run = torch.compile(classify, backend=backend, fullgraph=True, dynamic=True) if backend else classify
-    for base in (root, root.expand(2)):
-        assert run(base) == (False, False, True)
-
-
 def _read_second_coordinate(w):
-    chunk = ChunkUpdate(lambda w, x: (w, x + w[1]), 2, ("w", "x"))
-    values = {"w": w, "x": torch.zeros(1), "_pending_rows_x": torch.zeros(1), "_pending_length": torch.tensor(0)}
-    return chunk.counted(chunk.prepare(values), torch.tensor(1), values, complete=False).output.sum()
+    return _counted_readout(lambda w, x: (w, x + w[1].sum()), w)
 
 
 def _compile_counted(run, backend):
@@ -1320,19 +1192,23 @@ def test_counted_chunk_preserves_custom_backward_inside_graph(backend):
 
 
 @pytest.mark.parametrize("backend", (None, "eager", "aot_eager"))
-@pytest.mark.parametrize("layout", (torch.sparse_coo, torch.sparse_csr))
+@pytest.mark.parametrize("layout", (torch.sparse_coo, torch.sparse_csr, torch.sparse_bsr))
 def test_counted_chunk_preserves_overlapping_sparse_values_gradient(backend, layout):
     values = torch.tensor([3.0]).expand(2)
     if layout == torch.sparse_coo:
         leaf = torch.sparse_coo_tensor(
             [[0, 1]], values, (2,), is_coalesced=True, check_invariants=True, requires_grad=True
         )
+    elif layout == torch.sparse_bsr:
+        leaf = torch.sparse_bsr_tensor(
+            [0, 1, 2], [0, 0], values.view(2, 1, 1), (2, 1), check_invariants=True, requires_grad=True
+        )
     else:
         leaf = torch.sparse_csr_tensor([0, 1, 2], [0, 0], values, (2, 1), check_invariants=True, requires_grad=True)
     scan = _compile_counted(_read_second_coordinate, backend)
     # Dynamo cannot fake a strided graph input with a sparse _base. unsafe_chunk
     # has the same storage and backward ancestry, and can start the compiled graph.
-    expected = torch.autograd.grad(leaf.values()[1], leaf)[0].to_dense()
+    expected = torch.autograd.grad(leaf.values()[1].sum(), leaf)[0].to_dense()
     for carry in (torch.unsafe_chunk(leaf.values(), 1)[0], leaf.values()):
         actual = torch.autograd.grad(scan(carry), leaf)[0].to_dense()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -1340,18 +1216,31 @@ def test_counted_chunk_preserves_overlapping_sparse_values_gradient(backend, lay
 
 def test_large_interleaved_leaf_overlap_guard():
     leaf = torch.empty_strided((65536, 2), (2, 3)).fill_(3.0).requires_grad_()
-    assert not _tensor_has_overlap(leaf)
+    assert not tensor_has_overlap(leaf)
     start = time.thread_time()
     for _ in range(100):
-        assert not _tensor_has_overlap(leaf)
+        assert not tensor_has_overlap(leaf)
     assert time.thread_time() - start < 0.005
 
-    root = leaf[0, :1]
-    output = _expanded_carry_readout()(root.expand(2))
-    assert output.tolist() == [6.0]
-    output.sum().backward()
-    assert leaf.grad[0, 0].item() == 2.0
-    assert leaf.grad.count_nonzero().item() == 1
+
+@pytest.mark.parametrize("layout", ("contiguous", "transposed", "sliced", "interleaved"))
+def test_disjoint_carry_mutation_preserves_gradient(layout):
+    w = {
+        "contiguous": lambda: torch.ones(2, 3),
+        "transposed": lambda: torch.ones(3, 2).T,
+        "sliced": lambda: torch.ones(4, 3)[::2],
+        "interleaved": lambda: torch.empty_strided((65536, 2), (2, 3)).fill_(1),
+    }[layout]().requires_grad_()
+
+    def step(w, x):
+        w[0].mul_(2)
+        return w, x + w[0].sum()
+
+    result = _counted_readout(step, w)
+    assert result.item() == 2 * w.shape[1]
+    expected = torch.zeros_like(w)
+    expected[0] = 2
+    torch.testing.assert_close(torch.autograd.grad(result, w)[0], expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("backend", (None, "eager", "aot_eager"), ids=("uncompiled", "eager", "aot_eager"))
@@ -1369,11 +1258,10 @@ def test_incomplete_counted_chunk_preserves_overlap_introduced_by_unfold(backend
     scan = torch.compile(run, backend=backend, fullgraph=True, dynamic=True) if backend else run
     base = torch.tensor([2.0, 3.0, 4.0], requires_grad=True)
     w = base.unfold(0, 2, 1)
-    assert not _overlapping_leaf(base) and not _overlapping_leaf(w)
-    output = scan(w)
-    assert output.tolist() == [6.0]
-    output.sum().backward()
-    torch.testing.assert_close(base.grad, torch.tensor([0.0, 2.0, 0.0]), atol=0, rtol=0)
+    with pytest.raises(ValueError, match="internally overlapping carry"):
+        scan(w)
+    with torch.no_grad():
+        assert scan(w).item() == 6.0
 
 
 def test_complete_contiguous_chunk_preserves_unfolded_leaf_gradient():
@@ -1386,19 +1274,64 @@ def test_complete_contiguous_chunk_preserves_unfolded_leaf_gradient():
     torch.testing.assert_close(w.grad, torch.tensor([[0.0, 0.0], [2.0, 0.0]]), atol=0, rtol=0)
 
 
-def test_incomplete_counted_chunk_preserves_unfolded_nonleaf_mutation():
-    def step(w, x):
-        w[0, 1].add_(2)
-        return w, x + w[1, 0]
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"))
+@pytest.mark.parametrize("transform", ("make_dual", "jvp"))
+def test_differentiating_forward_ad_uses_logical_coordinates(backend, transform):
+    def run(p, t):
+        if transform == "jvp":
+            return torch.func.jvp(_read_second_coordinate, (p,), (t,))[1]
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(p, t)
+            return torch.autograd.forward_ad.unpack_dual(_read_second_coordinate(dual)).tangent
 
-    chunk = ChunkUpdate(step, 2, ("w", "x"))
-    base = torch.arange(3.0, requires_grad=True)
-    w = (base * 1).unfold(0, 2, 1)
-    result = chunk(w=w, x=torch.zeros(1), _pending_rows_x=torch.zeros(1), _pending_length=torch.tensor(0))
-    assert result.output.tolist() == [3.0]
-    assert w.tolist() == [[0.0, 1.0], [1.0, 2.0]]
-    result.output.sum().backward()
-    torch.testing.assert_close(base.grad, torch.tensor([0.0, 1.0, 0.0]), atol=0, rtol=0)
+    p = torch.tensor([3.0]).expand(2)
+    tangent = torch.tensor([7.0]).expand(2).detach().requires_grad_()
+    dy = _compile_counted(run, backend)(p, tangent)
+    assert dy.item() == 7.0
+    torch.testing.assert_close(torch.autograd.grad(dy, tangent)[0], torch.tensor([0.0, 1.0]))
+
+
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"))
+@pytest.mark.parametrize("transform", ("jvp", "vmap"))
+def test_transformed_overlapping_mutation_raises(backend, transform):
+    if transform == "jvp":
+
+        def run(w):
+            tangent = w.new_ones(1).expand_as(w)
+            return torch.func.jvp(_mutate_first_coordinate, (w,), (tangent,))
+
+        w = torch.tensor([3.0]).expand(2)
+    else:
+        run = torch.vmap(_mutate_first_coordinate)
+        w = torch.ones(3, 1, requires_grad=True).expand(-1, 2)
+    with pytest.raises(ValueError, match="internally overlapping carry"):
+        _compile_counted(run, backend)(w)
+
+
+def test_mapped_compiled_mutation_of_carry_slice():
+    scan = torch.vmap(_compile_counted(lambda w: _mutate_first_coordinate(w[:]), "eager"))
+    w = torch.full((3, 1), 3.0, requires_grad=True).expand(-1, 2)
+    assert scan(w.detach()).tolist() == [6.0] * 3
+    with pytest.raises(ValueError, match="internally overlapping carry"):
+        scan(w)
+
+
+@pytest.mark.parametrize("backend", (None, "eager", "aot_eager"))
+def test_nested_mapped_two_chunk_readout(backend):
+    chunk = ChunkUpdate(lambda w, x: (w, x + w[1]), 2, ("w", "x"))
+
+    def run(w):
+        values = {"w": w, "x": torch.arange(3.0), "_pending_rows_x": torch.zeros(1), "_pending_length": torch.tensor(0)}
+        return chunk.counted(chunk.prepare(values), torch.tensor(1), values, complete=False).output
+
+    scan = _compile_counted(torch.vmap(torch.vmap(run)), backend)
+    for shape in ((2, 3), (4, 2)):
+        w = torch.randn(*shape, 1, requires_grad=True).expand(*shape, 2)
+        y = scan(w)
+        torch.testing.assert_close(y, torch.arange(3.0) + w[..., 1:])
+        expected = torch.zeros_like(w)
+        expected[..., 1] = 3
+        torch.testing.assert_close(torch.autograd.grad(y.sum(), w)[0], expected)
 
 
 @pytest.mark.parametrize("implicit", (True, False))

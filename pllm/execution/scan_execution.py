@@ -8,7 +8,14 @@ from torch._higher_order_ops.associative_scan import associative_scan
 
 from pllm.contracts.tensor_policy import ScanForm
 from pllm.execution.scan_analysis import ScanAnalysis, stage
-from pllm.execution.torch_private import has_positive_stride_overlap, overlapping_leaf, relative_storage_offsets
+from pllm.execution.torch_private import (
+    carry_versions,
+    has_positive_stride_overlap,
+    reject_carry_mutation,
+    relative_storage_offsets,
+    tensor_has_overlap,
+    tracks_autograd,
+)
 from pllm.kernels.additive_scan import prefix as additive_prefix
 from pllm.kernels.right_matrix_scan import MatrixPrefixBuffers, launch_prefix as matrix_prefix
 
@@ -19,11 +26,6 @@ def _carry_coordinates(carry: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ..
     """Pack one lane's shared coordinates before cloning or masking a speculative carry."""
     strides = carry.stride()
     positive_overlap = has_positive_stride_overlap(carry)
-    if 0 not in strides and not positive_overlap:
-        return carry, None
-    if torch.is_grad_enabled() and overlapping_leaf(carry):
-        # The backward edge can distinguish logical indices that share storage.
-        return carry, None
     if 0 in strides:
         carry = carry[tuple(slice(0, 1) if stride == 0 else slice(None) for stride in strides)]
     if not positive_overlap:
@@ -58,21 +60,38 @@ def _carry_view(values: torch.Tensor, shape: torch.Size, layout: tuple[int, ...]
 
 def clone_carry(carry: torch.Tensor) -> torch.Tensor:
     """Snapshot a carry while preserving aliases used by the authored step."""
+    if not tensor_has_overlap(carry) or tracks_autograd(carry):
+        return carry.clone()
     source, layout = _carry_coordinates(carry)
     return _carry_view(source.clone(), carry.shape, layout)
 
 
-def _counted_step(
-    step: Step, carry: torch.Tensor, args: tuple[torch.Tensor, ...], active: torch.Tensor
+def private_step(
+    step: Step, carry: torch.Tensor, args: tuple[torch.Tensor, ...], active: torch.Tensor | None
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    source, layout = _carry_coordinates(carry)
+    """Run an authored step on private storage, optionally masking its carry update."""
+    overlap = tensor_has_overlap(carry)
+    logical = overlap and tracks_autograd(carry)
+    source, layout = _carry_coordinates(carry) if overlap and not logical else (carry, None)
     private = source.clone()
     candidate = _carry_view(private, carry.shape, layout)
+    versions = carry_versions(candidate) if logical else None
     updated, output = step(candidate, *args)
+    if versions is not None:
+        if carry_versions(candidate) != versions:
+            reject_carry_mutation()
+        if updated is candidate:
+            return carry, output
+    if active is None:
+        return updated, output
     shared = layout is not None or source.shape != carry.shape
     if shared and updated.shape == candidate.shape and updated.stride() == candidate.stride():
         # Mask shared coordinates once so updates through aliases survive into the next chunk.
-        values = private if updated is candidate else _carry_coordinates(updated)[0]
+        values = (
+            private
+            if updated is candidate
+            else (updated if tracks_autograd(updated) else _carry_coordinates(updated)[0])
+        )
         if values.shape == source.shape:
             return _carry_view(torch.where(active, values, source), carry.shape, layout), output
     return torch.where(active, updated, carry), output
@@ -138,8 +157,9 @@ class PreparedScan:
             for start in range(0, len(over[0]), self.chunk):
                 end = start + self.chunk
                 args = (*(t[start:end] for t in over), *invariants)
-                if preserve_source and valid_rows is not None:
-                    carry, output = _counted_step(self.step, carry, args, end <= valid_rows)
+                if preserve_source:
+                    active = None if valid_rows is None else end <= valid_rows
+                    carry, output = private_step(self.step, carry, args, active)
                 else:
                     updated, output = self.step(carry, *args)
                     carry = updated if valid_rows is None else torch.where(end <= valid_rows, updated, carry)
