@@ -111,11 +111,12 @@ class _TailUpdates:
             executor = OverlayBatch(self.math)
             slots = batch.slot_matrix()[1].T
             tile = OverlayTile(self.math, self.pools, operand, 1, 1, True, {})
+            writable = batch.roots.writable_matrix().T
             if writer == "tile":
-                reads, writes = executor.page_slots(0, slots, batch, True)
+                reads, writes = executor.page_slots(0, slots, batch, writable)
                 tile.run((operand,), reads, writes, self.pools, self.stream, batch.overlay_tails(0, len(self.pools)))
             else:
-                executor.serial((operand,), 0, slots, self.pools, batch, tile.plan)
+                executor.serial((operand,), 0, slots, writable, self.pools, batch, tile.plan)
         elif writer in ("write_field", "unknown_generation"):
             self.arena.write_field(write, 0, self.field)[1] = 2
         elif writer == "fill_versions":
@@ -229,6 +230,7 @@ def test_repeated_private_serial_update_never_reads_device_count(device_name, mo
     )
     plan = math.chunk.prepare(math.inputs(operand, dict(zip(math.buffers, (p[0] for p in updates.pools), strict=True))))
     slots = np.repeat(roots.slot_matrix()[1].T, 5, axis=1)
+    writable = np.repeat(roots.writable_matrix().T, 5, axis=1)
 
     def forbid_read(*_):
         pytest.fail("serial update read its device count")
@@ -236,7 +238,7 @@ def test_repeated_private_serial_update_never_reads_device_count(device_name, mo
     with torch.no_grad(), monkeypatch.context() as guard:
         guard.setattr(torch.Tensor, "item", forbid_read)
         guard.setattr(torch.Tensor, "__bool__", forbid_read)
-        results = OverlayBatch(math).serial((operand,) * 5, 0, slots, updates.pools, batch, plan)
+        results = OverlayBatch(math).serial((operand,) * 5, 0, slots, writable, updates.pools, batch, plan)
     assert [int(result.trained_rows) for result in results] == [0, 0, 0, 4, 0]
     carry = updates.pools[0][slots[0, 0]]
     expected = carry.new_full(carry.shape, 4 * 1e-3)

@@ -9,6 +9,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -19,6 +20,7 @@ from pllm.contracts.tensor_policy import TensorPolicy
 from pllm.execution.cuda_graph import device_branch
 from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate
+from pllm.execution.ptts.page_bundle import LazyRoots
 from pllm.execution.ptts.slot_pools import Slots, TailBounds
 from pllm.execution.scan import execute_scan
 from pllm.execution.scan_analysis import DenseReadout, chunk_step, dense_readout, row_readout
@@ -179,11 +181,15 @@ class OverlayBatch:
         width = len(self.math.buffers)
         tail_bounds = batch.overlay_tails(target, width)
         field_ids = range(target * width, (target + 1) * width)
-        if batch.deferred is not None or (train and tail_bounds):
-            fields = tuple(batch.unclaimed_field_slots(field, train) for field in field_ids)
-        else:
-            field_slots = batch.field_slots if train else batch.read_field_slots
-            fields = tuple(field_slots(field) for field in field_ids)
+        roots = batch.roots.select(np.asarray(indices, dtype=np.int64)) if isinstance(batch.roots, LazyRoots) else None
+        writable = np.full((width, len(indices)), train, dtype=np.bool_)
+        if train and roots is not None:
+            writable = roots.writable_matrix()[:, field_ids].T
+            self.check_ownership(operands, field_ids, writable, batch)
+        fields = tuple(
+            batch.overlay_field_slots(field, indices, roots, writable=bool(owned.all()), tracked=bool(tail_bounds))
+            for field, owned in zip(field_ids, writable, strict=True)
+        )
         pools = tuple(pool for pool, _ in fields)
         slots = np.array(tuple(slots for _, slots in fields), dtype=np.int64)
         invariants = self.math.invariant_values(target, batch)
@@ -192,22 +198,63 @@ class OverlayBatch:
                 selected = members[start : start + self.states]
                 tile = self.tile(target, train, rows, pools, operands[selected[0]], len(selected), invariants)
                 items = tuple(operands[i] for i in selected)
-                states = tuple(indices[i] for i in selected)
+                tile_slots, tile_writable = slots[:, selected], writable[:, selected]
                 if tile.batchable:
-                    reads, writes = self.page_slots(target, slots[:, states], batch, train)
+                    reads, writes = self.page_slots(target, tile_slots, batch, tile_writable)
                     _guard_reused_tails(
                         self.math, target, pools, writes, batch, tail_bounds, self.tail_fields, tiled=True
                     )
                     values = tile.run(items, reads, writes, pools, batch.stream, tail_bounds)
                 else:
-                    values = self.serial(items, target, slots[:, states], pools, batch, tile.plan)
+                    values = self.serial(items, target, tile_slots, tile_writable, pools, batch, tile.plan)
                 results.update(zip(selected, values, strict=True))
         return tuple(results[i] for i in range(len(operands)))
 
-    def page_slots(self, target: int, slots: Slots, batch: TensorBatch, train: bool) -> tuple[Slots, Slots]:
+    def check_ownership(
+        self,
+        operands: tuple[ProjectionOperands, ...],
+        field_ids: range,
+        writable: npt.NDArray[np.bool_],
+        batch: TensorBatch,
+    ) -> None:
+        """Only a provably incomplete chunk may share its incoming carry."""
+        if writable.all():
+            return
+        chunk = self.math.chunk
+        error = "raw writable access requires ownership of the requested field"
+        if not isinstance(chunk, ChunkUpdate) or not self.tail_fields:
+            raise ValueError(error)
+        contract = self.math.write_contract
+        required = [
+            i
+            for i, field in enumerate(field_ids)
+            if i in self.tail_fields
+            or self.math.buffers[i] == "_pending_length"
+            or contract.mode(field).requires_pre_copy
+        ]
+        if not writable[required].all():
+            raise ValueError(error)
+        rows = {row.identity: row for row in batch.selection.rows}
+        for lane in np.flatnonzero(~writable.all(axis=0)):
+            operand = operands[int(lane)]
+            row = rows[operand.identity]
+            count = len(operand.hidden)
+            offset = self.math.chunk_offset(row, count) if row.phase is operand.phase else None
+            if offset is None or offset % chunk.chunk + count >= chunk.chunk:
+                raise ValueError(error)
+
+    def page_slots(
+        self, target: int, slots: Slots, batch: TensorBatch, writable: npt.NDArray[np.bool_]
+    ) -> tuple[Slots, Slots]:
         width = len(self.math.buffers)
         pairs = np.array(
-            [[batch.overlay_slots(target * width + i, slot, train) for slot in field] for i, field in enumerate(slots)],
+            [
+                [
+                    batch.overlay_slots(target * width + i, slot, bool(owned))
+                    for slot, owned in zip(field, writable[i], strict=True)
+                ]
+                for i, field in enumerate(slots)
+            ],
             dtype=np.int64,
         )
         return pairs[:, :, 0], pairs[:, :, 1]
@@ -217,11 +264,12 @@ class OverlayBatch:
         operands: tuple[ProjectionOperands, ...],
         target: int,
         slots: Slots,
+        writable: npt.NDArray[np.bool_],
         pools: tuple[torch.Tensor, ...],
         batch: TensorBatch,
         plan: PreparedScan | None,
     ) -> tuple[UpdateOutput, ...]:
-        """Resolve slots in encounter order so a shared key observes the preceding update."""
+        """Apply each operand to its issued read and write slots."""
         math, chunk = self.math, self.math.chunk
         rows = {row.identity: row for row in batch.selection.rows}
         invariants = math.invariant_values(target, batch)
@@ -229,7 +277,8 @@ class OverlayBatch:
         results: list[UpdateOutput] = []
         for i, operand in enumerate(operands):
             train = operand.phase in math.phases
-            reads, writes = self.page_slots(target, slots[:, i : i + 1], batch, train)
+            lane = slice(i, i + 1)
+            reads, writes = self.page_slots(target, slots[:, lane], batch, writable[:, lane])
             _guard_reused_tails(math, target, pools, writes, batch, tails, self.tail_fields)
             for field, bounds in tails.items():
                 bounds.invalidate_device((int(writes[field, 0]),))

@@ -1379,6 +1379,18 @@ def _single_axis_ids(indices: object, dim: int) -> torch.Tensor | None:
     return None
 
 
+def _aliases_sparse(tensor: torch.Tensor, target: _SparseFieldTensor) -> bool:
+    if isinstance(tensor, _SparseFieldTensor):
+        return tensor.cell is target.cell
+    dense = target.cell.dense
+    return (
+        dense is not None
+        and tensor.device == dense.device
+        and tensor.layout == torch.strided
+        and tensor.untyped_storage().data_ptr() == dense.untyped_storage().data_ptr()
+    )
+
+
 class _SparseFieldTensor(torch.Tensor):
     """Internal tensor adapter; unsupported operators receive a safe dense value."""
 
@@ -1450,7 +1462,9 @@ class _SparseFieldTensor(torch.Tensor):
             ids, source = cast(torch.Tensor, args[2]), cast(torch.Tensor, args[3])
             if ids.dtype != torch.long:
                 return None
-            if func == torch.ops.aten.index_copy_.default and isinstance(source, cls) and source.cell is value.cell:
+            if func == torch.ops.aten.index_copy_.default and (
+                _aliases_sparse(ids, value) or _aliases_sparse(source, value)
+            ):
                 return None
             if ids.ndim == 0:
                 ids = ids.reshape(1)
@@ -1471,6 +1485,10 @@ class _SparseFieldTensor(torch.Tensor):
             accumulate = args[3] if len(args) > 3 else kwargs.get("accumulate", False)
             ids = None if accumulate else _single_axis_ids(indices, pool.dim)
             if ids is None:
+                return None
+            if func == torch.ops.aten.index_put_.default and (
+                _aliases_sparse(ids, value) or _aliases_sparse(source, value)
+            ):
                 return None
             ids = pool.normalize_ids(ids, negative=True)
             shape = list(pool.shape)

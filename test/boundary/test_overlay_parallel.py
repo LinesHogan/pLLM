@@ -39,6 +39,7 @@ def _slice_shard(x, w, base):
         (lambda x, w, base: (w, x.sum(-1, keepdim=True, dtype=torch.bool) * torch.ones_like(x @ w.T)), "aten.sum"),
         (lambda x, w, base: (w, (x @ w.T).half().float()), "aten._to_copy"),
         (lambda x, w, base: (w, (x @ w.T).bfloat16().float()), "aten._to_copy"),
+        (lambda x, w, base: (w, (x.half() @ w.half().T).bfloat16().float()), "aten._to_copy"),
         (_slice_shard, "aten.slice"),
         (_select_weight, "output"),
         (lambda x, w, base: ((w if x.shape[-1] == 8 else base), x.float() @ w.T), "output"),
@@ -89,6 +90,7 @@ def test_partial_sum_requires_floating_result_before_promotion(dtype):
 @pytest.mark.parametrize(
     ("source", "result"),
     [
+        (torch.int32, torch.float16),
         (torch.float32, torch.float16),
         (torch.float32, torch.bfloat16),
         (torch.bfloat16, torch.float16),

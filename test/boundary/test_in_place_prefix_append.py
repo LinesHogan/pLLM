@@ -22,7 +22,7 @@ from pllm.contracts.tensor_policy import TensorPolicy
 from pllm.contracts.visibility import VisibilitySource
 from pllm.contracts.write_contract import INDEXED_SPARSE, OVERWRITE, PREFIX_APPEND, FieldWriteMode
 from pllm.execution.cuda_stream import PinnedStaging
-from pllm.execution.overlay_batch import DecodeOverlay, OverlayBatch
+from pllm.execution.overlay_batch import DecodeOverlay, OverlayBatch, OverlayTile
 from pllm.execution.overlay_task import ChunkUpdate, OverlayTransition
 from pllm.execution.ptts.page_bundle import PageBundleArena, PageWrite
 from pllm.execution.ptts.request_state import RequestStateSelection, ResourceSelection
@@ -32,8 +32,10 @@ from pllm.execution.residual_state import StepMemory
 from pllm.execution.residual_state_binding import merge_write_modes
 from pllm.execution.residual_state_schedule import StepMemorySchedule
 from pllm.execution.scan_execution import PreparedScan
+from pllm.execution.state_execution import StateTaskContext
 from pllm.execution.step_input import StepInput
-from pllm.execution.tensor_program import TensorBatch
+from pllm.execution.tensor_program import TensorBatch, read_batch
+from pllm.execution.trace import ExecutionTrace
 from pllm.kernels.page_copy import append_tail, clear_tail
 from test.dense_update import DenseUpdate, DenseUpdateConfig
 
@@ -454,21 +456,10 @@ def test_serial_overlay_preserves_same_slot_tensor_identity() -> None:
     refs = arena.publish(arena.prepare_admission((RESOURCE,))).after_refs
     fields = (TAIL, LayoutFieldId(2), LEN)
     write = arena.prepare_transition(refs, fields=(fields,), copy_fields="defer", in_place_fields=fields[:2])
-    _, slots = arena.slot_matrix(write, write.after_refs)
-    pools = arena.pools[RESOURCE].leased_tensors
     batch = write_batch(arena, write, selection(write.after_refs))
-    operand = ProjectionOperands(
-        IDENTITY,
-        math.targets[0],
-        HiddenPhase.DECODE,
-        torch.ones(1, 3),
-        torch.ones(1, 2),
-        torch.zeros(2, 3),
-        torch.tensor(False),
-        embedding=torch.empty(0, 0),
-    )
+    operand = append_operand(math)
     with patch.object(OverlayTransition, "chunk_offset", return_value=1), patch("torch.cat", wraps=torch.cat) as cat:
-        OverlayBatch(math).serial((operand,), 0, slots.T, pools, batch, PreparedScan(step, 4))
+        OverlayBatch(math).run((operand,), 0, (0,), batch)
     assert cat.call_count == 1  # Only the output concatenation, with no tail-prefix concatenations.
     arena.abort(write)
     arena.retire(refs)
@@ -509,7 +500,6 @@ def test_in_place_write_blocks_late_pin_and_abort_restores_exact_snapshot() -> N
     # Aborting a serial in-place append must also restore the committed prefix.
     fields = (TAIL, LayoutFieldId(2), LEN)
     write_serial = arena.prepare_transition(refs, fields=(fields,), copy_fields="defer", in_place_fields=fields[:2])
-    _, serial_slots = arena.slot_matrix(write_serial, write_serial.after_refs)
     serial_batch = write_batch(arena, write_serial, selection(write_serial.after_refs))
     serial_operand = ProjectionOperands(
         IDENTITY,
@@ -522,7 +512,7 @@ def test_in_place_write_blocks_late_pin_and_abort_restores_exact_snapshot() -> N
         embedding=torch.empty(0, 0),
     )
     with patch.object(OverlayTransition, "chunk_offset", return_value=6):
-        OverlayBatch(math).serial((serial_operand,), 0, serial_slots.T, pools, serial_batch, PreparedScan(step, 4))
+        OverlayBatch(math).run((serial_operand,), 0, (0,), serial_batch)
     arena.abort(write_serial)
     pin = arena.pin_exact(refs)
     try:
@@ -639,6 +629,111 @@ def test_raw_write_rejects_reused_slot_before_exposing_views() -> None:
     arena.retire(refs)
 
 
+def append_operand(math: OverlayTransition) -> ProjectionOperands:
+    return ProjectionOperands(
+        IDENTITY,
+        math.targets[0],
+        HiddenPhase.DECODE,
+        torch.ones(1, 3),
+        torch.ones(1, 2),
+        torch.zeros(2, 3),
+        torch.tensor(False),
+        embedding=torch.empty(0, 0),
+    )
+
+
+@pytest.mark.parametrize("tiled", [False, True])
+def test_planned_incomplete_overlay_shares_carry_and_aborts(tiled: bool) -> None:
+    arena, math = arena_and_math()
+    math = replace(math, visibility=replace(math.visibility, scope="overlay", policy="exact"))
+    admission = arena.prepare_admission((RESOURCE,))
+    arena.write_field(admission, 0, LayoutFieldId(0)).fill_(7)
+    refs = arena.publish(admission).after_refs
+    selected = selection(refs)
+    rows = selected.rows.batch
+    fields = math.row_written_fields(rows, selected, (0,))
+    reuse = math.in_place_fields(rows, selected)
+    assert fields == ((LEN, TAIL, 2),) and reuse == (TAIL, 2)
+    write = arena.prepare_transition(
+        refs, fields=fields, copy_fields=math.write_contract.copy_policy, in_place_fields=reuse
+    )
+    batch = write_batch(arena, write, selected)
+    pools = arena.pools[RESOURCE].leased_tensors
+    _, slots = batch.slot_matrix()
+    carry, tail, target, length = (pool[slot] for pool, slot in zip(pools, slots[0], strict=True))
+    operand = append_operand(math)
+    with patch.object(OverlayTile, "batchable", tiled):
+        OverlayBatch(math).run((operand,), 0, (0,), batch)
+    torch.testing.assert_close(carry, torch.full_like(carry, 7))
+    torch.testing.assert_close(tail[:1], operand.hidden)
+    torch.testing.assert_close(target[:1], operand.desired)
+    assert int(length) == 1
+    arena.abort(write)
+    pin = arena.pin_exact(refs)
+    carry, tail, target, length = arena.snapshot(pin, refs[0])
+    torch.testing.assert_close(carry, torch.full_like(carry, 7))
+    assert not tail.any() and not target.any() and int(length) == 0
+    arena.wait_release(arena.release_pin(pin))
+    arena.retire(refs)
+
+
+@pytest.mark.parametrize("tiled", [False, True])
+@pytest.mark.parametrize("deferred", [False, True])
+def test_overlay_carry_ownership_follows_each_selected_state(tiled: bool, deferred: bool) -> None:
+    arena, math = arena_and_math()
+    math = replace(math, visibility=replace(math.visibility, scope="overlay", policy="exact"))
+    admission = arena.prepare_admission((RESOURCE, RESOURCE))
+    arena.write_field(admission, 1, LEN).fill_(3)
+    refs = arena.publish(admission).after_refs
+    identities = (IDENTITY, replace(IDENTITY, request_id="completing"))
+    rows = label_rows(identities, [1, 1], [1, 1], [1, 4], 0).row_batch
+    indices = np.arange(2, dtype=np.int64)
+    selected = RequestStateSelection(PackedRows(rows, indices), (ResourceSelection(RESOURCE, {}, refs, indices),))
+    fields = math.row_written_fields(rows, selected, (0, 1))
+    # Visit the completing lane first, opposite to the root selection order.
+    operands = tuple(replace(append_operand(math), identity=identity) for identity in reversed(identities))
+    policy = math.write_contract.copy_policy if deferred else None
+    invalid = arena.prepare_transition(refs, fields=(fields[0], fields[0]), copy_fields=policy)
+    with pytest.raises(ValueError, match="requires ownership"):
+        OverlayBatch(math).run(operands, 0, (1, 0), write_batch(arena, invalid, selected))
+    arena.abort(invalid)
+    write = arena.prepare_transition(refs, fields=fields, copy_fields=policy)
+    batch = write_batch(arena, write, selected)
+    with patch.object(OverlayTile, "batchable", tiled):
+        complete, pending = OverlayBatch(math).run(operands, 0, (1, 0), batch)
+    assert int(complete.update_count) == 1 and int(pending.update_count) == 0
+    pool = arena.pools[RESOURCE].leased_tensors[0]
+    shared, private = batch.slot_matrix()[1][:, 0]
+    torch.testing.assert_close(pool[shared], torch.zeros_like(pool[shared]))
+    torch.testing.assert_close(pool[private], torch.ones_like(pool[private]))
+    arena.abort(write)
+    arena.retire(refs)
+
+
+def test_overlay_cannot_train_through_private_read_pin() -> None:
+    arena, math = arena_and_math()
+    admission = arena.prepare_admission((RESOURCE,))
+    arena.write_field(admission, 0, TAIL).fill_(91)
+    refs = arena.publish(admission).after_refs
+    arena.track_tail(RESOURCE, TAIL)
+    pin = arena.pin_exact(refs)
+    context = StateTaskContext(selection(refs), arena, pin, ExecutionTrace(arena.plan.schedule), 0)
+    batch = read_batch(context, "private", RESOURCE, defer_copies=True)
+    with pytest.raises(ValueError, match="requires ownership"):
+        OverlayBatch(math).run((append_operand(math),), 0, (0,), batch)
+    with pytest.raises(ValueError, match="requires ownership"):
+        batch.unclaimed_field_slots(TAIL, True)
+    with pytest.raises(ValueError, match="requires ownership"):
+        batch.field_slots(TAIL)
+    _, inspected = arena.field_slots((pin,), refs, TAIL)
+    assert inspected == (arena.root(refs[0]).pages[TAIL].slot_id,)
+    values = arena.snapshot(pin, refs[0])
+    assert int(values[LEN]) == 0
+    torch.testing.assert_close(values[TAIL], torch.full_like(values[TAIL], 91))
+    arena.wait_release(arena.release_pin(pin))
+    arena.retire(refs)
+
+
 def test_overlay_with_tracked_tail_requires_writable_fields() -> None:
     arena, math = arena_and_math()
     admission = arena.prepare_admission((RESOURCE,))
@@ -649,16 +744,7 @@ def test_overlay_with_tracked_tail_requires_writable_fields() -> None:
     arena.track_tail(RESOURCE, TAIL)
     write = arena.prepare_transition(refs, fields=((LEN,),))
     batch = write_batch(arena, write, selection(write.after_refs))
-    operand = ProjectionOperands(
-        IDENTITY,
-        math.targets[0],
-        HiddenPhase.DECODE,
-        torch.ones(1, 3),
-        torch.ones(1, 2),
-        torch.zeros(2, 3),
-        torch.tensor(False),
-        embedding=torch.empty(0, 0),
-    )
+    operand = append_operand(math)
     with pytest.raises(ValueError, match="requires ownership"):
         OverlayBatch(math).run((operand,), 0, (0,), batch)
     arena.abort(write)

@@ -234,13 +234,28 @@ class LazyRoots(Sequence[tuple[torch.Tensor, ...]]):
             self._matrix = self._arena.slots(self._access, self._owners, self._refs)
         return self._matrix
 
-    def field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
-        """Expose initialized slots so subsequent publication preserves writes through the pool."""
-        return self._field_slots(field, writable=True, initialize=True)
+    def _owner_rows(self, index: int) -> slice | Slots:
+        return slice(None) if len(self._access) == 1 else np.flatnonzero(self._owners == index)
+
+    def writable_matrix(self) -> npt.NDArray[np.bool_]:
+        """Return the write ownership of each selected row in layout field order."""
+        resource, slots = self.slot_matrix()
+        owned = np.zeros(slots.shape, dtype=np.bool_)
+        for index, token in enumerate(self._access):
+            if isinstance(token, PageWrite):
+                rows = self._owner_rows(index)
+                refs = self._refs.take(rows)
+                if len(refs):
+                    owned[rows] = self._arena.written_fields(token, resource, refs)
+        return owned
+
+    def field_slots(self, field: int, *, inspect: bool = False) -> tuple[torch.Tensor, tuple[int, ...]]:
+        """Borrow initialized write slots. Arena inspections may also resolve read pins."""
+        return self._field_slots(field, mode="inspect" if inspect else "write", initialize=True)
 
     def read_field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
         """Borrow initialized values, including fields inherited from the committed version."""
-        return self._field_slots(field, writable=False, initialize=True)
+        return self._field_slots(field, mode="read", initialize=True)
 
     def _field_column(self, field: int) -> tuple[str, Slots]:
         resource, slots = self.slot_matrix()
@@ -250,24 +265,31 @@ class LazyRoots(Sequence[tuple[torch.Tensor, ...]]):
 
     def unclaimed_field_slots(self, field: int, writable: bool) -> tuple[torch.Tensor, tuple[int, ...]]:
         """Resolve owned destinations or read slots, leaving copy and tail handling to the overlay."""
-        return self._field_slots(field, writable=writable, initialize=False)
+        return self._field_slots(field, mode="write" if writable else "read", initialize=False)
 
-    def _field_slots(self, field: int, *, writable: bool, initialize: bool) -> tuple[torch.Tensor, tuple[int, ...]]:
+    def _field_slots(
+        self, field: int, *, mode: Literal["read", "write", "inspect"], initialize: bool
+    ) -> tuple[torch.Tensor, tuple[int, ...]]:
         resource, column = self._field_column(field)
         writes: list[tuple[PageWrite, Slots, Slots | None]] = []
         for index, token in enumerate(self._access):
-            if isinstance(token, PageWrite) and (writable or initialize):
-                rows = slice(None) if len(self._access) == 1 else np.flatnonzero(self._owners == index)
-                selected = column[rows]
-                if not len(selected):
-                    continue
-                generations = None
-                if writable:
-                    generations = self._arena.writable_field_generations(token, resource, self._refs.take(rows), field)
-                    if initialize and token.deferred is not None:
-                        token.deferred.check_raw_slots(resource, field, selected)
-                if initialize:
-                    writes.append((token, selected, generations))
+            selected_rows = self._owner_rows(index)
+            selected = column[selected_rows]
+            if not len(selected):
+                continue
+            if isinstance(token, PagePin):
+                if mode == "write":
+                    raise ValueError("raw writable access requires ownership of the requested field")
+                continue
+            generations = None
+            if mode != "read":
+                generations = self._arena.writable_field_generations(
+                    token, resource, self._refs.take(selected_rows), field
+                )
+                if initialize and token.deferred is not None:
+                    token.deferred.check_raw_slots(resource, field, selected)
+            if initialize:
+                writes.append((token, selected, generations))
         for token, selected, generations in writes:
             if token.deferred is not None:
                 self._arena.materialize(token, (resource, field, selected))
@@ -691,6 +713,15 @@ class PageBundleArena:
         pages = next(pages for pages in self._access_pages(token) if pages.resource == resource)
         return pages.generations if refs is None else pages.generations[pages.refs.positions(refs)]
 
+    def written_fields(self, token: PageWrite, resource: str, refs: StateRefs) -> npt.NDArray[np.bool_]:
+        pages = next(pages for pages in self._access_pages(token) if pages.resource == resource)
+        rows = pages.refs.positions(refs)
+        if np.any(rows < 0):
+            raise ValueError("raw writable access requires ownership of the requested field")
+        if pages.written is None:
+            return np.zeros((len(rows), pages.slots.shape[1]), dtype=np.bool_)
+        return pages.written[rows]
+
     def writable_field_generations(self, token: PageWrite, resource: str, refs: StateRefs, field: int) -> Slots:
         pages = next(pages for pages in self._access_pages(token) if pages.resource == resource)
         rows = pages.refs.positions(refs)
@@ -931,7 +962,7 @@ class PageBundleArena:
         self, access: tuple[PagePin | PageWrite, ...], refs: StateRefs, field: LayoutFieldId
     ) -> tuple[torch.Tensor, tuple[int, ...]]:
         """The field pool and each selected exact-version slot."""
-        return self.lazy_roots(access, np.arange(len(access), dtype=np.int64), refs).field_slots(field)
+        return self.lazy_roots(access, np.arange(len(access), dtype=np.int64), refs).field_slots(field, inspect=True)
 
     def _held_fields(
         self, access: PagePin | PageWrite, refs: StateRefs, fields: tuple[LayoutFieldId, ...]

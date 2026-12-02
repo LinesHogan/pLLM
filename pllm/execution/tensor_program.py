@@ -90,6 +90,19 @@ class TensorBatch:
             return self.roots.read_field_slots(field)
         return self.field_slots(field)
 
+    def overlay_field_slots(
+        self, field: int, indices: tuple[int, ...], roots: LazyRoots | None, *, writable: bool, tracked: bool
+    ) -> tuple[torch.Tensor, tuple[int, ...]]:
+        """Borrow a field under the access tokens for just the states participating in this projection."""
+        access = self if roots is None else roots
+        if self.deferred is not None or (writable and tracked):
+            pool, slots = access.unclaimed_field_slots(field, writable)
+        elif writable:
+            pool, slots = access.field_slots(field)
+        else:
+            pool, slots = access.read_field_slots(field)
+        return pool, tuple(slots[i] for i in indices) if roots is None else slots
+
     def overlay_tails(self, target: int, width: int) -> dict[int, TailBounds]:
         """Watermarks in this projection's field order for writes into its physical pages."""
         start = target * width

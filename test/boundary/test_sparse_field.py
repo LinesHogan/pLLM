@@ -166,15 +166,34 @@ def test_index_copy_int32_matches_dense_error(op):
     assert str(sparse_error.value) == str(error.value)
 
 
-@pytest.mark.parametrize("alias", [False, True])
-def test_in_place_index_copy_overlap_matches_dense_error(alias):
+@pytest.mark.parametrize("op", ["index_copy_", "index_put_"])
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        lambda value, index: (index, value),
+        lambda value, index: (index, value.detach()),
+        lambda value, index: (index, value.view(-1)),
+        lambda value, index: (value, index),
+        lambda value, index: (value, value),
+    ],
+    ids=["source", "detached_source", "view_source", "index", "both"],
+)
+def test_in_place_index_overlap_matches_dense_error(op, arguments):
     dense = torch.arange(3)
     bank = sparse_tensor(SparseFieldPool(dense, 0).initial_version())
     index = torch.tensor([2, 1, 0])
+
+    def write(value):
+        ids, source = arguments(value, index)
+        if op == "index_put_":
+            value.index_put_((ids,), source)
+        else:
+            value.index_copy_(0, ids, source)
+
     with pytest.raises(RuntimeError) as error:
-        dense.index_copy_(0, index, dense.detach() if alias else dense)
+        write(dense)
     with pytest.raises(type(error.value)) as sparse_error:
-        bank.index_copy_(0, index, bank.detach() if alias else bank)
+        write(bank)
     assert str(sparse_error.value) == str(error.value)
 
 

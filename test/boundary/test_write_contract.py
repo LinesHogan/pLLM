@@ -340,11 +340,13 @@ def test_gradient_split_slots_preserve_source_and_accumulate_across_calls(path: 
     with torch.no_grad():
         for _ in range(2):
             expected = math.result(operand, reference)
+            slots = np.ones((3, 1), dtype=np.int64)
+            writable = np.ones(slots.shape, dtype=np.bool_)
             if path == "serial":
-                (actual,) = overlay.serial((operand,), 0, np.ones((3, 1), dtype=np.int64), pools, batch, None)
+                (actual,) = overlay.serial((operand,), 0, slots, writable, pools, batch, None)
             elif path == "decode":
                 assert decode is not None
-                reads, writes = overlay.page_slots(0, np.ones((3, 1), dtype=np.int64), batch, True)
+                reads, writes = overlay.page_slots(0, slots, batch, writable)
                 decode.table[:3].copy_(torch.tensor(reads))
                 decode.table[3:6].copy_(torch.tensor(writes))
                 decode.table[-1].fill_(1)

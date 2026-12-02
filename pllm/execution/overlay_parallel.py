@@ -79,7 +79,7 @@ _LINEAR_DIV = (torch.ops.aten.div.Tensor, torch.ops.aten.div.Scalar)
 
 def _narrows_float(source: torch.Tensor, result: torch.Tensor) -> bool:
     src, dst = torch.finfo(source.dtype), torch.finfo(result.dtype)
-    return dst.bits < src.bits or dst.max < src.max
+    return dst.bits < src.bits or dst.max < src.max or dst.eps > src.eps
 
 
 def _partial_role(name: str, a: Node, roles: Mapping[Node, ShardRole]) -> Literal["partial"] | None:
@@ -106,7 +106,7 @@ def _partial_role(name: str, a: Node, roles: Mapping[Node, ShardRole]) -> Litera
         return None
     if name == "sum" and len(tensor_inputs) == 1 and isinstance(input_roles[0], int):
         val: torch.Tensor = tensor_inputs[0].meta["val"]
-        if val.is_floating_point() and _narrows_float(val, result):
+        if not val.is_floating_point() or _narrows_float(val, result):
             return None
         axes = _selected_dimensions(a, val.ndim) or range(val.ndim)
         return "partial" if input_roles[0] in axes else None
