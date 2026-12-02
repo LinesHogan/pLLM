@@ -388,7 +388,9 @@ def _autograd_inputs(context: ComptimeContext, carry: torch.fx.Node) -> dict[tor
                 # The second argument supplies only shape or type metadata.
                 parents = node.all_input_nodes
                 if base_name in ("view_as", "expand_as", "reshape_as", "type_as"):
-                    parents = parents[:1]
+                    data = node.kwargs.get("self", node.args[0] if node.args else None)
+                    if isinstance(data, torch.fx.Node):
+                        parents = [data]
                 for parent in parents:
                     roots[parent] = roots.get(parent, True) and forward_only
         elif isinstance(value, (tuple, list)):

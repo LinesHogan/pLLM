@@ -1447,6 +1447,18 @@ def test_mapped_compiled_mutation_ignores_metadata_inputs():
         assert scan(p).tolist() == [expected] * 3
 
 
+@pytest.mark.parametrize("backend", (None, "eager"), ids=("uncompiled", "compiled"))
+def test_mapped_mutation_with_metadata_keyword_first(backend):
+    def run(a):
+        carry = torch.ops.aten.view_as.default(other=a.detach(), self=a)
+        return _mutate_first_coordinate(carry.expand(2))
+
+    scan = torch.vmap(_compile_counted(run, backend))
+    p = torch.full((3, 1), 3.0, requires_grad=True)
+    with pytest.raises(ValueError, match="internally overlapping carry"):
+        scan(p)
+
+
 def test_mapped_compiled_mutation_of_carry_slice():
     scan = torch.vmap(_compile_counted(lambda w: _mutate_first_coordinate(w[:]), "eager"))
     w = torch.full((3, 1), 3.0, requires_grad=True).expand(-1, 2)
