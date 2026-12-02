@@ -888,6 +888,32 @@ def test_chunk_publication_preserves_saved_invariant(contiguous):
     torch.testing.assert_close(x.grad, torch.tensor([[1.0, 5.0], [1.0, 5.0]]), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("contiguous, rows", ((True, 1), (True, 2), (False, 2)))
+def test_pending_row_publication_preserves_invariant(contiguous, rows):
+    chunk = ChunkUpdate(lambda w, x, b: (w + 1, x @ b), 2, ("w", "x"), ("b",))
+    array = np.array([[1, 2], [3, 4]], dtype=np.float32)
+    x = torch.ones(rows, 2, requires_grad=rows == 2)
+    values = {
+        "w": torch.tensor(0.0),
+        "x": x,
+        "b": torch.from_numpy(array),
+        "_pending_rows_x": torch.zeros(1, 2),
+        "_pending_length": torch.tensor(0),
+    }
+    dest = {**values, "_pending_rows_x": torch.from_numpy(array)}
+    with torch.set_grad_enabled(rows == 2):
+        plan = chunk.prepare(values)
+        result = (
+            chunk.contiguous(values, plan, 0, dest)
+            if contiguous
+            else chunk.counted(plan, torch.tensor(rows), values, dest)
+        )
+    torch.testing.assert_close(result.output, torch.tensor([[4.0, 6.0]]).expand_as(x), atol=0, rtol=0)
+    if rows == 2:
+        result.output.sum().backward()
+        torch.testing.assert_close(x.grad, torch.tensor([[3.0, 7.0]]).expand_as(x), atol=0, rtol=0)
+
+
 def test_incomplete_carry_ignores_singleton_strides():
     chunk = ChunkUpdate(lambda w, x: (w + 1, x + w), 2, ("w", "x"))
     a = torch.arange(2.0)
@@ -947,6 +973,15 @@ def test_incomplete_contiguous_tail_reads_differentiable_carry():
     torch.testing.assert_close(source.grad, torch.tensor(3.0), atol=0, rtol=0)
 
 
+def test_incomplete_chunk_preserves_expanded_leaf_gradient():
+    chunk = ChunkUpdate(lambda w, x: (w, x + w[1]), 2, ("w", "x"))
+    w = torch.tensor([3.0]).expand(2).detach().requires_grad_()
+    x = torch.zeros(1)
+    result = chunk(w=w, x=x, _pending_rows_x=torch.zeros_like(x), _pending_length=torch.tensor(0))
+    result.output.sum().backward()
+    torch.testing.assert_close(w.grad, torch.tensor([0.0, 1.0]), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("implicit", (True, False))
 def test_counted_chunk_preserves_expanded_candidate_aliases(implicit):
     def step(w, x):
@@ -976,18 +1011,23 @@ def test_counted_chunk_rejects_inconsistent_expanded_destination():
     assert source.tolist() == [4, 4]
 
 
-def test_counted_chunk_keeps_overlapping_unfold_coordinates():
+@pytest.mark.parametrize("compiled", (False, True))
+def test_counted_chunk_keeps_overlapping_unfold_coordinates(compiled):
     def step(w, x):
         w[0, 1].add_(8)
         return w, x + w[1, 0]
 
     chunk = ChunkUpdate(step, 1, ("w", "x"))
-    source = torch.tensor([1.0, 2.0, 3.0]).unfold(0, 2, 1)
-    x = torch.zeros(2)
-    values = {"w": source, "x": x, "_pending_rows_x": x[:0], "_pending_length": torch.tensor(0)}
-    result = chunk.counted(chunk.prepare(values), torch.tensor(2), values)
-    assert result.output.tolist() == [10, 18]
-    assert source.tolist() == [[1, 18], [18, 3]]
+
+    def run(w, x):
+        values = {"w": w, "x": x, "_pending_rows_x": x[:0], "_pending_length": torch.tensor(0)}
+        return chunk.counted(chunk.prepare(values), torch.tensor(2), values, complete=True).output
+
+    scan = torch.compile(run, backend="eager", fullgraph=True, dynamic=True) if compiled else run
+    for size in (3, 5):
+        source = torch.arange(1.0, size + 1).unfold(0, 2, 1)
+        assert scan(source, torch.zeros(2)).tolist() == [10, 18]
+        assert source[:2].tolist() == [[1, 18], [18, 3]]
 
 
 def test_counted_chunk_clones_interleaved_unfold_per_lane():

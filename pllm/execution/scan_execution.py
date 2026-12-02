@@ -3,7 +3,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import product
-from math import gcd
 
 import torch
 from torch._higher_order_ops.associative_scan import associative_scan
@@ -16,28 +15,41 @@ from pllm.kernels.right_matrix_scan import MatrixPrefixBuffers, launch_prefix as
 Step = Callable[..., tuple[torch.Tensor, torch.Tensor]]
 
 
+def _has_positive_stride_overlap(carry: torch.Tensor) -> bool:
+    """Check whether positive-stride dimensions have intersecting spans."""
+    if carry.is_contiguous() or carry.ndim <= 1 or carry.numel() <= 1:
+        return False
+    dims = tuple((s, n) for s, n in zip(carry.stride(), carry.shape, strict=True) if s > 0 and n > 1)
+    for i, (stride, _) in enumerate(dims):
+        # Several smaller strides can reach this dimension even when no single one does.
+        extent = sum((n - 1) * s for j, (s, n) in enumerate(dims) if i != j and s <= stride)
+        if extent >= stride:
+            return True
+    return False
+
+
 def _carry_coordinates(carry: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...] | None]:
     """Pack one lane's shared coordinates before cloning or masking a speculative carry."""
     strides = carry.stride()
     if 0 in strides:
+        if torch.is_grad_enabled() and carry.requires_grad:
+            # An expanded leaf has an independent derivative at each logical index.
+            return carry, None
         carry = carry[tuple(slice(0, 1) if stride == 0 else slice(None) for stride in strides)]
-    if torch.compiler.is_compiling() or carry.is_contiguous() or not carry.numel():
+    if not _has_positive_stride_overlap(carry):
         return carry, None
 
     # Interleaved vmap lanes can have an unfold stride of two (or more).
-    # Measure the span in units of the lane's own stride.
-    unit = gcd(*(s for s, size in zip(strides, carry.shape, strict=True) if size > 1))
-    layout = tuple(s // unit if size > 1 else 0 for s, size in zip(strides, carry.shape, strict=True))
-    span = 1
-    overlap, holes = False, False
-    for stride, size in sorted(zip(layout, carry.shape, strict=True)):
+    # Compute their common stride with integer operations Dynamo can trace.
+    unit = 0
+    for stride, size in zip(strides, carry.shape, strict=True):
         if size > 1:
-            overlap |= stride < span
-            holes |= stride > span
-            span += stride * (size - 1)
-    if not overlap:
-        return carry, None
-    if holes:
+            while stride:
+                unit, stride = stride, unit % stride
+    layout = tuple(s // unit if size > 1 else 0 for s, size in zip(strides, carry.shape, strict=True))
+    extents = tuple((s, (n - 1) * s) for s, n in zip(layout, carry.shape, strict=True))
+    span = 1 + sum(extent for _, extent in extents)
+    if any(s > 1 + sum(extent for smaller, extent in extents if smaller < s) for s in layout):
         # Intersecting spans can still address disjoint elements. Never read a
         # hole in this lane: another batch lane may occupy it.
         offsets = {
@@ -54,6 +66,12 @@ def _carry_view(values: torch.Tensor, shape: torch.Size, layout: tuple[int, ...]
     if layout is None:
         return values.expand(shape) if values.shape != shape else values
     return values.as_strided(shape, tuple(s * values.stride(0) for s in layout))
+
+
+def clone_carry(carry: torch.Tensor) -> torch.Tensor:
+    """Snapshot a carry while preserving aliases used by the authored step."""
+    source, layout = _carry_coordinates(carry)
+    return _carry_view(source.clone(), carry.shape, layout)
 
 
 def _counted_step(

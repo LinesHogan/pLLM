@@ -34,7 +34,7 @@ from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.ptts.slot_pools import Slots
 from pllm.execution.scan import execute_scan, prepare_scan
 from pllm.execution.scan_analysis import chunk_readout
-from pllm.execution.scan_execution import PreparedScan, Step
+from pllm.execution.scan_execution import PreparedScan, Step, clone_carry
 from pllm.execution.tensor_frame import OverlayEntry, OverlayTargetResult, TensorFrame, Tensors, UpdateOutput
 from pllm.execution.tensor_program import PoolSGD, TaskOutput, TensorBatch, read_batch
 from pllm.execution.torch_private import (
@@ -81,17 +81,22 @@ def save_tail(
     return remaining
 
 
-def _safe_autograd_input(tensor: torch.Tensor, target: torch.Tensor | None) -> torch.Tensor:
-    if target is None or not torch.is_grad_enabled():
+def _safe_autograd_input(
+    tensor: torch.Tensor, written_targets: tuple[torch.Tensor, ...], *, carry: bool = False
+) -> torch.Tensor:
+    if not torch.is_grad_enabled():
         return tensor
     # A sibling pool slot shares its version counter. Compiled inputs can also
     # alias through external memory whose address is unavailable during tracing.
     if (
         torch.compiler.is_compiling()
         or tensor.layout != torch.strided
-        or (scan_storage(tensor) == scan_storage(target) or memory_overlaps(tensor, target))
+        or any(
+            scan_storage(tensor) == scan_storage(target) or memory_overlaps(tensor, target)
+            for target in written_targets
+        )
     ):
-        return tensor.clone()
+        return clone_carry(tensor) if carry else tensor.clone()
     return tensor
 
 
@@ -159,15 +164,16 @@ class ChunkUpdate:
             and not counted_carry_write(values[carry], target, trained, complete)
         ):
             target = None
-        # The counted scan already clones the carry before each speculative step.
-        invariants = tuple(_safe_autograd_input(values[name], target) for name in self.invariants)
-        updated, outputs = execute_scan(plan, values[carry], joined, invariants, trained, preserve_source=True)
+        tail_targets = tuple(dest[f"_pending_rows_{name}"] for name in columns)
+        written_targets = (*tail_targets, dest["_pending_length"]) + (() if target is None else (target,))
+        source = _safe_autograd_input(values[carry], written_targets, carry=True)
+        joined = tuple(_safe_autograd_input(row, written_targets) for row in joined)
+        invariants = tuple(_safe_autograd_input(values[name], written_targets) for name in self.invariants)
+        updated, outputs = execute_scan(plan, source, joined, invariants, trained, preserve_source=True)
         output = torch.cat(outputs).index_select(0, positions)
         if target is not None:
             publish_carry(target, updated)
-        remaining = save_tail(
-            tuple(dest[f"_pending_rows_{name}"] for name in columns), joined, dest["_pending_length"], valid, trained
-        )
+        remaining = save_tail(tail_targets, joined, dest["_pending_length"], valid, trained)
         return UpdateOutput(
             output,
             trained > 0,
@@ -214,35 +220,33 @@ class ChunkUpdate:
         target = dest.get(carry)
         if not full and target is not None and same_carry_view(values[carry], target):
             target = None
-        invariants = tuple(_safe_autograd_input(values[name], target) for name in self.invariants)
+        length = dest["_pending_length"]
+        tail_targets = tuple(dest[f"_pending_rows_{name}"] for name in columns)
+        written_targets = (*tail_targets, length) + (() if target is None else (target,))
+        invariants = tuple(_safe_autograd_input(values[name], written_targets) for name in self.invariants)
         outputs: list[torch.Tensor] = []
         updated = values[carry]
         if full:
-            source = _safe_autograd_input(updated, target)
+            source = _safe_autograd_input(updated, written_targets, carry=True)
             updated, scanned = execute_scan(
-                plan, source, tuple(_safe_autograd_input(row[:full], target) for row in rows), invariants, None
+                plan, source, tuple(_safe_autograd_input(row[:full], written_targets) for row in rows), invariants, None
             )
             # Returning a view of the protected input still represents the original carry.
             result_view = values[carry] if source is not values[carry] and same_carry_view(updated, source) else updated
             if target is not None and same_carry_view(result_view, target):
                 target = None
             outputs.extend(scanned)
-        length = dest["_pending_length"]
         trained = length.new_full((), full)
         remaining = length.new_full((), total - full)
-        tails = tuple(dest[f"_pending_rows_{name}"] for name in columns)
-        for tail, row in zip(tails, rows, strict=True):
-            tail[: total - full].copy_(row[full:])
-            tail[total - full :].zero_()
-        length.copy_(remaining)
         if total > full:
-            # Publication can change bytes or a shared version counter saved by the tail's backward.
-            tail_carry = _safe_autograd_input(updated, target)
-            tails = tuple(_safe_autograd_input(tail, target) for tail in tails)
-            if tail_carry is not values[carry] or destinations is not None:
-                readout = self._readout(tail_carry, *tails, *invariants)
+            # Stage every column before publication: even distinct NumPy storages can overlap.
+            tails = tuple(torch.zeros_like(tail) for tail in tail_targets)
+            for tail, row in zip(tails, rows, strict=True):
+                tail[: total - full].copy_(row[full:])
+            tail_carry = _safe_autograd_input(updated, written_targets, carry=True)
+            readout = self._readout(tail_carry, *tails, *invariants)
             tail_output = (
-                self.step(tail_carry.clone(), *tails, *invariants)[1]
+                self.step(clone_carry(tail_carry), *tails, *invariants)[1]
                 if readout is None
                 else readout(tail_carry, *tails, *invariants)
             )
@@ -250,6 +254,12 @@ class ChunkUpdate:
         output = torch.cat(outputs)[pending:]
         if target is not None:
             publish_carry(target, updated)
+        for i, tail in enumerate(tail_targets):
+            if total > full:
+                tail.copy_(tails[i])
+            else:
+                tail.zero_()
+        length.copy_(remaining)
         return UpdateOutput(output, trained > 0, trained // self.chunk, trained, {"tail_rows": remaining})
 
 
