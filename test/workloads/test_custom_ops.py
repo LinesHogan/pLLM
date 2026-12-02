@@ -113,6 +113,34 @@ def test_callable_class_closure_and_function_global_constants():
         assert custom_operator_id(factory(2)) != custom_operator_id(factory(3))
 
 
+def test_global_configuration_changes_operator_id():
+    def operator(scale):
+        namespace = {"__name__": "projection", "CFG": {"scale": scale}}
+        exec('def op(h, w): return h * CFG["scale"] + w', namespace)
+        return namespace["op"]
+
+    assert custom_operator_id(operator(2)) == custom_operator_id(operator(2))
+    assert custom_operator_id(operator(2)) != custom_operator_id(operator(3))
+
+
+@pytest.mark.parametrize("wrap", (lambda op: op, partial))
+def test_callable_instance_rejects_module_dependency(wrap):
+    mod = torch.nn.Identity()
+
+    class Op:
+        def __call__(self, h, w):
+            return mod(h) + w
+
+    q = pllm.model.Projection("q_proj", 0)
+
+    class Captured(pllm.Workload):
+        weights = pllm.InstanceState({"w": ()})
+        adapter = pllm.model.Adapter("weights", (q,), factors=("w",), operator=wrap(Op()))
+
+    with pytest.raises(ValueError, match="cannot hold a module or tensor"):
+        Captured().build(backend_facts(2, targets={q: (2, 2)}))
+
+
 def test_partial_rejects_module_dependency():
     def proj(h, w, *, owner):
         return owner(h) + w

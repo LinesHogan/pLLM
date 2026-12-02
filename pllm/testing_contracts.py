@@ -1250,8 +1250,9 @@ def _distinct_slots(weight: torch.Tensor) -> torch.Tensor:
         half = weight * 0.5
         other = torch.where(weight == 0, 0.25, torch.where(half == 0, weight * 2, half))
         return torch.stack((weight, other))
-    first, second = (False, True) if weight.dtype == torch.bool else (1, 2)
-    return torch.stack((torch.full_like(weight, first), torch.full_like(weight, second)))
+    # Integer addition wraps to the dtype minimum at its maximum.
+    other = ~weight if weight.dtype == torch.bool else weight + 1
+    return torch.stack((weight, other))
 
 
 def _check_request_projection(

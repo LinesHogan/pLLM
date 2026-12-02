@@ -9,23 +9,35 @@ from pllm.execution.declaration import Dimensions
 from pllm.execution.overlay_parallel import admit_update
 
 
-def admit(read, operand="input"):
+def admit_chunk(update, arguments):
     target = Projection("down_proj", 0)
     dimensions = Dimensions(8, 32, (ProjectionShape(target, 4, 8, input_partitions=2),), tensor_parallel_size=2)
-
-    def update(w, x):
-        return w + read(x), x
 
     admit_update(
         update,
         {"value": Field(lambda inputs, outputs: (outputs, inputs))},
         ProjectionDelta("weights", (target,)),
         dimensions,
-        {"w": "value", "x": operand},
+        arguments,
         {},
         gradient=False,
         chunked=True,
     )
+
+
+def admit(read, operand="input"):
+    def update(w, x):
+        return w + read(x), x
+
+    admit_chunk(update, {"w": "value", "x": operand})
+
+
+def test_rejects_shape_dependent_output_operand():
+    def update(w, x, base):
+        return (w if x.shape[-1] == 8 else base), x.float() @ w.T
+
+    with pytest.raises(ValueError, match="not shard-local at output"):
+        admit_chunk(update, {"w": "value", "x": "input", "base": "weight"})
 
 
 @pytest.mark.parametrize(

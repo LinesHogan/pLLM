@@ -8,18 +8,30 @@ setattr, and load modules and tensors through state initializers instead of capt
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import fields, is_dataclass
 from dis import Instruction, get_instructions
 from enum import Enum
 from functools import partial
 from inspect import getclosurevars
-from types import CodeType, FunctionType, MemberDescriptorType, MethodType, ModuleType
+from types import BuiltinFunctionType, CodeType, FunctionType, MemberDescriptorType, MethodType, ModuleType
 from typing import cast
 
 import torch
 
 from pllm.execution.torch_private import CustomOpDef, custom_op, dispatcher_namespace
+
+
+def _slots(value: object) -> Iterator[tuple[type, str, object]]:
+    cls = type(value)
+    for base in cls.__mro__:
+        for name, descriptor in sorted(vars(base).items()):
+            if isinstance(descriptor, MemberDescriptorType):
+                try:
+                    item = descriptor.__get__(value, cls)
+                except AttributeError:
+                    continue  # An uninitialized slot has no captured value.
+                yield base, name, item
 
 
 def check_dependencies(value: object) -> None:
@@ -57,14 +69,22 @@ def _check(value: object, seen: set[int]) -> None:
             "pllm.InstanceState(init=pllm.FromModule(<factory>, pretrained=path)), or field state with "
             "init=pllm.Pretrained(path)"
         )
+    elif callable(value) and not isinstance(value, (type, BuiltinFunctionType, CustomOpDef)):
+        if dispatcher_namespace(value) is None:
+            cls = type(value)
+            _check(cls.__call__, seen)
+            if hasattr(value, "__dict__"):
+                _check(vars(value), seen)
+            for _, _, item in _slots(value):
+                _check(item, seen)
     elif is_dataclass(value) and not isinstance(value, type):
         for field in fields(value):
             _check(getattr(value, field.name), seen)
     elif isinstance(value, Mapping):
         for item in cast(Mapping[object, object], value).values():
             _check(item, seen)
-    elif isinstance(value, (tuple, list)):
-        for item in cast(tuple[object, ...], value):
+    elif isinstance(value, (tuple, list, set, frozenset)):
+        for item in cast(Collection[object], value):
             _check(item, seen)
 
 
@@ -141,6 +161,12 @@ def _reject_setattr(function: FunctionType) -> None:
             )
 
 
+def _global_configuration(value: object) -> bool:
+    primitives = (type(None), str, bytes, int, float, complex, Enum, torch.dtype, torch.device)
+    containers = (Mapping, tuple, list, set, frozenset)
+    return isinstance(value, primitives + containers) or (is_dataclass(value) and not isinstance(value, type))
+
+
 def operator_structure(value: object, ancestors: tuple[int, ...] = ()) -> object:
     """Describe code and captured data without interpreter addresses or mapping iteration order."""
     if id(value) in ancestors:
@@ -163,11 +189,7 @@ def operator_structure(value: object, ancestors: tuple[int, ...] = ()) -> object
             tuple(
                 (name, child(value.__globals__[name]))
                 for name in sorted(global_names(value.__code__))
-                if name in value.__globals__
-                and isinstance(
-                    value.__globals__[name],
-                    (type(None), str, bytes, int, float, complex, tuple, frozenset, Enum, torch.dtype, torch.device),
-                )
+                if name in value.__globals__ and _global_configuration(value.__globals__[name])
             ),
             tuple(child(cell.cell_contents) for cell in value.__closure__ or ()),
         )
@@ -222,12 +244,7 @@ def _instance_structure(value: object, child: Callable[[object], object]) -> obj
         state = vars(value)
     except TypeError:
         state = {}
-    slots = tuple(
-        (base.__module__, base.__qualname__, name, child(descriptor.__get__(value, cls)))
-        for base in cls.__mro__
-        for name, descriptor in sorted(vars(base).items())
-        if isinstance(descriptor, MemberDescriptorType) and hasattr(value, name)
-    )
+    slots = tuple((base.__module__, base.__qualname__, name, child(item)) for base, name, item in _slots(value))
     if callable(value):
         call = cls.__call__
         implementation = child(call) if isinstance(call, FunctionType) else call.__qualname__

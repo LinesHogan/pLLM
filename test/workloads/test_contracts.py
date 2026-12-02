@@ -634,7 +634,7 @@ def test_request_projection_checks_distinct_slots_and_padding(model_config, dtyp
         return h * weight.sqrt() if weight.is_floating_point() else h + weight
 
     def initialize(fields, generator):
-        fields["w_0"].fill_(4)
+        fields["w_0"].fill_(4 if dtype.is_floating_point else 0)
 
     class RequestProjection(pllm.Workload):
         scale = pllm.RequestState({"w": pllm.Field((), dtype)}, key_fields=("route",), init=pllm.Computed(initialize))
@@ -652,6 +652,17 @@ def test_request_projection_checks_distinct_slots_and_padding(model_config, dtyp
         pytest.raises(testing.ContractError, match="distinct state keys / padding"),
     ):
         testing.check(workload, model_config)
+
+
+def test_request_projection_with_binary_integer_selector(model_config):
+    def select(h, w):
+        return torch.stack((h, -h)).index_select(0, w.reshape(1)).squeeze(0)
+
+    class BinaryProjection(pllm.Workload):
+        selector = pllm.RequestState({"w": pllm.Field((), torch.int64)}, key_fields=("route",))
+        adapter = pllm.model.Adapter("selector", (pllm.model.Projection("q_proj", 0),), factors=("w",), operator=select)
+
+    assert "custom projection operator math / CPU schedules" in testing.check(BinaryProjection(), model_config).passed
 
 
 def test_immediate_chunk_readouts_require_prefix_causality(model_config):

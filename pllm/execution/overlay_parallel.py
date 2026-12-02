@@ -8,6 +8,7 @@ import operator
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from math import prod
+from typing import cast
 
 import torch
 from torch._ops import OpOverload
@@ -99,53 +100,68 @@ def _element_axes(
     return tuple(placements)
 
 
-def _check_arguments(a: Node, b: Node, axis: int | None, size: int) -> None:
+def _matches(x: object, y: object, correspondence: Mapping[Node, Node]) -> bool:
+    if isinstance(x, Node):
+        return isinstance(y, Node) and correspondence.get(x) is y
+    if type(x) is not type(y):
+        return False
+    if isinstance(x, (tuple, list)):
+        left, right = cast(Sequence[object], x), cast(Sequence[object], y)
+        return len(left) == len(right) and all(_matches(a, b, correspondence) for a, b in zip(left, right))
+    if isinstance(x, Mapping):
+        lhs, rhs = cast(Mapping[str, object], x), cast(Mapping[str, object], y)
+        return lhs.keys() == rhs.keys() and all(_matches(item, rhs[key], correspondence) for key, item in lhs.items())
+    if isinstance(x, slice) and isinstance(y, slice):
+        a, b = cast("slice[object, object, object]", x), cast("slice[object, object, object]", y)
+        return _matches((a.start, a.stop, a.step), (b.start, b.stop, b.step), correspondence)
+    return x == y
+
+
+def _check_arguments(a: Node, b: Node, axis: int | None, size: int, correspondence: Mapping[Node, Node]) -> None:
     """Only an explicit result shape can vary, and only along the result's shard axis."""
     label = str(a.target)
     if len(a.args) != len(b.args) or a.kwargs.keys() != b.kwargs.keys():
         raise _reject(label)
     op = a.target
-    if not isinstance(op, OpOverload):
-        raise _reject(label)
-    schema = op._schema.arguments  # pyright: ignore[reportPrivateUsage]
-    arguments = [(schema[i].name, x, y) for i, (x, y) in enumerate(zip(a.args, b.args, strict=True))]
+    schema = op._schema.arguments if isinstance(op, OpOverload) else ()  # pyright: ignore[reportPrivateUsage]
+    arguments = [(schema[i].name if schema else "", x, y) for i, (x, y) in enumerate(zip(a.args, b.args, strict=True))]
     arguments.extend((key, x, b.kwargs[key]) for key, x in a.kwargs.items())
     for name, x, y in arguments:
-        if repr(x) == repr(y):
+        if _matches(x, y, correspondence):
             continue
         if (
-            name in ("shape", "size")
+            schema
+            and name in ("shape", "size")
             and axis is not None
             and isinstance(x, (tuple, list))
             and isinstance(y, (tuple, list))
+            and type(x) is type(y)
             and len(x) == len(y)
             and axis < len(x)
-            and isinstance(width := y[axis], int)
+            and type(x[axis]) is int
+            and type(width := y[axis]) is int
             and x[axis] == width * size
-            and x[:axis] == y[:axis]
-            and x[axis + 1 :] == y[axis + 1 :]
+            and _matches(x[:axis], y[:axis], correspondence)
+            and _matches(x[axis + 1 :], y[axis + 1 :], correspondence)
         ):
             continue
         raise _reject(label)
 
 
-def _check_tensor(
-    a: Node, b: Node, value: torch.Tensor, axis: int | None, axes: Mapping[Node, int | None], size: int
-) -> None:
+def _check_tensor(a: Node, value: torch.Tensor, axis: int | None, axes: Mapping[Node, int | None]) -> None:
     """Check a single tensor result against its operands' shard axes."""
     op = a.target
     label = str(op)
     structural = {"t", "transpose", "permute", "unsqueeze", "squeeze", "detach", "clone", "alias", "_to_copy"}
     if a.op != "call_function":
         return
-    _check_arguments(a, b, axis, size)
+    if not isinstance(op, OpOverload):
+        raise _reject(label)
     if _shape_factory(a):
         return
     inputs = tuple(node for node in a.all_input_nodes if axes[node] is not None)
     if not inputs and axis is None:
         return
-    if not isinstance(op, OpOverload):
-        raise _reject(label)
     name = label.split(".")[1]
     if axis is None:
         raise _reject(label)
@@ -181,6 +197,8 @@ def _check_tensor(
 def _check_graphs(whole: tuple[Node, ...], local: tuple[Node, ...], size: int) -> None:
     if len(whole) != len(local):
         raise _reject("shape-dependent control flow")
+    live = set(_live_nodes(whole))
+    correspondence: dict[Node, Node] = {}
     axes: dict[Node, int | None] = {}
     elements: dict[Node, tuple[int | None, ...]] = {}
     for a, b in zip(whole, local, strict=True):
@@ -188,6 +206,13 @@ def _check_graphs(whole: tuple[Node, ...], local: tuple[Node, ...], size: int) -
         op = a.target
         if a.op != b.op or a.target != b.target:
             raise _reject(label)
+        value: _Value = a.meta.get("val")
+        part: _Value = b.meta.get("val")
+        axis = _axis(value, part, size) if isinstance(value, torch.Tensor) and isinstance(part, torch.Tensor) else None
+        _check_arguments(a, b, axis, size, correspondence)
+        correspondence[a] = b
+        if a not in live:
+            continue
         # FX can give different tensor literals identical names after shape-dependent branches.
         if a.op == "get_attr":
             raise _reject(
@@ -197,16 +222,13 @@ def _check_graphs(whole: tuple[Node, ...], local: tuple[Node, ...], size: int) -
             raise _reject("random updates; use deterministic shard-local math")
         if a.op == "output":
             continue
-        value: _Value = a.meta.get("val")
-        part: _Value = b.meta.get("val")
         if op is operator.getitem and isinstance(source := a.args[0], Node) and source in elements:
             index = a.args[1]
             if (
                 not isinstance(index, int)
-                or str(a.args) != str(b.args)
                 or not isinstance(value, torch.Tensor)
                 or not isinstance(part, torch.Tensor)
-                or _axis(value, part, size) != elements[source][index]
+                or axis != elements[source][index]
             ):
                 raise _reject(label)
             axes[a] = elements[source][index]
@@ -214,15 +236,12 @@ def _check_graphs(whole: tuple[Node, ...], local: tuple[Node, ...], size: int) -
         if any(source in elements for source in a.all_input_nodes):
             raise _reject(label)
         if isinstance(value, (tuple, list)) and isinstance(part, (tuple, list)):
-            if str(a.args) != str(b.args) or str(a.kwargs) != str(b.kwargs):
-                raise _reject(label)
             elements[a] = _element_axes(a, value, part, size, axes)
             continue
         if not isinstance(value, torch.Tensor) or not isinstance(part, torch.Tensor):
             raise _reject(label)
-        axis = _axis(value, part, size)
         axes[a] = axis
-        _check_tensor(a, b, value, axis, axes, size)
+        _check_tensor(a, value, axis, axes)
 
 
 @dataclass(frozen=True)
@@ -307,9 +326,7 @@ def admit_update(
         for graph in graphs:
             graph.eliminate_dead_code()
         try:
-            _check_graphs(
-                _live_nodes(tuple(graphs[0].nodes)), _live_nodes(tuple(graphs[1].nodes)), projection.partitions
-            )
+            _check_graphs(tuple(graphs[0].nodes), tuple(graphs[1].nodes), projection.partitions)
         except ValueError as error:
             message = f"{projection.target}: {error}"
             if effect.operator is ParameterOverlayOperator.LOW_RANK_ADD:
