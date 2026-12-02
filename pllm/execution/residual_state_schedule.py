@@ -3,23 +3,27 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import partial
 
 import torch
 from torch import Tensor
-from torch.utils._pytree import tree_map
+from torch.utils._pytree import tree_leaves, tree_map
 
 from pllm.contracts.packed_rows import PackedPhaseRowBatch
 from pllm.contracts.state_ref import StateRef
+from pllm.execution.cuda_graph import device_branch
 from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.gated_transition import execute_gated_transition
 from pllm.execution.model_sites import ResidualRewrite, ResultInput, SiteInput, TensorTree
+from pllm.execution.overlay_task import save_tail
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.slot_pools import SlotPools
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.residual_state import StepMemory
 from pllm.execution.site_memory import SiteMemorySchedule, request_spans
 from pllm.execution.state_execution import StateTaskContext
-from pllm.kernels.page_copy import copy_pages
+from pllm.execution.torch_private import needs_serial_scan
+from pllm.kernels.page_copy import copy_pages, prepend_rows
 
 
 class StepMemorySchedule(SiteMemorySchedule):
@@ -143,7 +147,10 @@ class StepMemorySchedule(SiteMemorySchedule):
             output, updated = memory.run(
                 self.rewrite,
                 self.rewrite.places[0],
-                state,
+                {
+                    name: value.clone() if dst >= 0 and dst != src else value
+                    for (name, value), src, dst in zip(state.items(), slots, destinations, strict=True)
+                },
                 stream.index_select(0, indices),
                 branch.index_select(0, indices),
                 extras,
@@ -168,15 +175,17 @@ class StepMemorySchedule(SiteMemorySchedule):
         for width in sorted(set(counts)):
             if not width:
                 continue
-            active = table[1] == width
+            lanes = [lane for lane, count in enumerate(counts) if count == width]
+            selected = table.index_select(1, table.new_tensor(lanes))
+            active = torch.ones_like(selected[1], dtype=torch.bool)
             self._exact_width = width
             try:
-                self.bucket(table, active, width, stream, branch, written, invariants)
+                self.bucket(selected, active, width, stream, branch, written, invariants)
             finally:
                 self._exact_width = None
         return written
 
-    def _can_run_gated(self, width: int) -> bool:
+    def _can_run_gated(self, width: int, stream: Tensor, branch: Tensor, invariants: tuple[TensorTree, ...]) -> bool:
         memory = self._step_memory
         return (
             width == 1
@@ -184,6 +193,11 @@ class StepMemorySchedule(SiteMemorySchedule):
             and memory.recurrence is not None
             and memory.recurrence.gated is not None
             and (self.storage is None or (not self.storage.sparse and not self.storage.sparse_entries))
+            and not any(
+                needs_serial_scan(t)
+                for t in (*self.pools, stream, branch, *tree_leaves(invariants))
+                if isinstance(t, Tensor)
+            )
         )
 
     def bucket(
@@ -196,7 +210,7 @@ class StepMemorySchedule(SiteMemorySchedule):
         written: Tensor,
         invariants: tuple[TensorTree, ...],
     ) -> None:
-        if self._can_run_gated(width):
+        if self._can_run_gated(width, stream, branch, invariants):
             self._run_gated_bucket(table, active, stream, branch, written, invariants)
         else:
             self._run_dense_bucket(table, active, width, stream, branch, written, invariants)
@@ -230,8 +244,7 @@ class StepMemorySchedule(SiteMemorySchedule):
             source: tree_map(select_result, value) if isinstance(source, ResultInput) else value
             for source, value in zip(sources, invariants, strict=True)
         }
-        dims = {source: 0 if isinstance(source, ResultInput) else None for source in extras}
-        fields, output = torch.vmap(self.counted, in_dims=(0, 0, 0, 0, dims))(fields, x, y, count, extras)
+        fields, output = self.counted(fields, x, y, count, extras)
         assert memory.recurrence is not None
         changed = dict(memory.recurrence.write_contract.fields)
         for (name, _), pool, slots in zip(memory.fields, self.pools, self.destination_slots(table), strict=True):
@@ -306,49 +319,121 @@ class StepMemorySchedule(SiteMemorySchedule):
         count: Tensor,
         extras: Mapping[SiteInput, TensorTree],
     ) -> tuple[dict[str, Tensor], Tensor]:
-        """Bounded masked scan; full chunks commit only when all K rows are live.
-
-        Candidate tails in a padded bucket have no state or output effect. Decode
-        uses a width-one bucket, which never evaluates the chunk rule.
-        """
+        """Advance live lanes in a batch, keeping padded rows outside authored transitions."""
         memory = self._step_memory
+        batch = _ResidualBatch(self.rewrite, memory, state, x, y, extras)
         if memory.buffered:
-            output, state = memory.run_buffered(self.rewrite, self.rewrite.places[0], state, x, y, count, extras)
-            return state, output
+            return state, batch.buffered(count)
         if self._exact_width is not None:
-            output, state = memory.run(self.rewrite, self.rewrite.places[0], state, x, y, extras)
-            return state, output
-        changed = dict(memory.recurrence.write_contract.fields) if memory.recurrence is not None else {}
-        output = torch.zeros_like(x)
-
-        def call(indices: Tensor, active: Tensor, *, chunk: bool) -> None:
-            nonlocal state, output
-
-            def select_result(value: Tensor) -> Tensor:
-                return value.index_select(0, indices)
-
-            kwargs = {s: tree_map(select_result, v) if isinstance(s, ResultInput) else v for s, v in extras.items()}
-            value, updated = memory.invoke(
-                self.rewrite,
-                self.rewrite.places[0],
-                {k: v.clone() if k in changed else v for k, v in state.items()},
-                x.index_select(0, indices),
-                y.index_select(0, indices),
-                kwargs,
-                chunk=chunk,
-            )
-            state = {k: torch.where(active, updated[k], v) if k in changed else v for k, v in state.items()}
-            output = output.index_copy(0, indices, torch.where(active, value, output.index_select(0, indices)))
-
-        if memory.rule is None or len(x) == 1:
-            for index in range(len(x)):
-                call(torch.arange(index, index + 1, device=x.device), count > index, chunk=False)
+            batch.advance(0, x.shape[1], count > 0, span=True)
         else:
-            width = memory.chunk
-            full = torch.div(count, width, rounding_mode="floor") * width
-            for start in range(0, len(x) - width + 1, width):
-                call(torch.arange(start, start + width, device=x.device), count >= start + width, chunk=True)
-            for tail in range(min(width - 1, len(x))):
-                index = (full + tail).clamp_max(len(x) - 1).reshape(1)
-                call(index, full + tail < count, chunk=False)
-        return state, output
+            batch.immediate(count)
+        return state, batch.output
+
+
+class _ResidualBatch:
+    """Gather live lane operands and commit each invocation to its logical state and token rows."""
+
+    def __init__(
+        self,
+        rewrite: ResidualRewrite,
+        memory: StepMemory,
+        state: dict[str, Tensor],
+        x: Tensor,
+        y: Tensor,
+        extras: Mapping[SiteInput, TensorTree],
+    ) -> None:
+        self.rewrite, self.memory, self.state = rewrite, memory, state
+        self.x, self.y, self.extras = x, y, extras
+        self.output = torch.zeros_like(x)
+        self.static = x.is_meta or (x.is_cuda and torch.cuda.is_current_stream_capturing())
+        self.dims = {source: 0 if isinstance(source, ResultInput) else None for source in extras}
+        self.written = (
+            tuple(str(key) for key, _ in memory.recurrence.write_contract.fields)
+            if memory.recurrence is not None
+            else tuple(state)
+        )
+
+    def immediate(self, count: Tensor) -> None:
+        width = self.x.shape[1]
+        size = self.memory.chunk if self.memory.rule is not None and width > 1 else 1
+        for start in range(0, width, size):
+            end = min(start + size, width)
+            full = count >= end
+            if self.memory.rule is not None and width > 1 and end - start == size:
+                self.advance(start, end, full, chunk=True)
+                for index in range(start, end - 1):
+                    self.advance(index, index + 1, (count > index) & ~full)
+            else:
+                for index in range(start, end):
+                    self.advance(index, index + 1, count > index)
+
+    def buffered(self, count: Tensor) -> Tensor:
+        # A partial legacy chunk still emits live readouts, but only a
+        # complete chunk may advance the carry.
+        width = self.x.shape[1]
+        length = self.state["_pending_length"]
+        tails = (self.state["_pending_rows_x"], self.state["_pending_rows_y"])
+        size = self.memory.chunk
+        joined = torch.vmap(partial(prepend_rows, chunk=size))(tails, (self.x, self.y), length)
+        self.x, self.y = joined
+        self.output = torch.zeros_like(self.x)
+        valid = length + count
+        trained = torch.div(valid, size, rounding_mode="floor") * size
+        for start in range(0, self.x.shape[1], size):
+            self.advance(start, start + size, (valid > start) & (count > 0), commit=trained >= start + size)
+        indices = torch.arange(width, device=count.device) + length[:, None]
+        result = torch.vmap(torch.index_select, in_dims=(0, None, 0))(self.output, 0, indices)
+        torch.vmap(save_tail)(tails, joined, length, valid, trained)
+        return result
+
+    def advance(
+        self,
+        start: int,
+        end: int,
+        active: Tensor,
+        *,
+        chunk: bool = False,
+        span: bool = False,
+        commit: Tensor | None = None,
+    ) -> None:
+        if self.static:
+            # Capture keeps a fixed batch shape. Duplicate a valid exemplar in
+            # unused vector lanes. The IF skips the call when no exemplar exists.
+            lanes = torch.where(active, torch.arange(len(active), device=active.device), active.long().argmax())
+        else:
+            lanes = active.nonzero().flatten()
+            if not lanes.numel():
+                return
+
+        def rows(value: Tensor) -> Tensor:
+            return value.index_select(0, lanes)[:, start:end]
+
+        def invoke(
+            fields: dict[str, Tensor], x: Tensor, y: Tensor, inputs: dict[SiteInput, TensorTree]
+        ) -> tuple[Tensor, dict[str, Tensor]]:
+            if span:
+                return self.memory.run(self.rewrite, self.rewrite.places[0], fields, x, y, inputs)
+            return self.memory.invoke(self.rewrite, self.rewrite.places[0], fields, x, y, inputs, chunk=chunk)
+
+        with device_branch(active.any(), share_stream=True):
+            inputs = {
+                s: tree_map(rows, value) if isinstance(s, ResultInput) else value for s, value in self.extras.items()
+            }
+            values, updated = torch.vmap(invoke, in_dims=(0, 0, 0, self.dims))(
+                {k: v.index_select(0, lanes) for k, v in self.state.items()}, rows(self.x), rows(self.y), inputs
+            )
+            self.store(self.output[:, start:end], values, lanes, active if self.static else None)
+            mask = (active if commit is None else active & commit) if self.static else commit
+            for key in self.written:
+                self.store(self.state[key], updated[key], lanes, mask)
+
+    def store(self, target: Tensor, value: Tensor, lanes: Tensor, mask: Tensor | None) -> None:
+        if self.static:
+            assert mask is not None
+            target.copy_(torch.where(mask.view(-1, *((1,) * (value.ndim - 1))), value, target))
+        else:
+            if mask is not None:
+                selected = mask.index_select(0, lanes).view(-1, *((1,) * (value.ndim - 1)))
+                value = torch.where(selected, value, target.index_select(0, lanes))
+            target.index_copy_(0, lanes, value)

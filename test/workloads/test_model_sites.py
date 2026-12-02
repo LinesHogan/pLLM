@@ -193,3 +193,41 @@ def test_stateful_residual_declares_independently_of_method_order_and_rejects_im
     ObservedMemory().build(facts)
     with pytest.raises(ValueError, match="written inside the forward.*cannot apply pllm.Imported"):
         ObservedMemory(pllm.Imported()).build(facts)
+
+
+def test_later_stateless_consumer_reads_staged_carry_field():
+    from pllm.backends.vllm.architecture import sublayer_norms
+    from pllm.backends.vllm.model_sites import ModelSites
+
+    class Consumer(pllm.Workload):
+        memory = pllm.RequestState({"a": (WIDTH,), "b": (WIDTH,)}, dtype=torch.float64)
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(self, x, y, a=pllm.parameter("memory", "a"), b=pllm.parameter("memory", "b")):
+            return x + y, {"a": a + 1, "b": b + 2}
+
+        @pllm.custom_residual(site="mlp", layers=(1,))
+        def consume(self, x, y, b=pllm.parameter("memory", "b")):
+            return x + y + b
+
+    body = Body()
+    model = SimpleNamespace(model=body)
+    decoder = SimpleNamespace(model=model, norms=tuple(norm.forward for norm in sublayer_norms(model)))
+    facts = testing.backend_facts(WIDTH, dtype=torch.float64, layer_count=LAYERS, memory_bytes=1 << 20)
+    with testing.compile_execution(Consumer(), facts) as execution:
+        sites = ModelSites(decoder, execution.math.model_sites, None, None, 4, 1, execution.arena)
+        identity = testing.RequestIdentity("reader", 0, 0)
+        execution.admit((identity,))
+        for step in range(2):
+            rows = label_rows((identity,), [1], [1], [step], step)
+            context = execution.start_step(StepInput(rows.row_batch, rows))
+            execution.advance_to(context, "model.execute")
+            sites.prepare(rows.row_batch, context, execution.directory)
+            (source,) = sites.state_inputs
+            torch.testing.assert_close(
+                sites.state_values[source][0], torch.full((WIDTH,), 2.0 * step, dtype=torch.float64)
+            )
+            body(torch.ones(1, WIDTH, dtype=torch.float64))
+            execution.advance_to(context, "next.prepare")
+            execution.finish_step(context)
+        sites.close()

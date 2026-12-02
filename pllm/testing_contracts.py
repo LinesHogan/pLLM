@@ -1085,6 +1085,24 @@ def check_contracts(workload: Workload, config: ModelConfig, *, device_equivalen
                 for name in missing
             ),
         )
+    from pllm.execution.residual_state import StepMemory
+    from pllm.execution.residual_state_schedule import StepMemorySchedule
+    from pllm.testing_residual import check_step_schedule
+
+    steps = [rewrite for rewrite in declaration.sites.rewrites if isinstance(rewrite.memory, StepMemory)]
+    if steps:
+        deployment = workload.bind_backend(
+            facts, attachment, declaration, map_host=get_accelerator_view_from_cpu_tensor
+        )
+        try:
+            for rewrite in steps:
+                schedule = StepMemorySchedule(rewrite, deployment.execution.arena, 3, 4)
+                try:
+                    passed.extend(check_step_schedule(schedule, declaration, facts.initialization_seed))
+                except (RuntimeError, ValueError, TypeError, IndexError, AssertionError) as error:
+                    raise ContractError((f"[{rewrite.name} residual schedule] {error}",)) from error
+        finally:
+            deployment.execution.close()
     if device_equivalence and declaration.custom_forward_programs:
         _, gpu = workload.specialize(
             replace(facts, probe=replace(facts.probe, device_kind=StateDeviceKind.CUDA)), config.execution

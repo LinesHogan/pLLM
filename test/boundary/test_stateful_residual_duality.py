@@ -239,7 +239,7 @@ def test_omitted_in_place_field_is_written() -> None:
 
     _, memory = _memory(Mutating())
     assert memory.recurrence is not None
-    assert memory.recurrence.write_contract.fields == (("c", IN_PLACE),)
+    assert dict(memory.recurrence.write_contract.fields) == dict.fromkeys(("a", "b", "c"), IN_PLACE)
 
 
 def test_counted_schedule_matches_unpadded_recurrence() -> None:
@@ -248,11 +248,13 @@ def test_counted_schedule_matches_unpadded_recurrence() -> None:
     schedule.memory, schedule.rewrite = memory, rewrite
     x, y, state = _samples()
     for count in (0, 1, 3, 4, 7, 10):
-        terminal, actual = schedule.counted(state, x, y, torch.tensor(count), {})
+        terminal, actual = schedule.counted(
+            {k: v.clone()[None] for k, v in state.items()}, x[None], y[None], torch.tensor([count]), {}
+        )
         expected, final = memory.run(rewrite, rewrite.places[0], state, x[:count], y[:count])
-        torch.testing.assert_close(actual[:count], expected)
+        torch.testing.assert_close(actual[0, :count], expected)
         for name in state:
-            torch.testing.assert_close(terminal[name], final[name])
+            torch.testing.assert_close(terminal[name][0], final[name])
 
 
 def test_ptts_omitted_field_keeps_slot_and_runtime_dispatch() -> None:
@@ -518,7 +520,7 @@ def test_mapped_counted_schedule_mixed_lengths() -> None:
     x, y, state = _samples()
     counts = torch.tensor([0, 1, 3, 4, 7, 10])
     batch = {name: value.repeat(len(counts), 1) for name, value in state.items()}
-    terminal, actual = torch.vmap(schedule.counted, in_dims=(0, 0, 0, 0, None))(
+    terminal, actual = schedule.counted(
         batch,
         x.repeat(len(counts), 1, 1),
         y.repeat(len(counts), 1, 1),
@@ -722,3 +724,105 @@ def test_step_memory_cuda_dispatch_path_accepts_structured_on_layer_results() ->
     expected, final = memory.run(rewrite, rewrite.places[0], {"carry": torch.zeros(3)}, x, y, {rewrite.results[0]: aux})
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(schedule.pools[0][1], final["carry"])
+
+
+def test_mutating_carry_readouts_are_token_snapshots() -> None:
+    class Readout(pllm.Workload):
+        memory = pllm.RequestState({"carry": (3,)})
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(
+            self, x: torch.Tensor, y: torch.Tensor, carry: torch.Tensor = pllm.parameter("memory", "carry")
+        ) -> Any:
+            carry.add_(1)
+            return carry.unsqueeze(0), {}
+
+    rewrite, memory = _memory(Readout())
+    x = torch.zeros(3, 3)
+    expected = torch.arange(1, 4, dtype=x.dtype)[:, None].expand_as(x)
+    actual, _ = memory.run(rewrite, rewrite.places[0], {"carry": torch.zeros(3)}, x, x)
+    torch.testing.assert_close(actual, expected)
+    schedule = object.__new__(StepMemorySchedule)
+    schedule.memory, schedule.rewrite = memory, rewrite
+    schedule.storage = None
+    schedule.views = tuple(source.view for source in memory.carries)
+    schedule.pools = (torch.zeros(2, 3),)
+    schedule.table = torch.tensor([[0], [3], [0], [1]])
+    schedule.rows = torch.arange(3)
+    schedule._counts = (3,)
+    torch.testing.assert_close(schedule(x, x, ()), expected)
+    _, padded = schedule.counted({"carry": torch.zeros(1, 3)}, x[None], x[None], torch.tensor([3]), {})
+    torch.testing.assert_close(padded[0], expected)
+
+
+def test_padded_counted_skips_invalid_cursor_and_incomplete_chunk() -> None:
+    class Cursor(pllm.Workload):
+        memory = pllm.RequestState({"cursor": pllm.Field((), torch.int64)})
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(
+            self, x: torch.Tensor, y: torch.Tensor, cursor: torch.Tensor = pllm.parameter("memory", "cursor")
+        ) -> Any:
+            return x.index_select(1, cursor.reshape(1)).expand_as(x), {"cursor": cursor + 1}
+
+        @step.chunk_rule(chunk=4)
+        def block(
+            self, x: torch.Tensor, y: torch.Tensor, cursor: torch.Tensor = pllm.parameter("memory", "cursor")
+        ) -> Any:
+            return x + y, {"cursor": cursor + 4}
+
+    rewrite, memory = _memory(Cursor())
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("incomplete chunk invoked")
+
+    schedule = object.__new__(StepMemorySchedule)
+    schedule.rewrite = rewrite
+    x = torch.arange(24.0).reshape(2, 4, 3)
+    for rule in (None, forbidden):
+        schedule.memory = replace(memory, rule=rule)
+        state, rows = schedule.counted({"cursor": torch.tensor([0, 99])}, x, x, torch.tensor([3, 0]), {})
+        torch.testing.assert_close(rows[0, :3], torch.tensor([[0.0, 4.0, 8.0]]).T.expand(3, 3))
+        assert state["cursor"].tolist() == [3, 99]
+
+
+def test_sparse_schedule_replacement_cannot_mutate_omitted_dense_page() -> None:
+    from types import SimpleNamespace
+
+    from pllm.execution.ptts.slot_pools import SlotPools
+
+    class Alias(pllm.Workload):
+        memory = pllm.RequestState({"a": (3,), "b": (3,), "c": pllm.Field((3,), sparse_dim=0)})
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(
+            self,
+            x: torch.Tensor,
+            y: torch.Tensor,
+            a: torch.Tensor = pllm.parameter("memory", "a"),
+            b: torch.Tensor = pllm.parameter("memory", "b"),
+        ) -> Any:
+            a.add_(1)
+            return x + y, {"a": b}
+
+    binding = _binding(Alias())
+    layout = binding.layouts.layouts[0].layout
+    pools = SlotPools(layout, (2, 2, 2), torch.device("cpu"))
+    old_b = pools.sparse_view(1, 0)
+    arena: Any = SimpleNamespace(pools={"memory": pools})
+    schedule = StepMemorySchedule(binding.sites.rewrites[0], arena, 1, 2)
+    schedule._counts = (2,)
+    schedule.table[:, 0] = torch.tensor([0, 2, 0, 0, 0, 1, -1, -1])
+    schedule.rows.copy_(torch.arange(2))
+    x = torch.zeros(2, 3)
+    schedule(x, x, ())
+    torch.testing.assert_close(old_b, torch.zeros(3))
+    torch.testing.assert_close(pools.sparse_view(0, 0), torch.zeros(3))
+
+
+def test_inference_mode_on_layer_and_legacy_lowering() -> None:
+    from test.workloads.test_model_sites import FastWeightMemory
+
+    with torch.inference_mode():
+        assert _binding(EarlyRouter()).sites.rewrites
+        assert _binding(FastWeightMemory()).sites.rewrites

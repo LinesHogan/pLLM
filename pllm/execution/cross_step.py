@@ -8,9 +8,11 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from operator import attrgetter
 from typing import Any
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx import Graph, GraphModule, Node
 from torch.fx.node import Argument, map_arg
 from torch.utils._pytree import tree_leaves
@@ -29,6 +31,7 @@ from pllm.contracts.write_contract import (
 )
 from pllm.execution.gated_transition import execute_gated_transition as execute_gated_transition
 from pllm.execution.scan_analysis import functional_graph
+from pllm.execution.torch_private import needs_serial_scan
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,7 +213,14 @@ def _indexed_write(updated: Node, incoming: Node) -> IndexedSparseWrite | None:
 
 def _has_meta_device(module: GraphModule) -> bool:
     """Reject extracted subgraphs that baked `device='meta'` into factory ops during meta tracing."""
+    for value in (*module.parameters(), *module.buffers()):
+        if value.is_meta or isinstance(value, FakeTensor):
+            return True
     for node in module.graph.nodes:
+        if node.op == "get_attr":
+            value = attrgetter(str(node.target))(module)
+            if isinstance(value, torch.Tensor) and (value.is_meta or isinstance(value, FakeTensor)):
+                return True
         if any(
             isinstance(value, torch.device) and value.type == "meta"
             for value in (*tree_leaves(node.args), *tree_leaves(node.kwargs))
@@ -258,12 +268,16 @@ def analyze_pure_transition(
             ),
         )
         try:
-            expert_transitions = _expert_transition(step, state_fields, contract, readout)
+            expert_transitions = (
+                ()
+                if any(needs_serial_scan(t) for t in samples)
+                else _expert_transition(step, state_fields, contract, readout)
+            )
         except Exception:
             expert_transitions = ()
         return TransitionAnalysis(state_fields, _recurrence(state_fields, contract), expert_transitions)
     try:
-        if any(t.requires_grad for t in samples):
+        if any(needs_serial_scan(t) for t in samples):
             raise ValueError("autograd inputs require conservative execution")
         specs = tuple((t.shape, t.stride(), t.dtype, t.device) for t in samples)
         source = functional_graph(step, specs)
@@ -463,6 +477,8 @@ def _prefix_mask(value: Argument, cursor: Node, capacity: int, buffer: Node, *, 
         isinstance(positions, Node)
         and positions.target == torch.ops.aten.arange.default
         and positions.args == (capacity,)
+        and positions.meta["val"].dtype in (torch.int32, torch.int64)
+        and capacity <= min(torch.iinfo(positions.meta["val"].dtype).max, torch.iinfo(cursor.meta["val"].dtype).max)
     )
 
 

@@ -6,6 +6,8 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
+from torch._subclasses.fake_tensor import DataDependentOutputException, DynamicOutputShapeException, FakeTensorMode
+from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from pllm.contracts.cross_step import GatedTransition, RecurrenceGraph, StateEdge
 from pllm.contracts.tensor_layout import LayoutFieldId
@@ -53,10 +55,109 @@ class StepMemoryAnalysis:
     write_contracts: tuple[tuple[str, WriteContract], ...]
 
 
-def analyze_step_memory(operation: Operation, rewrites: list[ResidualRewrite]) -> StepMemoryAnalysis:
-    """Analyze logical carry tensors without installing physical execution policy."""
+@dataclass(frozen=True)
+class _StepSamples:
+    state: dict[str, torch.Tensor]
+    x: torch.Tensor
+    extras: dict[SiteInput, TensorTree]
+    returned: set[str]
+    mutated: set[str]
+
+
+def _probe_step(binding: TensorDeclaration, rewrite: ResidualRewrite, memory: StepMemory, chunk: bool) -> _StepSamples:
+    device = torch.device(binding.probe.device_kind.value if binding.probe is not None else "cpu")
+    if device == torch.device("cuda"):
+        # Shape-only probes must not ask CUDA for the current device.
+        device = torch.device("cuda:0")
+    with FakeTensorMode(allow_non_fake_inputs=True):
+
+        def field(source: StateInput) -> torch.Tensor:
+            spec = binding.logical_states[source.resource].fields[source.view.field]
+            return torch.empty(source.view.shape, dtype=spec.dtype.torch, device=device)
+
+        state = {name: field(source) for name, source in memory.fields}
+        versions = {key: value._version for key, value in state.items()}
+        width = memory.chunk if chunk or memory.buffered else 1
+        extras: dict[SiteInput, TensorTree] = {}
+        for _, source in rewrite.inputs:
+            if isinstance(source, StateInput) and source not in memory.carries:
+                extras[source] = field(source)
+            elif isinstance(source, ResultInput):
+                extras[source] = source.allocate(width, device)
+        x = torch.empty((width, binding.dimensions.hidden_size), device=device, dtype=binding.dimensions.dtype.torch)
+        returned: set[str] = set()
+        try:
+            output, _ = memory.invoke(
+                rewrite, rewrite.places[0], state, x, x.clone(), extras, chunk=chunk, writes=returned
+            )
+            if output.shape != x.shape:
+                raise ValueError("stateful residual must return one output row per input token")
+        except (DataDependentOutputException, DynamicOutputShapeException):
+            # A shape-only call cannot observe a Python data-dependent branch.
+            pass
+    mutated = {name for name, value in state.items() if value._version != versions[name]}
+    return _StepSamples(state, x, extras, returned, mutated)
+
+
+def _analyze_call(
+    binding: TensorDeclaration, rewrite: ResidualRewrite, memory: StepMemory, chunk: bool
+) -> tuple[dict[str, FieldWriteMode], set[tuple[str, int]], GatedTransition | None]:
     from pllm.execution.storage_policy import has_dense_read
 
+    samples = _probe_step(binding, rewrite, memory, chunk)
+    state, x, extras = samples.state, samples.x, samples.extras
+    names = tuple(state)
+    extra_sources = (*memory.invariants(rewrite), *rewrite.results)
+    extra_values = tuple(extras[source] for source in extra_sources)
+    extra_samples, structure = tree_flatten(extra_values)
+
+    def transition(*args: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        return memory.invoke(
+            rewrite,
+            rewrite.places[0],
+            dict(zip(names, args[: len(names)], strict=True)),
+            args[len(names)],
+            args[len(names) + 1],
+            dict(zip(extra_sources, tree_unflatten(list(args[len(names) + 2 :]), structure), strict=True)),
+            chunk=chunk,
+        )
+
+    analysis = analyze_pure_transition(
+        transition,
+        (*state.values(), x, x.clone(), *extra_samples),
+        state_fields=names,
+    )
+    gate = analysis.recurrence.gated if all(isinstance(value, torch.Tensor) for value in extra_values) else None
+    aliases = {
+        argument: name for argument, source in rewrite.inputs for name, carry in memory.fields if source == carry
+    }
+    function = memory.rule if chunk else rewrite.write
+    expert = authored_write_contract(function, {**{name: name for name in state}, **aliases})
+    local_modes: dict[str, FieldWriteMode] = {}
+    dense_reads: set[tuple[str, int]] = set()
+    graph = analysis.source
+    graph_modes = dict(analysis.write_contract.fields)
+    inferred_modes = graph_modes if expert is None else dict(expert.fields)
+    placeholders = tuple(n for n in graph.graph.nodes if n.op == "placeholder") if graph is not None else ()
+    for index, (name, source) in enumerate(memory.fields):
+        inferred = inferred_modes.get(name)
+        if name in samples.mutated or (graph is None and expert is None):
+            inferred = IN_PLACE
+        elif expert is not None and name in samples.returned and inferred is None:
+            inferred = IN_PLACE
+        dim = inferred.dim % state[name].ndim if isinstance(inferred, IndexedSparseWrite) else 0
+        if graph is None or has_dense_read(graph, placeholders[index], dim, identity_return=name not in graph_modes):
+            dense_reads.add((str(source.resource), source.view.field))
+        if inferred is not None:
+            if isinstance(inferred, IndexedSparseWrite):
+                inferred = replace(inferred, dim=dim)
+            local_modes[name] = inferred
+    return local_modes, dense_reads, gate
+
+
+@torch.inference_mode(False)
+def analyze_step_memory(operation: Operation, rewrites: list[ResidualRewrite]) -> StepMemoryAnalysis:
+    """Analyze logical carry tensors without installing physical execution policy."""
     binding = operation.context.binding
     memory = rewrites[0].memory
     assert isinstance(memory, StepMemory)
@@ -68,95 +169,15 @@ def analyze_step_memory(operation: Operation, rewrites: list[ResidualRewrite]) -
     for rewrite in rewrites:
         token_gate: GatedTransition | None = None
         for chunk in (False, True) if memory.rule is not None else (False,):
-            state: dict[str, torch.Tensor] = {}
-            for name, source in memory.fields:
-                value = meta_site_state(binding, source, None)
-                assert isinstance(value, torch.Tensor)
-                state[name] = value
-            versions = {key: value._version for key, value in state.items()}
-            width = memory.chunk if chunk or memory.buffered else 1
-            extras: dict[SiteInput, TensorTree] = {}
-            for _, source in rewrite.inputs:
-                if isinstance(source, StateInput) and source not in memory.carries:
-                    meta_val = meta_site_state(binding, replace(source, module=None), None)
-                    assert isinstance(meta_val, torch.Tensor)
-                    extras[source] = meta_val
-                elif isinstance(source, ResultInput):
-                    extras[source] = source.allocate(width, "meta")
-            x = torch.empty(
-                (width, binding.dimensions.hidden_size), device="meta", dtype=binding.dimensions.dtype.torch
-            )
-            returned: set[str] = set()
-            output, _ = memory.invoke(
-                rewrite, rewrite.places[0], state, x, x.clone(), extras, chunk=chunk, writes=returned
-            )
-            if output.shape != x.shape:
-                raise ValueError("stateful residual must return one output row per input token")
-            names = tuple(state)
-            extra_sources = (*memory.invariants(rewrite), *rewrite.results)
-            extra_values = tuple(extras[source] for source in extra_sources)
-            extra_samples = tuple(value for value in extra_values if isinstance(value, torch.Tensor))
-            all_tensor_extras = len(extra_samples) == len(extra_sources)
-
-            def transition(*args: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-                assert isinstance(memory, StepMemory)
-                return memory.invoke(
-                    rewrite,
-                    rewrite.places[0],
-                    dict(zip(names, args[: len(names)], strict=True)),
-                    args[len(names)],
-                    args[len(names) + 1],
-                    dict(zip(extra_sources, args[len(names) + 2 :], strict=True)) if all_tensor_extras else extras,
-                    chunk=chunk,
-                )
-
-            analysis = analyze_pure_transition(
-                transition,
-                (*state.values(), x, x.clone(), *(extra_samples if all_tensor_extras else ())),
-                state_fields=names,
-            )
-            if not chunk and not memory.buffered and all_tensor_extras:
-                token_gate = analysis.recurrence.gated
-            aliases = {
-                argument: name
-                for argument, source in rewrite.inputs
-                for name, carry in memory.fields
-                if source == carry
-            }
-            function = memory.rule if chunk else rewrite.write
-            expert = authored_write_contract(function, {**{name: name for name in state}, **aliases})
-            local_modes: dict[str, FieldWriteMode] = {}
-            for name in state:
-                if state[name]._version != versions[name]:
-                    modes[name] = local_modes[name] = IN_PLACE
-                elif name in returned:
-                    inferred = analysis.write_contract.mode(name) if analysis.source is not None else OVERWRITE
-                    if expert is not None:
-                        inferred = expert.mode(name)
-                    match inferred:
-                        case IndexedSparseWrite():
-                            dim = inferred.dim % state[name].ndim
-                            inferred = replace(inferred, dim=dim)
-                        case _:
-                            dim = 0
-                    source = dict(memory.fields)[name]
-                    graph = analysis.source
-                    if graph is None:
-                        dense_reads.add((str(source.resource), source.view.field))
-                    else:
-                        placeholders = tuple(n for n in graph.graph.nodes if n.op == "placeholder")
-                        if has_dense_read(graph, placeholders[names.index(name)], dim):
-                            dense_reads.add((str(source.resource), source.view.field))
-                    local_modes[name] = inferred
-                    previous = modes.get(name)
-                    if previous is not None:
-                        inferred = merge_write_modes(previous, inferred)
-                    modes[name] = inferred
+            local_modes, reads, gate = _analyze_call(binding, rewrite, memory, chunk)
+            if not chunk and not memory.buffered:
+                token_gate = gate
+            dense_reads.update(reads)
+            for name, inferred in local_modes.items():
+                previous = modes.get(name)
+                modes[name] = inferred if previous is None else merge_write_modes(previous, inferred)
             writer_name = f"{operation.name}@{rewrite.places[0]}:{'chunk' if chunk else 'token'}"
             write_contracts.append((writer_name, WriteContract(tuple(local_modes.items()), str(memory.carry.resource))))
-            for name, source in memory.fields:
-                if name not in returned:
-                    dense_reads.add((str(source.resource), source.view.field))
         gated.append(token_gate)
         edges.extend(
             StateEdge.cross_layer(str(source.task), source.producer.source_layer, source.producer.target_layer)
@@ -264,6 +285,7 @@ def _bind_analyzed_memory(binding: TensorDeclaration, analysis: StepMemoryAnalys
     )
 
 
+@torch.inference_mode(False)
 def bind_legacy_memory(operation: Operation, rewrite: ResidualRewrite) -> ResidualRewrite:
     """Retain the optimized one-field scan, including read-only dictionary returns."""
     from pllm.execution.model_sites import DepthInput, SiteMemory

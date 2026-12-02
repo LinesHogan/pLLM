@@ -462,9 +462,16 @@ def test_structured_results_bind_and_flow_through_model_buffers(structured: bool
         assert isinstance(result["rows"][0], RoutedRows)
     schedule = object.__new__(StepMemorySchedule)
     schedule.memory, schedule.rewrite = memory, rewrite
-    state, padded = schedule.counted({"bank": torch.zeros(3)}, x, x, torch.tensor(7), {source: result})
-    torch.testing.assert_close(padded[:7], 2.5 * x[:7])
-    torch.testing.assert_close(state["bank"], (0.5 * x[:7]).sum(0))
+    from torch.utils._pytree import tree_map
+
+    def lane(t: torch.Tensor) -> torch.Tensor:
+        return t.unsqueeze(0)
+
+    state, padded = schedule.counted(
+        {"bank": torch.zeros(1, 3)}, x[None], x[None], torch.tensor([7]), {source: tree_map(lane, result)}
+    )
+    torch.testing.assert_close(padded[0, :7], 2.5 * x[:7])
+    torch.testing.assert_close(state["bank"][0], (0.5 * x[:7]).sum(0))
 
 
 def test_sparse_views_preserve_mutations_and_clones_stay_isolated() -> None:

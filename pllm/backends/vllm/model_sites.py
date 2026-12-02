@@ -146,9 +146,9 @@ class ModelSites:
         self._prefetch = _prefetch_events(self._result_sources, arena)
         self.state_values: dict[StateInput, Tensor] = {}
         for source in self.state_inputs:
-            field = source.view.read(arena.field_pool(source.resource, source.view.field), pooled=True)[0]
+            pool = arena.pools[source.resource].leased_tensors[source.view.field]
             leading = (requests,) if source.request else ()
-            self.state_values[source] = field.new_zeros((*leading, *field.shape))
+            self.state_values[source] = pool.new_zeros((*leading, *source.view.shape))
         self.hooks: list[SublayerBoundary | ValueProjection] = []
         self._installed: list[tuple[torch.nn.Module, Forward]] = []
         self._ends: dict[int, SublayerBoundary] = {}

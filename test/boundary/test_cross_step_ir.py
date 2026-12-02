@@ -120,14 +120,15 @@ def test_per_lane_heavy_skip_inheritance_and_untouched_pools(negate: bool) -> No
         return transition.heavy(*args)
 
     @contextmanager
-    def branch(predicate: torch.Tensor) -> Generator[None]:
+    def branch(predicate: torch.Tensor, *, share_stream: bool) -> Generator[None]:
+        assert share_stream
         predicates.append(bool(predicate))
         yield
 
     with patch("pllm.execution.gated_transition.device_branch", branch):
         outputs = execute_gated_transition(replace(transition, heavy=counted), pools, src, dst, (x, tau))
-    assert len(calls) == 3  # Gates fire even for an unissued destination.
-    assert len(predicates) == 4 and all(predicates)  # Three heavy branches, one carry branch.
+    assert len(calls) == 2  # Unissued destinations skip the heavy branch.
+    assert len(predicates) == 3 and all(predicates)  # Two heavy branches, one carry branch.
     for lane, (output, states) in enumerate(expected):
         assert torch.equal(
             cast(torch.Tensor, outputs[lane]).contiguous().view(torch.uint8), output.contiguous().view(torch.uint8)
@@ -142,7 +143,9 @@ def test_per_lane_heavy_skip_inheritance_and_untouched_pools(negate: bool) -> No
     assert torch.equal(pools["untouched"], before["untouched"])
 
 
-def _cyclic(*, where_cursor: bool = False, scatter: bool = False, unsafe_read: bool = False):
+def _cyclic(
+    *, where_cursor: bool = False, scatter: bool = False, unsafe_read: bool = False, dtype: torch.dtype = torch.int64
+):
     def step(buffer: torch.Tensor, length: torch.Tensor, x: torch.Tensor):
         capacity = buffer.shape[0]
         increment = length + 1
@@ -152,7 +155,9 @@ def _cyclic(*, where_cursor: bool = False, scatter: bool = False, unsafe_read: b
         else:
             appended = torch.index_put(buffer, (length.reshape(1),), x.unsqueeze(0))
         output = (
-            buffer.sum(0) if unsafe_read else torch.where(torch.arange(capacity)[:, None] < length, buffer, 0).sum(0)
+            buffer.sum(0)
+            if unsafe_read
+            else torch.where(torch.arange(capacity, dtype=dtype)[:, None] < length, buffer, 0).sum(0)
         )
         next_length = torch.where(complete, 0, increment) if where_cursor else increment % capacity
         return output, {"buffer": torch.where(complete, torch.zeros_like(buffer), appended), "length": next_length}
@@ -262,7 +267,8 @@ def test_expert_opaque_gating_uses_the_same_executor() -> None:
 
 
 @contextmanager
-def _branch(predicate: torch.Tensor) -> Generator[None]:
+def _branch(predicate: torch.Tensor, *, share_stream: bool) -> Generator[None]:
+    assert share_stream
     assert bool(predicate)
     yield
 
@@ -429,7 +435,8 @@ def test_cuda_warmup_masks_stores_without_host_predicate_reads() -> None:
         return True
 
     @contextmanager
-    def warmup(predicate: torch.Tensor) -> Generator[None]:
+    def warmup(predicate: torch.Tensor, *, share_stream: bool) -> Generator[None]:
+        assert share_stream
         yield
 
     def cpu_copy(source: torch.Tensor, destination: torch.Tensor, sources: torch.Tensor, destinations: torch.Tensor):
@@ -557,3 +564,29 @@ def test_meta_device_factory_skips_gated_graph_installation() -> None:
     )
     assert result.write_contract.mode("state") == OVERWRITE
     assert result.transitions == ()
+
+
+@pytest.mark.parametrize("dtype,n", [(torch.int8, 130), (torch.uint8, 258), (torch.bfloat16, 300), (torch.int64, 300)])
+def test_prefix_positions_require_nonwrapping_integer_dtype(dtype: torch.dtype, n: int) -> None:
+    result = analyze_pure_transition(
+        _cyclic(dtype=dtype), (torch.zeros(n, 3), torch.tensor(0), torch.ones(3)), state_fields=("buffer", "length")
+    )
+    assert isinstance(result.write_contract.mode("buffer"), PrefixAppendWrite) == (dtype == torch.int64)
+
+
+def test_meta_literal_in_heavy_graph_is_declined() -> None:
+    def step(s: torch.Tensor, x: torch.Tensor):
+        return x, (torch.where(x.sum() > 0, s + torch.tensor([2.0, 3.0, 4.0], device=x.device), s),)
+
+    result = analyze_pure_transition(step, (torch.empty(3, device="meta"),) * 2, state_fields=("s",))
+    assert result.source is not None
+    assert not result.transitions
+
+
+def test_forward_ad_declines_extracted_transition() -> None:
+    with torch.autograd.forward_ad.dual_level():
+        sample = torch.autograd.forward_ad.make_dual(torch.ones(3), torch.ones(3))
+        result = analyze_pure_transition(
+            lambda s: (s, (torch.where(s.sum() > 0, s.sin(), s),)), (sample,), state_fields=("s",)
+        )
+        assert result.source is None

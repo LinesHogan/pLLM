@@ -22,6 +22,7 @@ from pllm.contracts.semantic_graph import (
 )
 from pllm.contracts.write_contract import CopyAll, CopyOnly, DeferCopies
 from pllm.execution.compile_facts import BackendCompileFacts
+from pllm.execution.model_sites import ResultInput
 from pllm.execution.residual_state import StepMemory
 from pllm.execution.task_memory import example, meta_site_arguments, producers_first, task_example
 from pllm.execution.tensor_declaration import TensorDeclaration
@@ -98,6 +99,21 @@ def _estimate_ops(
                 with CustomOpTrace() as trace:
                     function(*args, **kwargs[name])
                 _append_calls(calls, trace, name, rows)
+        memory = rewrite.memory
+        if isinstance(memory, StepMemory) and memory.rule is not None:
+            chunk = x.new_empty((memory.chunk, *x.shape[1:]))
+            chunk_stream = chunk if rewrite.streams == 1 else chunk.unsqueeze(1).expand(-1, rewrite.streams, -1)
+            arguments = dict(kwargs[rewrite.name])
+            arguments.update(
+                {
+                    name: source.allocate(memory.chunk, "meta")
+                    for name, source in rewrite.inputs
+                    if isinstance(source, ResultInput)
+                }
+            )
+            with CustomOpTrace() as trace:
+                memory.rule(chunk_stream, chunk, **arguments)
+            _append_calls(calls, trace, f"{rewrite.name}.chunk_rule", memory.chunk)
     from pllm.execution.attention_methods import TraceRead, attention_example
 
     model_kernels: dict[str, int] = {}

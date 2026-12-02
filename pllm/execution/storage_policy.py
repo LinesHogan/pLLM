@@ -11,6 +11,7 @@ from math import prod
 from typing import TYPE_CHECKING
 
 from torch.fx import GraphModule, Node
+from torch.utils._pytree import tree_leaves
 
 from pllm.contracts.semantic_graph import (
     SemanticTask,
@@ -51,13 +52,17 @@ AUTO_SPARSE_MIN_ENTRIES = 8
 AUTO_SPARSE_MAX_WRITE_RATIO = 0.25
 
 
-def has_dense_read(graph: GraphModule, placeholder: Node, dim: int) -> bool:
+def has_dense_read(graph: GraphModule, placeholder: Node, dim: int, *, identity_return: bool = False) -> bool:
     """Accept only complete entry reads and functional writes on the incoming state."""
     if placeholder.graph is not graph.graph:
         raise ValueError("placeholder does not belong to the functional graph")
     for user in placeholder.users:
         target = str(user.target)
         args = user.args
+        # The functional transition returns every carry. Passing the incoming
+        # field straight through its own output does not materialize its rows.
+        if user.op == "output" and identity_return and sum(v is placeholder for v in tree_leaves(args)) == 1:
+            continue
         if user.op != "call_function" or not args or args[0] is not placeholder:
             return True
         if target in ("aten.index_select.default", "aten.index_copy.default"):

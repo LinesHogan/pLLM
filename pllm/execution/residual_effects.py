@@ -131,6 +131,7 @@ class OnLayer(Effect):
         for layer in self.layers:
             self.result(operation.context, operation.name, layer)
 
+    @torch.inference_mode(False)
     def result(self, context: WorkloadContext, name: str, target: int) -> ResultInput:
         from pllm.contracts.semantic_graph import TaskSymbol
         from pllm.execution.module_graph import ModuleCall

@@ -593,3 +593,75 @@ def test_tp_projection_admission(model_config):
     ):
         with pytest.raises(ValueError, match="not shard-local"):
             pllm.explain(bad, replace(model_config, tensor_parallel_size=2))
+
+
+@dataclass(frozen=True)
+class ChunkCost(pllm.Workload):
+    fault: str = ""
+    memory = pllm.RequestState({"carry": (8,)})
+
+    @pllm.on_layer(layers=(2,), offset=-1)
+    def aux(self, x=pllm.residual()):
+        return {"bias": x}
+
+    @pllm.custom_residual(site="mlp", layers=(2,), state="memory")
+    def step(self, x, y, state=pllm.parameter("memory", "carry"), route=pllm.result("aux")):
+        return x + y + route["bias"], {"carry": state + 1}
+
+    @step.chunk_rule(chunk=3)
+    def block(self, x, y, state=pllm.parameter("memory", "carry"), route=pllm.result("aux")):
+        from test.workloads.kernel_workloads import add
+
+        bias = route["bias"]
+        value = add(x, y) + (bias[-1:] if self.fault == "future" else bias)
+        return value, {"carry": state + len(x) + int(self.fault == "state")}
+
+
+def test_chunk_only_op_is_traced_at_chunk_width(model_config):
+    (op,) = pllm.explain(ChunkCost(), model_config).custom_ops
+    assert op.name == "kernel_test::add" and op.call_sites == ("step.chunk_rule",)
+    assert op.flops_per_row == 8
+    assert "step padded counted schedule" in testing.check(ChunkCost(), model_config).passed
+
+
+@pytest.mark.parametrize("fault, message", [("future", "prefix causality"), ("state", "terminal field")])
+def test_check_rejects_invalid_chunk_rules(model_config, fault, message):
+    with pytest.raises(AssertionError, match=message):
+        testing.check(ChunkCost(fault), model_config)
+
+
+def test_check_compares_padded_terminal_state(model_config, monkeypatch):
+    from pllm.execution.residual_state_schedule import StepMemorySchedule
+
+    counted = StepMemorySchedule.counted
+
+    def broken(self, *args):
+        state, output = counted(self, *args)
+        state["carry"][1] += 1
+        return state, output
+
+    monkeypatch.setattr(StepMemorySchedule, "counted", broken)
+    with pytest.raises(AssertionError, match="padded counted field carry"):
+        testing.check(ChunkCost(), model_config)
+
+
+def test_check_speculates_false_gated_warmup(model_config, monkeypatch):
+    from pllm.execution import gated_transition
+
+    class Gated(pllm.Workload):
+        memory = pllm.RequestState({"carry": (8,)})
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(self, x, y, c=pllm.parameter("memory", "carry")):
+            return x + y, {"carry": torch.where(x.sum() > 0, c + 10, c)}
+
+    visited = []
+    copy = gated_transition.copy_pages
+
+    def record(source, destination, sources, destinations):
+        visited.append(destinations.tolist())
+        copy(source, destination, sources, destinations)
+
+    monkeypatch.setattr(gated_transition, "copy_pages", record)
+    assert "step gated warmup" in testing.check(Gated(), model_config).passed
+    assert visited == [[-1], [-1]]

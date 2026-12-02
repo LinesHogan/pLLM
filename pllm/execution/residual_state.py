@@ -13,6 +13,7 @@ import torch
 from torch.utils._pytree import tree_map
 
 from pllm.contracts.cross_step import RecurrenceGraph
+from pllm.execution.cuda_graph import device_branch
 from pllm.execution.model_sites import (
     DepthInput,
     Place,
@@ -128,10 +129,12 @@ class StepMemory:
                 source: _slice_result(value, start, start + width) if isinstance(source, ResultInput) else value
                 for source, value in (extras or {}).items()
             }
-            output, state = self.invoke(
+            output, updated = self.invoke(
                 rewrite, place, state, x[start : start + width], y[start : start + width], inputs, chunk=chunk
             )
-            outputs.append(output)
+            outputs.append(output.clone())
+            # Each logical field owns its replacement before the next mutable invocation.
+            state = {name: value if value is state[name] else value.clone() for name, value in updated.items()}
             start += width
         return torch.cat(outputs) if outputs else x[:0], state
 
@@ -153,22 +156,31 @@ class StepMemory:
         trained = torch.div(valid, self.chunk, rounding_mode="floor") * self.chunk
         positions = torch.arange(len(x), device=x.device) + length
         outputs: list[torch.Tensor] = []
-        current = state
-        written = dict(self.recurrence.write_contract.fields) if self.recurrence is not None else state
+        written = (
+            tuple(str(key) for key, _ in self.recurrence.write_contract.fields) if self.recurrence else tuple(state)
+        )
+        capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
+        current = {k: v.clone() if k in written else v for k, v in state.items()}
         for start in range(0, len(joined[0]), self.chunk):
-            output, updated = self.invoke(
-                rewrite,
-                place,
-                {k: v.clone() if k in written else v for k, v in current.items()},
-                joined[0][start : start + self.chunk],
-                joined[1][start : start + self.chunk],
-                extras,
-            )
-            current = {
-                k: torch.where(trained >= start + self.chunk, updated[k], value) if k in written else value
-                for k, value in current.items()
-            }
-            outputs.append(output)
+            rows = joined[0][start : start + self.chunk]
+            readout = torch.zeros_like(rows)
+            outputs.append(readout)
+            active = (count > 0) & (valid > start)
+            if not capturing and not x.is_meta and not bool(active):
+                continue
+            with device_branch(active, share_stream=True):
+                output, updated = self.invoke(
+                    rewrite,
+                    place,
+                    {k: v.clone() if k in written else v for k, v in current.items()},
+                    rows,
+                    joined[1][start : start + self.chunk],
+                    extras,
+                )
+                readout.copy_(output)
+                for key in written:
+                    value = current[key]
+                    value.copy_(torch.where(trained >= start + self.chunk, updated[key], value))
         current = {
             **current,
             **{k: state[k].clone() for k in ("_pending_rows_x", "_pending_rows_y", "_pending_length")},

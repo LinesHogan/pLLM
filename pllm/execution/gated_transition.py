@@ -23,6 +23,8 @@ def execute_gated_transition(
     src: torch.Tensor,
     dst: torch.Tensor,
     inputs: tuple[torch.Tensor, ...] = (),
+    *,
+    speculative: bool = False,
 ) -> tuple[Any, ...]:
     """Execute one transition on PTTS-issued split slots; return readouts by lane.
 
@@ -61,8 +63,9 @@ def execute_gated_transition(
     for lane, (args, gate) in enumerate(zip(arguments, gates, strict=True)):
         # A context manager cannot skip a Python body on CPU. Never read a CUDA
         # or meta predicate on the host; capture and warmup follow device_branch semantics.
-        if gate.is_cuda or gate.is_meta or bool(gate):
-            with device_branch(gate):
+        gate = gate & (dst[:, lane] >= 0).any()
+        if speculative or gate.is_cuda or gate.is_meta or bool(gate):
+            with device_branch(gate, share_stream=True):
                 values = _heavy_values(transition.heavy(*args))
                 if set(values) != set(transition.written_fields):
                     raise ValueError("heavy must return exactly the written fields")
@@ -75,8 +78,8 @@ def execute_gated_transition(
             index = positions[key]
             source, destination = src[index, lane : lane + 1], dst[index, lane : lane + 1]
             inherit = ~gate.reshape(1) & (destination >= 0) & (source != destination)
-            if inherit.is_cuda or inherit.is_meta or bool(inherit):
-                with device_branch(inherit):
+            if speculative or inherit.is_cuda or inherit.is_meta or bool(inherit):
+                with device_branch(inherit, share_stream=True):
                     # Read from the snapshot, including when another lane writes
                     # its own source in place. Never copy stale private destinations.
                     copy_pages(

@@ -387,12 +387,11 @@ def state_inputs(
     rewrites: tuple[ResidualRewrite, ...], attention_program: AttentionProgram | None
 ) -> tuple[StateInput, ...]:
     """The states residual methods and attention methods read, excluding request memories' own carries."""
-    carries = {source for rewrite in rewrites if rewrite.memory is not None for source in rewrite.memory.carries}
     sources = [
         source
         for rewrite in rewrites
         for _, source in (*rewrite.inputs, *rewrite.read_inputs)
-        if isinstance(source, StateInput) and source not in carries
+        if isinstance(source, StateInput) and (rewrite.memory is None or source not in rewrite.memory.carries)
     ]
     sources.extend(
         source

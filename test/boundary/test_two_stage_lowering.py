@@ -252,3 +252,108 @@ def test_explicit_sparse_dim_on_tp_sharded_axis_is_rejected() -> None:
     )
     with pytest.raises(ValueError, match="tensor-parallel sharded axis"):
         synthesize_physical_layouts({"adapter": schema}, {("adapter", 0): summary})
+
+
+class IdentityFields(pllm.Workload):
+    memory = pllm.RequestState(fields={"a": (3,), "b": (3,)})
+
+    @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+    def step(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        a: torch.Tensor = pllm.parameter("memory", "a"),
+        b: torch.Tensor = pllm.parameter("memory", "b"),
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        update = a + 2 if a.device.type == "cpu" else a - 2
+        return x + y, {"a": torch.where(b.sum() >= 0, update, a), "b": b}
+
+
+def test_identity_return_preserves_gate_and_device_specific_math() -> None:
+    from unittest.mock import patch
+
+    with torch.inference_mode(), patch("pllm.execution.storage_policy.has_dense_read", wraps=has_dense_read) as reads:
+        declaration = binding(IdentityFields())
+    memory = declaration.sites.rewrites[0].memory
+    assert isinstance(memory, StepMemory) and memory.recurrence is not None
+    gate = memory.recurrence.gated
+    assert gate is not None
+    assert memory.recurrence.write_contract.fields == (("a", OverwriteWrite()),)
+    assert isinstance(next(iter(declaration.operations.values())).copy_policy, DeferCopies)
+    graph, field, dim = reads.call_args_list[1].args
+    assert has_dense_read(graph, field, dim, identity_return=True)
+    one = torch.ones(3)
+    torch.testing.assert_close(gate.heavy(one, one, one[None], one[None])["a"], torch.full((3,), 3.0))
+
+
+def test_opaque_device_branch_preserves_every_carried_field() -> None:
+    class Opaque(IdentityFields):
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(
+            self,
+            x: torch.Tensor,
+            y: torch.Tensor,
+            a: torch.Tensor = pllm.parameter("memory", "a"),
+            b: torch.Tensor = pllm.parameter("memory", "b"),
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            x = x.clone()
+            x.add_(1)
+            return x + y, {"b": b + 1} if x.is_cuda else {"a": a + 1}
+
+    memory = binding(Opaque()).sites.rewrites[0].memory
+    assert isinstance(memory, StepMemory) and memory.recurrence is not None
+    assert dict(memory.recurrence.write_contract.fields) == dict.fromkeys(("a", "b"), InPlaceWrite())
+
+
+def test_gated_schedule_declines_ad_operands() -> None:
+    from pllm.execution.residual_state_schedule import StepMemorySchedule
+
+    rewrite = binding(IdentityFields()).sites.rewrites[0]
+    assert isinstance(rewrite.memory, StepMemory)
+    schedule = object.__new__(StepMemorySchedule)
+    schedule.memory, schedule.storage, schedule.pools = rewrite.memory, None, (torch.ones(1, 3),)
+    row = torch.ones(1, 3)
+    assert schedule._can_run_gated(1, row, row, ())
+    grad = row.clone().requires_grad_()
+    assert not schedule._can_run_gated(1, row, row, ({"nested": grad},))
+    with torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(row, row)
+        assert not schedule._can_run_gated(1, dual, row, ())
+
+
+def test_data_dependent_python_binding_is_conservative() -> None:
+    class Opaque(IdentityFields):
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(
+            self,
+            x: torch.Tensor,
+            y: torch.Tensor,
+            a: torch.Tensor = pllm.parameter("memory", "a"),
+            b: torch.Tensor = pllm.parameter("memory", "b"),
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            return x + y, {"a": a + 1} if x.sum().item() else {"b": b + 2}
+
+    memory = binding(Opaque()).sites.rewrites[0].memory
+    assert isinstance(memory, StepMemory) and memory.recurrence is not None
+    assert dict(memory.recurrence.write_contract.fields) == dict.fromkeys(("a", "b"), InPlaceWrite())
+
+
+@pytest.mark.parametrize("dense", [False, True])
+def test_chunk_identity_return_blocks_sparse_only_for_dense_reads(dense: bool) -> None:
+    class ChunkReader(AutoMemory):
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(
+            self: AutoMemory, x: torch.Tensor, y: torch.Tensor, bank: torch.Tensor = pllm.parameter("memory", "bank")
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            return AutoMemory.step(self, x, y, bank)
+
+        @step.chunk_rule(chunk=2)
+        def block(
+            self: AutoMemory, x: torch.Tensor, y: torch.Tensor, bank: torch.Tensor = pllm.parameter("memory", "bank")
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            return x + y + (bank.sum() if dense else 0), {"bank": bank}
+
+    decision = binding(ChunkReader()).layout_decisions["memory", 0]
+    assert decision.resolved_sparse_dim == (None if dense else 0)
+    if dense:
+        assert "dense reader" in decision.reason
