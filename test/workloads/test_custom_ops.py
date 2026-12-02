@@ -7,6 +7,7 @@ import pytest
 import torch
 
 import pllm
+from pllm.execution.method_dependencies import check_dependencies
 from pllm.execution.parameter_projection import custom_operator_id
 from pllm.testing import backend_facts
 
@@ -139,6 +140,33 @@ def test_callable_instance_rejects_module_dependency(wrap):
 
     with pytest.raises(ValueError, match="cannot hold a module or tensor"):
         Captured().build(backend_facts(2, targets={q: (2, 2)}))
+
+
+@pytest.mark.parametrize("wrap", (lambda op: op, partial))
+def test_callable_instance_rejects_bound_module_method(wrap):
+    class Op:
+        def __init__(self):
+            self.apply = torch.nn.Identity().forward
+
+        def __call__(self, h, w):
+            return self.apply(h) + w
+
+    with pytest.raises(ValueError, match="Identity: a workload cannot hold a module or tensor"):
+        check_dependencies(wrap(Op()))
+
+
+def test_bound_methods_reject_tensor_dependencies():
+    class Op:
+        __slots__ = ("weight",)
+
+        def apply(self, h):
+            return h + self.weight
+
+    op = Op()
+    op.weight = torch.ones(1)
+    for method in (op.apply, op.weight.add):
+        with pytest.raises(ValueError, match="Tensor: a workload cannot hold a module or tensor"):
+            check_dependencies(method)
 
 
 def test_partial_rejects_module_dependency():

@@ -50,7 +50,14 @@ def _check(value: object, seen: set[int]) -> None:
         _check(value.args, seen)
         _check(value.keywords, seen)
     elif isinstance(value, MethodType):
+        receiver = value.__self__
+        _check(receiver, seen)
+        if not callable(receiver):
+            _check_instance_state(receiver, seen)
         _check(value.__func__, seen)
+    elif isinstance(value, BuiltinFunctionType):
+        if isinstance(value.__self__, (torch.Tensor, torch.nn.Module)):
+            _check(value.__self__, seen)
     elif isinstance(value, FunctionType):
         closure = getclosurevars(value)
         check_op_access(value.__code__, {**value.__globals__, **closure.nonlocals})
@@ -69,14 +76,11 @@ def _check(value: object, seen: set[int]) -> None:
             "pllm.InstanceState(init=pllm.FromModule(<factory>, pretrained=path)), or field state with "
             "init=pllm.Pretrained(path)"
         )
-    elif callable(value) and not isinstance(value, (type, BuiltinFunctionType, CustomOpDef)):
+    elif callable(value) and not isinstance(value, (type, CustomOpDef)):
         if dispatcher_namespace(value) is None:
             cls = type(value)
             _check(cls.__call__, seen)
-            if hasattr(value, "__dict__"):
-                _check(vars(value), seen)
-            for _, _, item in _slots(value):
-                _check(item, seen)
+            _check_instance_state(value, seen)
     elif is_dataclass(value) and not isinstance(value, type):
         for field in fields(value):
             _check(getattr(value, field.name), seen)
@@ -86,6 +90,13 @@ def _check(value: object, seen: set[int]) -> None:
     elif isinstance(value, (tuple, list, set, frozenset)):
         for item in cast(Collection[object], value):
             _check(item, seen)
+
+
+def _check_instance_state(value: object, seen: set[int]) -> None:
+    if hasattr(value, "__dict__"):
+        _check(vars(value), seen)
+    for _, _, item in _slots(value):
+        _check(item, seen)
 
 
 def global_names(code: CodeType) -> set[str]:
