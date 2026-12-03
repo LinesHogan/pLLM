@@ -38,6 +38,7 @@ from pllm.contracts.write_contract import (
     IndexedSparseWrite,
     WriteContract,
 )
+from pllm.execution.indexed_sparse_access import indexed_sparse_access
 from pllm.execution.logical_state import FieldAccessSummary, FieldStorageDecision, LogicalFieldSpec, LogicalStateSchema
 from pllm.execution.op_contract import authored_write_contract
 from pllm.execution.residual_state import StepMemory
@@ -60,35 +61,12 @@ def has_dense_read(graph: GraphModule, placeholder: Node, dim: int, *, identity_
         raise ValueError("placeholder does not belong to the functional graph")
     sample = tensor_node_metadata(placeholder)
     for user in placeholder.users:
-        target = str(user.target)
-        args = user.args
         # The functional transition returns every carry. Passing the incoming
         # field straight through its own output does not materialize its rows.
-        if user.op == "output" and identity_return and sum(v is placeholder for v in tree_leaves(args)) == 1:
+        if user.op == "output" and identity_return and sum(v is placeholder for v in tree_leaves(user.args)) == 1:
             continue
-        if (
-            user.op != "call_function"
-            or not args
-            or args[0] is not placeholder
-            or any(arg is placeholder for arg in tree_leaves((args[1:], user.kwargs)))
-        ):
+        if sample is None or indexed_sparse_access(user, placeholder, dim, sample.ndim) is None:
             return True
-        if target in ("aten.index_select.default", "aten.index_copy.default"):
-            if (
-                len(args) > 1
-                and isinstance(args[1], int)
-                and sample is not None
-                and sample.ndim
-                and args[1] % sample.ndim == dim % sample.ndim
-            ):
-                continue
-        if target in ("aten.index.Tensor", "aten.index_put.default") and len(args) > 1:
-            indices = args[1]
-            if isinstance(indices, (tuple, list)):
-                axes = tuple(i for i, index in enumerate(indices) if index is not None)
-                if axes == (dim,):
-                    continue
-        return True
     return False
 
 

@@ -82,70 +82,57 @@ def _narrows_float(source: torch.Tensor, result: torch.Tensor) -> bool:
     return dst.bits < src.bits or dst.max < src.max or dst.eps > src.eps
 
 
-def _partial_role(name: str, a: Node, roles: Mapping[Node, ShardRole]) -> Literal["partial"] | None:
-    """Return 'partial' only when an op produces or linearly preserves an additive rank-local sum."""
-    op = a.target
+def _preserves_partial_precision(
+    node: Node, tensor_inputs: tuple[Node, ...], input_roles: tuple[ShardRole, ...]
+) -> bool:
+    op, result = node.target, node.meta.get("val")
     if not isinstance(op, OpOverload) or op._schema.is_mutable:  # pyright: ignore[reportPrivateUsage]
-        return None
-    result = a.meta.get("val")
+        return False
     if not isinstance(result, torch.Tensor) or not result.is_floating_point():
-        return None
-    # Preserve operand multiplicity so nonlinear self-products like `z * z` see two partial inputs.
-    tensor_inputs = tuple(
-        arg
-        for arg in (*tree_leaves(a.args), *tree_leaves(a.kwargs))
-        if isinstance(arg, Node) and isinstance(arg.meta.get("val"), torch.Tensor)
-    )
-    input_roles = tuple(roles.get(node) for node in tensor_inputs)
+        return False
     for node, role in zip(tensor_inputs, input_roles, strict=True):
         source: torch.Tensor = node.meta["val"]
         if role == "partial" and (not source.is_floating_point() or _narrows_float(source, result)):
-            return None
-    if name in ("mm", "bmm") and len(tensor_inputs) == 2:
-        lhs, rhs = tensor_inputs
-        lhs_role, rhs_role = input_roles
-        lhs_val: torch.Tensor = lhs.meta["val"]
-        rhs_val: torch.Tensor = rhs.meta["val"]
-        if (
-            lhs_role == lhs_val.ndim - 1
-            and rhs_role == rhs_val.ndim - 2
-            and lhs_val.is_floating_point()
-            and rhs_val.is_floating_point()
-            and not _narrows_float(lhs_val, result)
-            and not _narrows_float(rhs_val, result)
-        ):
-            return "partial"
-        if (lhs_role == "partial" and rhs_role is None) or (lhs_role is None and rhs_role == "partial"):
-            return "partial"
+            return False
+    return True
+
+
+def _partial_role(name: str, a: Node, roles: Mapping[Node, ShardRole]) -> Literal["partial"] | None:
+    """Return 'partial' only when an op produces or linearly preserves an additive rank-local sum."""
+    # Preserve operand multiplicity so nonlinear self-products like `z * z` see two partial inputs.
+    tensor_inputs = tuple(
+        arg
+        for arg in tree_leaves((a.args, a.kwargs))
+        if isinstance(arg, Node) and isinstance(arg.meta.get("val"), torch.Tensor)
+    )
+    input_roles: tuple[ShardRole, ...] = tuple(roles.get(node) for node in tensor_inputs)
+    if not _preserves_partial_precision(a, tensor_inputs, input_roles):
         return None
+    result: torch.Tensor = a.meta["val"]
+    if name in ("mm", "bmm") and len(tensor_inputs) == 2:
+        lhs, rhs = (node.meta["val"] for node in tensor_inputs)
+        if input_roles == (lhs.ndim - 1, rhs.ndim - 2):
+            precise = all(value.is_floating_point() and not _narrows_float(value, result) for value in (lhs, rhs))
+            return "partial" if precise else None
+        return "partial" if input_roles in (("partial", None), (None, "partial")) else None
     if name == "sum" and len(tensor_inputs) == 1 and isinstance(input_roles[0], int):
         val: torch.Tensor = tensor_inputs[0].meta["val"]
         if not val.is_floating_point() or _narrows_float(val, result):
             return None
         axes = _selected_dimensions(a, val.ndim) or range(val.ndim)
         return "partial" if input_roles[0] in axes else None
-    if not any(role == "partial" for role in input_roles) or any(isinstance(role, int) for role in input_roles):
+    if "partial" not in input_roles or any(isinstance(role, int) for role in input_roles):
         return None
     if name in ("add", "sub"):
-        return (
-            "partial"
-            if len(a.args) >= 2 and len(tensor_inputs) == 2 and all(r == "partial" for r in input_roles)
-            else None
-        )
-    if name == "mul":
-        return "partial" if input_roles.count("partial") == 1 else None
-    if name == "div":
-        return (
-            "partial"
-            if op in _LINEAR_DIV
-            and a.kwargs.get("rounding_mode") is None
-            and input_roles[0] == "partial"
-            and all(r is None for r in input_roles[1:])
-            else None
-        )
-    if name in _PARTIAL_LINEAR_UNARY and len(tensor_inputs) == 1:
-        return "partial"
-    return None
+        linear = len(a.args) >= 2 and input_roles == ("partial", "partial")
+    elif name == "mul":
+        linear = input_roles.count("partial") == 1
+    elif name == "div":
+        numerator_only = input_roles[0] == "partial" and input_roles.count("partial") == 1
+        linear = a.target in _LINEAR_DIV and a.kwargs.get("rounding_mode") is None and numerator_only
+    else:
+        linear = name in _PARTIAL_LINEAR_UNARY and len(tensor_inputs) == 1
+    return "partial" if linear else None
 
 
 def _same_arguments(whole: Argument, local: Argument) -> bool:

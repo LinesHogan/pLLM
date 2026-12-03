@@ -99,13 +99,10 @@ def _active_lanes(sources: tuple[int, ...], destinations: tuple[int, ...], *, se
         chains = []
         for dst, chain in groupby(active, key=lambda pair: pair[1]):
             chains.append(next(chain))
-            if any(src != dst for src, _ in chain):
-                raise ValueError("sequential writes must continue from the preceding destination")
+            assert all(src == dst for src, _ in chain)
     dsts = {dst for _, dst in chains}
-    if len(dsts) != len(chains):
-        raise ValueError("step needs distinct destinations")
-    if any(src in dsts and src != dst for src, dst in chains):
-        raise ValueError("a destination cannot alias another lane's source")
+    assert len(dsts) == len(chains)
+    assert all(src not in dsts or src == dst for src, dst in chains)
     return len(active)
 
 
@@ -268,10 +265,8 @@ class SparseEntryPool:
     def init_dense_slot(self, slot: int, dense_tensor: torch.Tensor, stream: torch.cuda.Stream | None = None) -> None:
         """Stage a complete replacement before changing any live map or payload."""
         self._slots((slot,))
-        if slot < 0 or tuple(dense_tensor.shape) != self.shape or dense_tensor.dtype != self.entries.dtype:
-            raise ValueError("dense initialization requires a valid slot and matching shape/dtype")
-        if dense_tensor.is_meta:
-            raise ValueError("dense initialization requires tensor data on CPU or CUDA")
+        assert slot >= 0 and tuple(dense_tensor.shape) == self.shape and dense_tensor.dtype == self.entries.dtype
+        assert not dense_tensor.is_meta
         if any(slot in (*p.src_slots, *p.dst_slots) for p in self._plans):
             raise RuntimeError("cannot replace slots referenced by an uncommitted plan")
         stream = self._stream(stream)
@@ -321,8 +316,7 @@ class SparseEntryPool:
         self, src_slots: HostSlots, dst_slots: HostSlots, max_writes: int, stream: torch.cuda.Stream | None = None
     ) -> SparseWritePlan:
         """Prepare a standalone step. Recurring executors reuse step_buffers instead."""
-        if max_writes < 0:
-            raise ValueError("max_writes must be nonnegative")
+        assert max_writes >= 0
         with _stream_scope(stream):
             buffers = SparseStepBuffers(self.entries.device, len(src_slots), max_writes, depth=1)
         return self.prepare_step_into(buffers, src_slots, dst_slots, stream)
@@ -350,8 +344,7 @@ class SparseEntryPool:
         """Stage leases at fixed addresses; sequential tokens may extend their own destination."""
         sources, destinations = self._slots(src_slots), self._slots(dst_slots)
         lanes, max_writes = buffers.new_eids.shape
-        if len(sources) != len(destinations) or len(sources) > lanes:
-            raise ValueError("step needs equal lane counts within its reserved capacity")
+        assert len(sources) == len(destinations) <= lanes
         active = _active_lanes(sources, destinations, sequential=sequential)
         if self._plans:
             raise RuntimeError("commit or abort the prepared step before preparing another")
@@ -537,8 +530,10 @@ class SparseEntryPool:
         pairs = [(s, d) for s, d in zip(self._slots(rows), self._slots(slots), strict=True) if d >= 0 and s != d]
         if not pairs:
             return
-        if self._plans or any(s < 0 for s, _ in pairs) or len({d for _, d in pairs}) != len(pairs):
-            raise ValueError("slot copies require live sources, distinct destinations and no outstanding plan")
+        if self._plans:
+            raise ValueError("commit or abort the prepared step before copying slots")
+        assert all(source >= 0 for source, _ in pairs)
+        assert len({destination for _, destination in pairs}) == len(pairs)
         stream = self._stream(stream)
         self._flush()
         inherited = [self._host_map[s].copy() for s, _ in pairs]

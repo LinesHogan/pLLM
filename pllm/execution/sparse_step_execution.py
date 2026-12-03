@@ -6,11 +6,11 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from torch import Tensor
-from torch.utils._pytree import tree_leaves
 
 from pllm.execution.cuda_graph import device_branch
-from pllm.execution.model_sites import ResidualRewrite, ResultInput, TensorTree
+from pllm.execution.model_sites import ResidualRewrite, TensorTree
 from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool, SparseWritePlan
+from pllm.execution.residual_bucket import scatter_dense_fields, scatter_rows, token_arguments
 from pllm.execution.residual_state import StepMemory
 from pllm.execution.sparse_step import SparseStepProgram
 from pllm.kernels.page_copy import copy_pages
@@ -33,10 +33,11 @@ class SparseStepExecution:
         self.entries = entries
         self.rows = rows
         self.fields = tuple(name for name, _ in memory.fields)
-        self.dense = {name: pool for name, pool in zip(self.fields, pools, strict=True) if name not in entries}
+        self.pools = tuple(zip(self.fields, pools, strict=True))
+        self.dense = {name: pool for name, pool in self.pools if name not in entries}
         assert memory.recurrence is not None
         self.changed = dict(memory.recurrence.write_contract.fields)
-        self.sources = (*memory.invariants(rewrite), *rewrite.results)
+        self.sources = memory.bucket_sources(rewrite)
         self.buffers = {
             name: pool.step_buffers(len(rows), int(program.writes[name].max_writes or 0))
             for name, pool in entries.items()
@@ -112,17 +113,10 @@ class SparseStepExecution:
                 args = self._arguments(src, exemplar, packed, indices, x, y, invariants)
                 slots = {name: buf.sources.index_select(0, packed) for name, buf in self.buffers.items()}
                 output, dense, updates = self.program.run(args, self.entries, slots)
-                for name, value in dense.items():
-                    if name in self.changed:
-                        copy_pages(
-                            value.contiguous(),
-                            self.dense[name],
-                            lanes,
-                            dst[self.fields.index(name)].masked_fill(~live, -1),
-                        )
+                scatter_dense_fields(dense, self.changed, self.pools, dst, live, lanes)
                 for name, (ids, values) in updates.items():
                     self._scatter(name, packed, slots[name], ids.long(), values, lanes, live)
-                copy_pages(output.squeeze(1).contiguous(), written, lanes, indices.masked_fill(~live, -1))
+                scatter_rows(output.squeeze(1), written, indices, live, lanes)
 
     def _arguments(
         self,
@@ -140,14 +134,7 @@ class SparseStepExecution:
             else packed  # Sparse table placeholders have no users in the extracted graphs.
             for name, slots in zip(self.fields, sources, strict=True)
         ]
-        arguments.extend(value.index_select(0, indices).unsqueeze(1) for value in (x, y))
-        for source, value in zip(self.sources, invariants, strict=True):
-            for leaf in tree_leaves(value):
-                assert isinstance(leaf, Tensor)
-                if isinstance(source, ResultInput):
-                    arguments.append(leaf.index_select(0, indices).unsqueeze(1))
-                else:
-                    arguments.append(leaf.unsqueeze(0).expand(len(indices), *leaf.shape))
+        arguments.extend(token_arguments(x, y, self.sources, invariants, indices))
         return arguments
 
     def _scatter(

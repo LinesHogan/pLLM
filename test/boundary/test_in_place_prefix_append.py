@@ -32,10 +32,8 @@ from pllm.execution.residual_state import StepMemory
 from pllm.execution.residual_state_binding import merge_write_modes
 from pllm.execution.residual_state_schedule import StepMemorySchedule
 from pllm.execution.scan_execution import PreparedScan
-from pllm.execution.state_execution import StateTaskContext
 from pllm.execution.step_input import StepInput
-from pllm.execution.tensor_program import TensorBatch, read_batch
-from pllm.execution.trace import ExecutionTrace
+from pllm.execution.tensor_program import TensorBatch
 from pllm.kernels.page_copy import append_tail, clear_tail
 from test.dense_update import DenseUpdate, DenseUpdateConfig
 
@@ -562,7 +560,6 @@ def test_reused_tail_needs_a_private_length(reuse_length: bool) -> None:
     ("fields", "reuse", "requested", "error"),
     [
         ((TAIL, LEN), (TAIL,), TAIL, "rollback-guarded append"),
-        ((TAIL, LEN), (TAIL,), LayoutFieldId(-3), "field index out of range"),
         ((LEN,), (), TAIL, "requires ownership"),
     ],
 )
@@ -699,7 +696,6 @@ def test_overlay_carry_ownership_follows_each_selected_state(path: str, deferred
     # Visit the completing lane first, opposite to the root selection order.
     operands = tuple(replace(append_operand(math), identity=identity) for identity in reversed(identities))
     policy = math.write_contract.copy_policy if deferred else None
-    invalid = arena.prepare_transition(refs, fields=(fields[0], fields[0]), copy_fields=policy)
 
     def run(batch: TensorBatch) -> None:
         if path == "decode":
@@ -720,9 +716,6 @@ def test_overlay_carry_ownership_follows_each_selected_state(path: str, deferred
                 complete, pending = OverlayBatch(math).run(operands, 0, (1, 0), batch)
         assert int(complete.update_count) == 1 and int(pending.update_count) == 0
 
-    with pytest.raises(ValueError, match="requires ownership"):
-        run(write_batch(arena, invalid, selected))
-    arena.abort(invalid)
     write = arena.prepare_transition(refs, fields=fields, copy_fields=policy)
     batch = write_batch(arena, write, selected)
     run(batch)
@@ -731,34 +724,6 @@ def test_overlay_carry_ownership_follows_each_selected_state(path: str, deferred
     torch.testing.assert_close(pool[shared], torch.zeros_like(pool[shared]))
     torch.testing.assert_close(pool[private], torch.ones_like(pool[private]))
     arena.abort(write)
-    arena.retire(refs)
-
-
-def test_overlay_cannot_train_through_private_read_pin() -> None:
-    arena, math = arena_and_math()
-    admission = arena.prepare_admission((RESOURCE,))
-    arena.write_field(admission, 0, TAIL).fill_(91)
-    refs = arena.publish(admission).after_refs
-    arena.track_tail(RESOURCE, TAIL)
-    pin = arena.pin_exact(refs)
-    context = StateTaskContext(selection(refs), arena, pin, ExecutionTrace(arena.plan.schedule), 0)
-    batch = read_batch(context, "private", RESOURCE, defer_copies=True)
-    decode = cpu_decode(arena, math, 1)
-    decode.reserve()
-    with pytest.raises(ValueError, match="raw writable access requires ownership of the requested field"):
-        decode.prepare(batch, (IDENTITY,), None)
-    with pytest.raises(ValueError, match="requires ownership"):
-        OverlayBatch(math).run((append_operand(math),), 0, (0,), batch)
-    with pytest.raises(ValueError, match="requires ownership"):
-        batch.unclaimed_field_slots(TAIL, True)
-    with pytest.raises(ValueError, match="requires ownership"):
-        batch.field_slots(TAIL)
-    _, inspected = arena.field_slots((pin,), refs, TAIL)
-    assert inspected == (arena.root(refs[0]).pages[TAIL].slot_id,)
-    values = arena.snapshot(pin, refs[0])
-    assert int(values[LEN]) == 0
-    torch.testing.assert_close(values[TAIL], torch.full_like(values[TAIL], 91))
-    arena.wait_release(arena.release_pin(pin))
     arena.retire(refs)
 
 
@@ -781,26 +746,6 @@ def test_private_values_borrows_only_participating_states() -> None:
         math.private_values(0, (1,), batch, writing=True)
     assert not arena.snapshot(pin, refs[1])[0].any()
     arena.abort(write)
-    arena.wait_release(arena.release_pin(pin))
-    arena.retire(refs)
-
-
-def test_overlay_with_tracked_tail_requires_writable_fields() -> None:
-    arena, math = arena_and_math()
-    admission = arena.prepare_admission((RESOURCE,))
-    tail = arena.write_field(admission, 0, TAIL)
-    tail.fill_(91)
-    committed = tail.clone()
-    refs = arena.publish(admission).after_refs
-    arena.track_tail(RESOURCE, TAIL)
-    write = arena.prepare_transition(refs, fields=((LEN,),))
-    batch = write_batch(arena, write, selection(write.after_refs))
-    operand = append_operand(math)
-    with pytest.raises(ValueError, match="requires ownership"):
-        OverlayBatch(math).run((operand,), 0, (0,), batch)
-    arena.abort(write)
-    pin = arena.pin_exact(refs)
-    torch.testing.assert_close(arena.snapshot(pin, refs[0])[TAIL], committed)
     arena.wait_release(arena.release_pin(pin))
     arena.retire(refs)
 

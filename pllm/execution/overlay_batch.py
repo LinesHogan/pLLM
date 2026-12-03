@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -13,14 +13,13 @@ import numpy.typing as npt
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from pllm.contracts.hidden_locator import HiddenPhase
 from pllm.contracts.parameter_overlay import ParameterOverlayOperator, ProjectionOperands
 from pllm.contracts.request_identity import RequestIdentity, RequestKeyField
 from pllm.contracts.semantic_graph import TaskResourceFact
 from pllm.contracts.tensor_policy import TensorPolicy
 from pllm.execution.cuda_graph import device_branch
 from pllm.execution.cuda_stream import PinnedStaging
-from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate
+from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate, required_chunk_fields
 from pllm.execution.ptts.page_bundle import LazyRoots
 from pllm.execution.ptts.slot_pools import Slots, TailBounds
 from pllm.execution.scan import execute_scan
@@ -51,42 +50,11 @@ def store_fields(
         copy_pages(values[name], pool, sources, destination, None if bounds is None else bounds.values)
 
 
-def _tail_fields(math: OverlayTransition) -> tuple[int, ...]:
+def _target_fields(math: OverlayTransition) -> tuple[tuple[int, ...], list[int]]:
     # The same field layout repeats at each projection target.
-    return tuple(int(field) for field, _ in math.write_contract.prefix_appends if int(field) < len(math.buffers))
-
-
-def _check_ownership(
-    math: OverlayTransition,
-    tail_fields: tuple[int, ...],
-    field_ids: range,
-    writable: npt.NDArray[np.bool_],
-    batch: TensorBatch,
-    lanes: Iterable[tuple[RequestIdentity, HiddenPhase, int]],
-) -> None:
-    """Only a provably incomplete chunk may share its incoming carry."""
-    if writable.all():
-        return
-    chunk = math.chunk
-    error = "raw writable access requires ownership of the requested field"
-    if not isinstance(chunk, ChunkUpdate) or not tail_fields:
-        raise ValueError(error)
-    contract = math.write_contract
-    required = [
-        i
-        for i, field in enumerate(field_ids)
-        if i in tail_fields or math.buffers[i] == "_pending_length" or contract.mode(field).requires_pre_copy
-    ]
-    if not writable[required].all():
-        raise ValueError(error)
-    rows = {row.identity: row for row in batch.selection.rows}
-    for (identity, phase, count), owned in zip(lanes, writable.T, strict=True):
-        if owned.all():
-            continue
-        row = rows[identity]
-        offset = math.chunk_offset(row, count) if row.phase is phase else None
-        if offset is None or offset % chunk.chunk + count >= chunk.chunk:
-            raise ValueError(error)
+    contract, width = math.write_contract, len(math.buffers)
+    tails = tuple(int(field) for field, _ in contract.prefix_appends if int(field) < width)
+    return tails, [field for field in required_chunk_fields(contract) if field < width]
 
 
 def _restore_tile(
@@ -154,7 +122,7 @@ def _guard_reused_tails(
             deferred.source_slot(math.resource, start + length_field, int(lengths[lane])) for lane, _ in lanes
         )
         if any(src < 0 or src == lengths[lane] for (lane, _), src in zip(lanes, source_lengths, strict=True)):
-            raise ValueError("give every reused prefix-append lane a private _pending_length destination")
+            raise ValueError("a reused prefix-append lane requires ownership of a private _pending_length destination")
         slots = tuple(slot for _, slot in lanes)
         pool = pools[field]
         if tiled:
@@ -176,7 +144,7 @@ class OverlayBatch:
 
     def __init__(self, math: OverlayTransition, budget: TaskResourceFact | None = None) -> None:
         self.math, self.budget = math, budget
-        self.tail_fields = _tail_fields(math)
+        self.tail_fields, self.required_fields = _target_fields(math)
         if budget is not None:
             self.states = min(self.states, budget.input_shapes[0][0])
         self.tiles: dict[tuple[int, bool, int], OverlayTile] = {}
@@ -219,14 +187,7 @@ class OverlayBatch:
         writable = np.full((width, len(indices)), train, dtype=np.bool_)
         if train and roots is not None:
             writable = roots.writable_matrix()[:, field_ids].T
-            _check_ownership(
-                self.math,
-                self.tail_fields,
-                field_ids,
-                writable,
-                batch,
-                ((op.identity, op.phase, len(op.hidden)) for op in operands),
-            )
+            assert writable[self.required_fields].all()
         fields = tuple(
             batch.overlay_field_slots(field, indices, roots, writable=bool(owned.all()), tracked=bool(tail_bounds))
             for field, owned in zip(field_ids, writable, strict=True)
@@ -566,7 +527,7 @@ class DecodeOverlay:
         self.mutable_invariants = frozenset(invariants) if mutable_invariants is None else mutable_invariants
         self.batch_invariant = batch_invariant
         width = len(pools)
-        self.tail_fields = _tail_fields(math)
+        self.tail_fields, self.required_fields = _target_fields(math)
         self.tail_bounds = {i: track_tail(target * width + i) for i in self.tail_fields}
         self.write_sequence = 0
         # Graph replay bypasses Python. Each tail records the staged write number at the destination;
@@ -622,14 +583,6 @@ class DecodeOverlay:
         if isinstance(batch.roots, LazyRoots) and len(states):
             roots = batch.roots.select(states)
             writable = roots.writable_matrix()[:, field_ids].T
-            _check_ownership(
-                self.math,
-                self.tail_fields,
-                field_ids,
-                writable,
-                batch,
-                ((identity, HiddenPhase.DECODE, 1) for identity in identities),
-            )
             _, slots = roots.slot_matrix()
         else:
             writable = np.ones((width, len(states)), dtype=np.bool_)
@@ -661,6 +614,7 @@ class DecodeOverlay:
             self.tail_fields,
             decode=self,
         )
+        assert writable[self.required_fields].all()
         self.staging.copy_to(self.table)
         if self.mutable_invariants:
             values = self.math.invariant_values(self.target, batch)

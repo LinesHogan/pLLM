@@ -65,6 +65,10 @@ class StepMemory:
     def invariants(self, rewrite: ResidualRewrite) -> tuple[StateInput, ...]:
         return tuple(s for _, s in rewrite.inputs if isinstance(s, StateInput) and s not in self.carries)
 
+    def bucket_sources(self, rewrite: ResidualRewrite) -> tuple[SiteInput, ...]:
+        """Site inputs following the stream and branch in residual buckets."""
+        return (*self.invariants(rewrite), *rewrite.results)
+
     def invoke(
         self,
         rewrite: ResidualRewrite,

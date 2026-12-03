@@ -15,24 +15,10 @@ from torch.utils._pytree import tree_leaves
 
 from pllm.contracts.write_contract import IndexedSparseWrite
 from pllm.execution.cross_step import TransitionAnalysis, transition_outputs
+from pllm.execution.indexed_sparse_access import IndexedSparseOp, indexed_sparse_access
 
 if TYPE_CHECKING:
     from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool
-
-
-def _index(node: Node) -> Node | None:
-    if node.target in (torch.ops.aten.index_select.default, torch.ops.aten.index_copy.default):
-        ids = node.args[2]
-    else:
-        axes = node.args[1]
-        if not isinstance(axes, (list, tuple)):
-            return None
-        ids = axes[-1]
-    if isinstance(ids, Node):
-        meta = ids.meta.get("val")
-        if isinstance(meta, torch.Tensor) and meta.ndim == 1 and meta.dtype in (torch.int64, torch.int32):
-            return ids
-    return None
 
 
 def _cut(source: GraphModule, result: Argument, gathered: list[Node]) -> GraphModule:
@@ -92,15 +78,16 @@ class SparseStepProgram:
         slots: dict[str, torch.Tensor],
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor], dict[str, tuple[torch.Tensor, torch.Tensor]]]:
         """Evaluate each read-index expression, gather whole entries, then evaluate the output and write values."""
+        args = list(arguments)
         for read in self.reads:
             pool = pools[read.field]
-            ids: torch.Tensor = torch.vmap(read.indices)(*arguments)
+            ids: torch.Tensor = torch.vmap(read.indices)(*args)
             ids = ids.long()
             if read.advanced:
                 ids = torch.where(ids < 0, ids + pool.num_entries, ids)
             gathered = pool.gather(slots[read.field], ids)
-            arguments.append(gathered.movedim(1, pool.dim + 1).contiguous())
-        output, dense, updates = torch.vmap(self.transition)(*arguments)
+            args.append(gathered.movedim(1, pool.dim + 1).contiguous())
+        output, dense, updates = torch.vmap(self.transition)(*args)
         return output, dense, updates
 
 
@@ -119,7 +106,7 @@ def lower_sparse_step(analysis: TransitionAnalysis, names: tuple[str, ...]) -> S
     inputs = (n for n in source.graph.nodes if n.op == "placeholder")
     fields = dict(zip(analysis.state_fields, inputs, strict=False))
     modes = dict(analysis.write_contract.fields)
-    reads: dict[Node, str] = {}
+    reads: dict[Node, tuple[str, IndexedSparseOp]] = {}
     updates: dict[str, tuple[Node, Argument]] = {}
     writes: dict[str, IndexedSparseWrite] = {}
     advanced: set[str] = set()
@@ -132,36 +119,28 @@ def lower_sparse_step(analysis: TransitionAnalysis, names: tuple[str, ...]) -> S
             return None
         if any(v is updated for k, v in states.items() if k != name):
             return None
-        ids = _index(updated)
-        if ids is None:
+        ndim = incoming.meta["val"].ndim
+        write = indexed_sparse_access(updated, incoming, mode.dim, ndim)
+        if write is None or write.kind != "write":
             return None
-        values = updated.args[-1] if updated.target == torch.ops.aten.index_copy.default else updated.args[2]
-        if updated.target == torch.ops.aten.index_put.default:
+        if write.advanced:
             advanced.add(name)
         for user in incoming.users:
-            if (
-                not user.args
-                or user.args[0] is not incoming
-                or any(value is incoming for value in tree_leaves((user.args[1:], user.kwargs)))
-            ):
-                return None
             if user is updated:
                 continue
-            if user.target not in (torch.ops.aten.index_select.default, torch.ops.aten.index.Tensor):
+            read = indexed_sparse_access(user, incoming, mode.dim, ndim)
+            if read is None or read.kind != "read":
                 return None
-            if _index(user) is None or not _reads_axis(user, mode.dim, incoming.meta["val"].ndim):
-                return None
-            reads[user] = name
-        updates[name] = ids, values
+            reads[user] = name, read
+        updates[name] = write.ids, updated.args[2 if write.advanced else 3]
         writes[name] = mode
 
     gathered: list[Node] = []
     cuts: list[_Read] = []
     for node in source.graph.nodes:
         if node in reads:
-            ids = _index(node)
-            assert ids is not None
-            cuts.append(_Read(reads[node], _cut(source, ids, gathered), node.target == torch.ops.aten.index.Tensor))
+            name, read = reads[node]
+            cuts.append(_Read(name, _cut(source, read.ids, gathered), read.advanced))
             gathered.append(node)
     dense = {name: value for name, value in states.items() if name not in updates}
     program = SparseStepProgram(
@@ -197,10 +176,3 @@ def _can_batch(program: SparseStepProgram, source: GraphModule, gathered: list[N
         # Shape-only execution is optional; any unsupported batching rule selects dense storage.
         return False
     return True
-
-
-def _reads_axis(node: Node, dim: int, ndim: int) -> bool:
-    axis = node.args[1]
-    if node.target == torch.ops.aten.index_select.default:
-        return type(axis) is int and axis % ndim == dim
-    return isinstance(axis, (tuple, list)) and len(axis) == dim + 1 and all(i is None for i in axis[:-1])

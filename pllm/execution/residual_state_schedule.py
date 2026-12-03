@@ -19,12 +19,13 @@ from pllm.execution.overlay_task import save_tail
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.slot_pools import SlotPools
 from pllm.execution.ptts.state_refs import StateRefs
+from pllm.execution.residual_bucket import gather_site_inputs, scatter_dense_fields, scatter_rows, token_arguments
 from pllm.execution.residual_state import StepMemory
 from pllm.execution.site_memory import SiteMemorySchedule, request_spans
 from pllm.execution.sparse_step_execution import SparseStepExecution
 from pllm.execution.state_execution import StateTaskContext
 from pllm.execution.torch_private import needs_serial_scan
-from pllm.kernels.page_copy import copy_pages, prepend_rows
+from pllm.kernels.page_copy import prepend_rows
 
 
 class StepMemorySchedule(SiteMemorySchedule):
@@ -152,7 +153,7 @@ class StepMemorySchedule(SiteMemorySchedule):
         assert storage is not None
         memory = self._step_memory
         written = torch.empty_like(stream)
-        sources = (*memory.invariants(self.rewrite), *self.rewrite.results)
+        sources = memory.bucket_sources(self.rewrite)
         for lane, count in enumerate(counts):
             if not count:
                 continue
@@ -166,13 +167,7 @@ class StepMemorySchedule(SiteMemorySchedule):
                 for (name, source), slot in zip(memory.fields, slots, strict=True)
             }
 
-            def select(value: Tensor) -> Tensor:
-                return value.index_select(0, indices)
-
-            extras: dict[SiteInput, TensorTree] = {
-                source: tree_map(select, value) if isinstance(source, ResultInput) else value
-                for source, value in zip(sources, invariants, strict=True)
-            }
+            extras = dict(gather_site_inputs(sources, invariants, indices))
             output, updated = memory.run(
                 self.rewrite,
                 self.rewrite.places[0],
@@ -266,31 +261,17 @@ class StepMemorySchedule(SiteMemorySchedule):
         valid = torch.arange(width, device=stream.device)[None] < count[:, None]
         indices = self.rows.index_select(0, positions.clamp_max(len(stream) - 1).flatten())
         x, y = (value.index_select(0, indices).view(len(active), width, -1) for value in (stream, branch))
-        sources = (*memory.invariants(self.rewrite), *self.rewrite.results)
+        sources = memory.bucket_sources(self.rewrite)
 
-        def select_result(value: Tensor) -> Tensor:
-            return value.index_select(0, indices).reshape(len(active), width, *value.shape[1:])
-
-        extras: dict[SiteInput, TensorTree] = {
-            source: tree_map(select_result, value) if isinstance(source, ResultInput) else value
-            for source, value in zip(sources, invariants, strict=True)
-        }
+        extras = dict(gather_site_inputs(sources, invariants, indices.view(len(active), width)))
         fields, output = self.counted(fields, x, y, count, extras)
         assert memory.recurrence is not None
         changed = dict(memory.recurrence.write_contract.fields)
-        for (name, _), pool, slots in zip(memory.fields, self.pools, self.destination_slots(table), strict=True):
-            if name in changed:
-                copy_pages(
-                    fields[name].contiguous(),
-                    pool,
-                    torch.arange(len(active), device=stream.device),
-                    slots.masked_fill(~active, -1),
-                )
-        copy_pages(
-            output.flatten(0, 1).contiguous(),
-            written,
-            torch.arange(indices.numel(), device=stream.device),
-            indices.masked_fill(~valid.flatten(), -1),
+        pools = ((name, pool) for (name, _), pool in zip(memory.fields, self.pools, strict=True))
+        lanes = torch.arange(len(active), device=stream.device)
+        scatter_dense_fields(fields, changed, pools, self.destination_slots(table), active, lanes)
+        scatter_rows(
+            output.flatten(0, 1), written, indices, valid.flatten(), torch.arange(indices.numel(), device=stream.device)
         )
 
     def _run_gated_bucket(
@@ -315,15 +296,7 @@ class StepMemorySchedule(SiteMemorySchedule):
         active = (dst >= 0).any(dim=0)
         positions = table[0].masked_fill(~active, 0).clamp_max(len(self.rows) - 1)
         indices = self.rows.index_select(0, positions).masked_fill(~active, 0)
-        inputs: list[Tensor] = [value.index_select(0, indices).unsqueeze(1) for value in (stream, branch)]
-        sources = (*memory.invariants(self.rewrite), *self.rewrite.results)
-        for source, value in zip(sources, invariants, strict=True):
-            assert isinstance(value, Tensor)
-            inputs.append(
-                value.index_select(0, indices).unsqueeze(1)
-                if isinstance(source, ResultInput)
-                else value.unsqueeze(0).expand(len(active), *value.shape)
-            )
+        inputs = token_arguments(stream, branch, memory.bucket_sources(self.rewrite), invariants, indices)
         outputs = execute_gated_transition(
             gated,
             {key: self.pools[fields[str(key)]] for key in gated.state_fields},
@@ -340,12 +313,7 @@ class StepMemorySchedule(SiteMemorySchedule):
                 raise TypeError("gated residual readout must return a tensor")
             tensors.append(output)
         if tensors:
-            copy_pages(
-                torch.cat(tensors).contiguous(),
-                written,
-                torch.arange(len(active), device=stream.device),
-                indices.masked_fill(~active, -1),
-            )
+            scatter_rows(torch.cat(tensors), written, indices, active, torch.arange(len(active), device=stream.device))
 
     def counted(
         self,

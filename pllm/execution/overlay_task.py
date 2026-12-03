@@ -460,6 +460,17 @@ class _ChunkStepPlan:
         return tuple(by_state[index] for index in selected)
 
 
+def required_chunk_fields(contract: WriteContract) -> tuple[LayoutFieldId, ...]:
+    """Fields that need private destinations even when no chunk completes."""
+    prefixes = contract.prefix_appends
+    tails = {key for field, mode in prefixes for key in (field, mode.length_field)}
+    return tuple(
+        LayoutFieldId(int(field))
+        for field, mode in contract.fields
+        if not prefixes or field in tails or mode.requires_pre_copy
+    )
+
+
 def _analyze_chunk_rows(
     transition: OverlayTransition, rows: PackedPhaseRowBatch, selection: RequestStateSelection
 ) -> _ChunkStepPlan:
@@ -470,8 +481,7 @@ def _analyze_chunk_rows(
         return _ChunkStepPlan(fields, None, ())
 
     prefix_fields = {field for field, _ in prefixes}
-    tail_fields = prefix_fields | {mode.length_field for _, mode in prefixes}
-    tails = tuple(field for field in fields if field in tail_fields or contract.mode(field).requires_pre_copy)
+    tails = required_chunk_fields(contract)
     reusable = prefix_fields.copy()
     counts = Counter(row.identity for row in rows.rows if row.phase in transition.phases)
     row_fields: list[tuple[LayoutFieldId, ...]] = []

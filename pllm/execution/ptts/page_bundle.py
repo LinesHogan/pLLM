@@ -259,8 +259,7 @@ class LazyRoots(Sequence[tuple[torch.Tensor, ...]]):
 
     def _field_column(self, field: int) -> tuple[str, Slots]:
         resource, slots = self.slot_matrix()
-        if not 0 <= field < slots.shape[1]:
-            raise ValueError("field index out of range")
+        assert 0 <= field < slots.shape[1]
         return resource, slots[:, field]
 
     def unclaimed_field_slots(self, field: int, writable: bool) -> tuple[torch.Tensor, tuple[int, ...]]:

@@ -181,9 +181,9 @@ def test_capacity_pressure_and_replacing_live_destination(device_name: str) -> N
 def test_reject_conflicting_lanes_and_pending_release() -> None:
     pool = SparseEntryPool((4, 2), 0, 3, 10)
     pool.init_zero_slots([0, 1])
-    with pytest.raises(ValueError, match="distinct"):
+    with pytest.raises(AssertionError):
         pool.prepare_step([0, 0], [1, 1], 1)
-    with pytest.raises(ValueError, match="alias"):
+    with pytest.raises(AssertionError):
         pool.prepare_step([0, 1], [1, 0], 1)
     plan = pool.prepare_step([0], [2], 1)
     with pytest.raises(RuntimeError, match="uncommitted"):
@@ -706,7 +706,7 @@ def test_sparse_staging_rollback_and_reuse() -> None:
     pool.init_dense_slot(0, start)
     buffers = pool.step_buffers(3, 1)
     free = pool.free_entries
-    with pytest.raises(ValueError, match="tensor data"):
+    with pytest.raises(AssertionError):
         pool.init_dense_slot(0, torch.empty_like(start, device="meta"))
     with patch.object(torch.Tensor, "copy_", side_effect=torch.OutOfMemoryError("staging")):
         with pytest.raises(torch.OutOfMemoryError):

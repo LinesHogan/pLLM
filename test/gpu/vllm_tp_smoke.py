@@ -100,6 +100,12 @@ class StatefulLookaheadResidual(pllm.Workload):
         return x + y + delta, {"carry": next_carry}
 
 
+@pytest.fixture(autouse=True)
+def _allow_worker_callbacks(monkeypatch):
+    # Only the test digest callback crosses EngineCore via pickle; production commands remain JSON.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+
 def _exports(worker):
     from test.gpu.vllm_tp_smoke import _EXPORTS
 
@@ -215,11 +221,9 @@ def test_j1_admission():
         pllm.explain(PrefillAdaptersWorkload(), config())
 
 
-def test_j1_reward_head(monkeypatch):
+def test_j1_reward_head():
     from pllm.host import WeightedRowBatch
 
-    # Only the test digest callback crosses EngineCore via pickle; production commands remain JSON.
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     settings = replace(
         config(), multiprocessing=True, execution=ExecutionOptions(max_host_training_rows=8, publish_lag=0)
     )
@@ -457,7 +461,7 @@ def _checked_route_samples(samples):
 
 @pytest.mark.parametrize("graphs", [False, "auto"])
 @pytest.mark.parametrize("route", ["step_loop", "recirculation", "early_exit"])
-def test_j5_routes(route, graphs, monkeypatch):
+def test_j5_routes(route, graphs):
     """Compare TP choices on shared histories, with strict rank/run/native equality.
 
     BF16 GEMMs/reduction order change across TP sizes. Allow 0.5 logit for
@@ -468,7 +472,6 @@ def test_j5_routes(route, graphs, monkeypatch):
     from pllm.workloads.recirculation import RecirculationWorkload
     from pllm.workloads.step_loop import StepLoopWorkload
 
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     workloads = {"step_loop": StepLoopWorkload(), "recirculation": RecirculationWorkload(), "early_exit": EarlyExit()}
     settings = replace(config(graphs=graphs), execution=ExecutionOptions(cuda_graph_pool_budget_bytes=256 << 20))
     reference = repeated = None
@@ -638,7 +641,7 @@ def m4_reference():
     "kind", ["dense", "low_rank", "dense_train", "low_rank_train", "dense_chunk_train", "dense_sgd_train"]
 )
 @pytest.mark.parametrize("targets", [("down_proj",), ("q_proj", "k_proj", "v_proj", "gate_proj", "up_proj")])
-def test_tp_projection(kind, targets, monkeypatch, m4_reference):
+def test_tp_projection(kind, targets, m4_reference):
     from time import perf_counter
 
     from test.tp_overlays import (
@@ -651,7 +654,6 @@ def test_tp_projection(kind, targets, monkeypatch, m4_reference):
 
     if kind == "dense_sgd_train" and targets == ("down_proj",):
         pytest.skip("a down reconstruction gradient needs the global row output")
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     workload = {
         "dense": ProjectionAdapter(),
         "low_rank": ProjectionAdapter("low_rank"),
@@ -814,8 +816,7 @@ def _greedy_margins(outputs):
     return rows
 
 
-def test_tp_stateful_residual_and_lookahead(monkeypatch, m4_reference):
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+def test_tp_stateful_residual_and_lookahead(m4_reference):
     workload = StatefulLookaheadResidual()
     params = _m4_params()
     greedy = SamplingParams(max_tokens=32, temperature=0.0, seed=7, ignore_eos=True, logprobs=2)
