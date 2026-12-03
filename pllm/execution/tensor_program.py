@@ -31,7 +31,7 @@ from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.write_contract import CopyAll, CopyPolicy, DeferCopies, WriteContract
 from pllm.execution.cuda_stream import CudaStreamReadiness, upload
 from pllm.execution.ptts.page_borrow import BorrowedStateRoot, borrowed_root
-from pllm.execution.ptts.page_bundle import DeferredCopies, LazyRoots, PagePin, PagePublication, PageWrite
+from pllm.execution.ptts.page_bundle import DeferredCopies, LazyRoots, PagePin, PagePublication, PageWrite, ReuseGuard
 from pllm.execution.ptts.request_state import RequestStateSelection, StateAddress
 from pllm.execution.ptts.slot_pools import Slots, TailBounds
 from pllm.execution.ptts.state_refs import StateRefs
@@ -72,7 +72,7 @@ class TensorBatch:
     observing: bool = False
     # Field pool and the slot of every selected state's page, in selection order.
     field_slots: Callable[[int], tuple[torch.Tensor, tuple[int, ...]]] = _unwired
-    unclaimed_field_slots: Callable[[int, bool], tuple[torch.Tensor, tuple[int, ...]]] = _unwired
+    unclaimed_field_slots: Callable[[int], tuple[torch.Tensor, tuple[int, ...]]] = _unwired
     slot_matrix: Callable[[], tuple[str, Slots]] = _unwired
     results: dict[tuple[TaskSymbol, str], torch.Tensor] = field(
         default_factory=lambda: dict[tuple[TaskSymbol, str], torch.Tensor]()
@@ -82,6 +82,7 @@ class TensorBatch:
     resources: Mapping[StateResource, TensorBatch] = field(default_factory=lambda: dict[StateResource, TensorBatch]())
     retain_gradients: bool = True
     deferred: DeferredCopies | None = None
+    reuse: ReuseGuard | None = None
     tail_bounds: Callable[[], Mapping[int, TailBounds]] = dict[int, TailBounds]
 
     def read_field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
@@ -96,7 +97,7 @@ class TensorBatch:
         """Borrow a field under the access tokens for just the states participating in this projection."""
         access = self if roots is None else roots
         if self.deferred is not None or (writable and tracked):
-            pool, slots = access.unclaimed_field_slots(field, writable)
+            pool, slots = access.unclaimed_field_slots(field)
         elif writable:
             pool, slots = access.field_slots(field)
         else:
@@ -256,13 +257,15 @@ def read_batch(
     selected independently, so a writer can consume another state's new values in the same step."""
     refs, access, owners = _batch_access(context, (*produced, (resource, version)))
     roots = context.arena.lazy_roots(access, owners, refs)
-    deferred = None
+    deferred = reuse = None
     for token in access:
-        if isinstance(token, PageWrite) and token.deferred is not None:
-            if defer_copies and context.arena.access_resource(token) == resource:
-                deferred = token.deferred
-            else:
-                context.arena.materialize(token)
+        if isinstance(token, PageWrite) and (token.deferred is not None or token.reuse is not None):
+            if context.arena.access_resource(token) == resource:
+                reuse = token.reuse
+                if defer_copies:
+                    deferred = token.deferred
+                    continue
+            context.arena.materialize(token)
 
     batch = TensorBatch(
         context.selection,
@@ -275,6 +278,7 @@ def read_batch(
         borrowed_roots=context.borrowed_roots,
         local_pin=context.pin,
         deferred=deferred,
+        reuse=reuse,
         field_slots=roots.field_slots,
         unclaimed_field_slots=roots.unclaimed_field_slots,
         slot_matrix=roots.slot_matrix,
@@ -292,6 +296,7 @@ def read_batch(
             batch,
             selection=selection,
             roots=selected,
+            reuse=reuse if group.resource == resource else None,
             deferred=deferred if group.resource == resource else None,
             after_refs=refs.take(indices),
             field_slots=selected.field_slots,
@@ -546,7 +551,6 @@ class TensorOperation:
     version: Literal["input", "private", "published"] = "input"
     produced: ProducedVersions = ()
     copy_policy: CopyPolicy = CopyAll()
-    in_place_fields: tuple[LayoutFieldId, ...] = ()
     select_fields: (
         Callable[[TensorFrame, RequestStateSelection, tuple[int, ...]], tuple[tuple[LayoutFieldId, ...], ...]] | None
     ) = None
@@ -615,7 +619,6 @@ class TensorOperation:
                         batch.selection.refs.take(selected),
                         fields=fields,
                         copy_fields=self.copy_policy,
-                        in_place_fields=self.in_place_fields,
                     )
                 batch = self.batch(context, "private")
             output = self.body(data, batch, context)

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Sequence
-from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from itertools import groupby
 
@@ -16,7 +15,7 @@ import numpy as np
 import torch
 
 from pllm import _core
-from pllm.execution.ptts.page_events import PageEvents, Slots
+from pllm.execution.ptts.page_events import PageEvents, Slots, record_event, stream_scope
 from pllm.kernels.sparse_entry import sparse_entry_gather, sparse_entry_materialize
 
 
@@ -70,10 +69,6 @@ class SparseWritePlan:
 class _Retirement:
     slots: tuple[int, ...]
     event: torch.cuda.Event | None
-
-
-def _stream_scope(stream: torch.cuda.Stream | None) -> AbstractContextManager[None]:
-    return nullcontext() if stream is None else torch.cuda.stream(stream)
 
 
 def _active_lanes(sources: tuple[int, ...], destinations: tuple[int, ...], *, sequential: bool) -> int:
@@ -142,7 +137,7 @@ class SparseEntryPool:
         if not self.entries.is_cuda:
             return None
         stream = stream if stream is not None else torch.cuda.current_stream(self.entries.device)
-        with _stream_scope(stream):
+        with stream_scope(stream):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("entry ownership operations must run outside CUDA Graph capture")
         if self._ready is not None:
@@ -158,10 +153,7 @@ class SparseEntryPool:
         self._stream(stream)
 
     def _record(self, stream: torch.cuda.Stream | None) -> torch.cuda.Event | None:
-        if stream is not None:
-            event = torch.cuda.Event()
-            event.record(stream)
-            self._ready = event
+        self._ready = record_event(stream)
         return self._ready
 
     def _allocate(self, count: int, stream: torch.cuda.Stream | None) -> Slots:
@@ -212,13 +204,13 @@ class SparseEntryPool:
             self._zero_eid = int(self._allocate(1, stream)[0])
             self._zero_holds = 1
             holds = len(selected) * self.num_entries - 1
-            with _stream_scope(stream):
+            with stream_scope(stream):
                 self.entries[self._zero_eid].zero_()
         else:
             holds = len(selected) * self.num_entries
         eid = self._zero_eid
         self._hold(np.full((holds, 1), eid, dtype=np.int64))
-        with _stream_scope(stream):
+        with stream_scope(stream):
             for slot in selected:
                 self.entry_map[slot].fill_(eid)
                 self._host_map[slot].fill(eid)
@@ -233,7 +225,7 @@ class SparseEntryPool:
             raise RuntimeError("cannot replace slots referenced by an uncommitted plan")
         stream = self._stream(stream)
         device = self.entries.device
-        with _stream_scope(stream):
+        with stream_scope(stream):
             payload = dense_tensor.to(device).movedim(self.dim, 0).contiguous()
             self.collect_completed(wait=True)
             allocated = self._allocate(self.num_entries, stream)
@@ -296,7 +288,7 @@ class SparseEntryPool:
         allocated = self._allocate(active * max_writes, stream)
         try:
             host_eids[np.asarray(destinations, dtype=np.int64) >= 0] = allocated.reshape(active, max_writes)
-            with _stream_scope(stream):
+            with stream_scope(stream):
                 buffers.upload.copy_(host.upload, non_blocking=True)
                 buffers.written_ids.fill_(-1)
                 buffers.out_replaced.fill_(-1)
@@ -322,7 +314,7 @@ class SparseEntryPool:
         assert ids.shape == plan.buffers.new_eids.shape == out_replaced.shape
         assert all(value.device == self.entries.device and value.dtype == torch.int64 for value in (ids, out_replaced))
         stream = self._stream(stream if stream is not None else plan.stream)
-        with _stream_scope(stream):
+        with stream_scope(stream):
             plan.host.ids.copy_(ids, non_blocking=True)
             plan.host.replaced.copy_(out_replaced, non_blocking=True)
             if stream is not None:
@@ -386,7 +378,7 @@ class SparseEntryPool:
         stream = self._stream(stream if stream is not None else plan.stream)
         self.collect_completed(wait=True)
         # Scatter writes only private payloads, so the pre-step map also restores in-place versions.
-        with _stream_scope(stream):
+        with stream_scope(stream):
             for dst in set(plan.dst_slots):
                 if dst >= 0:
                     self.entry_map[dst].copy_(torch.tensor(self._host_map[dst], device=self.entries.device))
@@ -409,7 +401,7 @@ class SparseEntryPool:
         if self._plan is not None and selected.intersection(self._plan.slots):
             raise RuntimeError("cannot release slots referenced by an uncommitted plan")
         stream = self._stream(stream)
-        with _stream_scope(stream):
+        with stream_scope(stream):
             for slot in selected:
                 self.entry_map[slot].fill_(-1)
         event = self._record(stream)
@@ -437,7 +429,7 @@ class SparseEntryPool:
         self.collect_completed(wait=True)
         sources, destinations = np.asarray(pairs, dtype=np.int64).T
         inherited = self._host_map[sources]
-        with _stream_scope(stream):
+        with stream_scope(stream):
             rows_dev, slots_dev = torch.tensor(pairs, device=self.entries.device).unbind(1)
             self.entry_map.index_copy_(0, slots_dev, self.entry_map.index_select(0, rows_dev))
         event = self._record(stream)

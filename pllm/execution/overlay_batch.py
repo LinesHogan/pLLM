@@ -20,7 +20,7 @@ from pllm.contracts.tensor_policy import TensorPolicy
 from pllm.execution.cuda_graph import device_branch
 from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate, required_chunk_fields
-from pllm.execution.ptts.page_bundle import LazyRoots
+from pllm.execution.ptts.page_bundle import LazyRoots, ReuseGuard
 from pllm.execution.ptts.slot_pools import Slots, TailBounds
 from pllm.execution.scan import execute_scan
 from pllm.execution.scan_analysis import DenseReadout, chunk_step, dense_readout, row_readout
@@ -57,86 +57,6 @@ def _target_fields(math: OverlayTransition) -> tuple[tuple[int, ...], list[int]]
     return tails, [field for field in required_chunk_fields(contract) if field < width]
 
 
-def _restore_tile(
-    pool: torch.Tensor, slot_ids: torch.Tensor, saved: torch.Tensor, slots: tuple[int, ...], bounds: TailBounds | None
-) -> None:
-    pool.index_copy_(0, slot_ids, saved)
-    if bounds is not None:
-        bounds.invalidate_device(slots)
-
-
-def _restore_tail(
-    pool: torch.Tensor,
-    slots: tuple[int, ...],
-    lengths: torch.Tensor,
-    length_slots: tuple[int, ...],
-    bounds: TailBounds | None,
-    touched: tuple[torch.Tensor, int] | None = None,
-) -> None:
-    """Clear the speculative suffix using the immutable source length, including after graph replay."""
-    slot_ids = torch.tensor(slots, device=pool.device)
-    length_ids = torch.tensor(length_slots, device=pool.device)
-    if touched is not None:
-        last_write, sequence = touched
-        changed = last_write.index_select(0, slot_ids) == sequence
-        slot_ids, length_ids = slot_ids[changed], length_ids[changed]
-        if not slot_ids.numel():
-            return
-    keep_len = lengths.index_select(0, length_ids)
-    positions = torch.arange(pool.shape[1], device=pool.device)
-    clear = positions[None, :] >= keep_len[:, None]
-    clear = clear.reshape(*clear.shape, *((1,) * (pool.ndim - 2)))
-    pool[slot_ids] = pool.index_select(0, slot_ids).masked_fill(clear, 0)
-    if bounds is not None:
-        bounds.values[slot_ids, 0] = -2
-
-
-def _guard_reused_tails(
-    math: OverlayTransition,
-    target: int,
-    pools: tuple[torch.Tensor, ...],
-    writes: Slots,
-    batch: TensorBatch,
-    bounds: dict[int, TailBounds],
-    tail_fields: tuple[int, ...],
-    *,
-    tiled: bool = False,
-    decode: DecodeOverlay | None = None,
-) -> None:
-    """Bind each reused prefix destination to its committed length before enqueuing the write."""
-    deferred = batch.deferred
-    if deferred is None:
-        return
-    start = target * len(pools)
-    for field in tail_fields:
-        reused = deferred.reused_slots.get((math.resource, start + field))
-        if not reused:
-            continue
-        reused_ids = set(reused)
-        lanes = [(lane, int(slot)) for lane, slot in enumerate(writes[field]) if slot in reused_ids]
-        if not lanes:
-            continue
-        length_field = math.buffers.index("_pending_length")
-        lengths = writes[length_field]
-        source_lengths = tuple(
-            deferred.source_slot(math.resource, start + length_field, int(lengths[lane])) for lane, _ in lanes
-        )
-        if any(src < 0 or src == lengths[lane] for (lane, _), src in zip(lanes, source_lengths, strict=True)):
-            raise ValueError("a reused prefix-append lane requires ownership of a private _pending_length destination")
-        slots = tuple(slot for _, slot in lanes)
-        pool = pools[field]
-        if tiled:
-            # The tile scatters whole gathered pages, including any raw-written bytes beyond the live prefix.
-            slot_ids = torch.tensor(slots, device=pool.device)
-            restore = partial(_restore_tile, pool, slot_ids, pool.index_select(0, slot_ids), slots, bounds.get(field))
-        else:
-            touched = (decode.last_tail_write[field], decode.write_sequence) if decode is not None else None
-            restore = partial(
-                _restore_tail, pool, slots, pools[length_field], source_lengths, bounds.get(field), touched
-            )
-        deferred.abort_callbacks.append(restore)
-
-
 class OverlayBatch:
     """At most eight captured shapes per target: four row capacities and two phases."""
 
@@ -144,7 +64,7 @@ class OverlayBatch:
 
     def __init__(self, math: OverlayTransition, budget: TaskResourceFact | None = None) -> None:
         self.math, self.budget = math, budget
-        self.tail_fields, self.required_fields = _target_fields(math)
+        _, self.required_fields = _target_fields(math)
         if budget is not None:
             self.states = min(self.states, budget.input_shapes[0][0])
         self.tiles: dict[tuple[int, bool, int], OverlayTile] = {}
@@ -168,6 +88,7 @@ class OverlayBatch:
         batch: TensorBatch,
     ) -> tuple[UpdateOutput, ...]:
         """Bucket actual rows, then tile states; oversized rows stay eager at native size."""
+        assert batch.reuse is None
         train = operands[0].phase in self.math.phases
         if train and len(set(indices)) < len(indices):
             # Bucketing by length could move a later encounter ahead of the same key's earlier write.
@@ -203,12 +124,11 @@ class OverlayBatch:
                 tile_slots, tile_writable = slots[:, selected], writable[:, selected]
                 if tile.batchable:
                     reads, writes = self.page_slots(target, tile_slots, batch, tile_writable)
-                    _guard_reused_tails(
-                        self.math, target, pools, writes, batch, tail_bounds, self.tail_fields, tiled=True
-                    )
                     values = tile.run(items, reads, writes, pools, batch.stream, tail_bounds)
                 else:
-                    values = self.serial(items, target, tile_slots, tile_writable, pools, batch, tile.plan)
+                    values = self.serial(
+                        items, target, tile_slots, tile_writable, pools, batch, tile.plan, invariants, tail_bounds
+                    )
                 results.update(zip(selected, values, strict=True))
         return tuple(results[i] for i in range(len(operands)))
 
@@ -237,18 +157,17 @@ class OverlayBatch:
         pools: tuple[torch.Tensor, ...],
         batch: TensorBatch,
         plan: PreparedScan | None,
+        invariants: Tensors,
+        tails: dict[int, TailBounds],
     ) -> tuple[UpdateOutput, ...]:
         """Apply each operand to its issued read and write slots."""
         math, chunk = self.math, self.math.chunk
         rows = {row.identity: row for row in batch.selection.rows}
-        invariants = math.invariant_values(target, batch)
-        tails = batch.overlay_tails(target, len(pools))
         results: list[UpdateOutput] = []
         for i, operand in enumerate(operands):
             train = operand.phase in math.phases
             lane = slice(i, i + 1)
             reads, writes = self.page_slots(target, slots[:, lane], batch, writable[:, lane])
-            _guard_reused_tails(math, target, pools, writes, batch, tails, self.tail_fields)
             for field, bounds in tails.items():
                 bounds.invalidate_device((int(writes[field, 0]),))
             values = {name: pool[src] for name, pool, src in zip(math.buffers, pools, reads[:, 0], strict=True)}
@@ -604,22 +523,50 @@ class DecodeOverlay:
                 self.host[2 * width + j, : len(states)] = self.tail_bounds[field].generations(
                     slots[:, field_id], generations[states, field_id]
                 )
-        _guard_reused_tails(
-            self.math,
-            self.target,
-            self.pools,
-            self.host[width : 2 * width, : len(identities)],
-            batch,
-            self.tail_bounds,
-            self.tail_fields,
-            decode=self,
-        )
+        if batch.reuse is not None:
+            self._guard_reused_tails(batch.reuse, self.host[width : 2 * width, : len(identities)])
         assert writable[self.required_fields].all()
         self.staging.copy_to(self.table)
         if self.mutable_invariants:
             values = self.math.invariant_values(self.target, batch)
             for name in self.mutable_invariants:
                 self.invariants[name].copy_(values[name])
+
+    def _guard_reused_tails(self, guard: ReuseGuard, writes: Slots) -> None:
+        start = self.target * len(self.pools)
+        resource = self.math.resource
+        for field in self.tail_fields:
+            lanes = [
+                (lane, slot)
+                for lane, slot in enumerate(writes[field].tolist())
+                if slot >= 0 and guard.source_slot(resource, start + field, slot) == slot
+            ]
+            if not lanes:
+                continue
+            length_field = self.math.buffers.index("_pending_length")
+            lengths = writes[length_field]
+            sources = tuple(guard.source_slot(resource, start + length_field, int(lengths[lane])) for lane, _ in lanes)
+            if any(src < 0 or src == lengths[lane] for (lane, _), src in zip(lanes, sources, strict=True)):
+                raise ValueError(
+                    "a reused prefix-append lane requires ownership of a private _pending_length destination"
+                )
+            slots = tuple(slot for _, slot in lanes)
+            guard.abort_callbacks.append(partial(self._restore_tail, field, slots, sources, self.write_sequence))
+
+    def _restore_tail(self, field: int, slots: tuple[int, ...], sources: tuple[int, ...], sequence: int) -> None:
+        """Clear only executed appends, using the length from the committed version."""
+        pool = self.pools[field]
+        slot_ids = torch.tensor(slots, device=pool.device)
+        touched = self.last_tail_write[field].index_select(0, slot_ids) == sequence
+        slot_ids = slot_ids[touched]
+        if not slot_ids.numel():
+            return
+        lengths = self.pools[self.math.buffers.index("_pending_length")]
+        keep = lengths[torch.tensor(sources, device=pool.device)[touched]]
+        clear = torch.arange(pool.shape[1], device=pool.device) >= keep[:, None]
+        clear = clear.reshape(*clear.shape, *((1,) * (pool.ndim - 2)))
+        pool[slot_ids] = pool[slot_ids].masked_fill(clear, 0)
+        self.tail_bounds[field].values[slot_ids, 0] = -2
 
     def page(self, index: int, name: str) -> tuple[torch.Tensor, torch.Tensor]:
         """A request's readable page of one field: the field's pool and a one-element slot index."""

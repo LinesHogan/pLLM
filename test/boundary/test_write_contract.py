@@ -309,9 +309,7 @@ def test_gradient_split_slots_preserve_source_and_accumulate_across_calls(path: 
     original = tuple(pool[0].clone() for pool in pools)
     deferred = DeferredCopies({"state": 0}, {("state", f): {1: 0} for f in range(3)})
     selection = selection_for(refs())
-    batch = TensorBatch(
-        selection, (), (), None, unclaimed_field_slots=lambda f, writable: (pools[f], (1,)), deferred=deferred
-    )
+    batch = TensorBatch(selection, (), (), None, unclaimed_field_slots=lambda f: (pools[f], (1,)), deferred=deferred)
     overlay = OverlayBatch(math)
     operand = ProjectionOperands(
         RequestIdentity("request", 0, 0),
@@ -343,7 +341,7 @@ def test_gradient_split_slots_preserve_source_and_accumulate_across_calls(path: 
             slots = np.ones((3, 1), dtype=np.int64)
             writable = np.ones(slots.shape, dtype=np.bool_)
             if path == "serial":
-                (actual,) = overlay.serial((operand,), 0, slots, writable, pools, batch, None)
+                (actual,) = overlay.serial((operand,), 0, slots, writable, pools, batch, None, {}, {})
             elif path == "decode":
                 assert decode is not None
                 reads, writes = overlay.page_slots(0, slots, batch, writable)

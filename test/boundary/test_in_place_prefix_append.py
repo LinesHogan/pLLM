@@ -171,6 +171,7 @@ def write_batch(arena: PageBundleArena, write: PageWrite, selected: RequestState
         write.after_refs,
         None,
         deferred=write.deferred,
+        reuse=write.reuse,
         slot_matrix=roots.slot_matrix,
         unclaimed_field_slots=roots.unclaimed_field_slots,
         field_slots=roots.field_slots,
@@ -451,7 +452,7 @@ def test_serial_overlay_preserves_same_slot_tensor_identity() -> None:
     arena, math = arena_and_math()
     refs = arena.publish(arena.prepare_admission((RESOURCE,))).after_refs
     fields = (TAIL, LayoutFieldId(2), LEN)
-    write = arena.prepare_transition(refs, fields=(fields,), copy_fields=DeferCopies(), in_place_fields=fields[:2])
+    write = arena.prepare_transition(refs, fields=(fields,), copy_fields=CopyAll())
     batch = write_batch(arena, write, selection(write.after_refs))
     operand = append_operand(math)
     with patch.object(OverlayTransition, "chunk_offset", return_value=1), patch("torch.cat", wraps=torch.cat) as cat:
@@ -493,11 +494,9 @@ def test_in_place_write_blocks_late_pin_and_abort_restores_exact_snapshot() -> N
         torch.testing.assert_close(arena.snapshot(pin, refs[0])[TAIL], expected)
     finally:
         arena.wait_release(arena.release_pin(pin))
-    # Aborting a serial in-place append must also restore the committed prefix.
+    # Aborting a serial COW append must also restore the committed prefix.
     fields = (TAIL, LayoutFieldId(2), LEN)
-    write_serial = arena.prepare_transition(
-        refs, fields=(fields,), copy_fields=DeferCopies(), in_place_fields=fields[:2]
-    )
+    write_serial = arena.prepare_transition(refs, fields=(fields,), copy_fields=DeferCopies())
     serial_batch = write_batch(arena, write_serial, selection(write_serial.after_refs))
     serial_operand = ProjectionOperands(
         IDENTITY,
@@ -577,7 +576,7 @@ def test_raw_field_slots_rejects_unsafe_access(lazy, fields, reuse, requested, e
             arena.field_slots((write,), write.after_refs, requested)
     if requested < 0:
         with pytest.raises(ValueError, match=error):
-            roots.unclaimed_field_slots(requested, writable=False)
+            roots.unclaimed_field_slots(requested)
     if TAIL not in fields:
         batch = write_batch(arena, write, selection(write.after_refs))
         pool, (slot,) = batch.read_field_slots(TAIL)
@@ -651,7 +650,10 @@ def test_planned_incomplete_overlay_shares_carry_and_aborts(path: str) -> None:
     reuse = math.in_place_fields(rows, selected)
     assert fields == ((LEN, TAIL, 2),) and reuse == (TAIL, 2)
     write = arena.prepare_transition(
-        refs, fields=fields, copy_fields=math.write_contract.copy_policy, in_place_fields=reuse
+        refs,
+        fields=fields,
+        copy_fields=math.write_contract.copy_policy,
+        in_place_fields=reuse if path == "decode" else (),
     )
     batch = write_batch(arena, write, selected)
     pools = arena.pools[RESOURCE].leased_tensors
@@ -771,51 +773,14 @@ def test_aborted_lazy_roots_reject_recycled_length_slot() -> None:
 
 
 @pytest.mark.parametrize("defer", [False, True])
-def test_tiled_overlay_abort_restores_every_reused_tail(defer: bool) -> None:
+def test_overlay_batch_rejects_reused_slots(defer: bool) -> None:
     arena, math = arena_and_math()
-    admission = arena.prepare_admission((RESOURCE,))
-    tails = (TAIL, LayoutFieldId(2))
-    for field in tails:
-        page = arena.write_field(admission, 0, field)
-        page.fill_(91)  # Preserve even the bytes outside the live prefix on cancellation.
-        page[0].fill_(field + 1)
-    arena.write_field(admission, 0, LEN).fill_(1)
-    refs = arena.publish(admission).after_refs
-    pin = arena.pin_exact(refs)
-    committed = arena.snapshot(pin, refs[0])
-    arena.wait_release(arena.release_pin(pin))
-    pools = arena.pools[RESOURCE].leased_tensors
-    slots = arena.root(refs[0]).slots
-    bounds = {f: arena.track_tail(RESOURCE, f) for f in tails}
-    for field in tails:
-        bounds[field].values[slots[field], 0] = 17
-    write = arena.prepare_transition(refs, copy_fields=DeferCopies() if defer else CopyAll(), in_place_fields=tails)
-    batch = write_batch(arena, write, selection(write.after_refs))
-    operand = ProjectionOperands(
-        IDENTITY,
-        math.targets[0],
-        HiddenPhase.DECODE,
-        torch.full((1, 3), 8.0),
-        torch.full((1, 2), 9.0),
-        torch.zeros(2, 3),
-        torch.tensor(False),
-        embedding=torch.empty(0, 0),
-    )
-    overlay = OverlayBatch(math)
-    # Select the tiled path directly: dense scan specialization normally selects it on CUDA.
-    with torch.no_grad(), patch("pllm.execution.overlay_batch.OverlayTile.batchable", True):
-        overlay.run((operand,), 0, (0,), batch)
-        overlay.run((operand,), 0, (0,), batch)
-    for field, row in zip(tails, (operand.hidden, operand.desired), strict=True):
-        torch.testing.assert_close(pools[field][slots[field], 1:3], row.expand(2, -1))
-        assert int(bounds[field].values[slots[field], 0]) == -2
-        bounds[field].values[slots[field], 0] = 18
+    refs = arena.publish(arena.prepare_admission((RESOURCE,))).after_refs
+    write = arena.prepare_transition(refs, copy_fields=DeferCopies() if defer else CopyAll(), in_place_fields=(TAIL,))
+    assert (write.deferred is not None) == defer
+    with pytest.raises(AssertionError):
+        OverlayBatch(math).run((append_operand(math),), 0, (0,), write_batch(arena, write, selection(refs)))
     arena.abort(write)
-    assert all(int(bounds[f].values[slots[f], 0]) == -2 for f in tails)
-    pin = arena.pin_exact(refs)
-    for actual, expected in zip(arena.snapshot(pin, refs[0]), committed, strict=True):
-        assert torch.equal(actual, expected)
-    arena.wait_release(arena.release_pin(pin))
     arena.retire(refs)
 
 

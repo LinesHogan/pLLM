@@ -6,7 +6,6 @@ A PageBundleArena is owned by the single thread that runs the model step and has
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field as dataclass_field, replace
 from itertools import chain
 from math import isfinite, prod
@@ -25,9 +24,9 @@ from pllm.contracts.state_ref import LayoutId, LineageId, StateRef, VersionId
 from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.write_contract import CopyAll, CopyOnly, CopyPolicy, DeferCopies
 from pllm.execution.admission import WindowBackpressure
-from pllm.execution.cuda_stream import upload
 from pllm.execution.ptts.page_borrow import PageFieldTransfer
-from pllm.execution.ptts.slot_pools import PageEvents, PageSlot, SlotPools, Slots, TailBounds
+from pllm.execution.ptts.page_events import PageEvents, record_event, stream_scope
+from pllm.execution.ptts.slot_pools import PageSlot, SlotPools, Slots, TailBounds
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.shared_tensor import CudaIpcStorage, RemoteCompletion
 
@@ -53,37 +52,6 @@ class DeferredCopies:
 
     resource_ids: Mapping[str, int]
     fields: dict[tuple[str, int], dict[int, int]]
-    reused_slots: dict[tuple[str, int], tuple[int, ...]] = dataclass_field(
-        default_factory=lambda: dict[tuple[str, int], tuple[int, ...]]()
-    )
-    abort_callbacks: list[Callable[[], None]] = dataclass_field(default_factory=lambda: list[Callable[[], None]]())
-
-    _sources: dict[tuple[str, int], dict[int, int]] = dataclass_field(
-        default_factory=lambda: dict[tuple[str, int], dict[int, int]]()
-    )
-
-    @classmethod
-    def of(cls, copies: list[_core.PageCopy], resources: tuple[str, ...]) -> DeferredCopies:
-        fields = {
-            (resources[resource], field): dict(zip(destinations.tolist(), sources.tolist(), strict=True))
-            for resource, field, sources, destinations in copies
-        }
-        reused = {
-            (resources[resource], field): tuple(destinations[sources == destinations].tolist())
-            for resource, field, sources, destinations in copies
-        }
-        # Rollback reads the committed length even after the destination has been claimed.
-        sources = {key: pages.copy() for key, pages in fields.items()} if any(reused.values()) else {}
-        return cls({name: index for index, name in enumerate(resources)}, fields, reused, _sources=sources)
-
-    def source_slot(self, resource: str, field: int, destination: int) -> int:
-        """Find the committed slot for rollback of a write containing reused pages."""
-        return self._sources.get((resource, field), {}).get(destination, -1)
-
-    def check_raw_slots(self, resource: str, field: int, slots: Slots) -> None:
-        reused = self.reused_slots.get((resource, field))
-        if reused and not set(reused).isdisjoint(slots):
-            raise ValueError("reused in-place slots require rollback-guarded append or copy-on-write")
 
     def slots(self, resource: str, field: int, slot: int, writing: bool) -> tuple[int, int]:
         pages = self.fields.get((resource, field))
@@ -117,6 +85,21 @@ class DeferredCopies:
                 pages.update((slot, slot) for slot in destinations.tolist())
 
 
+@dataclass(slots=True)
+class ReuseGuard:
+    """Committed sources for a rollback-guarded append, independent of copy policy."""
+
+    sources: dict[tuple[str, int, int], int]
+    abort_callbacks: list[Callable[[], None]] = dataclass_field(default_factory=list[Callable[[], None]])
+
+    def source_slot(self, resource: str, field: int, destination: int) -> int:
+        return self.sources.get((resource, field, destination), -1)
+
+    def check_raw_slots(self, resource: str, field: int, slots: Slots) -> None:
+        if any(self.source_slot(resource, field, slot) == slot for slot in slots.tolist()):
+            raise ValueError("reused in-place slots require rollback-guarded append or copy-on-write")
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class PageWrite:
     operation_id: int
@@ -124,6 +107,7 @@ class PageWrite:
     after_refs: StateRefs
     stream: torch.cuda.Stream | None
     deferred: DeferredCopies | None = None
+    reuse: ReuseGuard | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -238,25 +222,24 @@ class LazyRoots(Sequence[tuple[torch.Tensor, ...]]):
 
     def field_slots(self, field: int, *, inspect: bool = False) -> tuple[torch.Tensor, tuple[int, ...]]:
         """Borrow initialized write slots. Arena inspections may also resolve read pins."""
-        return self._field_slots(field, mode="inspect" if inspect else "write", initialize=True)
+        return self._field_slots(field, mode="inspect" if inspect else "write")
 
     def read_field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
         """Borrow initialized values, including fields inherited from the committed version."""
-        return self._field_slots(field, mode="read", initialize=True)
+        return self._field_slots(field, mode="read")
 
-    def _field_column(self, field: int) -> tuple[str, Slots]:
+    def unclaimed_field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
+        """Resolve slots after the overlay has checked the selection's ownership matrix."""
         resource, slots = self.slot_matrix()
         assert 0 <= field < slots.shape[1]
-        return resource, slots[:, field]
-
-    def unclaimed_field_slots(self, field: int, writable: bool) -> tuple[torch.Tensor, tuple[int, ...]]:
-        """Resolve owned destinations or read slots, leaving copy and tail handling to the overlay."""
-        return self._field_slots(field, mode="write" if writable else "read", initialize=False)
+        return self._arena.pools[resource].dense_pool(field).detach(), tuple(slots[:, field].tolist())
 
     def _field_slots(
-        self, field: int, *, mode: Literal["read", "write", "inspect"], initialize: bool
+        self, field: int, *, mode: Literal["read", "write", "inspect"]
     ) -> tuple[torch.Tensor, tuple[int, ...]]:
-        resource, column = self._field_column(field)
+        resource, slots = self.slot_matrix()
+        assert 0 <= field < slots.shape[1]
+        column = slots[:, field]
         writes: list[tuple[PageWrite, Slots, Slots | None]] = []
         for index, token in enumerate(self._access):
             selected_rows = self._owner_rows(index)
@@ -272,10 +255,9 @@ class LazyRoots(Sequence[tuple[torch.Tensor, ...]]):
                 generations = self._arena.writable_field_generations(
                     token, resource, self._refs.take(selected_rows), field
                 )
-                if initialize and token.deferred is not None:
-                    token.deferred.check_raw_slots(resource, field, selected)
-            if initialize:
-                writes.append((token, selected, generations))
+                if token.reuse is not None:
+                    token.reuse.check_raw_slots(resource, field, selected)
+            writes.append((token, selected, generations))
         for token, selected, generations in writes:
             if token.deferred is not None:
                 self._arena.materialize(token, (resource, field, selected))
@@ -546,9 +528,6 @@ class PageBundleArena:
     def _inspect(self, category: str) -> tuple[_Pages, ...]:
         return self._pages(self._ledger.inspect(category))
 
-    def _held_pages(self) -> Sequence[_Pages]:
-        return self._inspect("held")
-
     def latest(self, lineage: LineageId) -> StateRef:
         self._require_live()
         layout, lineage_id, version = self._ledger.latest(lineage)
@@ -566,7 +545,7 @@ class PageBundleArena:
 
     def root(self, ref: StateRef) -> PageBundle:
         self._require_live()
-        for group in (*self._inspect("live"), *self._held_pages()):
+        for group in (*self._inspect("live"), *self._inspect("held")):
             index = group.position(ref)
             if index is not None:
                 return group.bundle(index)
@@ -601,15 +580,13 @@ class PageBundleArena:
             offsets = np.cumsum([0, *(len(value) for value in fields)], dtype=np.int64)
             field_columns = offsets, np.fromiter(chain.from_iterable(fields), dtype=np.int64)
         if owner_pin is not None:
-            self._issued_pin(owner_pin)
+            self._issued(owner_pin)
             if owner_pin.stream != stream:
                 owner_pin = None  # A reader on another stream still needs its own copy.
         args = (
             _ref_columns(sources),
             field_columns,
-            None
-            if in_place_fields or not isinstance(copy_fields, CopyOnly)
-            else np.asarray(copy_fields.fields, dtype=np.int64),
+            np.asarray(copy_fields.fields, dtype=np.int64) if isinstance(copy_fields, CopyOnly) else None,
             self._events.completed(),
             np.asarray(in_place_fields, dtype=np.int64),
             None if owner_pin is None else owner_pin.pin_id,
@@ -640,17 +617,20 @@ class PageBundleArena:
         try:
             self._events.order(waits, stream)
             self._events.retain(retained)
-            if isinstance(copy_fields, DeferCopies) or track_reuse:
-                deferred = DeferredCopies.of(copies, self.resource_names)
-                if isinstance(copy_fields, DeferCopies):
-                    return replace(token, deferred=deferred)
-                if any(deferred.reused_slots.values()):
-                    token = replace(token, deferred=deferred)
-                    for pages in deferred.fields.values():
-                        pages.update((slot, slot) for slot in pages)
-                if isinstance(copy_fields, CopyOnly):
-                    copies = [copy for copy in copies if copy[1] in copy_fields.fields]
-            with self._scope(stream), torch.no_grad():
+            if track_reuse:
+                sources_by_slot = {
+                    (self.resource_names[r], field, dst): src
+                    for r, field, dst, src in self._ledger.reuse_sources(operation)
+                }
+                if sources_by_slot:
+                    token = replace(token, reuse=ReuseGuard(sources_by_slot))
+            if isinstance(copy_fields, DeferCopies):
+                fields = {
+                    (self.resource_names[r], field): dict(zip(dst.tolist(), src.tolist(), strict=True))
+                    for r, field, src, dst in copies
+                }
+                return replace(token, deferred=DeferredCopies(self._resource_ids, fields))
+            with stream_scope(stream), torch.no_grad():
                 self.fill_versions(copies)
         except Exception:
             self.abort(token)
@@ -662,38 +642,35 @@ class PageBundleArena:
         for resource, field, source, destination in copies:
             pools = self.pools[self.resource_names[resource]]
             if not len(source):
-                if field in pools.sparse_entries:
-                    pools.sparse_entries[field].init_zero_slots(destination)
-                else:
-                    pools.zero_slots(field, upload(destination, self.device))
+                pools.zero_slots(field, pools.slot_indices(field, destination))
             else:
                 changed = source != destination
-                if not changed.any():
-                    continue
-                if field in pools.sparse_entries:
-                    pools.sparse_entries[field].copy_slots(source[changed], destination[changed])
-                    continue
-                pairs = upload(np.stack((source[changed], destination[changed])), self.device)
-                pools.copy_from(field, pools.leased_tensors[field], pairs[0], pairs[1])
+                if changed.any():
+                    pairs = pools.slot_indices(field, np.stack((source[changed], destination[changed])))
+                    pools.copy_from(field, pools.leased_tensors[field], pairs[0], pairs[1])
 
-    def write_generations(self, token: PageWrite, resource: str, refs: StateRefs | None = None) -> Slots:
-        """Return allocation generations of `resource`'s target slots to validate cached page bounds."""
+    def _write_pages(self, token: PageWrite, resource: str, refs: StateRefs | None) -> tuple[_Pages, slice | Slots]:
         pages = next(pages for pages in self._access_pages(token) if pages.resource == resource)
-        return pages.generations if refs is None else pages.generations[pages.refs.positions(refs)]
-
-    def written_fields(self, token: PageWrite, resource: str, refs: StateRefs) -> npt.NDArray[np.bool_]:
-        pages = next(pages for pages in self._access_pages(token) if pages.resource == resource)
+        if refs is None:
+            return pages, slice(None)
         rows = pages.refs.positions(refs)
         if np.any(rows < 0):
             raise ValueError("raw writable access requires ownership of the requested field")
-        if pages.written is None:
-            return np.zeros((len(rows), pages.slots.shape[1]), dtype=np.bool_)
+        return pages, rows
+
+    def write_generations(self, token: PageWrite, resource: str, refs: StateRefs | None = None) -> Slots:
+        pages, rows = self._write_pages(token, resource, refs)
+        return pages.generations[rows]
+
+    def written_fields(self, token: PageWrite, resource: str, refs: StateRefs) -> npt.NDArray[np.bool_]:
+        pages, rows = self._write_pages(token, resource, refs)
+        assert pages.written is not None
         return pages.written[rows]
 
     def writable_field_generations(self, token: PageWrite, resource: str, refs: StateRefs, field: int) -> Slots:
-        pages = next(pages for pages in self._access_pages(token) if pages.resource == resource)
-        rows = pages.refs.positions(refs)
-        if np.any(rows < 0) or pages.written is None or not pages.written[rows, field].all():
+        pages, rows = self._write_pages(token, resource, refs)
+        assert pages.written is not None
+        if not pages.written[rows, field].all():
             raise ValueError("raw writable access requires ownership of the requested field")
         return pages.generations[rows, field]
 
@@ -714,8 +691,9 @@ class PageBundleArena:
         ((root, writable),) = self._held_roots((token,), token.after_refs.take((root_index,)))
         if writable is None or field not in writable:
             raise ValueError("raw writable access requires ownership of the requested field")
+        if token.reuse is not None:
+            token.reuse.check_raw_slots(root.resource, field, root.slots[field : field + 1])
         if token.deferred is not None:
-            token.deferred.check_raw_slots(root.resource, field, root.slots[field : field + 1])
             self.materialize(token)
         return self.pools[root.resource].tensor(field, root.pages[field])
 
@@ -751,14 +729,14 @@ class PageBundleArena:
 
     def materialize(self, token: PageWrite, selected: tuple[str, int, Slots] | None = None) -> None:
         """Raw private readers and publication require a value even for unvisited targets."""
-        self._issued_write(token)
+        self._issued(token)
         if token.deferred is not None:
-            with self._scope(token.stream), torch.no_grad():
+            with stream_scope(token.stream), torch.no_grad():
                 token.deferred.materialize(self.fill_versions, selected)
 
     def publish(self, token: PageWrite) -> PagePublication:
         self.materialize(token)
-        with self._scope(token.stream):
+        with stream_scope(token.stream):
             for (resource, field, slot), value in self._initializers.get(token.operation_id, {}).items():
                 entries = self.pools[resource].sparse_entries[field]
                 if bool(torch.count_nonzero(value)):
@@ -766,44 +744,38 @@ class PageBundleArena:
                 else:
                     entries.init_zero_slots((slot,))
         self._initializers.pop(token.operation_id, None)
-        completion = self._record(token.stream)
-        completed = self._events.completed()
-        retained = self._ledger.publish(token.operation_id, self._events.add(completion), completed, False)
-        self.pin_revision += 1
-        self._events.retain(retained)
-        self._reclaim_sparse_pages()
-        if token.deferred is not None:
-            token.deferred.abort_callbacks.clear()
+        completion = self._finish_write(token, abort=False)
         return PagePublication(token.operation_id, token.before_refs, token.after_refs, completion)
 
     def abort(self, token: PageWrite) -> None:
         """End logical ownership now; future physical reuse waits for the queued writes."""
-        self._issued_write(token)
+        self._issued(token)
         self._initializers.pop(token.operation_id, None)
-        if token.deferred is not None:
-            with self._scope(token.stream), torch.no_grad():
-                for callback in reversed(token.deferred.abort_callbacks):
+        if token.reuse is not None:
+            with stream_scope(token.stream), torch.no_grad():
+                for callback in reversed(token.reuse.abort_callbacks):
                     callback()
+        self._finish_write(token, abort=True)
+
+    def _finish_write(self, token: PageWrite, *, abort: bool) -> torch.cuda.Event | None:
         completion = self._record(token.stream)
         completed = self._events.completed()
-        retained = self._ledger.publish(token.operation_id, self._events.add(completion), completed, True)
-        self.pin_revision += 1
-        self._events.retain(retained)
-        self._reclaim_sparse_pages()
-        if token.deferred is not None:
-            token.deferred.abort_callbacks.clear()
+        retained = self._ledger.publish(token.operation_id, self._events.add(completion), completed, abort)
+        self._release_events(retained)
+        if token.reuse is not None:
+            token.reuse.abort_callbacks.clear()
+        return completion
 
     def pin_exact(self, refs: StateRefs, stream: torch.cuda.Stream | None = None) -> PagePin:
         self._require_stream(stream)
         pin_id, waits = self._ledger.pin_exact(_ref_columns(refs), _stream_id(stream))
         self._events.order(waits, stream)
-        token = PagePin(pin_id, refs, stream)
-        return token
+        return PagePin(pin_id, refs, stream)
 
     def move_pin(self, pin: PagePin, stream: torch.cuda.Stream) -> PagePin:
         """Transfer an exact hold to a stream ordered after the prior reader, retaining remote readers."""
         self._require_stream(stream)
-        self._issued_pin(pin)
+        self._issued(pin)
         if pin.stream is not None and pin.stream != stream:
             stream.wait_stream(pin.stream)
         moved = PagePin(pin.pin_id, pin.refs, stream)
@@ -817,15 +789,15 @@ class PageBundleArena:
         Native consumers must not mutate this alias. Private writes use write_field;
         owned exports use snapshot. The original pin owns completion and reclamation.
         """
-        (root,) = self._held_fields(pin, StateRefs.of((ref,)), (field,))
-        with self._scope(pin.stream):
-            return self.pools[root.resource].tensor(field, root.pages[field], writable=False).detach()
+        return self._pinned_field(pin, ref, field)[1]
+
+    def _pinned_field(self, pin: PagePin, ref: StateRef, field: LayoutFieldId) -> tuple[PageBundle, torch.Tensor]:
+        ((root, _),) = self._held_roots((pin,), StateRefs.of((ref,)))
+        with stream_scope(pin.stream):
+            return root, self.pools[root.resource].tensor(field, root.pages[field], writable=False).detach()
 
     def _access_pages(self, access: PagePin | PageWrite, refs: StateRefs | None = None) -> tuple[_Pages, ...]:
-        if isinstance(access, PagePin):
-            self._issued_pin(access)
-        else:
-            self._issued_write(access)
+        self._issued(access)
         return self._pages(
             self._ledger.access_pages(
                 _access_id(access), _stream_id(access.stream), None if refs is None else _ref_columns(refs)
@@ -891,19 +863,11 @@ class PageBundleArena:
 
     @staticmethod
     def _check_raw_root(token: PageWrite, root: PageBundle, writable: frozenset[int] | None) -> None:
-        if token.deferred is not None:
+        if token.reuse is not None:
             for field in range(len(root.slots)):
-                token.deferred.check_raw_slots(root.resource, field, root.slots[field : field + 1])
+                token.reuse.check_raw_slots(root.resource, field, root.slots[field : field + 1])
         if writable is None or len(writable) != len(root.slots):
             raise ValueError("raw writable roots require ownership of every field")
-
-    def _root_views(self, root: PageBundle, writable: frozenset[int] | None) -> tuple[torch.Tensor, ...]:
-        self._require_live()
-        pools = self.pools[root.resource]
-        assert writable is None or len(writable) == len(root.slots)
-        if writable is None:
-            return tuple(view.detach() for view in pools.views(root.slots, root.generations, writable=False))
-        return pools.views(root.slots, root.generations)
 
     def borrow_roots(
         self, access: tuple[PagePin | PageWrite, ...], refs: StateRefs
@@ -918,8 +882,10 @@ class PageBundleArena:
         for token, (root, writable) in zip(access, held, strict=True):
             if isinstance(token, PageWrite):
                 self._check_raw_root(token, root, writable)
-            with self._scope(token.stream):
-                views.append(self._root_views(root, writable))
+            with stream_scope(token.stream):
+                pools = self.pools[root.resource]
+                fields = pools.views(root.slots, root.generations, writable=writable is not None)
+                views.append(fields if writable is not None else tuple(view.detach() for view in fields))
         return tuple(views)
 
     def field_pool(self, resource: str, field: LayoutFieldId) -> torch.Tensor:
@@ -932,53 +898,33 @@ class PageBundleArena:
         """The field pool and each selected exact-version slot."""
         return self.lazy_roots(access, np.arange(len(access), dtype=np.int64), refs).field_slots(field, inspect=True)
 
-    def _held_fields(
-        self, access: PagePin | PageWrite, refs: StateRefs, fields: tuple[LayoutFieldId, ...]
-    ) -> tuple[PageBundle, ...]:
-        held = self._held_roots((access,) * len(refs), refs)
-        assert all(writable is None or set(fields) <= writable for _, writable in held)
-        roots = tuple(root for root, _ in held)
-        return roots
-
     def send_field(
         self, pin: PagePin, ref: StateRef, field: LayoutFieldId, connection: Connection, peer_pid: int
     ) -> PageFieldTransfer:
         """Export over a dedicated channel; the original pin owns remote completion."""
-        value = self.borrow_field(pin, ref, field)
-        (root,) = self._held_fields(pin, StateRefs.of((ref,)), (field,))
-        descriptor, completion = self._export(root, field, value, pin.pin_id, connection, pin.stream)
-        self._remote_reads.setdefault(pin.pin_id, []).append(completion)
-        # Retain completion before sending: even a partial send may expose the mapping.
-        connection.send_bytes(encode_boundary(descriptor).encode())
-        return descriptor
-
-    def _export(
-        self,
-        root: PageBundle,
-        field: LayoutFieldId,
-        value: torch.Tensor,
-        owner_id: int,
-        connection: Connection,
-        stream: torch.cuda.Stream | None,
-    ) -> tuple[PageFieldTransfer, RemoteCompletion]:
-        assert stream is not None
+        root, value = self._pinned_field(pin, ref, field)
+        assert pin.stream is not None
         descriptor = PageFieldTransfer(
             self.plan_digest,
-            owner_id,
+            pin.pin_id,
             root.ref,
             root.resource,
             field,
             root.pages[field],
             int(value.storage_offset()),
-            CudaIpcStorage.export(value, stream) if value.numel() else None,
+            CudaIpcStorage.export(value, pin.stream) if value.numel() else None,
         )
-        return descriptor, RemoteCompletion(connection, encode_boundary(descriptor).encode())
+        payload = encode_boundary(descriptor).encode()
+        self._remote_reads.setdefault(pin.pin_id, []).append(RemoteCompletion(connection, payload))
+        # Retain completion before sending: even a partial send may expose the mapping.
+        connection.send_bytes(payload)
+        return descriptor
 
     def snapshot(self, pin: PagePin, ref: StateRef) -> tuple[torch.Tensor, ...]:
         """Clone a pinned version in its declared placement, ready on the caller's stream."""
         ((root, _),) = self._held_roots((pin,), StateRefs.of((ref,)))
         pools = self.pools[root.resource]
-        with self._scope(pin.stream):
+        with stream_scope(pin.stream):
             views = pools.views(root.slots, root.generations, host=True, writable=False)
             if pin.stream is not None and any(value.device.type == "cpu" for value in views):
                 pin.stream.synchronize()
@@ -1010,7 +956,7 @@ class PageBundleArena:
         return tuple(result)
 
     def release_pin(self, pin: PagePin) -> PageRelease:
-        self._issued_pin(pin)
+        self._issued(pin)
         remote = tuple(self._remote_reads.get(pin.pin_id, ()))
         completion = self._record(pin.stream)
         completed = self._events.completed()
@@ -1021,9 +967,7 @@ class PageBundleArena:
             _stream_id(pin.stream),
             completed,
         )
-        self.pin_revision += 1
-        self._events.retain(retained)
-        self._reclaim_sparse_pages()
+        self._release_events(retained)
         receipt = PageRelease(release_id, pin, completion, remote)
         self._remote_reads.pop(pin.pin_id, None)
         if remote:
@@ -1059,25 +1003,24 @@ class PageBundleArena:
             elif not all(read.query() for read in receipt.remote_reads):
                 continue
             retained = self._ledger.complete_release(receipt.release_id, self._events.completed())
-            self.pin_revision += 1
-            self._events.retain(retained)
-            self._reclaim_sparse_pages()
+            self._release_events(retained)
             del self.pending_releases[receipt]
         for pools in self._indirect_pools:
             for entries in pools.sparse_entries.values():
                 entries.collect_completed(wait=wait)
 
+    def _release_events(self, retained: Slots) -> None:
+        self.pin_revision += 1
+        self._events.retain(retained)
+        self._reclaim_sparse_pages()
+
     def _reclaim_sparse_pages(self) -> None:
         for pools in self._indirect_pools:
             pools.reclaim(self._events)
 
-    def _issued_write(self, token: PageWrite) -> None:
+    def _issued(self, token: PagePin | PageWrite) -> None:
         self._require_live()
-        assert self._ledger.valid_access(-token.operation_id, _stream_id(token.stream))
-
-    def _issued_pin(self, pin: PagePin) -> None:
-        self._require_live()
-        assert self._ledger.valid_access(pin.pin_id, _stream_id(pin.stream))
+        assert self._ledger.valid_access(_access_id(token), _stream_id(token.stream))
 
     def _require_live(self) -> None:
         if self._poisoned:
@@ -1098,20 +1041,12 @@ class PageBundleArena:
             self._storage_streams[stream.cuda_stream] = stream
 
     def _record(self, stream: torch.cuda.Stream | None) -> torch.cuda.Event | None:
-        if stream is None:
-            return None
         try:
-            event = torch.cuda.Event(blocking=False)
-            event.record(stream)
-            return event
+            return record_event(stream)
         except Exception:
             self._poisoned = True
             self.pin_revision += 1
             raise
-
-    @staticmethod
-    def _scope(stream: torch.cuda.Stream | None) -> AbstractContextManager[None]:
-        return nullcontext() if stream is None else torch.cuda.stream(stream)
 
     @staticmethod
     def _order(event: torch.cuda.Event | None, stream: torch.cuda.Stream | None) -> None:

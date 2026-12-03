@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -558,7 +559,7 @@ class ProjectionTask:
         )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class OverlayTransition:
     """One overlay task's mathematics: groups operands per target and phase, runs each group and reports the
     residuals, the changed states and device counters.
@@ -583,7 +584,7 @@ class OverlayTransition:
     keys: tuple[RequestKeyField, ...] = (RequestKeyField.REQUEST_ID,)
     custom_forward: bool = False
 
-    @property
+    @cached_property
     def write_contract(self) -> WriteContract:
         """Lower argument names to physical fields; custom forwards still borrow whole private roots."""
         if self.chunk is None or self.custom_forward:

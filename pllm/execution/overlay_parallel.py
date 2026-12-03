@@ -14,7 +14,7 @@ import torch
 from torch._ops import OpOverload
 from torch.fx import Node
 from torch.fx.experimental.proxy_tensor import make_fx
-from torch.fx.node import Argument, map_arg
+from torch.fx.node import Argument, Target, map_arg
 from torch.utils._pytree import tree_flatten, tree_leaves
 
 from pllm.contracts.parameter_overlay import ParameterOverlayOperator, ProjectionDelta
@@ -51,18 +51,14 @@ _SIZES_AT_ZERO = {"ones", "zeros", "full"}
 _SIZES_AT_ONE = {"view", "_unsafe_view", "reshape", "expand", "new_full", "new_ones", "new_zeros"}
 
 
+def _op_name(op: Target) -> str:
+    label = str(op)
+    return label.split(".")[1] if isinstance(op, OpOverload) and label.startswith("aten.") else ""
+
+
 def _shape_factory(node: Node) -> bool:
     """Factories borrow shape/device metadata without consuming the source's values."""
-    return str(node.target).startswith(
-        (
-            "aten.new_full.",
-            "aten.new_ones.",
-            "aten.new_zeros.",
-            "aten.zeros_like.",
-            "aten.ones_like.",
-            "aten.full_like.",
-        )
-    )
+    return _op_name(node.target) in {"new_full", "new_ones", "new_zeros", "zeros_like", "ones_like", "full_like"}
 
 
 def _value_nodes(nodes: tuple[Node, ...]) -> set[Node]:
@@ -85,14 +81,12 @@ def _narrows_float(source: torch.Tensor, result: torch.Tensor) -> bool:
 def _preserves_partial_precision(
     node: Node, tensor_inputs: tuple[Node, ...], input_roles: tuple[ShardRole, ...]
 ) -> bool:
-    op, result = node.target, node.meta.get("val")
-    if not isinstance(op, OpOverload) or op._schema.is_mutable:  # pyright: ignore[reportPrivateUsage]
-        return False
+    result = node.meta.get("val")
     if not isinstance(result, torch.Tensor) or not result.is_floating_point():
         return False
     for node, role in zip(tensor_inputs, input_roles, strict=True):
         source: torch.Tensor = node.meta["val"]
-        if role == "partial" and (not source.is_floating_point() or _narrows_float(source, result)):
+        if role is not None and (not source.is_floating_point() or _narrows_float(source, result)):
             return False
     return True
 
@@ -105,26 +99,22 @@ def _partial_role(name: str, a: Node, roles: Mapping[Node, ShardRole]) -> Litera
         for arg in tree_leaves((a.args, a.kwargs))
         if isinstance(arg, Node) and isinstance(arg.meta.get("val"), torch.Tensor)
     )
-    input_roles: tuple[ShardRole, ...] = tuple(roles.get(node) for node in tensor_inputs)
+    input_roles: tuple[ShardRole, ...] = tuple(roles[node] for node in tensor_inputs)
     if not _preserves_partial_precision(a, tensor_inputs, input_roles):
         return None
-    result: torch.Tensor = a.meta["val"]
     if name in ("mm", "bmm") and len(tensor_inputs) == 2:
         lhs, rhs = (node.meta["val"] for node in tensor_inputs)
         if input_roles == (lhs.ndim - 1, rhs.ndim - 2):
-            precise = all(value.is_floating_point() and not _narrows_float(value, result) for value in (lhs, rhs))
-            return "partial" if precise else None
+            return "partial"
         return "partial" if input_roles in (("partial", None), (None, "partial")) else None
     if name == "sum" and len(tensor_inputs) == 1 and isinstance(input_roles[0], int):
         val: torch.Tensor = tensor_inputs[0].meta["val"]
-        if not val.is_floating_point() or _narrows_float(val, result):
-            return None
         axes = _selected_dimensions(a, val.ndim) or range(val.ndim)
         return "partial" if input_roles[0] in axes else None
     if "partial" not in input_roles or any(isinstance(role, int) for role in input_roles):
         return None
     if name in ("add", "sub"):
-        linear = len(a.args) >= 2 and input_roles == ("partial", "partial")
+        linear = input_roles == ("partial", "partial")
     elif name == "mul":
         linear = input_roles.count("partial") == 1
     elif name == "div":
@@ -152,7 +142,7 @@ def _check_arguments(a: Node, b: Node, correspondence: Mapping[Node, Node], size
     if _same_arguments(args, b.args):
         return
     label = str(a.target)
-    name = label.split(".")[1] if isinstance(a.target, OpOverload) else ""
+    name = _op_name(a.target)
     if name not in _SIZES_AT_ZERO | _SIZES_AT_ONE:
         raise _reject(label)
     index = int(name in _SIZES_AT_ONE)
@@ -209,14 +199,12 @@ def _tuple_roles(node: Node, axes: tuple[int | None, ...], roles: Mapping[Node, 
         if any(axis is not None for axis in axes):
             raise _reject(label)
         return axes
-    name = label.split(".")[1] if isinstance(op, OpOverload) else ""
+    name = _op_name(op)
     source = inputs[0]
     role = roles[source]
     if role is None or any(roles[extra] is not None for extra in inputs[1:]):
         raise _reject(label)
     if role == "partial":
-        if not isinstance(op, OpOverload) or op._schema.is_mutable:  # pyright: ignore[reportPrivateUsage]
-            raise _reject(label)
         if name in _PARTITIONS and all(axis is None for axis in axes):
             return tuple("partial" for _ in axes)
         raise _reject(label)
@@ -255,20 +243,21 @@ def _tensor_role(
         if any(isinstance(arg, Node) and roles[arg] is not None for arg in tree_leaves((a.args[1:], a.kwargs))):
             raise _reject(label)
         return axis
-    if any(node not in roles for node in a.all_input_nodes):
-        raise _reject(label)
-    inputs = tuple(node for node in a.all_input_nodes if roles.get(node) is not None)
+    try:
+        inputs = tuple(node for node in a.all_input_nodes if roles[node] is not None)
+    except KeyError as error:
+        raise _reject(label) from error
     if not inputs and axis is None:
         return axis
-    if not isinstance(op, OpOverload):
+    if not isinstance(op, OpOverload) or (axis is None and op._schema.is_mutable):  # pyright: ignore[reportPrivateUsage]
         raise _reject(label)
-    name = label.split(".")[1]
+    name = _op_name(a.target)
     if axis is None:
         partial_role = _partial_role(name, a, roles)
         if partial_role is None:
             raise _reject(label)
         return partial_role
-    if any(roles.get(node) == "partial" for node in inputs):
+    if any(roles[node] == "partial" for node in inputs):
         raise _reject(label)
     if name in ("view", "_unsafe_view", "reshape"):
         source = inputs[0] if inputs else None
@@ -282,7 +271,7 @@ def _tensor_role(
     elif name == "expand":
         # Autograd broadcasts replicated output gradients over each rank's output slice.
         source = a.all_input_nodes[0]
-        source_axis = roles.get(source)
+        source_axis = roles[source]
         if isinstance(source_axis, int):
             source_value: torch.Tensor = source.meta["val"]
             if axis != source_axis + value.ndim - source_value.ndim:

@@ -101,7 +101,7 @@ impl Table {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Pages {
     resource: usize,
     refs: Vec<StateRef>,
@@ -116,6 +116,10 @@ struct Pages {
 }
 
 impl Pages {
+    fn holds_slot(&self, row: usize, resource: usize, field: usize, slot: i64) -> bool {
+        self.resource == resource && self.held[field] && self.slots[row * self.held.len() + field] == slot
+    }
+
     fn hold(&self, table: &mut Table, pool: &mut Pool) {
         pool.hold(&self.slots, &self.held);
         for &row in &self.rows {
@@ -145,12 +149,7 @@ impl Pages {
 struct Write {
     targets: Vec<Pages>,
     sources: Vec<Pages>,
-}
-
-fn reused_slot(src: &Pages, dst: &Pages, row_idx: usize, field: usize, width: usize) -> Option<i64> {
-    let idx = row_idx * width + field;
-    let written = dst.written.as_ref()?;
-    (written[idx] && src.slots[idx] == dst.slots[idx]).then_some(src.slots[idx])
+    reused: Vec<(usize, usize, usize, i64)>,
 }
 
 struct Pin {
@@ -177,6 +176,7 @@ struct Prepared {
     waits: Vec<i64>,
 }
 
+#[derive(Default)]
 struct Arena {
     tables: Vec<Table>,
     writes: BTreeMap<i64, Write>,
@@ -187,9 +187,21 @@ struct Arena {
     next_pin: i64,
     next_release: i64,
     admission_failures: usize,
+    reused_slot_count: usize,
 }
 
 impl Arena {
+    fn new(tables: Vec<Table>) -> Self {
+        Self {
+            tables,
+            next_lineage: 1,
+            next_operation: 1,
+            next_pin: 1,
+            next_release: 1,
+            ..Self::default()
+        }
+    }
+
     fn held_pages(&self) -> impl Iterator<Item = &Pages> {
         self.pins
             .values()
@@ -203,76 +215,60 @@ impl Arena {
             .iter()
             .enumerate()
             .filter_map(|(resource, table)| {
-                let indices: Vec<_> = (0..refs.layouts.len())
-                    .filter(|&i| {
-                        refs.layouts[i] == table.layout
-                            && table.row_of.contains_key(&refs.lineages[i])
-                    })
-                    .collect();
-                if indices.is_empty() {
-                    return None;
-                }
-                let mut group = Pages {
-                    resource,
-                    refs: Vec::new(),
-                    rows: Vec::new(),
-                    slots: Vec::new(),
-                    generations: Vec::new(),
-                    readiness: Vec::new(),
-                    mutated: Vec::new(),
-                    written: None,
-                    held: vec![true; table.pinned.len()],
-                };
-                for index in indices {
-                    self.select_ref(&mut group, table, refs, index, latest);
-                }
-                Some(group)
+                let rows = (0..refs.layouts.len()).filter_map(|i| {
+                    let state = refs.get(i);
+                    let &row = table.row_of.get(&state.lineage)?;
+                    (state.layout == table.layout).then(|| (state, refs.rows.map_or(row, |rows| rows[i] as usize)))
+                });
+                self.select_rows(resource, rows, latest)
             })
             .collect()
     }
 
-    fn select_ref(
+    fn select_rows(
         &self,
-        group: &mut Pages,
-        table: &Table,
-        refs: &Refs<'_>,
-        index: usize,
+        resource: usize,
+        rows: impl Iterator<Item = (StateRef, usize)>,
         latest: bool,
-    ) {
-        let state = refs.get(index);
-        let row = refs
-            .rows
-            .map_or_else(|| table.row_of[&state.lineage], |rows| rows[index] as usize);
-        let entry = &table.rows[row];
-        assert!(entry.status == 2 && entry.lineage == state.lineage);
-        group.refs.push(state);
-        group.rows.push(row);
-        if entry.version == state.version {
-            group.slots.extend_from_slice(&entry.slots);
-            group.generations.extend_from_slice(&entry.generations);
-            group.readiness.push(entry.readiness);
-            group.mutated.push(false);
-        } else {
-            assert!(!latest);
-            let (held, position) = self
-                .held_pages()
-                .filter(|p| p.resource == group.resource)
-                .find_map(|p| p.refs.iter().position(|r| *r == state).map(|i| (p, i)))
-                .expect("retain each lagged version until its reader is pinned");
-            let width = entry.slots.len();
-            group
-                .slots
-                .extend_from_slice(&held.slots[position * width..(position + 1) * width]);
-            group
-                .generations
-                .extend_from_slice(&held.generations[position * width..(position + 1) * width]);
-            group
-                .readiness
-                .push(held.readiness.get(position).copied().unwrap_or(0));
-            group
-                .mutated
-                .push(held.mutated.get(position).copied().unwrap_or(false));
+    ) -> Option<Pages> {
+        let table = &self.tables[resource];
+        let mut group = Pages {
+            resource,
+            ..Pages::default()
+        };
+        for (state, row) in rows {
+            let entry = &table.rows[row];
+            assert!(entry.status == 2 && entry.lineage == state.lineage);
+            group.refs.push(state);
+            group.rows.push(row);
+            if entry.version == state.version {
+                group.slots.extend_from_slice(&entry.slots);
+                group.generations.extend_from_slice(&entry.generations);
+                group.readiness.push(entry.readiness);
+                group.mutated.push(false);
+            } else {
+                assert!(!latest);
+                let (held, position) = self
+                    .held_pages()
+                    .filter(|p| p.resource == group.resource)
+                    .find_map(|p| p.refs.iter().position(|r| *r == state).map(|i| (p, i)))
+                    .expect("retain each lagged version until its reader is pinned");
+                let width = entry.slots.len();
+                group
+                    .slots
+                    .extend_from_slice(&held.slots[position * width..(position + 1) * width]);
+                group
+                    .generations
+                    .extend_from_slice(&held.generations[position * width..(position + 1) * width]);
+                group.readiness.push(held.readiness.get(position).copied().unwrap_or(0));
+                group.mutated.push(held.mutated.get(position).copied().unwrap_or(false));
+            }
         }
+        if group.rows.is_empty() {
+            return None;
+        }
+        group.held = vec![true; table.pinned.len()];
+        Some(group)
     }
 
     fn events(&self, pools: &[&mut Pool]) -> Vec<i64> {
@@ -335,6 +331,7 @@ impl Arena {
             Write {
                 targets: groups,
                 sources: Vec::new(),
+                reused: Vec::new(),
             },
             columns,
             None,
@@ -389,35 +386,15 @@ impl Arena {
         Ok(())
     }
 
-    fn owner_pin_hold(&self, owner_pin: Option<i64>, resource: usize, field: usize, slot: i64) -> i64 {
+    fn can_reuse_in_place(&self, pool: &Pool, owner_pin: Option<i64>, resource: usize, field: usize, slot: i64) -> bool {
+        let holders = pool.holder_count(field, slot as usize);
         let Some(pin) = owner_pin.and_then(|id| self.pins.get(&id)) else {
-            return 0;
+            return holders == 1;
         };
-        let mut count = 0i64;
-        for group in &pin.pages {
-            if group.resource != resource || !group.held[field] {
-                continue;
-            }
-            let width = group.held.len();
-            for row in 0..group.rows.len() {
-                if group.slots[row * width + field] == slot {
-                    count += 1;
-                }
-            }
-        }
-        count
-    }
-
-    fn can_reuse_in_place(
-        &self,
-        pool: &Pool,
-        owner_pin: Option<i64>,
-        resource: usize,
-        field: usize,
-        slot: i64,
-    ) -> bool {
-        let own = self.owner_pin_hold(owner_pin, resource, field, slot);
-        own <= 1 && pool.holder_count(field, slot as usize) == 1 + own
+        let own: usize = pin.pages.iter().map(|group| {
+            (0..group.rows.len()).filter(|&row| group.holds_slot(row, resource, field, slot)).count()
+        }).sum();
+        own <= 1 && holders == 1 + own as i64
     }
 
     fn prepare_transition(
@@ -462,12 +439,14 @@ impl Arena {
         }
         let mut targets = Vec::new();
         let mut waits = Vec::new();
+        let mut reused = Vec::new();
         for ((group, mask), reusable) in sources.iter().zip(masks).zip(reusables) {
             let resource = group.resource;
             targets.push(transition_pages(
                 group,
                 mask,
                 &reusable,
+                &mut reused,
                 &mut self.tables[resource],
                 pools[resource],
                 &mut waits,
@@ -480,7 +459,16 @@ impl Arena {
             })
             .collect();
         let columns = ref_columns(&after, &targets);
-        Ok(self.prepare(Write { targets, sources }, columns, copy_fields, waits))
+        Ok(self.prepare(
+            Write {
+                targets,
+                sources,
+                reused,
+            },
+            columns,
+            copy_fields,
+            waits,
+        ))
     }
 
     fn write_masks(
@@ -522,6 +510,7 @@ impl Arena {
         let copies = copy_descriptors(&write, copy_fields);
         let id = self.next_operation;
         self.next_operation += 1;
+        self.reused_slot_count += write.reused.len();
         self.writes.insert(id, write);
         Prepared {
             id,
@@ -544,34 +533,24 @@ impl Arena {
             .flat_map(|pin| &mut pin.pages)
             .chain(self.releases.values_mut().flat_map(|rel| &mut rel.pages))
         {
-            if group.resource != resource || !group.held[field] {
-                continue;
-            }
-            let width = group.held.len();
             for pos in 0..group.refs.len() {
-                if group.slots[pos * width + field] == slot {
+                if group.holds_slot(pos, resource, field, slot) {
                     apply(group, pos);
                 }
             }
         }
     }
 
+    fn take_write(&mut self, id: i64) -> Write {
+        let write = self.writes.remove(&id).expect("finish each issued write once");
+        self.reused_slot_count -= write.reused.len();
+        write
+    }
+
     fn publish(&mut self, pools: &mut [&mut Pool], id: i64, completion: i64) {
-        let write = self
-            .writes
-            .remove(&id)
-            .expect("publish each issued write once");
-        for (src, dst) in write.sources.iter().zip(&write.targets) {
-            let width = pools[src.resource].width;
-            for i in 0..src.rows.len() {
-                for field in 0..width {
-                    if let Some(slot) = reused_slot(src, dst, i, field, width) {
-                        self.for_held_slot_mut(src.resource, field, slot, |group, pos| {
-                            group.mutated[pos] = true;
-                        });
-                    }
-                }
-            }
+        let write = self.take_write(id);
+        for &(resource, _, field, slot) in &write.reused {
+            self.for_held_slot_mut(resource, field, slot, |group, pos| group.mutated[pos] = true);
         }
         for target in &write.targets {
             let table = &mut self.tables[target.resource];
@@ -587,42 +566,18 @@ impl Arena {
                 entry.writing = false;
             }
         }
-        for group in write
-            .targets
-            .iter()
-            .chain(&write.sources)
-            .chain(&write.sources)
-        {
-            group.release(
-                &mut self.tables[group.resource],
-                pools[group.resource],
-                completion,
-            );
-        }
+        self.release_pages(pools, &write.targets, completion);
+        // Drop both the transition's source hold and the previous published version.
+        self.release_pages(pools, &write.sources, completion);
+        self.release_pages(pools, &write.sources, completion);
     }
 
     fn abort(&mut self, pools: &mut [&mut Pool], id: i64, completion: i64) {
-        let write = self
-            .writes
-            .remove(&id)
-            .expect("abort each issued write once");
+        let write = self.take_write(id);
         if completion != 0 {
-            for (src, dst) in write.sources.iter().zip(&write.targets) {
-                let width = pools[src.resource].width;
-                for (i, &row) in src.rows.iter().enumerate() {
-                    let mut any_reused = false;
-                    for field in 0..width {
-                        if let Some(slot) = reused_slot(src, dst, i, field, width) {
-                            any_reused = true;
-                            self.for_held_slot_mut(src.resource, field, slot, |group, pos| {
-                                group.readiness[pos] = completion;
-                            });
-                        }
-                    }
-                    if any_reused {
-                        self.tables[src.resource].rows[row].readiness = completion;
-                    }
-                }
+            for &(resource, row, field, slot) in &write.reused {
+                self.tables[resource].rows[row].readiness = completion;
+                self.for_held_slot_mut(resource, field, slot, |group, pos| group.readiness[pos] = completion);
             }
         }
         for group in write.targets.iter().chain(&write.sources) {
@@ -637,35 +592,28 @@ impl Arena {
         }
     }
 
-    fn has_in_place_write(&self, resource: usize, slot: i64, field: usize) -> bool {
-        self.writes.values().any(|write| {
-            write.sources.iter().zip(&write.targets).any(|(src, dst)| {
-                src.resource == resource && (0..src.rows.len()).any(|pos| {
-                    reused_slot(src, dst, pos, field, src.held.len()) == Some(slot)
-                })
-            })
-        })
-    }
-
     fn check_exact_row(&self, group: &Pages, pos: usize) -> PyResult<()> {
         if group.mutated[pos] {
             return Err(PyRuntimeError::new_err(
                 "cannot read an earlier version whose slot was reused in place",
             ));
         }
+        if self.reused_slot_count == 0 {
+            return Ok(());
+        }
         let table = &self.tables[group.resource];
         let row = &table.rows[group.rows[pos]];
         // A historical pin can still hold a slot now owned by a different lineage.
-        if !self.writes.is_empty()
-            && (row.writing || row.status != 2 || row.version != group.refs[pos].version)
-            && table.pinned.iter().enumerate().any(|(field, &pinned)| {
-                pinned
-                    && self.has_in_place_write(
-                        group.resource,
-                        group.slots[pos * table.pinned.len() + field],
-                        field,
-                    )
-            })
+        if (row.writing || row.status != 2 || row.version != group.refs[pos].version)
+            && self
+                .writes
+                .values()
+                .flat_map(|write| &write.reused)
+                .any(|&(resource, _, field, slot)| {
+                    resource == group.resource
+                        && table.pinned[field]
+                        && group.slots[pos * table.pinned.len() + field] == slot
+                })
         {
             return Err(PyRuntimeError::new_err(
                 "cannot read a version while an in-place write is modifying its slot",
@@ -738,14 +686,10 @@ impl Arena {
     }
 
     fn valid_access(&self, id: i64, stream: i64) -> bool {
-        if id < 0 {
-            self.writes.contains_key(&-id)
-        } else {
-            self.pins.get(&id).is_some_and(|p| p.stream == stream)
-        }
+        self.issued_pages(id, stream).is_some()
     }
 
-    fn access(&self, id: i64, stream: i64) -> PyResult<&[Pages]> {
+    fn issued_pages(&self, id: i64, stream: i64) -> Option<&[Pages]> {
         if id < 0 {
             self.writes.get(&-id).map(|w| w.targets.as_slice())
         } else {
@@ -754,7 +698,11 @@ impl Arena {
                 .filter(|p| p.stream == stream)
                 .map(|p| p.pages.as_slice())
         }
-        .ok_or_else(|| PyRuntimeError::new_err("page access is no longer valid"))
+    }
+
+    fn access(&self, id: i64, stream: i64) -> PyResult<&[Pages]> {
+        self.issued_pages(id, stream)
+            .ok_or_else(|| PyRuntimeError::new_err("page access is no longer valid"))
     }
 
     fn slots(
@@ -805,6 +753,12 @@ impl Arena {
             slots.extend_from_slice(&group.slots[row * width..(row + 1) * width]);
         }
         Ok((resource.unwrap_or(0), slots))
+    }
+}
+
+fn collect_pools(pools: &mut [&mut Pool], completed: &[i64]) {
+    for pool in pools {
+        pool.collect(completed);
     }
 }
 
@@ -866,6 +820,7 @@ fn transition_pages(
     source: &Pages,
     mask: Vec<bool>,
     reusable: &[bool],
+    reuse_entries: &mut Vec<(usize, usize, usize, i64)>,
     table: &mut Table,
     pool: &mut Pool,
     waits: &mut Vec<i64>,
@@ -876,34 +831,35 @@ fn transition_pages(
         state.version += 1;
     }
     for field in 0..pool.width {
-        // Decide before taking the transition's own source and target holds.
-        let (reused, indices): (Vec<_>, Vec<_>) = (0..source.rows.len())
-            .map(|i| i * pool.width + field)
-            .filter(|&i| mask[i])
-            .partition(|&i| reusable[i]);
-        // The cloned target already has the source slot and generation.
-        let reused_slots: Vec<_> = reused.iter().map(|&i| source.slots[i]).collect();
+        let mut indices = Vec::new();
+        let mut shared = Vec::new();
+        let mut reused_slots = Vec::new();
+        for (row, &arena_row) in source.rows.iter().enumerate() {
+            let i = row * pool.width + field;
+            let slot = source.slots[i];
+            if mask[i] && !reusable[i] {
+                indices.push(i);
+            } else {
+                shared.push(slot);
+                if reusable[i] {
+                    reuse_entries.push((source.resource, arena_row, field, slot));
+                    reused_slots.push(slot);
+                }
+            }
+        }
         waits.extend(pool.slot_events(field, &reused_slots));
-        pool.share(field, &reused_slots);
+        pool.share(field, &shared);
         let (slots, generations, events) = pool.allocate(field, indices.len())?;
         waits.extend(events);
         for ((&index, &slot), &generation) in indices.iter().zip(&slots).zip(&generations) {
             target.slots[index] = slot;
             target.generations[index] = generation;
         }
-        let shared: Vec<_> = (0..source.rows.len())
-            .map(|i| i * pool.width + field)
-            .filter(|&i| !mask[i])
-            .map(|i| source.slots[i])
-            .collect();
-        pool.share(field, &shared);
     }
     target.written = Some(mask);
-    for &row in &source.rows {
-        table.rows[row].owners += 1;
-    }
     source.hold(table, pool);
     for &row in &source.rows {
+        table.rows[row].owners += 1;
         table.rows[row].writing = true;
     }
     Ok(target)
@@ -1045,6 +1001,22 @@ impl PageLedger {
 
 #[pymethods]
 impl PageLedger {
+    fn reuse_sources(&self, operation: i64) -> Vec<(usize, usize, i64, i64)> {
+        let write = &self.arena.writes[&operation];
+        if write.reused.is_empty() {
+            return Vec::new();
+        }
+        let mut sources = Vec::new();
+        for (src, dst) in write.sources.iter().zip(&write.targets) {
+            for (i, &written) in dst.written.as_ref().unwrap().iter().enumerate() {
+                if written {
+                    sources.push((src.resource, i % src.held.len(), dst.slots[i], src.slots[i]));
+                }
+            }
+        }
+        sources
+    }
+
     #[new]
     fn new(
         py: Python<'_>,
@@ -1077,17 +1049,7 @@ impl PageLedger {
             .collect();
         Ok(Self {
             pools,
-            arena: Arena {
-                tables,
-                writes: BTreeMap::new(),
-                pins: BTreeMap::new(),
-                releases: BTreeMap::new(),
-                next_lineage: 1,
-                next_operation: 1,
-                next_pin: 1,
-                next_release: 1,
-                admission_failures: 0,
-            },
+            arena: Arena::new(tables),
         })
     }
 
@@ -1100,9 +1062,7 @@ impl PageLedger {
         let (resources, completed) = (column(&resources)?, column(&completed)?);
         let prepared = self.with_pools(py, |arena, pools| {
             py.allow_threads(|| {
-                for pool in pools.iter_mut() {
-                    pool.collect(completed);
-                }
+                collect_pools(pools, completed);
                 arena.prepare_admission(pools, resources)
             })
         })?;
@@ -1134,9 +1094,7 @@ impl PageLedger {
         let completed = column(&completed)?;
         let prepared = self.with_pools(py, |arena, pools| {
             py.allow_threads(|| {
-                for pool in pools.iter_mut() {
-                    pool.collect(completed);
-                }
+                collect_pools(pools, completed);
                 arena.prepare_transition(pools, &refs, fields, copy_fields, in_place_fields, owner_pin)
             })
         })?;
@@ -1153,9 +1111,7 @@ impl PageLedger {
     ) -> PyResult<Array<'py>> {
         let completed = column(&completed)?;
         let events = self.with_pools(py, |arena, pools| {
-            for pool in pools.iter_mut() {
-                pool.collect(completed);
-            }
+            collect_pools(pools, completed);
             if abort {
                 arena.abort(pools, id, completion);
             } else {
@@ -1190,9 +1146,7 @@ impl PageLedger {
     ) -> PyResult<(i64, Array<'py>)> {
         let completed = column(&completed)?;
         let (id, events) = self.with_pools(py, |arena, pools| {
-            for pool in pools.iter_mut() {
-                pool.collect(completed);
-            }
+            collect_pools(pools, completed);
             let id = arena.release_pin(pools, id, completion, defer, stream);
             (id, arena.events(pools))
         });
@@ -1207,9 +1161,7 @@ impl PageLedger {
     ) -> PyResult<Array<'py>> {
         let completed = column(&completed)?;
         let events = self.with_pools(py, |arena, pools| {
-            for pool in pools.iter_mut() {
-                pool.collect(completed);
-            }
+            collect_pools(pools, completed);
             let release = arena
                 .releases
                 .remove(&id)
@@ -1378,33 +1330,13 @@ impl PageLedger {
                 .iter()
                 .enumerate()
                 .filter_map(|(resource, t)| {
-                    let rows: Vec<_> = t
+                    let rows = t
                         .rows
                         .iter()
                         .enumerate()
                         .filter(|(_, r)| r.status == 2)
-                        .map(|(i, _)| i)
-                        .collect();
-                    if rows.is_empty() {
-                        return None;
-                    }
-                    Some(Pages {
-                        resource,
-                        refs: rows.iter().map(|&r| t.ref_at(r)).collect(),
-                        slots: rows
-                            .iter()
-                            .flat_map(|&r| t.rows[r].slots.iter().copied())
-                            .collect(),
-                        generations: rows
-                            .iter()
-                            .flat_map(|&r| t.rows[r].generations.iter().copied())
-                            .collect(),
-                        readiness: rows.iter().map(|&r| t.rows[r].readiness).collect(),
-                        mutated: vec![false; rows.len()],
-                        rows,
-                        written: None,
-                        held: vec![true; t.pinned.len()],
-                    })
+                        .map(|(row, _)| (t.ref_at(row), row));
+                    self.arena.select_rows(resource, rows, true)
                 })
                 .collect(),
             _ => unreachable!(),
@@ -1440,24 +1372,14 @@ mod tests {
     use super::*;
 
     fn fixture(pinned: bool, capacity: usize) -> (Arena, Pool) {
-        let mut arena = Arena {
-            tables: vec![Table {
-                layout: 0,
-                max_lineages: 2,
-                mutable: false,
-                pinned: vec![pinned],
-                rows: (0..capacity).map(|_| Row::default()).collect(),
-                row_of: HashMap::new(),
-            }],
-            writes: BTreeMap::new(),
-            pins: BTreeMap::new(),
-            releases: BTreeMap::new(),
-            next_lineage: 1,
-            next_operation: 1,
-            next_pin: 1,
-            next_release: 1,
-            admission_failures: 0,
-        };
+        let mut arena = Arena::new(vec![Table {
+            layout: 0,
+            max_lineages: 2,
+            mutable: false,
+            pinned: vec![pinned],
+            rows: (0..capacity).map(|_| Row::default()).collect(),
+            row_of: HashMap::new(),
+        }]);
         let mut pool = Pool::new(vec![capacity]);
         let admission = arena.prepare_admission(&mut [&mut pool], &[0]).unwrap();
         arena.publish(&mut [&mut pool], admission.id, 0);

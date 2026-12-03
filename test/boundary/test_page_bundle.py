@@ -117,7 +117,17 @@ class _TailUpdates:
                 reads, writes = executor.page_slots(0, slots, batch, writable)
                 tile.run((operand,), reads, writes, self.pools, self.stream, batch.overlay_tails(0, len(self.pools)))
             else:
-                executor.serial((operand,), 0, slots, writable, self.pools, batch, tile.plan)
+                executor.serial(
+                    (operand,),
+                    0,
+                    slots,
+                    writable,
+                    self.pools,
+                    batch,
+                    tile.plan,
+                    {},
+                    batch.overlay_tails(0, len(self.pools)),
+                )
         elif writer in ("write_field", "unknown_generation"):
             self.arena.write_field(write, 0, self.field)[1] = 2
         elif writer == "fill_versions":
@@ -239,7 +249,17 @@ def test_repeated_private_serial_update_never_reads_device_count(device_name, mo
     with torch.no_grad(), monkeypatch.context() as guard:
         guard.setattr(torch.Tensor, "item", forbid_read)
         guard.setattr(torch.Tensor, "__bool__", forbid_read)
-        results = OverlayBatch(math).serial((operand,) * 5, 0, slots, writable, updates.pools, batch, plan)
+        results = OverlayBatch(math).serial(
+            (operand,) * 5,
+            0,
+            slots,
+            writable,
+            updates.pools,
+            batch,
+            plan,
+            {},
+            batch.overlay_tails(0, len(updates.pools)),
+        )
     assert [int(result.trained_rows) for result in results] == [0, 0, 0, 4, 0]
     carry = updates.pools[0][slots[0, 0]]
     expected = carry.new_full(carry.shape, 4 * 1e-3)
@@ -298,7 +318,7 @@ def test_snapshot_waits_for_mapped_host_views_before_cloning(monkeypatch) -> Non
     value = arena.borrow_field(pin, refs[0], F0)
     stream = Mock(cuda_stream=0)
     stream.synchronize.side_effect = lambda: value.fill_(7)
-    monkeypatch.setattr(arena, "_scope", lambda _: nullcontext())
+    monkeypatch.setattr("pllm.execution.ptts.page_bundle.stream_scope", lambda _: nullcontext())
     snapshot = arena.snapshot(replace(pin, stream=stream), refs[0])
     stream.synchronize.assert_called_once_with()
     torch.testing.assert_close(snapshot[0], torch.full_like(value, 7))

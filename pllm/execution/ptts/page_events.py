@@ -3,11 +3,25 @@
 Polling never waits; consumers order reuse dependencies on their own stream.
 """
 
+from contextlib import AbstractContextManager, nullcontext
+
 import numpy as np
 import numpy.typing as npt
 import torch
 
 Slots = npt.NDArray[np.int64]
+
+
+def stream_scope(stream: torch.cuda.Stream | None) -> AbstractContextManager[None]:
+    return nullcontext() if stream is None else torch.cuda.stream(stream)
+
+
+def record_event(stream: torch.cuda.Stream | None) -> torch.cuda.Event | None:
+    if stream is None:
+        return None
+    event = torch.cuda.Event()
+    event.record(stream)
+    return event
 
 
 class PageEvents:
