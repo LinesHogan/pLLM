@@ -28,7 +28,7 @@ def eager_reasons(config: ModelConfig, requirements: BackendRequirements) -> Ite
 def admit_workload(config: ModelConfig, requirements: BackendRequirements) -> str:
     """Reject unsupported engine settings and return the model forward eager reason."""
     compat.admit_parallel(config, requirements)
-    if config.enable_prefix_caching:
+    if config.enable_prefix_caching or config.kv_offload is not None:
         requirements.check_prefix_cache()
     if any(layout.keep != "all" for layout in requirements.kv_layouts) and (
         requirements.custom_forward or requirements.position_states

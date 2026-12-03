@@ -245,6 +245,16 @@ def _patch_affine_out_into_kernel(
     tl.store(dst_ptrs, h + delta, mask=mask)
 
 
+def affine_patch_delta(
+    hidden: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, rotation: torch.Tensor
+) -> torch.Tensor:
+    """Evaluate shared or row-specific affine edits in the hidden tensor's dtype."""
+    rows = hidden.unsqueeze(-2)
+    w, b, r = (field.to(hidden.dtype) for field in (weight, bias, rotation))
+    coeff = rows @ w.transpose(-1, -2) + b.unsqueeze(-2) - rows @ r
+    return (coeff @ r.transpose(-1, -2)).squeeze(-2)
+
+
 @torch.library.custom_op("pllm::masked_patch_affine_into", mutates_args=("target", "coeff"))
 def masked_patch_affine_into(
     target: torch.Tensor,
@@ -263,12 +273,12 @@ def masked_patch_affine_into(
         mask = table[0, :rows].bool()
         if not target.is_cuda and not bool(mask.any()):
             return
-        w = weight_pool.index_select(0, table[1, :rows]).to(target.dtype)
-        b = bias_pool.index_select(0, table[2, :rows]).to(target.dtype)
-        r = rot_pool.index_select(0, table[3, :rows]).to(target.dtype)
-        h_row = target.unsqueeze(-2)
-        c = h_row @ w.transpose(-1, -2) + b.unsqueeze(-2) - h_row @ r
-        delta = (c @ r.transpose(-1, -2)).squeeze(-2)
+        delta = affine_patch_delta(
+            target,
+            weight_pool.index_select(0, table[1, :rows]),
+            bias_pool.index_select(0, table[2, :rows]),
+            rot_pool.index_select(0, table[3, :rows]),
+        )
         target.copy_(torch.where(mask[:, None], target + delta, target))
         return
     _patch_affine_coeff_kernel[(rows, rank)](

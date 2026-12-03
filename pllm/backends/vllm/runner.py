@@ -117,7 +117,9 @@ class WorkloadModelRunner(OverlayGraphRunner):
             facts,
             options,
             causal=partial(CausalTraining, self.decoder),
-            prefix_caching=self.vllm_config.cache_config.enable_prefix_caching is True,
+            prefix_caching=bool(
+                self.vllm_config.cache_config.enable_prefix_caching or self.vllm_config.kv_transfer_config
+            ),
         )
         attachment = workload.plan_backend(facts, declaration)
         policy = CachePolicy.for_attachment(attachment, generated_kv, self.installs)

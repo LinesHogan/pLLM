@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from math import prod
 
 import torch
+from torch.fx.experimental.symbolic_shapes import optimization_hint
 from torch.utils.flop_counter import FlopCounterMode
 
 from pllm.config import ExecutionOptions
@@ -107,7 +108,11 @@ def _estimate_ops(
         for cell in (step for step in program.steps if isinstance(step, Cell)):
             with FakeTensorMode(), CustomOpTrace() as trace:
                 args = tuple(
-                    torch.empty(tuple(int(n) for n in value.shape), dtype=value.dtype, device=value.device)
+                    torch.empty(
+                        tuple(optimization_hint(n, fallback=facts.max_admitted_lineages) for n in value.shape),
+                        dtype=value.dtype,
+                        device=value.device,
+                    )
                     for node in cell.graph.graph.nodes
                     if node.op == "placeholder"
                     for value in (tensor_node_metadata(node),)

@@ -28,11 +28,12 @@ class DoLaWorkload(pllm.Workload):
     def contrast(self, logits: torch.Tensor = pllm.layer_logits(lens)) -> torch.Tensor:
         final = logits[:, -1].log_softmax(-1)  # [rows, vocab]
         early = logits[:, :-1].log_softmax(-1)  # [rows, candidates, vocab]
-        mixture = (0.5 * (final.exp().unsqueeze(1) + early.exp())).log()
-        divergence = (final.exp().unsqueeze(1) * (final.unsqueeze(1) - mixture)).sum(-1) + (
-            early.exp() * (early - mixture)
+        mature = final.unsqueeze(1)
+        mixture = torch.logaddexp(mature, early) - math.log(2)
+        divergence = (mature.exp() * (mature - mixture).masked_fill(mature == -torch.inf, 0)).sum(-1) + (
+            early.exp() * (early - mixture).masked_fill(early == -torch.inf, 0)
         ).sum(-1)
         chosen = early.gather(1, divergence.argmax(1).view(-1, 1, 1).expand(-1, 1, early.shape[-1])).squeeze(1)
         plausible = final >= final.max(-1, keepdim=True).values + math.log(self.plausibility)
         # The sampler adds the result to the model's logits, which are logits[:, -1].
-        return torch.where(plausible, final - chosen, -torch.inf) - logits[:, -1]
+        return torch.where(plausible, final - chosen - logits[:, -1], -torch.inf)

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 # Diagnostics deliberately inspect the installed session and in-process engine.
 import os
+import pickle
+import subprocess
+import sys
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from multiprocessing import get_context
-from multiprocessing.connection import Connection
+from tempfile import TemporaryFile
 from traceback import format_exc
 from typing import Concatenate, ParamSpec
 from unittest.mock import patch
@@ -220,6 +222,7 @@ def plain_model(workload: Workload, config: ModelConfig) -> Generator[VllmLlm]:
             "worker_cls": "auto",
             **load_options(
                 requirements.checkpoint_names,
+                shared_layer_groups=requirements.shared_layer_groups,
                 checkpoint_rename=requirements.checkpoint_rename,
                 checkpoint_exclude=requirements.checkpoint_exclude,
             ),
@@ -288,10 +291,11 @@ def _sequence_update(handle: VllmLlm, batch: CausalTrainBatch[torch.Tensor]) -> 
     """Exercise the host-to-worker path and read the complete published optimizer state."""
     handle.generate(CHECK_PROMPTS, SamplingParams(temperature=0, max_tokens=1, ignore_eos=True), batch=batch)
     execution = handle.runner.require_session().deployment.execution
+    refs = execution.directory.select(StepInput.of_batch(batch).rows.rows).refs
+    if execution.diagnostics().update_count <= 0 or not any(ref.version_id > 0 for ref in refs):
+        raise ContractError(("[sequence permutation] no optimizer update was published",))
     return tuple(
-        tensor.detach().cpu()
-        for ref in execution.directory.select(StepInput.of_batch(batch).rows.rows).refs
-        for tensor in execution.snapshot(ref, torch.cuda.current_stream())
+        tensor.detach().cpu() for ref in refs for tensor in execution.snapshot(ref, torch.cuda.current_stream())
     )
 
 
@@ -312,6 +316,8 @@ def _sequence_permutation(workload: Workload, config: ModelConfig) -> None:
     permuted = map_host_batch(batch, lambda tensor: tensor.flip(0))
     assert isinstance(permuted, CausalTrainBatch)
     actual = _sequence_trial(workload, config, permuted)
+    if not actual or not expected:
+        raise ContractError(("[sequence permutation] no optimizer state observed",))
     try:
         for value, reference in zip(actual, expected, strict=True):
             torch.testing.assert_close(value, reference, rtol=1e-4, atol=1e-5)
@@ -346,6 +352,8 @@ def _workload_checks(workload: Workload, config: ModelConfig) -> CheckResult:
         except ContractError as error:
             failures.extend(error.failures)
         if requirements.feeds:
+            if failures:
+                raise ContractError(tuple(failures))
             reason = "a fed state's values follow another process's timing; its protocol tests cover it"
             return CheckResult(tuple(passed), (CheckSkip("GPU schedules", reason),))
         handle.select_trace(_TRACE)
@@ -419,8 +427,7 @@ def check_on_gpu(workload: Workload, config: ModelConfig, *, neutral: Workload |
     Causal batches also check that permuting sequences and weights preserves an AdamW update.
     Workloads with custom ops replay CPU-script method and cell inputs on CUDA and compare outputs
     with dtype-default tolerances. The fake decoder excludes model arithmetic from that comparison.
-    Needs a CUDA device; multiprocessing and parallel workers are unsupported. The child starts like a
-    multiprocessing "spawn" process, so a script that calls this at module level needs `if __name__ == "__main__":`.
+    Needs a CUDA device; multiprocessing and parallel workers are unsupported. The child has a 30-minute timeout.
     """
     if (
         config.uses_multiprocessing()
@@ -440,49 +447,49 @@ def check_on_gpu(workload: Workload, config: ModelConfig, *, neutral: Workload |
             else 2 * shape.layer_count * shape.kv_heads * shape.head_dim * itemsize
         )
         config = replace(config, kv_cache_memory_bytes=config.max_num_seqs * config.max_model_len * token)
-    context = get_context("spawn")
-    received, sent = context.Pipe(duplex=False)
     payload = encode_workload(workload), None if neutral is None else encode_workload(neutral), config
-    child = context.Process(target=_check_in_child, args=(*payload, sent), name="pllm-check-on-gpu")
-    # The child inherits this environment when it starts; the parent's is restored right after. Graphs compiled
-    # with batch-invariant kernels get their own vLLM cache: 0.27.1 fails loading the other mode's cached graphs.
-    child_environment = {
+    environment = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(sys.path),
         "VLLM_BATCH_INVARIANT": "1",
         "VLLM_CACHE_ROOT": os.path.join(vllm_envs.VLLM_CACHE_ROOT, "batch-invariant"),
     }
-    previous = {name: os.environ.get(name) for name in child_environment}
-    os.environ.update(child_environment)
-    try:
-        child.start()
-    finally:
-        for name, value in previous.items():
-            if value is None:
-                del os.environ[name]
-            else:
-                os.environ[name] = value
-    sent.close()
-    try:
-        outcome = received.recv()
-    except EOFError:
-        child.join()
-        outcome = (f"[GPU check process] exited with code {child.exitcode} before reporting; its output shows why",)
-    child.join()
+    # Keep engine logs on stdout/stderr and pass the result over a dedicated inherited file.
+    with TemporaryFile() as result:
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "pllm.testing_gpu", str(result.fileno())],
+                input=pickle.dumps(payload),
+                env=environment,
+                pass_fds=(result.fileno(),),
+                check=True,
+                timeout=1800,
+            )
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+            raise ContractError((f"[GPU check process] {error}",)) from error
+        result.seek(0)
+        try:
+            outcome = pickle.load(result)
+        except EOFError as error:
+            raise ContractError(("[GPU check process] exited without reporting a result",)) from error
     if isinstance(outcome, CheckResult):
         return outcome
     raise ContractError(outcome)
 
 
-def _check_in_child(workload: str, neutral: str | None, config: ModelConfig, results: Connection) -> None:
-    """Run the check with batch-invariant kernels and send its result, or every failure, to the parent."""
-    _kernels = enable_batch_invariance()  # registered while the library lives
+def _check_in_child() -> None:
+    workload, neutral, config = pickle.load(sys.stdin.buffer)
+    _kernels = enable_batch_invariance()
     try:
-        results.send(
-            run_gpu_checks(decode_workload(workload), config, None if neutral is None else decode_workload(neutral))
+        outcome = run_gpu_checks(
+            decode_workload(workload), config, None if neutral is None else decode_workload(neutral)
         )
     except ContractError as error:
-        results.send(error.failures)
+        outcome = error.failures
     except BaseException:
-        results.send((f"[GPU check process] {format_exc()}",))
+        outcome = (f"[GPU check process] {format_exc()}",)
+    with os.fdopen(int(sys.argv[1]), "wb") as result:
+        pickle.dump(outcome, result)
 
 
 def run_gpu_checks(workload: Workload, config: ModelConfig, neutral: Workload | None) -> CheckResult:
@@ -532,3 +539,7 @@ def run_gpu_checks(workload: Workload, config: ModelConfig, neutral: Workload | 
     if failures:
         raise ContractError(tuple(failures))
     return CheckResult(tuple(passed), tuple(skipped))
+
+
+if __name__ == "__main__":
+    _check_in_child()

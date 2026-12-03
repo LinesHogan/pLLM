@@ -261,7 +261,10 @@ class AttentionHook:
             self.owner.program.prompt_lens[: len(metadata.seq_lens)] if layout.sink else None,
         )
         read.kv = kv
-        self.owner.apply(self.layer, q, kv, read, output[:count])
+        try:
+            self.owner.apply(self.layer, q, kv, read, output[:count])
+        finally:
+            read.kv = None
         return output
 
 

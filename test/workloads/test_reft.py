@@ -181,3 +181,84 @@ def _request_edits_share_publication_and_exact_prefill_rows(facts) -> None:
         execution.arena.wait_release(execution.arena.release_pin(old_pin))
         execution.retire(identities)
     assert execution.diagnostics().active_states == 0
+
+
+@pytest.mark.parametrize("chunk", (4, 8))
+def test_patch_prompt_endpoints_across_chunks(chunk):
+    from pllm.backends.vllm.activation import VllmActivationPatch
+
+    workload = ReFTWorkload(ReFTConfig((0,), first_tokens=1, last_tokens=1, operator="add"))
+    dep = workload.compile_backend(backend_facts(4, pages=4, memory_bytes=65536, max_rows=8))
+    execution = dep.execution
+    ids = (RequestIdentity("chunked", 0, 0),)
+    execution.admit(())
+    execution.admit(ids)
+    patches = VllmActivationPatch(dep.attachment.spec.activation_bindings, 8, execution.arena)
+    observed = []
+    try:
+        for start in range(0, 8, chunk):
+            rows = label_rows(ids, [chunk], [8], [start], start)
+            value = StepInput(rows.row_batch, rows)
+            ctx = execution.start_step(value)
+            patches.prepare(rows.row_batch, ctx, execution.directory)
+            observed.extend(start + row for row in range(chunk) if patches.presence(row) == (True,))
+            for anchor in range(8):
+                execution.execute_anchor(ctx, AnchorId(anchor))
+                if anchor == execution.sampler_anchor_id:
+                    execution.complete_sampler(ctx)
+            execution.finish_step(ctx)
+    finally:
+        execution.retire(ids)
+        execution.retire(())
+    assert observed == [0, 7]
+
+
+@pytest.mark.parametrize("decode_published", (True, False))
+def test_mixed_route_requires_publication_only_for_selected_decode(decode_published, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from pllm.backends.vllm import activation
+    from pllm.contracts.backend_attachment import ActivationPatchBinding
+    from pllm.contracts.parameter_overlay import FieldView
+    from pllm.contracts.state_ref import StateRef
+
+    ids = (RequestIdentity("prefill", 0, 0), RequestIdentity("decode", 1, 0))
+    rows = label_rows(ids, [1, 1], [4, 4], [0, 4], 0).row_batch
+    base = ActivationPatchBinding(
+        "edit", 0, (FieldView(0, 0, (2,)),), 1, 0, route_resource="route", route_field=FieldView(0, 0, ())
+    )
+    arena = Mock(device=torch.device("cpu"))
+    arena.field_pool.side_effect = lambda resource, _: (
+        torch.ones(2, dtype=torch.long) if resource == "route" else torch.ones(2, 2)
+    )
+    arena.slots.side_effect = lambda pins, indices, refs: (None, np.zeros((len(refs), 1), dtype=np.int64))
+    ctx = Mock(arena=arena, held_input=None, injected_refs={})
+    old = StateRef(1, 1, 0)
+    ctx.selection.for_resource.return_value.refs = (old,)
+
+    def read_versions(identities, resource, directory, *, latest):
+        return tuple(
+            (None, StateRef(1, 1, 1) if decode_published and identity == ids[1] else old) for identity in identities
+        )
+
+    ctx.read_versions.side_effect = read_versions
+    monkeypatch.setattr(activation, "requires_step_publish", lambda *args, **kwargs: True)
+    patches = activation.VllmActivationPatch((base, replace(base, layer=1, decode=DecodeWindow.ALL)), 2, arena)
+    if decode_published:
+        patches.prepare(rows, ctx, SimpleNamespace())
+        assert patches.patches["edit", 1].table[0].tolist() == [1, 1]
+    else:
+        with pytest.raises(RuntimeError, match="no new version of 'route'"):
+            patches.prepare(rows, ctx, SimpleNamespace())
+
+
+@pytest.mark.parametrize("batched", (False, True))
+def test_affine_patch_uses_hidden_precision(batched):
+    hidden = torch.randn(3, 4, dtype=torch.float64)
+    fields = tuple(torch.randn((3, *shape) if batched else shape) for shape in ((2, 4), (2,), (4, 2)))
+    expected = []
+    for index, row in enumerate(hidden):
+        w, b, r = ((field[index] if batched else field).double() for field in fields)
+        expected.append(r @ (w @ row + b - r.T @ row))
+    torch.testing.assert_close(activation_delta(hidden, fields), torch.stack(expected))

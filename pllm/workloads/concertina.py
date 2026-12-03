@@ -17,12 +17,16 @@ Concertina-2.27B):
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import json
+import math
 import os
 import shutil
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Literal, Protocol, Self
 
 import torch
@@ -34,7 +38,11 @@ from safetensors.torch import save_file  # pyright: ignore[reportUnknownVariable
 from torch.utils.flop_counter import register_flop_formula  # pyright: ignore[reportUnknownVariableType]
 
 import pllm
+from pllm.execution.checkpoint import SafetensorsIndex, checkpoint_files, resolve_checkpoint_dir
 from pllm.model import Projection
+
+AT_FDCWD = -100
+RENAME_EXCHANGE = 2
 
 ConcertinaProjectionName = Literal["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 
@@ -116,6 +124,12 @@ def _concertina_softmax_scale_kernel(
         tl.store(out_ptr + row * stride_om + kr_offs, mid_val * selected, mask=kr_mask)
 
 
+def _hidden_rows(hidden: torch.Tensor, *, batched: bool = False) -> torch.Tensor:
+    """Flatten the token axes, preserving a leading vmap batch when present."""
+    batch = hidden.shape[:1] if batched else ()
+    return hidden.reshape(*batch, math.prod(hidden.shape[len(batch) : -1]), hidden.shape[-1])
+
+
 def _concertina_gated_low_rank_ref(
     hidden: torch.Tensor,
     a_gates: torch.Tensor,
@@ -132,20 +146,9 @@ def _concertina_gated_low_rank_ref(
       gate_bias:  (gates,)                                             # per-layer bias, gates in (experts, experts + 1)
       step_index: () int64                                             # per-layer step within group
     """
-    dtype = hidden.dtype
-    out_features, experts, rank = b.shape
-    num_gates = gate_bias.shape[0]
-    total_kr = experts * rank
-    both = torch.matmul(hidden, a_gates.to(dtype).transpose(-1, -2))
-    mid = both[..., :total_kr]
-    all_logits = both[..., total_kr:].reshape(*hidden.shape[:-1], -1, num_gates)
-    logits = all_logits.index_select(-2, step_index.reshape(1)).squeeze(-2) + gate_bias.to(dtype)
-    gates = torch.softmax(logits.float(), dim=-1).to(dtype)
-    if num_gates == experts + 1:
-        gates = gates[..., 1:]
-    b_flat = b.reshape(out_features, total_kr).to(dtype)
-    mid = (mid.reshape(*hidden.shape[:-1], experts, rank) * gates.unsqueeze(-1)).reshape(*hidden.shape[:-1], total_kr)
-    return torch.matmul(mid, b_flat.transpose(-1, -2))
+    return _batched_delta(
+        hidden.unsqueeze(0), a_gates.unsqueeze(0), b.unsqueeze(0), gate_bias.unsqueeze(0), step_index.unsqueeze(0)
+    ).squeeze(0)
 
 
 @torch.library.custom_op("concertina::gated_low_rank", mutates_args=())
@@ -168,13 +171,21 @@ def _concertina_gated_low_rank_cuda(
     step_index: torch.Tensor,
 ) -> torch.Tensor:
     """CUDA implementation: 1 fused down+gate GEMM + 1 lightweight Triton softmax/scale kernel + 1 up GEMM."""
-    if hidden.ndim != 2 or hidden.dtype == torch.float64:
+    if hidden.dtype == torch.float64:
         return _concertina_gated_low_rank_ref(hidden, a_gates, b, gate_bias, step_index)
+    shape = hidden.shape[:-1]
+    hidden = _hidden_rows(hidden)
     rows = hidden.shape[0]
     out_features, experts, rank = b.shape
     num_gates = gate_bias.shape[0]
+    depth = (a_gates.shape[0] - experts * rank) // num_gates
+    if step_index.ndim != 0 or step_index.dtype != torch.int64:
+        raise ValueError("Concertina step_index must be a scalar int64")
+    torch.ops.aten._assert_async.msg(
+        (step_index >= 0) & (step_index < depth), "Concertina step_index outside fold depth"
+    )
     if rows == 0:
-        return hidden.new_empty((0, out_features))
+        return hidden.new_empty((*shape, out_features))
     dtype = hidden.dtype
     hidden_c = hidden if hidden.stride(-1) == 1 else hidden.contiguous()
     ag_c = a_gates.to(dtype)
@@ -202,7 +213,7 @@ def _concertina_gated_low_rank_cuda(
         g_pad=g_pad,
         block_kr=block_kr,
     )
-    return torch.matmul(mid_gated, b_flat.transpose(0, 1))
+    return torch.matmul(mid_gated, b_flat.transpose(0, 1)).reshape(*shape, out_features)
 
 
 concertina_gated_low_rank.register_kernel("cuda", _concertina_gated_low_rank_cuda)  # pyright: ignore[reportUnknownMemberType]
@@ -274,6 +285,15 @@ def _concertina_gated_low_rank_vmap(
         if in_dims[4] is not None
         else step_index.unsqueeze(0).expand(batch, *step_index.shape)
     )
+    return _batched_delta(h_b, ag_b, b_b, gb_b, st_b), 0
+
+
+def _batched_delta(
+    h_b: torch.Tensor, ag_b: torch.Tensor, b_b: torch.Tensor, gb_b: torch.Tensor, st_b: torch.Tensor
+) -> torch.Tensor:
+    shape = h_b.shape[:-1]
+    batch = shape[0]
+    h_b = _hidden_rows(h_b, batched=True)
     dtype = h_b.dtype
     out_features, experts, rank = b_b.shape[1:]
     num_gates = gb_b.shape[-1]
@@ -281,7 +301,8 @@ def _concertina_gated_low_rank_vmap(
     both = torch.bmm(h_b, ag_b.to(dtype).transpose(-1, -2))
     mid = both[:, :, :total_kr]
     rows = h_b.shape[1]
-    all_logits = both[:, :, total_kr:].reshape(batch, rows, -1, num_gates)
+    depth = (ag_b.shape[1] - total_kr) // num_gates
+    all_logits = both[:, :, total_kr:].reshape(batch, rows, depth, num_gates)
     gather_idx = st_b.reshape(batch, 1, 1, 1).expand(batch, rows, 1, num_gates)
     logits = all_logits.gather(2, gather_idx).squeeze(2) + gb_b.to(dtype).unsqueeze(1)
     gates = torch.softmax(logits.float(), dim=-1).to(dtype)
@@ -289,7 +310,7 @@ def _concertina_gated_low_rank_vmap(
         gates = gates[..., 1:]
     b_flat = b_b.reshape(batch, out_features, total_kr).to(dtype)
     mid = (mid.reshape(batch, rows, experts, rank) * gates.unsqueeze(-1)).reshape(batch, rows, total_kr)
-    return torch.bmm(mid, b_flat.transpose(-1, -2)), 0
+    return torch.bmm(mid, b_flat.transpose(-1, -2)).reshape(*shape, out_features)
 
 
 concertina_gated_low_rank.register_vmap(_concertina_gated_low_rank_vmap)  # pyright: ignore[reportUnknownMemberType]
@@ -333,13 +354,6 @@ class _ConcertinaJsonConfig:
     model_type: str = ""
     base_architecture: str = ""
     base_model_type: str = ""
-
-
-@dataclass(frozen=True)
-class _SafetensorsIndex:
-    """Typed view of HuggingFace model.safetensors.index.json."""
-
-    weight_map: dict[str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -463,19 +477,10 @@ class ConcertinaConfig:
         )
 
 
-def _resolve_source_dir(source: str, revision: str | None = None) -> Path:
-    path = Path(source)
-    if path.is_dir():
-        return path
-    from huggingface_hub import snapshot_download  # pyright: ignore[reportUnknownVariableType]
-
-    return Path(snapshot_download(source, revision=revision))
-
-
 def _load_safetensors_index(source_dir: Path) -> tuple[dict[str, Path], tuple[Path, ...]]:
     index_path = source_dir / "model.safetensors.index.json"
     if index_path.is_file():
-        index_data = structure(json.loads(index_path.read_text(encoding="utf-8")), _SafetensorsIndex)
+        index_data = SafetensorsIndex.read(index_path)
         shards = tuple(sorted({source_dir / shard for shard in index_data.weight_map.values()}))
         return {name: source_dir / shard for name, shard in index_data.weight_map.items()}, shards
     single = source_dir / "model.safetensors"
@@ -536,13 +541,59 @@ def prepare_concertina_checkpoint(
     duplicating base weights, and extracts compact adapters into `pllm_adapters/concertina_adapters.safetensors`
     with group-shared A/B factors (stored once per folded group) and zero-copy B layout `(out, experts, rank)`.
     """
-    src = _resolve_source_dir(source, revision=revision)
+    src = resolve_checkpoint_dir(source, revision)
     dst = Path(output_dir)
-    dst.mkdir(parents=True, exist_ok=True)
+    if src.resolve() == dst.resolve():
+        raise ValueError("Concertina source and destination resolve to the same directory")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=dst.parent, prefix=f".{dst.name}-") as temporary:
+        stage = Path(temporary) / "checkpoint"
+        stage.mkdir()
+        config = _convert_checkpoint(src, stage, copy_weights, architecture, model_type, dst.resolve())
+        checkpoint_files(str(stage), tuple(config.checkpoint_rename))
+        try:
+            stage.replace(dst)
+        except OSError as error:
+            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+            # Exchanging two complete directories lets readers keep using the old tree until publication.
+            # Only replace generated artifacts. Leave unrelated files at the requested destination alone.
+            if not (dst / _ADAPTER_RELPATH).is_file() or any(
+                not (stage / item.relative_to(dst)).exists() for item in dst.rglob("*")
+            ):
+                raise FileExistsError(f"{dst} contains files outside the prepared checkpoint") from error
+            libc = ctypes.CDLL(None, use_errno=True)
+            try:
+                exchange = libc.renameat2
+            except AttributeError as exc:
+                raise OSError(
+                    errno.ENOSYS, "Atomic checkpoint replacement unavailable; use a new output_dir", dst
+                ) from exc
+            exchange.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+            exchange.restype = ctypes.c_int
+            if exchange(AT_FDCWD, os.fsencode(stage), AT_FDCWD, os.fsencode(dst), RENAME_EXCHANGE) != 0:
+                code = ctypes.get_errno()
+                if code in (errno.ENOSYS, errno.EXDEV, errno.EINVAL, errno.EOPNOTSUPP):
+                    raise OSError(code, "Atomic checkpoint replacement unavailable; use a new output_dir", dst)
+                raise OSError(code, os.strerror(code), dst)
+    return str(dst), replace(config, adapter_path=str(dst / _ADAPTER_RELPATH))
 
+
+def _convert_checkpoint(
+    src: Path, dst: Path, copy_weights: bool, architecture: str | None, model_type: str | None, destination: Path
+) -> ConcertinaConfig:
     raw_text = (src / "config.json").read_text(encoding="utf-8")
     parsed = structure(json.loads(raw_text), _ConcertinaJsonConfig)
     tensor_files, shards = _load_safetensors_index(src)
+
+    inputs = (
+        *shards,
+        src / "config.json",
+        src / "model.safetensors.index.json",
+        *(src / filename for filename in _SMALL_CONFIG_FILES),
+    )
+    if any(path.resolve().is_relative_to(destination) for path in inputs):
+        raise ValueError("Concertina destination contains source checkpoint files")
 
     sample_prefix = f"model.layers.0.shared.{_PROJ_PATHS[CONCERTINA_PROJECTIONS[0]]}"
     has_step0_expert = f"{sample_prefix}.A.0" in tensor_files
@@ -569,9 +620,11 @@ def prepare_concertina_checkpoint(
             shutil.copy2(src_file, dst / filename)
 
     for shard in shards:
-        target = dst / shard.name
-        if target.exists() or target.is_symlink():
-            target.unlink()
+        relative = shard.relative_to(src)
+        if ".." in relative.parts or relative.suffix != ".safetensors" or relative == _ADAPTER_RELPATH:
+            raise ValueError(f"invalid checkpoint shard path {shard}")
+        target = dst / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
         if copy_weights:
             shutil.copy2(shard, target)
         else:
@@ -602,6 +655,8 @@ def prepare_concertina_checkpoint(
             assert target.layer is not None
             start, step = layer_to_group[target.layer]
             base_key = f"model.layers.{start}.shared.{_PROJ_PATHS[target.name]}"
+            base_weight = f"{base_key}.base.weight"
+            out_features, in_features = handles[tensor_files[base_weight]].get_tensor(base_weight).shape
             if config.fold_gate:
                 # Pack [A; Wg_0; ...; Wg_{N-1}] and B once per group via Adapter(share={"a_gates": groups, "b": groups}).
                 if step == 0:
@@ -617,10 +672,18 @@ def prepare_concertina_checkpoint(
                         handles[tensor_files[f"{base_key}.B.{k}"]].get_tensor(f"{base_key}.B.{k}")
                         for k in expert_indices
                     ]
+                    if (
+                        any(a.shape != (config.fold_rank, in_features) for a in a_list)
+                        or any(w.shape != (config.fold_group, in_features) for w in wg_list)
+                        or any(b.shape != (out_features, config.fold_rank) for b in b_list)
+                    ):
+                        raise ValueError(f"invalid Concertina adapter shapes for {base_key}")
                     adapter_tensors[f"a_gates_{target_index}"] = torch.cat([*a_list, *wg_list], dim=0).contiguous()
                     # Zero-copy layout (out_features, experts, rank) avoids per-step permute copies.
                     adapter_tensors[f"b_{target_index}"] = torch.stack(b_list, dim=1).contiguous()
                 gb = handles[tensor_files[f"{base_key}.gb.{step}"]].get_tensor(f"{base_key}.gb.{step}")
+                if gb.shape != (config.fold_group,):
+                    raise ValueError(f"invalid Concertina gate bias for {base_key}")
                 adapter_tensors[f"gate_bias_{target_index}"] = gb.contiguous()
                 adapter_tensors[f"step_index_{target_index}"] = torch.tensor(step, dtype=torch.int64)
             else:
@@ -628,9 +691,14 @@ def prepare_concertina_checkpoint(
                 b_key = f"{base_key}.B.{step}"
                 adapter_tensors[f"a_{target_index}"] = handles[tensor_files[a_key]].get_tensor(a_key).contiguous()
                 adapter_tensors[f"b_{target_index}"] = handles[tensor_files[b_key]].get_tensor(b_key).contiguous()
+                if adapter_tensors[f"a_{target_index}"].shape != (config.fold_rank, in_features) or adapter_tensors[
+                    f"b_{target_index}"
+                ].shape != (out_features, config.fold_rank):
+                    raise ValueError(f"invalid Concertina adapter shapes for {base_key}")
         save_file(adapter_tensors, config.adapter_path)
+        checkpoint_files(config.adapter_path, tuple(adapter_tensors))
 
-    return str(dst), config
+    return config
 
 
 @dataclass(frozen=True)

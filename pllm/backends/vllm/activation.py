@@ -12,7 +12,6 @@ from functools import partial
 
 import numpy as np
 import torch
-from torch.nn import functional as F
 
 from pllm.contracts.backend_attachment import ActivationPatchBinding, DecodeRefresh, DecodeWindow
 from pllm.contracts.packed_rows import PackedPhaseRowBatch
@@ -22,6 +21,7 @@ from pllm.contracts.state_ref import StateRef
 from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.layer_route import (
     RouteSlotGather,
+    affine_patch_delta,
     masked_patch_add,
     masked_patch_add_into,
     masked_patch_affine,
@@ -38,12 +38,7 @@ def activation_delta(hidden: torch.Tensor, fields: tuple[torch.Tensor, ...]) -> 
     """Add a direction or the low-rank affine edit R (W h + b - R^T h)."""
     if len(fields) == 1:
         return fields[0].to(hidden.dtype)
-    weight, bias, rotation = fields
-    if weight.ndim == 2:
-        return (F.linear(hidden, weight, bias) - hidden @ rotation) @ rotation.T
-    rows = hidden.unsqueeze(-2)
-    coefficients = rows @ weight.transpose(-1, -2) + bias.unsqueeze(-2) - rows @ rotation
-    return (coefficients @ rotation.transpose(-1, -2)).squeeze(-2)
+    return affine_patch_delta(hidden, *fields)
 
 
 @dataclass
@@ -128,24 +123,23 @@ class VllmActivationPatch:
         )
         context.input_step_id = rows.step_id
         self._presence.fill(False)
-        # Windows are relative to each request's rows in this invocation, matching
-        # chunked prefill and retained replay as well as the ordinary full prompt.
-        windows = self._row_windows(rows)
         versions: dict[tuple[StateResource, RequestIdentity, bool, bool, bool], tuple[PagePin, StateRef]] = {}
         routed_layers: dict[tuple[StateResource, int, bool], torch.Tensor] = {}
         packed_range = np.arange(rows.total_rows, dtype=np.int64)
         for ordinal, patch in enumerate(self.patches.values()):
             binding = patch.binding
-            selected = (windows[2] == 1) & (
-                (windows[0] < binding.first_tokens) | (windows[0] >= windows[1] - binding.last_tokens)
+            # Prefill windows use absolute prompt offsets, including in mixed decode/prefill batches.
+            selected = (rows.phases == 1) & (
+                (rows.token_offsets < binding.first_tokens)
+                | (rows.token_offsets >= rows.prompt_lengths - binding.last_tokens)
             )
-            selected |= (windows[2] == 0) & (binding.decode is DecodeWindow.ALL)
+            selected |= (rows.phases == 0) & (binding.decode is DecodeWindow.ALL)
             self._presence[: rows.total_rows, ordinal] = selected
             routed = binding.route_resource is not None
             with self._slot_staging.fill(patch.table) as host:
                 host[0, : rows.total_rows] = selected
                 for phase in (1, 0):
-                    indices = np.flatnonzero(selected & (windows[2] == phase))
+                    indices = np.flatnonzero(selected & (rows.phases == phase))
                     if not len(indices):
                         continue
                     ids, inverse = np.unique(rows.identity_indices[indices], return_inverse=True)
@@ -168,6 +162,22 @@ class VllmActivationPatch:
                         )
                         for identity in identities
                     )
+                    if (
+                        phase == 0
+                        and binding.route_resource is not None
+                        and binding.route_refresh is DecodeRefresh.STEP
+                    ):
+                        for identity in identities:
+                            self._version(
+                                binding.route_resource,
+                                identity,
+                                True,
+                                context,
+                                directory,
+                                versions,
+                                require_publish=True,
+                                allow_import_persist=True,
+                            )
                     pins, refs = zip(*held_versions, strict=True)
                     _, slots = context.arena.slots(pins, np.arange(len(pins), dtype=np.int64), StateRefs.of(refs))
                     host[1:, indices] = slots[inverse][:, [view.field for view in binding.fields]].T
@@ -181,7 +191,6 @@ class VllmActivationPatch:
                             (patch.table.shape[1],), -1, dtype=torch.long, device=patch.table.device
                         )
                     buf = self._route_buffers[route_key]
-                    decode_selected = np.flatnonzero(selected & (windows[2] == 0))
                     self._route_gather.gather(
                         rows,
                         packed_range,
@@ -191,27 +200,9 @@ class VllmActivationPatch:
                         directory,
                         latest=route_latest,
                         out=buf,
-                        require_publish=bool(len(decode_selected)),
                     )
                     routed_layers[route_key] = buf
                 patch.table[0, : rows.total_rows].mul_(routed_layers[route_key][: rows.total_rows] == binding.layer)
-
-    @staticmethod
-    def _row_windows(rows: PackedPhaseRowBatch) -> np.ndarray[tuple[int, int], np.dtype[np.int64]]:
-        windows = np.zeros((3, rows.total_rows), dtype=np.int64)
-        for phase in (1, 0):
-            indices = np.flatnonzero(rows.phases == phase)
-            if not len(indices):
-                continue
-            order = np.argsort(rows.identity_indices[indices], kind="stable")
-            indices = indices[order]
-            identities = rows.identity_indices[indices]
-            starts = np.r_[0, np.flatnonzero(identities[1:] != identities[:-1]) + 1]
-            lengths = np.diff(np.r_[starts, len(indices)])
-            windows[0, indices] = np.arange(len(indices)) - np.repeat(starts, lengths)
-            windows[1, indices] = np.repeat(lengths, lengths)
-            windows[2, indices] = phase
-        return windows
 
     @staticmethod
     def _version(

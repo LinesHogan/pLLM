@@ -776,11 +776,11 @@ why_zh = '''仅凭 `config.json` 的投影形状推导覆盖稠密、KV-MoE 与 
 fix_zh = '''CPU 检查用同尺寸的稠密或 KV-MoE 配置，目标模型在 `make_llm` 时检查'''
 
 [[section.error]]
-message = '''disable prefix caching (enable_prefix_caching=False): ...'''
+message = '''disable prefix caching and KV offload (enable_prefix_caching=False, kv_offload=None): ...'''
 why = '''Prefix caching is safe only when model hooks are stateless or read immutable `InstanceState`s with `last_tokens == 0`; per-request or mutable state, `last_tokens > 0`, `@pllm.train_in_forward`, and `@pllm.custom_attention` produce request-dependent K/V.'''
-fix = '''Keep `enable_prefix_caching=False` (the default), or make the model-read state an immutable `InstanceState` (`Pretrained`, `Zeros`, `Computed`, `FromModule`, `ModelCheckpoint`) with `last_tokens=0`.'''
+fix = '''Keep `enable_prefix_caching=False` and `kv_offload=None` (the defaults), or make the model-read state an immutable `InstanceState` (`Pretrained`, `Zeros`, `Computed`, `FromModule`, `ModelCheckpoint`) with `last_tokens=0`.'''
 why_zh = '''前缀缓存只在模型钩子无状态或仅读不可变 `InstanceState`（且 `last_tokens == 0`）时安全；按请求或可变状态、`last_tokens > 0`、`@pllm.train_in_forward` 与 `@pllm.custom_attention` 会算出随请求变化的 K/V'''
-fix_zh = '''保持 `enable_prefix_caching=False`（默认），或让模型只读不可变的 `InstanceState`（且 `last_tokens=0`）'''
+fix_zh = '''保持 `enable_prefix_caching=False` 和 `kv_offload=None`（默认），或让模型只读不可变的 `InstanceState`（且 `last_tokens=0`）'''
 
 [[section.error]]
 message = '''...; set ModelConfig(cuda_graphs="auto") or cuda_graphs=False'''

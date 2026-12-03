@@ -12,20 +12,32 @@ from cattrs import structure
 
 
 @dataclass(frozen=True)
-class _Index:
+class SafetensorsIndex:
     weight_map: dict[str, str]
+
+    @classmethod
+    def read(cls, path: Path) -> "SafetensorsIndex":
+        return structure(json.loads(path.read_text(encoding="utf-8")), cls)
 
 
 def checkpoint_directory(model: str, revision: str | None = None) -> str:
     """Resolve the local snapshot that the model loader has already downloaded."""
+    return str(resolve_checkpoint_dir(model, revision, local_only=True))
+
+
+def resolve_checkpoint_dir(model: str, revision: str | None = None, *, local_only: bool = False) -> Path:
+    """Resolve a local directory or HF snapshot, respecting the loader's offline policy."""
+    path = Path(model)
+    if path.is_dir():
+        return path
     from huggingface_hub import snapshot_download  # pyright: ignore[reportUnknownVariableType]
 
-    # Only the files read here need to be cached: the loader downloads weights and configs, not README.md.
-    return (
-        model
-        if Path(model).is_dir()
-        else snapshot_download(
-            model, revision=revision, local_files_only=True, allow_patterns=["*.safetensors", "*.json"]
+    return Path(
+        snapshot_download(
+            model,
+            revision=revision,
+            local_files_only=local_only,
+            allow_patterns=["*.safetensors", "*.json"] if local_only else None,
         )
     )
 
@@ -36,7 +48,7 @@ def checkpoint_files(checkpoint: str, names: tuple[str, ...], *, state: str = ""
 
     directory = Path(checkpoint)
     index = directory / "model.safetensors.index.json"
-    shards = structure(json.loads(index.read_text()), _Index).weight_map if index.is_file() else {}
+    shards = SafetensorsIndex.read(index).weight_map if index.is_file() else {}
     paths = tuple(
         directory if directory.is_file() else directory / shards.get(name, "model.safetensors") for name in names
     )

@@ -255,9 +255,7 @@ def _decode_steps_keep_exact_publications_and_ack_order():
             session.prepare_input(rows)
             assert execution.latest(())[0].version_id == step + 1
             assert not any(peer.poll() for peer in peers)
-            expected_deltas = (
-                ((10, 0, 10, 10),) * 3 if step == 0 else ((20, 10, 0, 10), (10, 10, 0, 10), (0, 10, 0, 10))
-            )
+            expected_deltas = ((10, 0, 10, 10),) * 3 if step == 0 else ((20, 0, 0, 10), (10, 0, 0, 10), (0, 0, 0, 10))
             hidden = torch.arange(8).reshape(4, 2).float()
             for layer, values in enumerate(expected_deltas):
                 actual = session.activation_patch.patch(StateResource("inject"), layer, None)(hidden.clone())

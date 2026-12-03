@@ -23,15 +23,25 @@ from pllm.execution.paged_access import PagedAccessPlan, PagedLayer, bind_paged_
 from pllm.execution.token_program import KV
 
 
-def validate_attention_resources(attentions: tuple[Attention, ...], *, hidden_size: int) -> None:
+def validate_attention_resources(
+    attentions: tuple[Attention, ...], *, hidden_size: int, peek_layers: set[int] | None = None
+) -> None:
     """Check the backend ABI before attaching a custom-forward resource provider."""
-    for attention in attentions:
+    if len({item.layer_name for item in attentions}) != len(attentions) or any(
+        not item.layer_name for item in attentions
+    ):
+        raise ValueError("paged layers require distinct logical names")
+    for ordinal, attention in enumerate(attentions):
         layer, impl = attention.layer_name, attention.impl
         if not isinstance(impl, FlashAttentionImpl) or impl.vllm_flash_attn_version != 2:
             raise ValueError(
                 f"@pllm.custom_forward reruns vLLM's FlashAttention 2 kernels, but {layer} runs another attention backend "
                 "on this GPU and vLLM build; use a setup where vLLM selects FlashAttention 2"
             )
+        if (peek_layers is None or ordinal in peek_layers) and (
+            impl.logits_soft_cap or impl.alibi_slopes is not None or impl.sinks is not None
+        ):
+            raise ValueError(f"peek attention at {layer} does not support logits soft-capping, ALiBi or sinks")
         if impl.sliding_window != (-1, -1):
             raise ValueError(
                 f"@pllm.custom_forward needs full attention; {layer} uses a sliding window, so pick another model"
@@ -73,7 +83,10 @@ def attention_metadata(
     cache = attention.kv_cache
     if cache.ndim != 4 or cache.shape[1] != attention.num_kv_heads or cache.shape[3] != 2 * attention.head_size:
         raise ValueError("a custom forward needs the FA2 packed KV layout")
-    return metadata, cache, context.slot_mapping[attention.layer_name]
+    slots = context.slot_mapping[attention.layer_name]
+    if slots.ndim != 1:
+        raise ValueError("paged access requires a packed slot vector")
+    return metadata, cache, slots
 
 
 def attention_paged_access(

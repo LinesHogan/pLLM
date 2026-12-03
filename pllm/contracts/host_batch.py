@@ -104,6 +104,22 @@ HOST_BATCH_SCHEMAS = frozenset(
 )
 
 
+def validate_host_rows(batch: HostBatch[torch.Tensor] | None, maximum: int) -> None:
+    """Enforce a host trainer's input limit before any optimizer task reads the batch."""
+    match batch:
+        case CausalTrainBatch(input_ids=ids):
+            shape = ids.shape[:1]
+        case WeightedRowBatch(hidden=hidden):
+            shape = hidden.shape[:1]
+        case WeightedCEBatch(hidden=hidden, keys=keys):
+            axis = int(bool(keys))
+            shape = hidden.shape[axis : axis + 1]
+        case _:
+            return
+    if shape and shape[0] > maximum:
+        raise ValueError(f"host batch has {shape[0]} rows, exceeding HostConfig(max_input_rows={maximum})")
+
+
 def validate_host_batch(
     value: HostBatch[T] | None,
     graph: SemanticGraph,
@@ -147,7 +163,7 @@ def validate_host_batch(
             if (
                 len(tokens) != 2
                 or tokens[0] < 1
-                or tokens[1] < 2
+                or tokens[1] < 1
                 or shape(labels) != tokens
                 or mask is not None
                 and shape(mask) != tokens
