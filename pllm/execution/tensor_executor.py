@@ -18,7 +18,7 @@ import torch
 
 from pllm import _core
 from pllm.contracts.packed_rows import PackedRows
-from pllm.contracts.semantic_graph import StateResource, StateSelectionInputSource, TaskSymbol
+from pllm.contracts.semantic_graph import StateResource, StateSelectionInputSource, TaskResultInputSource, TaskSymbol
 from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.write_contract import CopyOnly, WriteContract
 from pllm.execution.cuda_stream import PinnedStaging
@@ -162,6 +162,11 @@ class TensorExecutor:
     hidden_inputs: Mapping[tuple[str, str, str], torch.Tensor] = dataclass_field(
         default_factory=lambda: dict[tuple[str, str, str], torch.Tensor]()
     )
+    model_site_tasks: frozenset[TaskSymbol] = frozenset()
+    pending_dependencies: tuple[TensorTask, ...] = ()
+    staged_results: dict[tuple[TaskSymbol, str], torch.Tensor] = dataclass_field(
+        default_factory=lambda: dict[tuple[TaskSymbol, str], torch.Tensor]()
+    )
     active_rows: int = 0
     active_states: int = 0
     updated: tuple[int, ...] = ()
@@ -180,10 +185,9 @@ class TensorExecutor:
         default_factory=lambda: dict[StateResource, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]()
     )
     hidden_slots: torch.Tensor = dataclass_field(default_factory=lambda: torch.empty((0, 0), dtype=torch.long))
-    # Fixed by the task at construction: whether it reads rows through the table, and whether its body
-    # differentiates the flat parameter field.
     rowwise: bool = dataclass_field(init=False, default=False)
     differentiates: bool = dataclass_field(init=False, default=False)
+    differentiates_parameters: bool = dataclass_field(init=False, default=False)
 
     def __post_init__(self) -> None:
         assert self.task.writer is None
@@ -197,7 +201,8 @@ class TensorExecutor:
                     self.read_fields.setdefault(port.source.resource, set()).add(port.field)
             for resource in task.policy.parameter_gradients:
                 self.read_fields.setdefault(resource, set()).add(0)
-        self.differentiates = self.optimizer is not None or any(
+        self.differentiates = self.optimizer is not None or any(task.differentiable for task in dependencies)
+        self.differentiates_parameters = self.optimizer is not None or any(
             task.policy.parameter_gradients for task in dependencies
         )
         self.row_input_names = tuple(
@@ -263,13 +268,15 @@ class TensorExecutor:
             for name, location, value in zip(self.row_input_names, locations, self.row_input_values, strict=True)
         }
 
-    def _frame(self, data: TensorFrame, batch: TensorBatch) -> tuple[TensorFrame, TensorBatch]:
+    def _frame(
+        self, data: TensorFrame, batch: TensorBatch, borrowed: list[tuple[StateResource, int, torch.Tensor, int]]
+    ) -> tuple[TensorFrame, TensorBatch]:
         tables: dict[StateResource, FixedRows] = {}
         batches: dict[StateResource, TensorBatch] = {}
         for resource, layout in self.layouts.items():
             selected = batch.for_resource(resource) if resource else batch
             tables[resource], batches[resource] = self._resource_rows(
-                resource, selected, layout, self.views[resource], self.resource_pools[resource]
+                resource, selected, layout, self.views[resource], self.resource_pools[resource], borrowed
             )
         table = tables.pop(self.task.resource)
         frame = replace(
@@ -288,6 +295,7 @@ class TensorExecutor:
         layout: TableLayout,
         views: tuple[torch.Tensor, ...],
         pools: dict[int, torch.Tensor],
+        borrowed: list[tuple[StateResource, int, torch.Tensor, int]],
     ) -> tuple[FixedRows, TensorBatch]:
         columns, sources = views[0], views[1]
         # The eager optimizer updates gathered copies of its fields in place.
@@ -306,7 +314,10 @@ class TensorExecutor:
                 return columns.new_empty((layout.states + 1, 0))
             pool = pools[field]
             if instance:
-                return pool if len(pool) == 1 and field not in copied else pool.index_select(0, slots[:1])
+                if len(pool) == 1 and field not in copied and self.task.observe is None:
+                    borrowed.append((resource, field, pool, pool._version))
+                    return pool
+                return pool.index_select(0, slots[:1])
             return gather(pool, slots)
 
         fields = tuple(field_rows(field, slots) for field, slots in enumerate(sources))
@@ -321,7 +332,7 @@ class TensorExecutor:
             },
             self._row_inputs(columns),
             leaf=fields[0].detach().to(torch.promote_types(fields[0].dtype, torch.float32)).requires_grad_(True)
-            if self.differentiates and 0 in reads
+            if self.differentiates_parameters and 0 in reads
             else None,
         )
         return rows, replace(batch, roots=FieldRoots(fields), results={}, observing=False)
@@ -330,7 +341,7 @@ class TensorExecutor:
         """Reserve graph residency for a captured body."""
         if self.capture is None:
             return 0
-        return capture_bytes + 8 * self.table_size
+        return capture_bytes + 8 * self.table_size + sum(t.nbytes for t in self.staged_results.values())
 
     def warmup(
         self,
@@ -349,7 +360,7 @@ class TensorExecutor:
                 function=partial(_warm_lookup, self.compiled, task, self.device, host_inputs, map_host),
                 ports={name: replace(port, adapt=_tensor_argument) for name, port in task.ports.items()},
             )
-        executor = replace(self, task=task, compiled=None, resource_pools={}, layouts={}, views={})
+        executor = replace(self, task=task, compiled=None, resource_pools={}, layouts={}, views={}, staged_results={})
         measure(partial(executor.trace, data, batch))
 
     def execute_body(self, data: TensorFrame, batch: TensorBatch) -> None:
@@ -363,12 +374,36 @@ class TensorExecutor:
             task.evaluate(data, batch)
             self.results = tuple(batch.results[self.task.symbol, name] for name in self.task.outputs)
             return
-        frame, operands = self._frame(data, batch)
+        borrowed: list[tuple[StateResource, int, torch.Tensor, int]] = []
+        frame, operands = self._frame(data, batch, borrowed)
+
+        def verify_pages(authored: TensorTask) -> None:
+            for resource, field, pool, before in borrowed:
+                if pool._version != before:
+                    name = next(
+                        (
+                            key
+                            for key, port in authored.ports.items()
+                            if port.field == field
+                            and isinstance(port.source, StateSelectionInputSource)
+                            and port.source.resource == resource
+                        ),
+                        str(field),
+                    )
+                    raise ValueError(
+                        f"method `{authored.symbol}` mutates borrowed input `{name}` in place (immutable page {resource}.{field}); clone() before writing"
+                    )
+
         sources: dict[tuple[str, str], torch.Tensor] = {}
-        for dependency in self.task.dependencies(self.tasks)[:-1]:
+        operands.results.update(self.staged_results)
+        if self.capture is None:
+            self.staged_results.clear()
+        for dependency in self.pending_dependencies:
             sources |= dependency.evaluate(frame, operands)
+            verify_pages(dependency)
         if self.optimizer is None:
             task.evaluate(frame, operands)
+            verify_pages(task)
             self.forward_weights = (
                 self.task.ports[self.task.policy.forward_rows].read(frame, operands)
                 if self.task.policy.forward_rows
@@ -381,6 +416,7 @@ class TensorExecutor:
             sources |= own
             trained, updates, last = self._selection(frame.table)
             result, derivatives = self.task.differentiate(self.inputs, sources, frame, trained)
+            verify_pages(task)
         self.results = (result.detach(),)
         self.input_gradients = dict(zip(sources, (value.detach() for value in derivatives[1:]), strict=True))
         self.gradients = derivatives[0].detach()[: self.state_count].contiguous()
@@ -483,8 +519,17 @@ class TensorExecutor:
 
     def _reuse(self, data: TensorFrame, batch: TensorBatch, source_rows: int) -> TaskOutput:
         """Evaluate a sampler that reuses its producers' results directly, without a row table."""
-        self.task.evaluate(data, batch)
-        self.results = tuple(batch.results[self.task.symbol, name] for name in self.task.outputs)
+        operands = batch
+        if len(data.rows) < source_rows:
+            inputs = dict(batch.results)
+            for source in self.task.sources.values():
+                assert isinstance(source, TaskResultInputSource)
+                key = source.task, source.output
+                if inputs[key].ndim and reads_rows(self.tasks[source.task], self.tasks):
+                    inputs[key] = inputs[key][: len(data.rows)]
+            operands = replace(batch, results=inputs)
+        self.task.evaluate(data, operands)
+        self.results = tuple(operands.results[self.task.symbol, name] for name in self.task.outputs)
         return self.write_outputs(data, batch, source_rows)
 
     def _stage(self, data: TensorFrame, batch: TensorBatch, context: StateTaskContext) -> tuple[int, ...]:
@@ -507,6 +552,7 @@ class TensorExecutor:
             self.views[self.task.resource][2],
             capture_key,
             lambda: self.staging.copy_to(table),
+            tuple(self.staged_results.values()),
         )
 
     def _output(
@@ -562,7 +608,68 @@ class TensorExecutor:
             for value in self.row_input_values:
                 value.record_stream(batch.stream)
         # A captured body bakes in each tap's address and shape; slices of one buffer share an address.
-        return tuple(value for item in taps for value in (item.storage.data_ptr(), *item.storage.shape))
+        tap_key = tuple(value for item in taps for value in (item.storage.data_ptr(), *item.storage.shape))
+        return (*tap_key, *self._stage_results(batch))
+
+    def _stage_results(self, batch: TensorBatch) -> tuple[int, ...]:
+        dependencies = self.task.dependencies(self.tasks)
+        needed = {self.task.symbol}
+        pending: list[TensorTask] = []
+        staged: dict[tuple[TaskSymbol, str], torch.Tensor] = {}
+        addresses: list[int] = []
+        for index, task in reversed(tuple(enumerate(dependencies))):
+            if task.symbol not in needed:
+                continue
+            keys = tuple((task.symbol, name) for name in task.outputs)
+            rowwise = reads_rows(task, self.tasks)
+            if (
+                task is self.task
+                or task.export is not None
+                or task.training is not None
+                or self.differentiates
+                or task.phase != self.task.phase
+                or (task.symbol in self.model_site_tasks) != self.all_rows
+                or not all(key in batch.results for key in keys)
+                or (
+                    rowwise
+                    and any(
+                        value.ndim > 0 and len(value) != self.active_rows
+                        for value in (batch.results[key] for key in keys)
+                    )
+                )
+            ):
+                needed.update(s.task for s in task.sources.values() if isinstance(s, TaskResultInputSource))
+                if task is not self.task:
+                    pending.append(task)
+                continue
+            for key in keys:
+                value = batch.results[key]
+                if batch.stream is not None and value.is_cuda:
+                    value.record_stream(batch.stream)
+                rows = rowwise and value.ndim > 0
+                if self.capture is None:
+                    staged[key] = value
+                    continue
+                shape = (self.rows, *value.shape[1:]) if rows else value.shape
+                buffer = self.staged_results.get(key)
+                if (
+                    buffer is None
+                    or buffer.shape != shape
+                    or buffer.dtype != value.dtype
+                    or buffer.device != value.device
+                ):
+                    buffer = value.new_empty(shape)
+                if rows:
+                    assert len(value) <= self.rows
+                    buffer[len(value) :].zero_()
+                    buffer[: len(value)].copy_(value)
+                else:
+                    buffer.copy_(value)
+                staged[key] = buffer
+                addresses.extend((index, buffer.data_ptr(), len(shape), *shape))
+        self.pending_dependencies = tuple(reversed(pending))
+        self.staged_results = staged
+        return tuple(addresses)
 
     @staticmethod
     def _row_input(name: str, data: TensorFrame, batch: TensorBatch) -> torch.Tensor:
@@ -678,7 +785,7 @@ class FieldWriteExecutor:
         selected = writer.select(data, batch.selection)
         if not selected:
             return TaskOutput()
-        values = writer.values(data, batch, selected, validate=False)
+        values = writer.values(data, batch, selected, validate=True)
         if self.capture is not None:
             self.capture.order(batch.stream)
         batch, updated = self._stage(batch, selected, values)
@@ -734,17 +841,18 @@ class FieldWriteExecutor:
         if self.write_contract is None:
             self.write_contract = self.contract_for(tuple(tuple(field.shape) for field in batch.roots[updated[0]]))
         states = len(batch.roots) if self.capture is None else self.capture.states
-        if not self.buffers or len(self.buffers[0]) != states:
-            self.buffers = tuple(value.new_zeros((states, *value.shape[1:])) for value in values)
-            self.table = values[0].new_full((len(self.writer.fields), states), -1, dtype=torch.long)
-            self.rows = torch.arange(states, device=values[0].device)
-        for buffer, value in zip(self.buffers, values, strict=True):
-            buffer[: len(value)].copy_(value.detach())
-        tails = batch.tail_bounds()
-        self.bounds = tuple((b := tails.get(view.field)) and b.values for view in self.writer.fields)
         self.targets = tuple(
             view.read(batch.read_field_slots(view.field)[0], pooled=True) for view in self.writer.fields
         )
+        if not self.buffers or len(self.buffers[0]) != states:
+            self.buffers = tuple(target.new_zeros((states, *target.shape[1:])) for target in self.targets)
+            self.table = values[0].new_full((len(self.writer.fields), states), -1, dtype=torch.long)
+            self.rows = torch.arange(states, device=values[0].device)
+        for buffer, value in zip(self.buffers, values, strict=True):
+            assert len(value) == len(selected)
+            buffer[: len(value)].copy_(value.detach())
+        tails = batch.tail_bounds()
+        self.bounds = tuple((b := tails.get(view.field)) and b.values for view in self.writer.fields)
         return batch, updated
 
 

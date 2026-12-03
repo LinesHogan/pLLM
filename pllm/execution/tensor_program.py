@@ -185,8 +185,7 @@ class TaskOutput:
 
 
 def autograd_loss(
-    function: Callable[[TensorFrame, Mapping[str, torch.Tensor]], torch.Tensor | None],
-    names: tuple[str, ...],
+    function: Callable[[TensorFrame, tuple[torch.Tensor, ...]], torch.Tensor | None],
     summary: Callable[[TensorFrame], TaskOutput],
 ) -> Callable[[TensorFrame, TensorBatch], TaskOutput]:
     """Compile tensor forward/loss and AOT backward; report and update outside the graph."""
@@ -197,13 +196,11 @@ def autograd_loss(
     def execute(data: TensorFrame, batch: TensorBatch) -> TaskOutput:
         (root,) = batch.roots
         with torch.enable_grad():
-            (name,) = names
-            parameters = {
-                name: root[0].detach().to(torch.promote_types(root[0].dtype, torch.float32)).requires_grad_(True)
-            }
+            leaf = root[0].detach().to(torch.promote_types(root[0].dtype, torch.float32)).requires_grad_(True)
+            fields = (leaf, *(tensor.detach() for tensor in root[1:]))
             sample = root[0]
             call = function if sample.device.type != "cuda" or MemoryTrace.active.get() is not None else compiled
-            loss = call(data, parameters)
+            loss = call(data, fields)
             if loss is None:
                 return TaskOutput()
             output = summary(data)
@@ -213,7 +210,7 @@ def autograd_loss(
                 raise ValueError(
                     "optimizer functions must return a scalar loss with a positive effective row count (or None to skip)"
                 )
-            gradients = torch.autograd.grad(loss, tuple(parameters.values()))
+            gradients = torch.autograd.grad(loss, (leaf,))
         return replace(output, loss=loss.detach(), gradients=gradients)
 
     return execute
@@ -535,16 +532,6 @@ class MemoryOperation(Protocol):
     def resident(self, capture_bytes: int) -> int: ...
 
 
-def native_body(
-    function: Callable[[TensorFrame, TensorBatch], TaskOutput],
-    data: TensorFrame,
-    batch: TensorBatch,
-    context: StateTaskContext,
-) -> TaskOutput:
-    """Adapt native mathematical functions to the operation's single body interface."""
-    return function(data, batch)
-
-
 def _no_resident(capture_bytes: int) -> int:
     return 0
 
@@ -554,7 +541,7 @@ class TensorOperation:
     """Run one mathematical body and write its declared effects."""
 
     implementation_id: ImplementationId
-    body: Callable[[TensorFrame, TensorBatch, StateTaskContext], TaskOutput]
+    body: Callable[[TensorFrame, TensorBatch, StateTaskContext], TaskOutput] | None
     # The same body for planning: run on meta or example inputs without page writes, so memory is traceable.
     trace_body: Callable[[TensorFrame, TensorBatch], TaskOutput]
     mode: Literal["read", "write", "transition", "update", "gradient"] = "read"
@@ -571,10 +558,15 @@ class TensorOperation:
     # The state the operation changes; its body sees that state's selection and roots. Empty for a reader.
     resource: StateResource = StateResource("")
     write_contract: WriteContract | None = None
+    input_shape_mode: Literal["hidden", "training_first", "training_all"] = "hidden"
 
     def input_shapes(
         self, rows: int, hidden: int, training_shapes: tuple[tuple[int, ...], ...]
     ) -> tuple[tuple[int, ...], ...]:
+        if self.input_shape_mode == "training_first":
+            return (training_shapes[0],)
+        if self.input_shape_mode == "training_all":
+            return training_shapes
         return ((rows, hidden),)
 
     def resident(self, capture_bytes: int) -> int:
@@ -634,7 +626,7 @@ class TensorOperation:
                         copy_fields=self.copy_policy,
                     )
                 batch = self.batch(context, "private")
-            output = self.body(data, batch, context)
+            output = self.trace_body(data, batch) if self.body is None else self.body(data, batch, context)
             if output.gradient_indices:
                 assert (
                     output.gradients
@@ -709,21 +701,3 @@ class TensorOperation:
                         gradient=observation.gradient,
                     )
             return output.residuals
-
-
-class BatchOperation(TensorOperation):
-    """A tensor operation whose admitted rows come from the external training batch."""
-
-    def input_shapes(
-        self, rows: int, hidden: int, training_shapes: tuple[tuple[int, ...], ...]
-    ) -> tuple[tuple[int, ...], ...]:
-        return (training_shapes[0],)
-
-
-class BatchPreparation(BatchOperation):
-    """Validate both hidden and logit input capacities before training."""
-
-    def input_shapes(
-        self, rows: int, hidden: int, training_shapes: tuple[tuple[int, ...], ...]
-    ) -> tuple[tuple[int, ...], ...]:
-        return training_shapes

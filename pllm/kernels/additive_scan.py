@@ -39,7 +39,8 @@ def _weights(
     index = tl.program_id(0).to(tl.int64) * block + tl.arange(0, block)
     mask = index < width
     row, column = index // columns, index % columns
-    initial = tl.load(carry_ptr + row * carry_row + column * carry_column, mask, 0).to(tl.float32)
+    work_dtype = tl.float64 if final_ptr.dtype.element_ty == tl.float64 else tl.float32  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+    initial = tl.load(carry_ptr + row * carry_row + column * carry_column, mask, 0).to(work_dtype)
     if tree:
         lane = tl.arange(0, capacity)
         increment = (
@@ -47,15 +48,15 @@ def _weights(
                 increments_ptr + lane[:, None].to(tl.int64) * width + index[None, :],
                 tl.load(active_ptr + lane)[:, None] & mask[None, :],
                 0,
-            ).to(tl.float32)
+            ).to(work_dtype)
             * scale
         )
-        prefix = increment.to(weights_ptr.dtype.element_ty).to(tl.float32)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
+        prefix = increment.to(final_ptr.dtype.element_ty).to(work_dtype)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
         for level in tl.static_range(levels):
             offset = 1 << level
             previous = tl.gather(prefix, tl.maximum(lane - offset, 0)[:, None] + tl.zeros((1, block), tl.int32), 0)
             prefix = tl.where(lane[:, None] >= offset, previous + prefix, prefix)
-        prefix = (prefix + initial[None, :]).to(weights_ptr.dtype.element_ty).to(tl.float32)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
+        prefix = (prefix + initial[None, :]).to(final_ptr.dtype.element_ty).to(work_dtype)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
         tl.store(weights_ptr + index, initial, mask)
         tl.store(
             weights_ptr + (lane[:, None].to(tl.int64) + 1) * width + index[None, :],
@@ -69,9 +70,9 @@ def _weights(
         for chunk in range(capacity):
             offset = tl.cast(chunk, tl.int64) * width + index
             tl.store(weights_ptr + offset, state, mask)
-            increment = tl.load(increments_ptr + offset, mask & tl.load(active_ptr + chunk), 0).to(tl.float32) * scale
-            increment = increment.to(weights_ptr.dtype.element_ty).to(tl.float32)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
-            updated = (state + increment).to(weights_ptr.dtype.element_ty).to(tl.float32)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
+            increment = tl.load(increments_ptr + offset, mask & tl.load(active_ptr + chunk), 0).to(work_dtype) * scale
+            increment = increment.to(final_ptr.dtype.element_ty).to(work_dtype)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
+            updated = (state + increment).to(final_ptr.dtype.element_ty).to(work_dtype)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
             state = tl.where(tl.load(active_ptr + chunk), updated, state)
     tl.store(final_ptr + index, state, mask)
 
@@ -85,6 +86,18 @@ def _launch(
     scale: float,
     form: str,
 ) -> None:
+    assert increments.ndim == 4 and carry.ndim == 3
+    assert (
+        active.dtype == torch.bool
+        and increments.device == active.device == carry.device == weights.device == final.device
+    )
+    assert increments.shape[:2] == active.shape and increments.shape[0] == carry.shape[0]
+    assert increments.shape[2:] == carry.shape[1:] and increments.shape == weights.shape and final.shape == carry.shape
+    assert weights.is_contiguous() and final.is_contiguous() and weights.dtype == final.dtype == carry.dtype
+    capacity = increments.shape[1]
+    assert capacity > 0 and (form != ScanForm.HILLIS_STEELE.value or capacity & (capacity - 1) == 0)
+    increments = increments.contiguous()
+    active = active.contiguous()
     block = 128 if form == ScanForm.HILLIS_STEELE.value else 256
     width = carry.shape[1] * carry.shape[2]
     _weights[((width + block - 1) // block, len(carry))](
@@ -114,7 +127,9 @@ def prefix(
     increments: torch.Tensor, carry: torch.Tensor, active: torch.Tensor, scale: float, form: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply the selected prefix independently to each request, with identical rounding."""
-    weights = torch.empty_like(increments, memory_format=torch.contiguous_format)
+    weights = torch.empty(
+        increments.shape, dtype=carry.dtype, device=carry.device, memory_format=torch.contiguous_format
+    )
     final = torch.empty_like(carry, memory_format=torch.contiguous_format)
     _launch(increments, carry, active, weights, final, scale, form)
     return weights, final
@@ -126,7 +141,7 @@ def prefix_meta(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Account for the prefix buffers without launching CUDA during planning."""
     return (
-        torch.empty_like(increments, memory_format=torch.contiguous_format),
+        torch.empty(increments.shape, dtype=carry.dtype, device=carry.device, memory_format=torch.contiguous_format),
         torch.empty_like(carry, memory_format=torch.contiguous_format),
     )
 

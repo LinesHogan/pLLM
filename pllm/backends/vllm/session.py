@@ -319,7 +319,7 @@ class VllmSession:
                 effect.clear()
 
     def _close_effects(self) -> None:
-        for effect in (self._attention, self.parameter_overlay, self.model_sites, self.custom_forward):
+        for effect in (self.custom_forward, self._attention, self.model_sites, self.parameter_overlay):
             if effect is not None:
                 effect.close()
 
@@ -418,6 +418,8 @@ class VllmSession:
             self.abort_active()
             self.retire_all(wait=True)
             self.driver.release()
-            self._close_effects()
         finally:
-            self.driver.close()
+            try:
+                self._close_effects()
+            finally:
+                self.driver.close()

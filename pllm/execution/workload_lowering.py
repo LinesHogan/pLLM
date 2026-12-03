@@ -336,7 +336,14 @@ class WorkloadContext:
         operator_id = ""
         if delta.custom_operator is not None:
             operator_id = custom_operator_id(delta.custom_operator)
-            self.binding.overlay_operators[operator_id] = delta.custom_operator
+            existing = self.binding.overlay_operators.setdefault(operator_id, delta.custom_operator)
+            if existing is not delta.custom_operator and not (
+                isinstance(existing, MethodType)
+                and isinstance(delta.custom_operator, MethodType)
+                and existing.__self__ is delta.custom_operator.__self__
+                and existing.__func__ is delta.custom_operator.__func__
+            ):
+                raise ValueError(f"distinct custom projection operators share operator ID {operator_id}")
         if delta.route is None:
             return delta.field_bindings(
                 lambda name: self.binding.field_views[delta.state, name], operator_id=operator_id

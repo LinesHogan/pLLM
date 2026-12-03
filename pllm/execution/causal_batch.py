@@ -15,7 +15,7 @@ from pllm.contracts.host_batch import CausalTrainBatch, WeightedRowBatch
 from pllm.contracts.parameter_overlay import FieldView, ParameterOverlayFieldBinding
 from pllm.contracts.semantic_graph import MathContract, SemanticInputSource, StateEffectKind, StateSelectionInputSource
 from pllm.execution.declaration import Call, State, When, native
-from pllm.execution.tensor_frame import TensorFrame, Tensors, UpdateOutput
+from pllm.execution.tensor_frame import TensorFrame, UpdateOutput
 from pllm.execution.tensor_program import TaskOutput, TensorBatch, autograd_loss
 from pllm.kernels.label_logprobs import head_logits, label_logprobs
 
@@ -115,7 +115,7 @@ class CausalPort:
     """A signed batch/state read and its invocation-local argument adapter."""
 
     source: SemanticInputSource
-    adapt: Callable[[TrainingBatch, Tensors], torch.Tensor | CausalModel | None]
+    adapt: Callable[[TrainingBatch, tuple[torch.Tensor, ...]], torch.Tensor | CausalModel | None]
 
 
 _TRAINING_WINDOWS = (When.BEFORE_FORWARD, When.AFTER_SAMPLE, When.HOST_COMPUTE)
@@ -146,14 +146,13 @@ def declare_batch_train(
         for port in ports.values()
     ):
         raise ValueError("batch training must read its own optimizer state")
-    names = state.parameter_names
 
-    def loss(data: TensorFrame, parameters: Tensors) -> torch.Tensor | None:
+    def loss(data: TensorFrame, fields: tuple[torch.Tensor, ...]) -> torch.Tensor | None:
         batch = data.step.batch
         if batch is None:
             return None
         assert isinstance(batch, (CausalTrainBatch, WeightedRowBatch))
-        result = function(**{key: port.adapt(batch, parameters) for key, port in ports.items()})
+        result = function(**{key: port.adapt(batch, fields) for key, port in ports.items()})
         if result is None:
             return None
         if not isinstance(result, UpdateOutput):
@@ -172,7 +171,7 @@ def declare_batch_train(
             counters=torch.stack((training.update_count, torch.where(training.changed, training.trained_rows, 0))),
         )
 
-    compute = autograd_loss(loss, names, summary)
+    compute = autograd_loss(loss, summary)
 
     call = b.compute(
         name,

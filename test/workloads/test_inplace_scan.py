@@ -622,7 +622,7 @@ def test_mixed_counts_keep_sliced_invariant_across_chunks():
 
     bases = torch.arange(8.0).reshape(2, 4)
     state, reads = torch.vmap(one)(bases, torch.tensor([0, 2]))
-    torch.testing.assert_close(state, torch.tensor([[3.0, 4.0], [21.0, 22.0]]), atol=0, rtol=0)
+    torch.testing.assert_close(state, torch.tensor([[1.0, 2.0], [21.0, 22.0]]), atol=0, rtol=0)
     for read in reads:
         torch.testing.assert_close(read[1], torch.tensor([4.0, 6.0, 7.0, 7.0]), atol=0, rtol=0)
 
@@ -1686,7 +1686,8 @@ def test_counted_scan_admission_includes_speculative_carry():
     # Exercise CUDA plan selection with real CPU tensors and no library scratch.
     limited = ScanContext(TensorPolicy(False), 2, torch.device("cuda"), 12 << 20, blas_workspace_bytes=0)
     prepare = limited.bind(prepare_scan)
-    assert prepare(step, carry, (rows,), 1, valid_rows=count).workspace <= 12 << 20
+    with pytest.raises(ValueError, match="increase the scan execution budget"):
+        prepare(step, carry, (rows,), 1, valid_rows=count)
     with pytest.raises(ValueError, match="increase the scan execution budget"):
         prepare(step, carry, (rows,), 1, valid_rows=count, preserve_source=True)
 

@@ -121,7 +121,6 @@ from pllm.execution.tensor_program import (
     TaskOutput,
     TensorBatch,
     TensorOperation,
-    native_body,
 )
 from pllm.execution.tensor_task import TensorTask
 from pllm.execution.token_program import TokenProgram
@@ -509,7 +508,11 @@ class TensorDeclaration:
         if scans is None:
             return operations
         return {
-            symbol: replace(operation, body=scans.bind(operation.body), trace_body=scans.bind(operation.trace_body))
+            symbol: replace(
+                operation,
+                body=None if operation.body is None else scans.bind(operation.body),
+                trace_body=scans.bind(operation.trace_body),
+            )
             for symbol, operation in operations.items()
         }
 
@@ -530,7 +533,7 @@ class TensorDeclaration:
         batched = replace(math, executor=overlay)
         return replace(
             operation,
-            body=partial(native_body, batched),
+            body=batched,
             trace_body=batched.trace,
             capture_resident=overlay.resident,
             write_contract=math.write_contract,
@@ -565,6 +568,7 @@ class TensorDeclaration:
                 device=torch.device("cpu") if facts is None else facts.device,
                 filter_rows=task.phase is not None and task.phase is not self.row_phase(),
                 all_rows=task.symbol in self.model_site_tasks,
+                model_site_tasks=self.model_site_tasks,
                 compiled=compiled,
                 reuse_results=self.reuses_results(task),
             )
@@ -624,15 +628,21 @@ class TensorDeclaration:
         return StepCapture(limits[task.symbol], facts.max_admitted_lineages if request else 1)
 
     def reuses_results(self, task: TensorTask) -> bool:
-        """A sampler can reuse results whose producers used its invocation row domain."""
+        """Use materialized results when every input shares the consumer's row domain."""
         return (
-            task.sampler_stage is not None
+            task.training is None
+            and task.export is None
+            and task.writer is None
+            and task.symbol not in self.model_site_tasks
             and not task.differentiable
             and not task.policy.forward_rows
-            and task.phase is None
             and bool(task.sources)
             and all(
-                isinstance(source, TaskResultInputSource) and source.task not in self.model_site_tasks
+                isinstance(source, TaskResultInputSource)
+                and source.task not in self.model_site_tasks
+                and self.tensor_tasks[source.task].training is None
+                and self.tensor_tasks[source.task].export is None
+                and self.tensor_tasks[source.task].phase == task.phase
                 for source in task.sources.values()
             )
         )
@@ -862,7 +872,7 @@ class TensorDeclaration:
         custom_forward: TokenProgramEffect | None = None,
         math: MathContract | None = None,
         function: Callable[[TensorFrame, TensorBatch], TaskOutput] | None = None,
-        operation_type: type[TensorOperation] = TensorOperation,
+        input_shape_mode: Literal["hidden", "training_first", "training_all"] = "hidden",
         select: Callable[[TensorFrame, RequestStateSelection], tuple[int, ...]] | None = None,
     ) -> Call:
         """Declare a semantic task and its optional tensor operation."""
@@ -897,14 +907,15 @@ class TensorDeclaration:
         self.graph = replace(self.graph, tasks=tuple(sorted((*self.graph.tasks, task), key=lambda item: item.symbol)))
         if function is not None:
             optimizer = None if changes is None or changes.optimizer is None else changes.page_update()
-            self.operations[task.symbol] = operation_type(
+            self.operations[task.symbol] = TensorOperation(
                 implementations[0].implementation_id,
-                partial(native_body, function),
+                None,
                 function,
                 operation_mode(
                     changes,
                     transition=effect in (StateEffectKind.TRANSITION, StateEffectKind.TRANSITION_MAYBE),
                 ),
+                input_shape_mode=input_shape_mode,
                 select=select,
                 optimizer=optimizer,
                 resource=StateResource("") if changes is None else changes.declaration.resource,

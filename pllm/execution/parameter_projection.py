@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Collection
 from functools import partial
 from hashlib import sha256
-from types import FunctionType, MethodType
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -13,7 +12,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from pllm.contracts.hidden_locator import HiddenPhase
 from pllm.contracts.parameter_overlay import ParameterOverlayFieldBinding, ParameterOverlayOperator
 from pllm.contracts.tensor_layout import TensorDType
-from pllm.execution.method_dependencies import check_dependencies
+from pllm.execution.method_dependencies import callable_fingerprint, check_dependencies
 from pllm.execution.torch_private import (
     CustomOpDef,
     CustomOpTrace,
@@ -51,17 +50,8 @@ def custom_operator_id(function: Callable[..., torch.Tensor]) -> str:
         op = custom_op(function)
         assert op is not None
         payload = f"custom_op:{op.name}:{op.schema}"
-    elif isinstance(function, MethodType):
-        raw = function.__func__
-        payload = f"method:{raw.__module__}.{raw.__qualname__}:{raw.__code__.co_code.hex()}:{raw.__code__.co_consts!r}"
-    elif isinstance(function, FunctionType):
-        payload = (
-            f"function:{function.__module__}.{function.__qualname__}:"
-            f"{function.__code__.co_code.hex()}:{function.__code__.co_consts!r}"
-        )
     else:
-        cls = type(function)
-        payload = f"callable:{cls.__module__}.{cls.__qualname__}:{function!r}"
+        payload = callable_fingerprint(function)
     return sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 

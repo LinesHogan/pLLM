@@ -9,8 +9,10 @@ from torch._higher_order_ops.associative_scan import associative_scan
 from pllm.contracts.tensor_policy import ScanForm
 from pllm.execution.scan_analysis import ScanAnalysis, stage
 from pllm.execution.torch_private import (
+    accepted_scan_input,
     carry_versions,
     has_positive_stride_overlap,
+    private_scan_aliases,
     reject_carry_mutation,
     relative_storage_offsets,
     tensor_has_overlap,
@@ -94,6 +96,7 @@ def private_step(
         )
         if values.shape == source.shape:
             return _carry_view(torch.where(active, values, source), carry.shape, layout), output
+    del candidate, private
     return torch.where(active, updated, carry), output
 
 
@@ -154,15 +157,30 @@ class PreparedScan:
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         if self.analysis is None:
             outputs: list[torch.Tensor] = []
+            aliases = (
+                private_scan_aliases(carry, (*over, *invariants)) if valid_rows is not None and len(over[0]) else ()
+            )
             for start in range(0, len(over[0]), self.chunk):
                 end = start + self.chunk
                 args = (*(t[start:end] for t in over), *invariants)
-                if preserve_source:
+                if start == 0 and aliases and valid_rows is not None:
+                    private, rows, fixed = aliases[0], aliases[1 : 1 + len(over)], aliases[1 + len(over) :]
+                    versions = carry_versions(private) if tensor_has_overlap(carry) and tracks_autograd(carry) else None
+                    updated, output = self.step(private, *(t[:end] for t in rows), *fixed)
+                    if versions is not None and carry_versions(private) != versions:
+                        reject_carry_mutation()
+                    active = end <= valid_rows
+                    carry = torch.where(active, updated, carry)
+                    if end < len(over[0]):
+                        over = tuple(accepted_scan_input(active, t, p) for t, p in zip(over, rows, strict=True))
+                        invariants = tuple(
+                            accepted_scan_input(active, t, p) for t, p in zip(invariants, fixed, strict=True)
+                        )
+                elif preserve_source or valid_rows is not None:
                     active = None if valid_rows is None else end <= valid_rows
                     carry, output = private_step(self.step, carry, args, active)
                 else:
-                    updated, output = self.step(carry, *args)
-                    carry = updated if valid_rows is None else torch.where(end <= valid_rows, updated, carry)
+                    carry, output = self.step(carry, *args)
                 outputs.append(output)
             return carry, tuple(outputs)
         return self.windows(carry, over, invariants, valid_rows, tracing=tracing)
@@ -215,10 +233,10 @@ class PreparedScan:
         bias = torch.broadcast_to(bias, (self.window, *carry.shape))
         mask = active.reshape(self.window, *(1 for _ in carry.shape))
         if self.analysis.kind == "additive":
+            matrix = carry.view(-1, carry.shape[-1] if carry.ndim else 1)
+            increments = bias.reshape(self.window, *matrix.shape).contiguous()
             if tracing:
                 return carry.new_empty((self.window, *carry.shape)), torch.empty_like(carry)
-            matrix = carry.view(-1, carry.shape[-1] if carry.ndim else 1)
-            increments = bias.reshape(self.window, *matrix.shape)
             states, final = additive_prefix(
                 increments.unsqueeze(0), matrix.unsqueeze(0), active.unsqueeze(0), self.analysis.scale, self.form.value
             )

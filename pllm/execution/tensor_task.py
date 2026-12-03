@@ -254,13 +254,17 @@ class TensorTask:
     def dependencies(self, tasks: Mapping[TaskSymbol, TensorTask]) -> tuple[TensorTask, ...]:
         """This task's tensor DAG in dependency order, ending with the task itself."""
         ordered: dict[TaskSymbol, TensorTask] = {}
-        for source in self.sources.values():
-            match source:
-                case TaskResultInputSource(task=upstream):
-                    ordered.update((task.symbol, task) for task in tasks[upstream].dependencies(tasks))
-                case _:
-                    pass
-        return (*ordered.values(), self)
+
+        def visit(task: TensorTask) -> None:
+            if task.symbol in ordered:
+                return
+            for source in task.sources.values():
+                if isinstance(source, TaskResultInputSource):
+                    visit(tasks[source.task])
+            ordered[task.symbol] = task
+
+        visit(self)
+        return tuple(ordered.values())
 
     @property
     def domains(self) -> tuple[str, ...]:

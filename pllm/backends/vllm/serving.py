@@ -41,12 +41,15 @@ from pllm.backends.vllm.control import (
     unwrap_feeds,
 )
 from pllm.backends.vllm.prefix_cache import CachePolicy, OnlineRequest, read_online
-from pllm.backends.vllm.runner import BackendInstall, BackendInstalled, BackendWorkerState
+from pllm.backends.vllm.runner import BackendWorkerState
 from pllm.backends.vllm.runtime import (
     WORKER_CLASS,
     BackendCommand,
+    agreed_install_result,
+    common_engine_kwargs,
     engine_environment,
     free_cuda_garbage,
+    install_from_probes,
     workload_engine_setup,
 )
 from pllm.config import ModelConfig
@@ -291,20 +294,13 @@ class AsyncVllmLlm:
                 timeout=30.0,
                 args=(BackendCommand.PROBE.value, encode_boundary(self._requirements)),
             )
-            probes = [decode_boundary(reply, BackendCompileFacts) for reply in replies]
-            budget = min(probe.state_page_budget_bytes for probe in probes)
-            facts = replace(probes[0], state_page_budget_bytes=budget)
-            assert all(replace(probe, state_page_budget_bytes=budget) == facts for probe in probes), (
-                "TP workers disagree on model or planning facts"
-            )
-            install = BackendInstall(facts, self._config.execution, self._definition, self._config.generated_kv)
+            install = install_from_probes(replies, self._config, self._definition)
             replies = await self.engine.collective_rpc(
                 "workload_command",
                 timeout=30.0,
                 args=(BackendCommand.INSTALL.value, encode_boundary(install)),
             )
-            installed, *others = (reported_result(reply, BackendInstalled) for reply in replies)
-            assert all(other == installed for other in others), "TP workers planned different workloads"
+            installed = agreed_install_result(replies)
             self.backend_attachment = installed.attachment
             self.compile_facts = installed.facts
             self.cache_policy = installed.cache_policy
@@ -518,23 +514,7 @@ def _async_engine_args(
         )
     )
     return AsyncEngineArgs(
-        model=config.model,
-        revision=config.revision,
-        dtype=config.dtype,
-        tensor_parallel_size=config.tensor_parallel_size,
-        pipeline_parallel_size=config.pipeline_parallel_size,
-        data_parallel_size=config.data_parallel_size,
-        distributed_executor_backend="mp" if config.tensor_parallel_size > 1 else "uni",
-        enforce_eager=not cuda_graphs,
-        max_model_len=config.max_model_len,
-        max_num_seqs=config.max_num_seqs,
-        max_num_batched_tokens=config.max_num_batched_tokens,
-        gpu_memory_utilization=config.gpu_memory_utilization,
-        kv_cache_memory_bytes=config.kv_cache_memory_bytes,
-        seed=config.seed,
-        trust_remote_code=config.trust_remote_code,
-        enable_prefix_caching=config.enable_prefix_caching,
-        enable_chunked_prefill=config.enable_chunked_prefill,
+        **common_engine_kwargs(config, cuda_graphs=cuda_graphs),
         kv_transfer_config=kv_transfer,
         **engine_options,
     )

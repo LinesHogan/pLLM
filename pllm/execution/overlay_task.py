@@ -630,7 +630,7 @@ class OverlayTransition:
             for name, (resource, views) in self.invariants.items()
         }
 
-    def __call__(self, data: TensorFrame, batch: TensorBatch) -> TaskOutput:
+    def __call__(self, data: TensorFrame, batch: TensorBatch, context: StateTaskContext | None = None) -> TaskOutput:
         batch = batch.for_resource(self.resource)
         return self._output(data, batch, self._updates(data, batch))
 

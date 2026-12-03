@@ -39,16 +39,37 @@ def copy_pages(
     bounds: torch.Tensor | None = None,
 ) -> None:
     """Copy the table's active rows, leaving every other destination byte untouched."""
+    if (
+        source.ndim < 1
+        or destination.ndim < 1
+        or source.dtype != destination.dtype
+        or source.device != destination.device
+    ):
+        raise ValueError("page copy needs compatible source and destination tensors")
+    if sources.ndim != 1 or destinations.shape != sources.shape:
+        raise ValueError("page copy needs equal-length one-dimensional index tables")
+    if any(
+        table.device != source.device or table.dtype not in (torch.int32, torch.int64)
+        for table in (sources, destinations)
+    ):
+        raise ValueError("page indices must be integers on the page device")
+    if source.shape[1:].numel() != destination.shape[1:].numel():
+        raise ValueError("page copy needs equal inner page widths")
+    if not len(sources):
+        return
+    if destination.is_cuda and len(destination) > 0 and not destination[0].is_contiguous():
+        raise ValueError("page copy needs contiguous destination pages")
     if not source.is_cuda:
         active = destinations >= 0
         if bounds is not None:
             bounds[destinations[active], 0] = -2
-        destination.index_copy_(0, destinations[active], source.index_select(0, sources[active]))
+        pages = source.index_select(0, sources[active])
+        destination.index_copy_(0, destinations[active].long(), pages.reshape(len(pages), *destination.shape[1:]))
         return
     # The kernel flattens each page but permits padding between pages.
-    if not source[0].is_contiguous():
+    if len(source) > 0 and not source[0].is_contiguous():
         source = source.contiguous()
-    width = source[0].numel()
+    width = source.shape[1:].numel()
     if width:
         # Larger tiles avoid thousands of idle blocks in masked optimizer fallback copies.
         block = 2048

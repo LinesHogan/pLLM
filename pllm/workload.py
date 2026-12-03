@@ -619,25 +619,31 @@ def _declare_result_helpers(context: WorkloadContext) -> None:
         if isinstance(op.effect, CustomResidual) and op.effect.read
     )
     declared = {op.name for op in context.operations}
+    phases: dict[str, set[When]] = {}
     while pending:
         function, phase = pending.pop()
         for parameter in signature(function).parameters.values():
             source = parameter.default
             if not isinstance(source, Result) or source.operation in declared:
                 continue
-            helper = context.method(source.operation)
-            arguments = tuple(parameter.default for parameter in signature(helper).parameters.values())
-            helper_phase = (
-                When.AUTOMATIC
-                if phase is not When.BEFORE_FORWARD
-                and any(isinstance(arg, InputTokens) for arg in arguments)
-                and all(isinstance(arg, (InputTokens, Parameter)) for arg in arguments)
-                else phase
-            )
-            gradient = _typed(vars(helper).get("__pllm_gradient__"), Gradient)
-            context.operations.append(Operation(context, source.operation, helper_phase, Effect(), gradient, ""))
-            declared.add(source.operation)
-            pending.append((helper, phase))
+            required = phases.setdefault(source.operation, set())
+            if phase not in required:
+                required.add(phase)
+                pending.append((context.method(source.operation), phase))
+
+    timeline = (When.BEFORE_FORWARD, When.IN_FORWARD, When.AFTER_FORWARD, When.BEFORE_SAMPLE, When.AFTER_SAMPLE, *When)
+    for name, required in phases.items():
+        phase = next(when for when in timeline if when in required)
+        helper = context.method(name)
+        arguments = tuple(parameter.default for parameter in signature(helper).parameters.values())
+        if (
+            phase is not When.BEFORE_FORWARD
+            and any(isinstance(arg, InputTokens) for arg in arguments)
+            and all(isinstance(arg, (InputTokens, Parameter)) for arg in arguments)
+        ):
+            phase = When.AUTOMATIC
+        gradient = _typed(vars(helper).get("__pllm_gradient__"), Gradient)
+        context.operations.append(Operation(context, name, phase, Effect(), gradient, ""))
 
 
 def _reject_result_cycles(context: WorkloadContext) -> None:

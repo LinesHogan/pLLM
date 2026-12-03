@@ -108,9 +108,10 @@ class ScanContext:
             (shape, stride, dtype, self.device if device.type == "meta" else device)
             for shape, stride, dtype, device in specs
         )
-        return self._template(step, layouts, invariants, chunk, counted, preserve_source).for_count(
-            count, tracing=tracing
-        )
+        template = self._template(step, layouts, invariants, chunk, counted, preserve_source)
+        if self.payload_bytes is not None and (trace := MemoryTrace.active.get()) is not None:
+            template.tighten_budget(self.payload_bytes - trace.live)
+        return template.for_count(count, tracing=tracing)
 
 
 class ScanTemplate:
@@ -130,10 +131,6 @@ class ScanTemplate:
         self.invariants, self.chunk, self.counted = invariants, chunk, counted
         self.preserve_source = preserve_source
         self.budget = context.payload_bytes
-        trace = MemoryTrace.active.get()
-        if self.budget is not None and trace is not None:
-            # Caller preprocessing shares the task's workspace ceiling.
-            self.budget -= trace.live
         self.maximum = (context.max_rows + chunk - 1) // chunk + 1
         sequences = specs[1 + invariants : -1] if counted else specs[1 + invariants :]
         # A prefix would replicate a carry larger than the rows it serves.
@@ -146,6 +143,12 @@ class ScanTemplate:
         )
         self.candidates: dict[int, tuple[PreparedScan, ...]] = {}
         self.plans: dict[int, PreparedScan] = {}
+
+    def tighten_budget(self, available_bytes: int) -> None:
+        if self.budget is not None and available_bytes < self.budget:
+            self.budget = available_bytes
+            self.candidates.clear()
+            self.plans.clear()
 
     def samples(
         self, count: int
@@ -305,8 +308,8 @@ def scan(
         valid_rows.shape != () or valid_rows.dtype != torch.int64 or valid_rows.device != carry.device
     ):
         raise ValueError("scan valid_rows needs an int64 scalar on the carry device")
-    prepared = prepare_scan(step, carry, over, chunk, invariants, valid_rows)
-    return execute_scan(prepared, carry, over, invariants, valid_rows)
+    prepared = prepare_scan(step, carry, over, chunk, invariants, valid_rows, preserve_source=valid_rows is not None)
+    return execute_scan(prepared, carry, over, invariants, valid_rows, preserve_source=valid_rows is not None)
 
 
 def execute_scan(

@@ -13,6 +13,7 @@ from vllm.model_executor.layers.linear import LinearMethodBase, RowParallelLinea
 
 import pllm
 from pllm import testing
+from pllm.backends.vllm import compat
 from pllm.backends.vllm.checkpoint import _is_follower_linear, _tie_linear, load_options, tie_shared_layers
 from pllm.backends.vllm.model_shape import ModelShape, _head_partitions
 from pllm.contracts.parameter_overlay import ParameterOverlayOperator
@@ -264,7 +265,9 @@ def test_o_proj_tp_head_boundary(tmp_path: Path) -> None:
         )
 
 
-def test_prepare_concertina_checkpoint_group_sharing_and_fail_closed(tmp_path: Path) -> None:
+def test_prepare_concertina_checkpoint_group_sharing_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """prepare_concertina_checkpoint stores A/B once per group and from_checkpoint fails closed if adapters missing."""
     src = tmp_path / "hf_concertina"
     dst = tmp_path / "pllm_concertina"
@@ -363,7 +366,8 @@ def test_prepare_concertina_checkpoint_group_sharing_and_fail_closed(tmp_path: P
     check_res = testing.check(workload, model_cfg)
     assert "custom projection operator math / CPU schedules" in check_res.passed
 
-    # Custom projection operator fails closed under TP > 1.
+    # Exercise operator admission even when the installed vLLM rejects every TP workload.
+    monkeypatch.setattr(compat, "VLLM_TP_CAPABLE", True)
     with pytest.raises(ValueError, match="custom projection operators need tensor_parallel_size=1"):
         pllm.explain(
             workload, pllm.ModelConfig(prepared_dir, max_model_len=128, tensor_parallel_size=2, dtype="bfloat16")

@@ -705,6 +705,8 @@ class StateExecution:
         retain_gradients: bool = True,
     ) -> StateTaskContext:
         """Open a state invocation; token-only consumers can omit returned gradient snapshots."""
+        if self.feeds and held_input is None and self._pending_borrows is None:
+            raise ValueError("missing feed input")
         context = self._open_context(rows, stream, history)
         context.held_input = held_input
         context.retain_gradients = retain_gradients
@@ -855,7 +857,7 @@ class StateExecution:
         if prefetch:
             context.prefetch_stream = stream
             assert stream is not None
-            stream.wait_stream(torch.cuda.current_stream(self.device))
+            stream.wait_stream(context.pin.stream or torch.cuda.current_stream(self.device))
         elif stream is not None and task.task_id in self._prefetch_consumers and context.prefetch_stream is not None:
             stream.wait_stream(context.prefetch_stream)
         with nullcontext() if stream is None else torch.cuda.stream(stream):
@@ -956,7 +958,7 @@ class StateExecution:
         self._order_sampler(context, context.sampler_stream)
         context.finish_pages(("abort",))
         self.trace.record(TraceEventKind.ABORT, context.invocation_id)
-        self._release(context)
+        self._release(context, committed=False)
 
     def cancel_active(self) -> None:
         for context in tuple(self._active.values()):
@@ -989,7 +991,7 @@ class StateExecution:
         self.cancel_step(context)
         raise exc
 
-    def _release(self, context: StateTaskContext) -> None:
+    def _release(self, context: StateTaskContext, *, committed: bool = True) -> None:
         # Discard aliases before borrowed ACKs and the commit; test_video checks ACK/failure ordering.
         context.value = None
         context.results.clear()
@@ -1001,14 +1003,15 @@ class StateExecution:
             root.close()
         context.finish_pages()
         self._active.pop(context.invocation_id)
-        release = next(receipt for receipt in context.releases if receipt.pin is context.pin)
-        self.trace.record(
-            TraceEventKind.COMMITTED,
-            context.invocation_id,
-            pin_id=context.pin.pin_id,
-            release_id=release.release_id,
-            operation_id=None if context.publication is None else context.publication.operation_id,
-        )
+        if committed:
+            release = next(receipt for receipt in context.releases if receipt.pin is context.pin)
+            self.trace.record(
+                TraceEventKind.COMMITTED,
+                context.invocation_id,
+                pin_id=context.pin.pin_id,
+                release_id=release.release_id,
+                operation_id=None if context.publication is None else context.publication.operation_id,
+            )
         if context.publication is not None or context.finished:
             self._loss_count += context.loss_count
             self._update_count += context.update_count

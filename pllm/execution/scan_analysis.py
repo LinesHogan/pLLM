@@ -278,6 +278,8 @@ class _Extract:
             if op == torch.ops.aten.div.Tensor:
                 match factor:
                     case float():
+                        if factor == 0.0:
+                            raise Unsupported
                         factor = 1 / factor
                     case _:
                         factor = self.call(torch.ops.aten.reciprocal.default, factor)

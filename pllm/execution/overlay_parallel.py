@@ -402,7 +402,22 @@ def admit_update(
     if dimensions.tensor_parallel_size == 1:
         return
     update = _Update(function, arguments, tuple(fields), effect.applied_fields, gradient, chunked)
+    checked: set[
+        tuple[int, int, int, int, int, tuple[tuple[torch.Size, tuple[int, ...], torch.dtype, torch.device], ...]]
+    ] = set()
     for index, projection in enumerate(dimensions.projections(effect.targets)):
+        layer_inputs = {key: tensors[index] for key, tensors in invariants.items()}
+        signature = (
+            projection.input_size,
+            projection.output_size,
+            projection.target_size,
+            projection.input_partitions,
+            projection.output_partitions,
+            tuple((t.shape, t.stride(), t.dtype, t.device) for t in layer_inputs.values()),
+        )
+        if signature in checked:
+            continue
+        checked.add(signature)
         samples: list[tuple[torch.Tensor, ...]] = []
         for inputs, outputs in (projection.global_shape, (projection.input_size, projection.output_size)):
             widths = {
@@ -423,7 +438,7 @@ def admit_update(
             values.update(
                 {key: torch.empty(shape, dtype=dimensions.dtype.torch, device="meta") for key, shape in widths.items()}
             )
-            values.update({key: tensors[index] for key, tensors in invariants.items()})
+            values.update(layer_inputs)
             samples.append(tuple(values[source] for source in arguments.values()))
 
         graphs = [make_fx(update, tracing_mode="fake")(*sample).graph for sample in samples]

@@ -10,8 +10,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 from dis import Instruction, get_instructions
+from functools import partial
+from hashlib import sha256
 from inspect import getclosurevars
-from types import CodeType, FunctionType, MethodType
+from types import BuiltinFunctionType, CellType, CodeType, FunctionType, MemberDescriptorType, MethodType, ModuleType
 from typing import cast
 
 import torch
@@ -59,6 +61,81 @@ def _check(value: object, seen: set[int]) -> None:
     elif isinstance(value, (tuple, list)):
         for item in cast(tuple[object, ...], value):
             _check(item, seen)
+
+
+def callable_fingerprint(value: object, path: tuple[int, ...] = ()) -> str:
+    """Encode callable identity and configuration without process-local object addresses."""
+    if id(value) in path:
+        return f"backref:{path.index(id(value))}"
+    path = (*path, id(value))
+
+    def encode(item: object) -> str:
+        return sha256(callable_fingerprint(item, path).encode()).hexdigest()
+
+    cls = type(value)
+    tag = (cls.__module__, cls.__qualname__)
+    state: tuple[object, ...]
+    if isinstance(value, FunctionType):
+        state = (
+            value.__module__,
+            value.__qualname__,
+            value.__code__,
+            value.__defaults__,
+            value.__kwdefaults__,
+            value.__closure__,
+        )
+    elif isinstance(value, CellType):
+        try:
+            state = (value.cell_contents,)
+        except ValueError:  # A captured local can be deleted before the function executes.
+            state = ()
+    elif isinstance(value, CodeType):
+        state = (
+            value.co_code,
+            value.co_consts,
+            value.co_names,
+            value.co_varnames,
+            value.co_freevars,
+            value.co_cellvars,
+            value.co_argcount,
+            value.co_posonlyargcount,
+            value.co_kwonlyargcount,
+            value.co_flags,
+            value.co_exceptiontable,
+        )
+    elif isinstance(value, MethodType):
+        state = (value.__func__, value.__self__)
+    elif isinstance(value, ModuleType):
+        return repr((tag, value.__name__))
+    elif isinstance(value, BuiltinFunctionType):
+        state = (value.__module__, value.__qualname__, value.__self__)
+    elif isinstance(value, partial):
+        state = (value.func, value.args, value.keywords)
+    elif isinstance(value, Mapping):
+        return repr((tag, sorted((encode(k), encode(v)) for k, v in cast(Mapping[object, object], value).items())))
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        items = [encode(item) for item in cast(tuple[object, ...], value)]
+        return repr((tag, sorted(items) if isinstance(value, (set, frozenset)) else items))
+    elif isinstance(value, type):
+        return repr((tag, value.__module__, value.__qualname__))
+    elif hasattr(value, "__dict__") or hasattr(cls, "__slots__"):
+        slots: dict[str, object] = {}
+        for base in cls.__mro__:
+            for name, descriptor in vars(base).items():
+                if isinstance(descriptor, MemberDescriptorType):
+                    try:
+                        slots[f"{base.__module__}.{base.__qualname__}.{name}"] = descriptor.__get__(value, cls)
+                    except AttributeError:
+                        continue  # An optional slot was never initialized.
+        call = cls.__call__ if callable(value) else None
+        state = (
+            call if isinstance(call, FunctionType) else None,
+            vars(value) if hasattr(value, "__dict__") else {},
+            slots,
+        )
+    else:
+        return repr(tag) if cls.__repr__ is object.__repr__ else repr((tag, value))
+    return repr((tag, tuple(encode(item) for item in state)))
 
 
 def global_names(code: CodeType) -> set[str]:

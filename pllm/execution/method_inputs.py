@@ -28,7 +28,6 @@ from pllm.execution.row_task_binding import parameter_rows, sampled_token_port, 
 from pllm.execution.state_init import FromModule
 from pllm.execution.tensor_frame import (
     TensorPort,
-    Tensors,
     UpdateOutput,
     feedback_port,
     hidden_port,
@@ -214,7 +213,7 @@ class Batch(InputMarker):
             self.training_value,
         )
 
-    def training_value(self, batch: TrainingBatch, parameters: Tensors) -> torch.Tensor | None:
+    def training_value(self, batch: TrainingBatch, fields: tuple[torch.Tensor, ...]) -> torch.Tensor | None:
         """Hand training math floating inputs in at least FP32, retaining integer IDs and absent masks."""
         value = batch.tensor(self.field)
         if value is None or not value.is_floating_point():
@@ -237,9 +236,7 @@ class Parameter(InputMarker):
     def training_port(self, context: WorkloadContext, schema: str) -> CausalPort:
         context.parameter(self.state, self.field)
         view = context.binding.field_views[self.state, self.field]
-        return CausalPort(
-            context.states[self.state].read(), lambda batch, parameters: view.read(parameters["parameters"])
-        )
+        return CausalPort(context.states[self.state].read(), lambda batch, fields: view.read(fields[view.field]))
 
     def port(self, context: WorkloadContext) -> TensorPort:
         parameter = context.parameter(self.state, self.field)
@@ -290,8 +287,8 @@ class CausalModelInput(InputMarker):
         forward = None if context.binding.causal is None else context.binding.causal(bindings)
         return CausalPort(
             state.read(),
-            lambda batch, parameters: CausalModel(
-                forward, tuple(view.read(parameters["parameters"]) for binding in bindings for view in binding.fields)
+            lambda batch, fields: CausalModel(
+                forward, tuple(view.read(fields[view.field]) for binding in bindings for view in binding.fields)
             ),
         )
 

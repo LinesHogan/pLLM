@@ -8,7 +8,7 @@ from __future__ import annotations
 import gc
 import logging
 import os
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -745,6 +745,44 @@ def local_runner(llm: LLM, config: ModelConfig) -> WorkloadModelRunner | None:
     return llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
 
 
+def common_engine_kwargs(config: ModelConfig, *, cuda_graphs: bool) -> dict[str, Any]:
+    return dict(
+        model=config.model,
+        revision=config.revision,
+        dtype=config.dtype,
+        tensor_parallel_size=config.tensor_parallel_size,
+        pipeline_parallel_size=config.pipeline_parallel_size,
+        data_parallel_size=config.data_parallel_size,
+        distributed_executor_backend="mp" if config.tensor_parallel_size > 1 else "uni",
+        enforce_eager=not cuda_graphs,
+        max_model_len=config.max_model_len,
+        max_num_seqs=config.max_num_seqs,
+        max_num_batched_tokens=config.max_num_batched_tokens,
+        gpu_memory_utilization=config.gpu_memory_utilization,
+        kv_cache_memory_bytes=config.kv_cache_memory_bytes,
+        seed=config.seed,
+        trust_remote_code=config.trust_remote_code,
+        enable_prefix_caching=config.enable_prefix_caching,
+        enable_chunked_prefill=config.enable_chunked_prefill,
+    )
+
+
+def install_from_probes(replies: Sequence[str], config: ModelConfig, definition: str) -> BackendInstall:
+    probes = [decode_boundary(reply, BackendCompileFacts) for reply in replies]
+    budget = min(probe.state_page_budget_bytes for probe in probes)
+    facts = replace(probes[0], state_page_budget_bytes=budget)
+    assert all(replace(probe, state_page_budget_bytes=budget) == facts for probe in probes), (
+        "TP workers disagree on model or planning facts"
+    )
+    return BackendInstall(facts, config.execution, definition, config.generated_kv)
+
+
+def agreed_install_result(replies: Sequence[str]) -> BackendInstalled:
+    installed, *others = (reported_result(reply, BackendInstalled) for reply in replies)
+    assert all(other == installed for other in others), "TP workers planned different workloads"
+    return installed
+
+
 def vllm_engine(
     config: ModelConfig, workload_options: dict[str, Any], environment: dict[str, str], *, cuda_graphs: bool
 ) -> tuple[LLM, tuple[int, ...]]:
@@ -758,23 +796,7 @@ def vllm_engine(
     hooks = bytecode_hooks()
     with engine_environment(config, environment):
         llm = LLM(
-            model=config.model,
-            revision=config.revision,
-            dtype=config.dtype,
-            tensor_parallel_size=config.tensor_parallel_size,
-            pipeline_parallel_size=config.pipeline_parallel_size,
-            data_parallel_size=config.data_parallel_size,
-            distributed_executor_backend="mp" if config.tensor_parallel_size > 1 else "uni",
-            enforce_eager=not cuda_graphs,
-            max_model_len=config.max_model_len,
-            max_num_seqs=config.max_num_seqs,
-            max_num_batched_tokens=config.max_num_batched_tokens,
-            gpu_memory_utilization=config.gpu_memory_utilization,
-            kv_cache_memory_bytes=config.kv_cache_memory_bytes,
-            seed=config.seed,
-            trust_remote_code=config.trust_remote_code,
-            enable_prefix_caching=config.enable_prefix_caching,
-            enable_chunked_prefill=config.enable_chunked_prefill,
+            **common_engine_kwargs(config, cuda_graphs=cuda_graphs),
             kv_transfer_config=None if config.kv_offload is None else config.kv_offload.options(),
             **workload_options,
         )
@@ -804,18 +826,11 @@ def create_vllm_llm(
                     encode_boundary(requirements),
                 ),
             )
-            probes = [decode_boundary(reply, BackendCompileFacts) for reply in replies]
-            budget = min(probe.state_page_budget_bytes for probe in probes)
-            facts = replace(probes[0], state_page_budget_bytes=budget)
-            assert all(replace(probe, state_page_budget_bytes=budget) == facts for probe in probes), (
-                "TP workers disagree on model or planning facts"
-            )
-            install = BackendInstall(facts, config.execution, definition or "", config.generated_kv)
+            install = install_from_probes(replies, config, definition or "")
             replies = llm.collective_rpc(
                 "workload_command", timeout=30.0, args=(BackendCommand.INSTALL.value, encode_boundary(install))
             )
-            (installed, *others) = (reported_result(reply, BackendInstalled) for reply in replies)
-            assert all(other == installed for other in others), "TP workers planned different workloads"
+            installed = agreed_install_result(replies)
         else:
             installed = runner.install_workload(
                 workload, probe_backend(requirements, runner), config.execution, config.generated_kv

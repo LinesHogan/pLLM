@@ -269,13 +269,16 @@ def producers_first(graph: SemanticGraph, symbols: tuple[TaskSymbol, ...]) -> tu
     ordered: dict[TaskSymbol, None] = {}
 
     def visit(symbol: TaskSymbol) -> None:
+        if symbol in ordered:
+            return
         for producer in producers[symbol]:
             visit(producer)
         ordered[symbol] = None
 
     for symbol in symbols:
         visit(symbol)
-    return tuple(symbol for symbol in ordered if symbol in symbols)
+    requested = set(symbols)
+    return tuple(symbol for symbol in ordered if symbol in requested)
 
 
 def task_example(data: TensorFrame, phase: HiddenPhase | None) -> TensorFrame:

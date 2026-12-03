@@ -582,23 +582,7 @@ class ProjectionReader:
             columns = output[:, self.offset : self.offset + self.width]
             columns.copy_((columns + result * self.binding.scale).to(output.dtype))
             return
-        if self.static_instance:
-            weights = tuple(pool[0] for pool in pools)
-            scale = self.binding.scale
-            operator = self.binding.operator
-            target = output[:, self.offset : self.offset + self.width]
-            if operator is ParameterOverlayOperator.DENSE_ADD and output.dtype == hidden.dtype:
-                target.addmm_(hidden, weights[0].to(hidden.dtype).transpose(-1, -2), beta=1.0, alpha=scale)
-            elif operator is ParameterOverlayOperator.LOW_RANK_ADD and output.dtype == hidden.dtype:
-                mid = torch.matmul(hidden, weights[0].to(hidden.dtype).transpose(-1, -2))
-                target.addmm_(mid, weights[1].to(hidden.dtype).transpose(-1, -2), beta=1.0, alpha=scale)
-            else:
-                result = parameter_correction(
-                    hidden, weights, operator, batched=False, custom_operator=self.custom_operator
-                )
-                scaled = result if scale == 1.0 else result * scale
-                target.add_(scaled if scaled.dtype == output.dtype else scaled.to(output.dtype))
-            return
+        assert not self.static_instance
         if self.binding.route is not None and hidden.is_cuda and hidden.dtype != torch.float64:
             count = (
                 self.rows

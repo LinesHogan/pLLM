@@ -23,6 +23,7 @@ import torch
 import triton
 from torch import _decomp
 from torch._C._functorch import (
+    _add_batch_dim,  # pyright: ignore[reportPrivateUsage]
     get_unwrapped,
     is_batchedtensor,
     is_functorch_wrapped_tensor,
@@ -145,6 +146,126 @@ def needs_serial_scan(value: torch.Tensor) -> bool:
 def scan_storage(value: torch.Tensor) -> torch.UntypedStorage:
     """A mapped lane shares storage with its underlying tensor."""
     return _unwrapped(value).untyped_storage()
+
+
+def _scan_values(tensor: torch.Tensor) -> torch.Tensor:
+    if tensor.layout == torch.strided:
+        return tensor
+    if tensor.layout == torch.sparse_coo and not tensor.is_coalesced():
+        return tensor._values()
+    return tensor.values()
+
+
+def _with_scan_values(tensor: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+    if tensor.layout == torch.strided:
+        return values
+    if tensor.layout == torch.sparse_coo:
+        return torch.sparse_coo_tensor(  # pyright: ignore[reportUnknownMemberType]
+            tensor._indices(), values, tensor.shape, is_coalesced=tensor.is_coalesced(), check_invariants=False
+        )
+    indices = (
+        (tensor.crow_indices(), tensor.col_indices())
+        if tensor.layout in (torch.sparse_csr, torch.sparse_bsr)
+        else (tensor.ccol_indices(), tensor.row_indices())
+    )
+    return torch.sparse_compressed_tensor(  # pyright: ignore[reportUnknownMemberType]
+        *indices, values, tensor.shape, layout=tensor.layout, check_invariants=False
+    )
+
+
+def accepted_scan_input(mask: torch.Tensor, original: torch.Tensor, private: torch.Tensor) -> torch.Tensor:
+    if original is private:
+        return original
+    return _with_scan_values(original, torch.where(mask, _scan_values(private), _scan_values(original)))
+
+
+@torch.compiler.allow_in_graph  # pyright: ignore[reportUnknownMemberType]
+def private_scan_aliases(carry: torch.Tensor, inputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+    """Copy overlapping input views onto one private backing before a speculative first chunk."""
+    tensors = (carry, *inputs)
+    dense = tuple(_scan_values(t) for t in tensors)
+    physical = tuple(_unwrapped(t) for t in dense)
+    first = physical[0]
+
+    def address(t: torch.Tensor) -> int:
+        return int(t.storage_offset()) * t.element_size() if is_fake(t) or t.is_meta else t.data_ptr()
+
+    def end(t: torch.Tensor) -> int:
+        return address(t) + (1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))) * t.element_size()
+
+    def overlaps(t: torch.Tensor) -> bool:
+        if not first.numel() or not t.numel() or first.device != t.device:
+            return False
+        if (is_fake(t) or t.is_meta) and t.untyped_storage() != first.untyped_storage():
+            return False
+        low, high = max(address(t), address(first)), min(end(t), end(first))
+        if low >= high:
+            return False
+        # An interval in the gap between consecutive strided elements is disjoint.
+        for view in (first, t):
+            strides = [s for n, s in zip(view.shape, view.stride()) if n > 1 and s]
+            unit = math.gcd(*strides) * view.element_size()
+            if (
+                unit
+                and (low - address(view)) % unit >= view.element_size()
+                and (low - address(view)) // unit == (high - 1 - address(view)) // unit
+            ):
+                return False
+        return True
+
+    shared = [i for i, t in enumerate(physical[1:], start=1) if overlaps(t)]
+    if not shared:
+        return ()
+    shared.insert(0, 0)
+    alignment = max(physical[i].element_size() for i in shared)
+    start = min(address(physical[i]) for i in shared) // alignment * alignment
+    length = max(end(physical[i]) for i in shared) - start
+    backing = torch.empty((length + alignment - 1) // alignment * alignment, dtype=torch.uint8, device=carry.device)
+    result = list(tensors)
+    histories: dict[tuple[int, torch.dtype, torch.UntypedStorage | None], torch.Tensor] = {}
+    for i in shared:
+        t = dense[i]
+        raw = physical[i]
+        storage = backing.detach().view(t.dtype)
+        tangent = torch.autograd.forward_ad.unpack_dual(raw).tangent  # pyright: ignore[reportUnknownMemberType]
+        if raw.requires_grad or tangent is not None:
+            # Ordinary differentiable views must share CopySlices history as well as bytes.
+            # Detached leaves and custom backward views keep their own gradient edges.
+            base = raw._base
+            grad = raw.grad_fn
+            while base is not None and grad is not None and grad is not base.grad_fn:
+                if type(grad).__module__ != "builtins" or len(grad.next_functions) != 1:
+                    break
+                grad = grad.next_functions[0][0]
+            root = (
+                base if base is not None and (grad is base.grad_fn or getattr(grad, "variable", None) is base) else raw
+            )
+            history = id(root), raw.dtype, None if tangent is None else tangent.untyped_storage()
+            storage = histories.setdefault(history, storage)
+        offset = (address(raw) - start) // raw.element_size()
+        view = (
+            storage.narrow(0, offset, raw.numel()).view(raw.shape)
+            if raw.is_contiguous()
+            else storage.as_strided(raw.shape, raw.stride(), offset)
+        )
+        levels: list[tuple[int, int]] = []
+        wrapped = t
+        while is_batchedtensor(wrapped):
+            levels.append((maybe_get_bdim(wrapped), maybe_get_level(wrapped)))
+            wrapped = get_unwrapped(wrapped)
+        for dim, level in reversed(levels):
+            view = _add_batch_dim(view, dim, level)
+        if t.is_conj():
+            view = view.conj()
+        if t.is_neg():
+            view = view._neg_view()  # pyright: ignore[reportPrivateUsage]
+        indices = tuple(slice(0, 1) if n > 1 and s == 0 else slice(None) for n, s in zip(t.shape, t.stride()))
+        if any(part.stop == 1 for part in indices):
+            view[indices].copy_(t[indices])
+        else:
+            view.copy_(t)
+        result[i] = _with_scan_values(tensors[i], view)
+    return tuple(result)
 
 
 def memory_overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:

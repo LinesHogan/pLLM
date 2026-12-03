@@ -66,6 +66,7 @@ def test_unseen_affine_coefficients_and_nonlinear_readout(step, shapes, kind):
         lambda s, x: (s.tanh() + x, s),
         lambda s, x: (s * s + x, s),
         lambda s, x: (x / s, s),
+        lambda s, x: (s / 0.0 + x, s),
         lambda s, x: (torch.where(s > 0, s + x, s - x), s),
         lambda s, x: (s.to(torch.bfloat16).float() + x, s),
         lambda s, x: (x @ s + s @ x, s),
@@ -402,3 +403,64 @@ def test_scan_funding_accounts_for_live_caller_temporaries():
     with pytest.raises(ValueError, match="budget"):
         measure(lambda: prepare(bound + 511))
     measure(lambda: prepare(bound + 512))
+
+
+def test_counted_inplace_scan_preserves_input_and_last_complete_chunk():
+    def advance(state, rows):
+        return state.add_(rows.sum()), state.clone()
+
+    carry = torch.tensor(10.0)
+    result, _ = scan(advance, carry=carry, over=(torch.arange(1, 7),), chunk=2, valid_rows=torch.tensor(3))
+    assert (carry.item(), result.item()) == (10, 13)
+
+
+def test_counted_mutation_preserves_aliased_row_gradient():
+    def step(carry, row):
+        carry.mul_(2)
+        return carry + row[0], row.clone()
+
+    leaf = torch.tensor([3.0], requires_grad=True)
+    carry = leaf * 1.0
+    result, _ = scan(step, carry=carry, over=(carry.view(1, 1),), chunk=1, valid_rows=torch.tensor(1))
+    assert result.item() == 12 and torch.autograd.grad(result, leaf)[0].item() == 4
+
+
+def test_cached_scan_rechecks_available_workspace():
+    from pllm.execution.torch_private import measure
+
+    def step(state, x):
+        return state + x[0], state + x
+
+    specs = specifications((torch.empty(4, device="meta"), torch.empty(1, 4, device="meta")))
+    context = ScanContext(TensorPolicy(False), 8, torch.device("cpu"), 16384)
+    initial = context.specialize(step, specs, 0, 1, 8)
+    assert 0 < initial.workspace <= 16384
+
+    def under_pressure():
+        live = torch.empty(4096, device="meta")
+        return live, context.specialize(step, specs, 0, 1, 8)
+
+    with pytest.raises(ValueError, match="budget"):
+        measure(under_pressure)
+
+
+@pytest.mark.parametrize("form", tuple(ScanForm))
+@pytest.mark.parametrize(
+    "device",
+    ("meta", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))),
+)
+def test_strided_mixed_precision_prefix(form, device):
+    from pllm.kernels import additive_scan
+
+    carry = torch.full((1, 2, 3), 1024.0, dtype=torch.float32, device=device)
+    increments = torch.tensor([0.25, 0.5, 1, 2], dtype=torch.float16, device=device).view(1, 4, 1, 1).expand(1, 4, 2, 3)
+    active = torch.tensor([[True, False, True, False, False, True, True, True]], device=device)[:, ::2]
+    states, final = additive_scan.prefix(increments, carry, active, 1.0, form.value)
+    assert states.dtype == final.dtype == torch.float32
+    if device == "meta":
+        return
+    expected = carry
+    for index in range(4):
+        torch.testing.assert_close(states[:, index], expected)
+        expected = expected + increments[:, index] * active[:, index]
+    torch.testing.assert_close(final, expected)

@@ -34,7 +34,7 @@ from pllm.contracts.semantic_graph import (
     TaskResultInputSource,
     TaskSymbol,
 )
-from pllm.contracts.tensor_layout import LayoutFieldId
+from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType
 from pllm.contracts.write_contract import CopyOnly
 from pllm.execution.binding_base import SGD
 from pllm.execution.declaration import Call, Dimensions, LayoutField, Shape, State, When, native
@@ -48,8 +48,6 @@ from pllm.execution.tensor_frame import (
     feedback_port,
 )
 from pllm.execution.tensor_program import (
-    BatchOperation,
-    BatchPreparation,
     Observation,
     PoolSGD,
     TaskOutput,
@@ -215,13 +213,22 @@ def declare_parameters(
             field.require_dense_parameter(name)
     shapes = {field.name: field.shape for field in fields}
     if isinstance(optimizer, AdamWConfig):
-        first = fields[0]
-        dtype = first.dtype(b.dimensions) if callable(first.dtype) else first.dtype
+        dtypes = [(field.dtype(b.dimensions) if callable(field.dtype) else field.dtype).torch for field in fields]
+        promoted = dtypes[0]
+        for dtype in dtypes[1:]:
+            promoted = torch.promote_types(promoted, dtype)
 
         def size(model: Dimensions) -> tuple[int]:
             return (sum(prod(shape(model) if callable(shape) else shape) for shape in shapes.values()),)
 
-        fields = (LayoutField("parameters", size, dtype, first.alignment),)
+        fields = (
+            LayoutField(
+                "parameters",
+                size,
+                TensorDType(str(promoted).removeprefix("torch.")),
+                max(field.alignment for field in fields),
+            ),
+        )
     state = b.state(
         name,
         fields,
@@ -322,7 +329,7 @@ def declare_weighted_train(
         outputs=("batch",),
         when=When.BEFORE_SAMPLE,
         function=prepare_function,
-        operation_type=BatchPreparation,
+        input_shape_mode="training_all",
         implementations=(native(f"{name}:weighted_batch:prepare@1"),),
     )
 
@@ -376,7 +383,7 @@ def declare_weighted_train(
             update_rows="state",
         ),
         function=execute,
-        operation_type=BatchOperation,
+        input_shape_mode="training_first",
         select=lambda data, selection: () if data.weighted is None else data.weighted.selected,
         implementations=(native(identity),),
     )
