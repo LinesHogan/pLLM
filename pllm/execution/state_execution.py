@@ -99,7 +99,7 @@ class _SlotRelease:
             completion = torch.cuda.Event()
             completion.record(self.stream)
         for pools, slots in self.allocations:
-            pools.release(slots, completion)
+            pools.release(slots, completion, self.stream)
 
 
 _PageObligation = _WriteAbort | _PinRelease | _SlotRelease
@@ -665,7 +665,13 @@ class StateExecution:
         self._require_borrow_live()
         if not self.directory.states:
             return ()
-        receipt = self.directory.admit(identities, stream, self.math.initialize, pin_instances=pin_instances)
+        receipt = self.directory.admit(
+            identities,
+            stream,
+            self.math.initialize,
+            initialized_resources=self.math.initializers.keys(),
+            pin_instances=pin_instances,
+        )
         # One visible ref per unique admitted key, whether created or joined.
         refs = self.latest(identities)
         if receipt is None:

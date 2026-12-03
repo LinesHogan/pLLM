@@ -48,7 +48,7 @@ class _TailUpdates:
         if device.type == "cpu":
             # vLLM stages decode tables in pinned memory. Use the table directly in the CPU oracle.
             monkeypatch.setattr("pllm.execution.overlay_batch.PinnedStaging", lambda **_: PinnedStaging())
-        self.pools = self.arena.pools[self.resource].leased_tensors
+        self.pools = tuple(self.arena.pools[self.resource].dense_slabs.values())
         self.decode = DecodeOverlay(
             self.math,
             0,
@@ -314,12 +314,14 @@ def test_reused_raw_write_rejected_even_when_all_fields_owned(policy) -> None:
 def test_snapshot_waits_for_mapped_host_views_before_cloning(monkeypatch) -> None:
     arena = page_arena()
     refs = _admit(arena, 1)
-    pin = arena.pin_exact(refs)
-    value = arena.borrow_field(pin, refs[0], F0)
     stream = Mock(cuda_stream=0)
-    stream.synchronize.side_effect = lambda: value.fill_(7)
+    monkeypatch.setattr(arena, "_require_stream", lambda _: None)
+    monkeypatch.setattr(arena, "_record", lambda _: None)
     monkeypatch.setattr("pllm.execution.ptts.page_bundle.stream_scope", lambda _: nullcontext())
-    snapshot = arena.snapshot(replace(pin, stream=stream), refs[0])
+    pin = arena.pin_exact(refs, stream)
+    value = arena.borrow_field(pin, refs[0], F0)
+    stream.synchronize.side_effect = lambda: value.fill_(7)
+    snapshot = arena.snapshot(pin, refs[0])
     stream.synchronize.assert_called_once_with()
     torch.testing.assert_close(snapshot[0], torch.full_like(value, 7))
     arena.wait_release(arena.release_pin(pin))
@@ -556,3 +558,88 @@ def test_clock_rotates_across_fenced_slots_and_skips_pins() -> None:
     release(0, 0)
     release(1, 0)
     assert allocate(1) == ([1], [])
+
+
+def test_invalid_batch_leaves_pages_and_lineages_unchanged():
+    arena = page_arena()
+    refs = _admit(arena)
+    unknown = replace(refs, lineages=np.full_like(refs.lineages, 999))
+    stale = replace(refs, versions=refs.versions + 1)
+    bad_row = replace(refs, rows=np.array([0, -1], dtype=np.int64))
+    free = arena.free_pages
+    for invalid in (unknown, StateRefs.join((refs[:1], unknown[:1])), stale, bad_row):
+        for action in (arena.prepare_transition, arena.pin_exact):
+            with pytest.raises((ValueError, KeyError)):
+                action(invalid)
+    duplicates = refs.take([0, 0])
+    with pytest.raises(ValueError):
+        arena.prepare_transition(duplicates)
+    pin = arena.pin_exact(duplicates)
+    assert arena.slot_matrix(pin, duplicates)[1].tolist() == [arena.root(refs[0]).slots.tolist()] * 2
+    arena.release_pin(pin)
+    assert arena.free_pages == free
+    arena.abort(arena.prepare_transition(refs))
+    arena.retire(refs)
+
+
+def test_token_ids_collide_only_within_the_issuing_arena():
+    left, right = page_arena(), page_arena()
+    refs = _admit(left, 1)
+    other = _admit(right, 1)
+    pin, own = left.pin_exact(refs), right.pin_exact(other)
+    write, private = left.prepare_transition(refs), right.prepare_transition(other)
+    wrong_stream = Mock(cuda_stream=0)
+    with pytest.raises(RuntimeError):
+        left.abort(replace(write, stream=wrong_stream))
+    with pytest.raises(RuntimeError):
+        left.slot_matrix(replace(pin, stream=wrong_stream), refs)
+    assert pin.pin_id == own.pin_id and write.operation_id == private.operation_id
+    for action in (
+        lambda: right.release_pin(pin),
+        lambda: right.slot_matrix(pin, refs),
+        lambda: right.publish(write),
+        lambda: right.abort(write),
+        lambda: right.slot_matrix(write, write.after_refs),
+        lambda: right.send_field(pin, refs[0], F0, Mock(), 0),
+    ):
+        with pytest.raises(ValueError, match="another arena"):
+            action()
+    for arena, token, reader, states in ((left, write, pin, refs), (right, private, own, other)):
+        arena.abort(token)
+        arena.release_pin(reader)
+        arena.retire(states)
+
+
+def test_exported_owner_forces_copy_until_remote_ack(monkeypatch):
+    arena = page_arena()
+    refs = _admit(arena, 1)
+    stream = Mock(cuda_stream=0)
+    monkeypatch.setattr(arena, "_require_stream", lambda _: None)
+    monkeypatch.setattr(arena, "_record", lambda _: None)
+    monkeypatch.setattr("pllm.execution.ptts.page_bundle.stream_scope", lambda _: nullcontext())
+    pin = arena.pin_exact(refs, stream)
+    channel = Mock()
+    monkeypatch.setattr("pllm.execution.ptts.page_bundle.CudaIpcStorage.export", lambda *_: None)
+    arena.send_field(pin, refs[0], F0, channel, 0)
+    write = arena.prepare_transition(refs, stream, owner_pin=pin, in_place_fields=(F0,))
+    assert arena.slot_matrix(write, write.after_refs)[1][0, 0] != arena.root(refs[0]).slots[0]
+    arena.publish(write)
+    receipt = arena.release_pin(pin)
+    channel.poll.return_value = False
+    assert not arena.release_complete(receipt)
+    channel.poll.return_value = True
+    channel.recv_bytes.return_value = channel.send_bytes.call_args.args[0]
+    assert arena.release_complete(receipt)
+    arena.retire(write.after_refs)
+
+
+def test_abort_callback_failure_releases_native_write():
+    arena = page_arena()
+    refs = _admit(arena, 1)
+    write = arena.prepare_transition(refs, in_place_fields=(F0,))
+    assert write.reuse is not None
+    write.reuse.abort_callbacks.append(Mock(side_effect=RuntimeError("rollback callback")))
+    with pytest.raises(RuntimeError, match="rollback callback"):
+        arena.abort(write)
+    arena.abort(arena.prepare_transition(refs))
+    arena.retire(refs)

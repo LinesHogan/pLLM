@@ -151,9 +151,13 @@ class ModelSites:
         self._prefetch = _prefetch_events(self._result_sources, arena)
         self.state_values: dict[StateInput, Tensor] = {}
         for source in self.state_inputs:
-            pool = arena.pools[source.resource].leased_tensors[source.view.field]
+            pool = arena.pools[source.resource]
             leading = (requests,) if source.request else ()
-            self.state_values[source] = pool.new_zeros((*leading, *source.view.shape))
+            self.state_values[source] = torch.zeros(
+                (*leading, *source.view.shape),
+                device=pool.device,
+                dtype=pool.layout.fields[source.view.field].dtype.torch,
+            )
         self.hooks: list[SublayerBoundary | ValueProjection] = []
         self._installed: list[tuple[torch.nn.Module, Forward]] = []
         self._ends: dict[int, SublayerBoundary] = {}
@@ -296,9 +300,8 @@ class ModelSites:
                 reads.extend(memory.sparse_reads)
                 writes.extend(memory.sparse_writes)
                 changed = memory.memory.written_fields
-                for (name, source), pool in zip(memory.memory.fields, memory.pools, strict=True):
-                    if memory.storage is None or source.view.field not in memory.storage.sparse_entries:
-                        (writes if name in changed else reads).append(pool)
+                for name, pool in memory.pools.items():
+                    (writes if name in changed else reads).append(pool)
             elif memory.memory.carry_written:
                 writes.extend(memory.pools)
             else:

@@ -248,7 +248,7 @@ class Tap:
             pool.copy_from(0, output, rows, slots)
         for layer_id, pool, indices, row_layers, slot_layers in self.routed:
             rows, slots = self._map_rows(indices)
-            routed_tap_copy(output, rows, slots, row_layers, pool.leased_tensors[0], slot_layers, layer_id)
+            routed_tap_copy(output, rows, slots, row_layers, pool.dense_pool(0), slot_layers, layer_id)
 
 
 def _tapped(
@@ -305,9 +305,7 @@ class HiddenTaps:
             if layout.route is None:
                 path, index = layout.tap
                 module = model.get_submodule(path)
-                module.register_buffer(
-                    f"pllm_hidden_slots_{index}", pools[layout.tap].leased_tensors[0], persistent=False
-                )
+                module.register_buffer(f"pllm_hidden_slots_{index}", pools[layout.tap].dense_pool(0), persistent=False)
                 module.register_buffer(f"pllm_hidden_indices_{index}", indices, persistent=False)
                 tap_entry = self.taps.setdefault(layout.tap, Tap())
                 tap_entry.static = (pools[layout.tap], indices)
@@ -322,7 +320,7 @@ class HiddenTaps:
                     module = model.get_submodule(cand_path)
                     module.register_buffer(
                         f"pllm_routed_slots_{cand_index}_{channel}",
-                        pools[layout.tap].leased_tensors[0],
+                        pools[layout.tap].dense_pool(0),
                         persistent=False,
                     )
                     module.register_buffer(f"pllm_routed_indices_{cand_index}_{channel}", indices, persistent=False)
@@ -344,7 +342,7 @@ class HiddenTaps:
     @property
     def write_buffers(self) -> list[Tensor]:
         """Stable PTTS hidden-slot pools mutated by boundary tap hooks."""
-        return [pool.leased_tensors[0] for pool in self.pools.values()]
+        return [pool.dense_pool(0) for pool in self.pools.values()]
 
     def prepare(self, rows: PackedPhaseRowBatch) -> None:
         """Reserve the declared row union and upload its packed-row to slot mapping before forward."""
@@ -375,7 +373,7 @@ class HiddenTaps:
                     dst_slots = self._indices_views[layout.tap][1, :count]
                     self._slot_layers[layout.tap].index_fill_(0, dst_slots, -1)
                     if layout.site is not HiddenSite.LAYER_LOGITS:
-                        self.pools[layout.tap].leased_tensors[0].index_fill_(0, dst_slots, 0)
+                        self.pools[layout.tap].dense_pool(0).index_fill_(0, dst_slots, 0)
 
     def bind_routes(
         self,
@@ -434,11 +432,12 @@ class HiddenTaps:
     @torch.inference_mode()
     def clear(self) -> None:
         """Disable the taps and release producer holds independently of reader completion."""
-        completion = torch.cuda.Event() if self._slots else None
-        if completion is not None:
-            completion.record()
-        for tap, slots in self._slots.items():
-            self.pools[tap].release(slots, completion)
+        if self._slots:
+            stream = torch.cuda.current_stream(self.indices.device)
+            completion = torch.cuda.Event()
+            completion.record(stream)
+            for tap, slots in self._slots.items():
+                self.pools[tap].release(slots, completion, stream)
         self._slots.clear()
         self._rows.clear()
         self._selected.clear()
@@ -452,12 +451,12 @@ class HiddenTaps:
 
     def read(self, tap: tuple[str, int], packed: Slots) -> Tensor:
         """This step's rows of `tap` at `packed` rows it keeps."""
-        storage = self.pools[tap].leased_tensors[0]
+        storage = self.pools[tap].dense_pool(0)
         return storage.index_select(0, upload(self._rows[tap][packed], storage.device))
 
     def write(self, tap: tuple[str, int], packed: Slots, values: Tensor) -> None:
         """Fill the rows `tap` keeps at `packed`; used for layer logits, which no module hook produces."""
-        storage = self.pools[tap].leased_tensors[0]
+        storage = self.pools[tap].dense_pool(0)
         storage.index_copy_(0, upload(self._rows[tap][packed], storage.device), values)
 
     def publish(self, value: StepInput, resources: tuple[PackedHiddenResourceBinding, ...]) -> StepInput:
@@ -465,7 +464,7 @@ class HiddenTaps:
         taps = tuple(
             HiddenRows(
                 resource,
-                self.pools[resource.tap].leased_tensors[0],
+                self.pools[resource.tap].dense_pool(0),
                 self._rows[resource.tap],
                 self._slot_layers.get(resource.tap),
             )

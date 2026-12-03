@@ -73,7 +73,9 @@ class _StepExample(StepMemorySchedule):
         assert isinstance(memory, StepMemory)
         self.memory, self.rewrite = memory, rewrite
         self.views = tuple(source.view for source in memory.carries)
-        self.pools = _example_pools(binding, memory, self.views, rows)
+        self.pools = dict(
+            zip((name for name, _ in memory.fields), _example_pools(binding, memory, self.views, rows), strict=True)
+        )
         self.table = torch.empty((2 + 2 * len(self.views), rows), dtype=torch.long, device="meta")
         self.rows = torch.empty(rows, dtype=torch.long, device="meta")
         self._counts = (1,) * rows

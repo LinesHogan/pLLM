@@ -413,7 +413,10 @@ class TensorDeclaration:
         for weights in self.pretrained.values():
             weights.verify()
         return FunctionMath(
-            {str(state.resource): self.initializer(str(state.resource), device, seed) for state in self.graph.states},
+            {
+                resource: self.initializer(resource, device, seed)
+                for resource in self.initializers.keys() | self.initial_values.keys()
+            },
             self.step_row_reader(),
             self.bind_prepare(),
             lambda data, invocation: self.result(data, invocation) if self.graph.states else invocation.value,

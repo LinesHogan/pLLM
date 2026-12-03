@@ -5,7 +5,7 @@ Request state is touched only by the thread that owns the arena and has no lock;
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -200,6 +200,7 @@ class RequestStateDirectory:
         stream: torch.cuda.Stream | None,
         initialize: Callable[[tuple[tuple[torch.Tensor, ...], ...], tuple[StateAddress, ...]], None],
         *,
+        initialized_resources: Collection[str] | None = None,
         pin_instances: bool = True,
     ) -> PagePublication | None:
         """Initialize and publish new lineages, then install their holders and optional inference pins."""
@@ -230,7 +231,14 @@ class RequestStateDirectory:
                 pins.append((identity, self.arena.pin_exact(instances, stream)))
             if write is not None:
                 with nullcontext() if stream is None else torch.cuda.stream(stream):
-                    initialize(self.arena.writable_roots(write, initialize=True), new)
+                    indices = [
+                        i
+                        for i, key in enumerate(new)
+                        if initialized_resources is None or key.resource in initialized_resources
+                    ]
+                    if indices:
+                        roots = self.arena.writable_roots(write, initialize=True, refs=write.after_refs.take(indices))
+                        initialize(roots, tuple(new[i] for i in indices))
                 lineages = dict(self._lineages)
                 for key, ref in zip(new, write.after_refs, strict=True):
                     lineages[key] = ref.lineage_id

@@ -711,7 +711,7 @@ def test_step_memory_cuda_dispatch_path_accepts_structured_on_layer_results() ->
     schedule.memory, schedule.rewrite = memory, rewrite
     schedule.views = tuple(source.view for source in memory.carries)
     schedule.storage = None
-    schedule.pools = (torch.zeros(2, 3),)
+    schedule.pools = {"carry": torch.zeros(2, 3)}
     schedule.table = torch.tensor([[0], [2], [0], [1]], dtype=torch.long)
     schedule.rows = torch.tensor([0, 1], dtype=torch.long)
     schedule._counts = (2,)
@@ -722,7 +722,7 @@ def test_step_memory_cuda_dispatch_path_accepts_structured_on_layer_results() ->
     actual = schedule(x, y, (aux,))
     expected, final = memory.run(rewrite, rewrite.places[0], {"carry": torch.zeros(3)}, x, y, {rewrite.results[0]: aux})
     torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(schedule.pools[0][1], final["carry"])
+    torch.testing.assert_close(schedule.pools["carry"][1], final["carry"])
 
 
 def test_mutating_carry_readouts_are_token_snapshots() -> None:
@@ -745,7 +745,7 @@ def test_mutating_carry_readouts_are_token_snapshots() -> None:
     schedule.memory, schedule.rewrite = memory, rewrite
     schedule.storage = None
     schedule.views = tuple(source.view for source in memory.carries)
-    schedule.pools = (torch.zeros(2, 3),)
+    schedule.pools = {"carry": torch.zeros(2, 3)}
     schedule.table = torch.tensor([[0], [3], [0], [1]])
     schedule.rows = torch.arange(3)
     schedule._counts = (3,)

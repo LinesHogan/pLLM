@@ -36,14 +36,13 @@ class StepMemorySchedule:
         self.rewrite = rewrite
         self.views = tuple(source.view for source in memory.carries)
         self.storage: SlotPools | None = arena.pools[memory.carry.resource]
-        self.pools = tuple(
-            self.storage.leased_tensors[view.field]
-            if view.field in self.storage.sparse_entries
-            else view.read(self.storage.dense_pool(view.field), pooled=True)
-            for view in self.views
-        )
-        self.table = torch.zeros((2 + 2 * len(self.views), requests), dtype=torch.long, device=self.pools[0].device)
-        self.rows = torch.zeros(rows, dtype=torch.long, device=self.pools[0].device)
+        self.pools = {
+            name: source.view.read(self.storage.dense_pool(source.view.field), pooled=True)
+            for name, source in memory.fields
+            if source.view.field in self.storage.dense_slabs
+        }
+        self.table = torch.zeros((2 + 2 * len(self.views), requests), dtype=torch.long, device=self.storage.device)
+        self.rows = torch.zeros(rows, dtype=torch.long, device=self.storage.device)
         entries = {
             name: self.storage.sparse_entries[source.view.field]
             for name, source in memory.fields
@@ -127,7 +126,7 @@ class StepMemorySchedule:
             and (self.storage is None or not self.storage.sparse_entries)
             and not any(
                 needs_serial_scan(t)
-                for t in (*self.pools, stream, branch, *tree_leaves(invariants))
+                for t in (*self.pools.values(), stream, branch, *tree_leaves(invariants))
                 if isinstance(t, Tensor)
             )
         )
@@ -162,8 +161,7 @@ class StepMemorySchedule:
         memory = self.memory
         src, dst = table[2:].chunk(2)
         fields = {
-            name: pool.index_select(0, slots)
-            for (name, _), pool, slots in zip(memory.fields, self.pools, src, strict=True)
+            name: pool.index_select(0, slots) for (name, pool), slots in zip(self.pools.items(), src, strict=True)
         }
         positions = table[0, :, None] + torch.arange(width, device=stream.device)
         count = torch.where(active, table[1], 0)
@@ -175,9 +173,8 @@ class StepMemorySchedule:
         extras = dict(gather_site_inputs(sources, invariants, indices.view(len(active), width)))
         fields, output = self.counted(fields, x, y, count, extras)
         changed = memory.written_fields
-        pools = ((name, pool) for (name, _), pool in zip(memory.fields, self.pools, strict=True))
         lanes = torch.arange(len(active), device=stream.device)
-        scatter_dense_fields(fields, changed, pools, dst, active, lanes)
+        scatter_dense_fields(fields, changed, self.pools.items(), dst, active, lanes)
         scatter_rows(
             output.flatten(0, 1), written, indices, valid.flatten(), torch.arange(indices.numel(), device=stream.device)
         )
@@ -203,7 +200,7 @@ class StepMemorySchedule:
         inputs = token_arguments(stream, branch, memory.bucket_sources(self.rewrite), invariants, indices)
         outputs = execute_gated_transition(
             gated,
-            dict(zip(gated.state_fields, self.pools, strict=True)),
+            dict(zip(gated.state_fields, self.pools.values(), strict=True)),
             src,
             dst,
             tuple(inputs),

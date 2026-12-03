@@ -116,6 +116,7 @@ class PeakArena(PageBundleArena):
 class StubMath:
     """FunctionMath without tensors: a step's data is its StepInput."""
 
+    initializers = {}
     parameter_overlay = None
     parameter_phases = ()
     model_sites = ()

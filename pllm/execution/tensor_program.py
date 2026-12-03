@@ -329,8 +329,10 @@ class FunctionMath:
 
     def initialize(self, roots: Roots, addresses: tuple[StateAddress, ...]) -> None:
         resources = tuple(str(address.resource) for address in addresses)
-        assert len(roots) == len(addresses) and set(resources) <= self.initializers.keys()
+        assert len(roots) == len(addresses)
         for resource in dict.fromkeys(resources):
+            if resource not in self.initializers:
+                continue
             selected = tuple(
                 (root, address.key)
                 for root, address in zip(roots, addresses, strict=True)

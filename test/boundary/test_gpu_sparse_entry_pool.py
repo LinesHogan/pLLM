@@ -9,7 +9,7 @@ from __future__ import annotations
 # Boundary tests inspect host shadows and construct isolated schedule fixtures.
 # pyright: reportPrivateUsage=false
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -245,10 +245,10 @@ def _schedule(device: torch.device, single_slot: bool) -> tuple[StepMemorySchedu
     schedule.views = tuple(source.view for source in memory.carries)
     layout = TensorLayoutSpec("test", (TensorFieldSpec(LayoutFieldId(0), (3,), TensorDType.FLOAT32, 16),))
     schedule.storage = SlotPools(layout, (6,), device)
-    schedule.pools = schedule.storage.tensors
+    schedule.pools = {"state": schedule.storage.dense_pool(0)}
     initial = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], device=device)
-    schedule.pools[0][:3].copy_(initial)
-    schedule.pools[0][3:].fill_(-99)
+    schedule.pools["state"][:3].copy_(initial)
+    schedule.pools["state"][3:].fill_(-99)
     rows = [[0, 1, 2], [1, 1, 1], [0, 1, 2]]
     rows.append([0, 1, 2] if single_slot else [3, 4, 5])
     schedule.table = torch.tensor(rows, device=device)
@@ -282,9 +282,9 @@ def test_schedule_gates_exact_outputs(gates: tuple[bool, ...], single_slot: bool
     actual = schedule(x, y, ())
     assert len(calls) == sum(gates)
     assert torch.equal(actual, expected)
-    assert torch.equal(schedule.pools[0][:3] if single_slot else schedule.pools[0][3:], terminal)
+    assert torch.equal(schedule.pools["state"][:3] if single_slot else schedule.pools["state"][3:], terminal)
     if not single_slot:
-        assert torch.equal(schedule.pools[0][:3], initial)
+        assert torch.equal(schedule.pools["state"][:3], initial)
 
 
 def test_schedule_inactive_lane_masks_state_and_output() -> None:
@@ -292,7 +292,7 @@ def test_schedule_inactive_lane_masks_state_and_output() -> None:
     x, y = torch.ones((3, 3)), torch.ones((3, 3))
     written = torch.full_like(x, -77)
     schedule.bucket(schedule.table, torch.tensor([True, False, True]), 1, x, y, written, ())
-    assert torch.equal(schedule.pools[0][4], torch.full((3,), -99.0))
+    assert torch.equal(schedule.pools["state"][4], torch.full((3,), -99.0))
     assert torch.equal(written[0], torch.full((3,), -77.0))
 
 
@@ -305,7 +305,7 @@ def test_gated_bucket_skips_unissued_lane_with_stale_indices() -> None:
     written = torch.full_like(x, -77)
     schedule.bucket(schedule.table, torch.ones(3, dtype=torch.bool), 1, x, x, written, ())
     torch.testing.assert_close(written[0], torch.full((3,), -77.0))
-    torch.testing.assert_close(written[1:], x[1:] * 2 + schedule.pools[0][[2, 0]])
+    torch.testing.assert_close(written[1:], x[1:] * 2 + schedule.pools["state"][[2, 0]])
 
 
 @pytest.mark.gpu
@@ -396,7 +396,7 @@ def test_schedule_cuda_conditional_graph() -> None:
         expected = x + y + initial.index_select(0, torch.argsort(schedule.rows))
         assert torch.equal(output, expected)
         ordered = torch.tensor(gates, device=device).index_select(0, schedule.rows)
-        assert torch.equal(schedule.pools[0][3:], torch.where(ordered[:, None], initial.square() + 1, initial))
+        assert torch.equal(schedule.pools["state"][3:], torch.where(ordered[:, None], initial.square() + 1, initial))
 
 
 def test_zero_cache_recycling_and_zero_write_inheritance(device_name: str) -> None:
@@ -550,8 +550,8 @@ def test_step_memory_dense_bucket_cuda_graph_capture() -> None:
     schedule.views = tuple(source.view for source in rewrite.memory.carries)
     layout = TensorLayoutSpec("test", (TensorFieldSpec(LayoutFieldId(0), (3,), TensorDType.FLOAT32, 16),))
     schedule.storage = SlotPools(layout, (4,), device)
-    schedule.pools = schedule.storage.tensors
-    schedule.pools[0][:2].zero_()
+    schedule.pools = {"carry": schedule.storage.dense_pool(0)}
+    schedule.pools["carry"][:2].zero_()
     schedule.table = torch.tensor([[0, 1], [1, 1], [0, 1], [2, 3]], device=device)
     schedule.rows = torch.tensor([0, 1], device=device)
     schedule._counts = (1, 1)
@@ -572,15 +572,17 @@ def test_step_memory_dense_bucket_cuda_graph_capture() -> None:
 
     for step, counts in enumerate(((0, 1), (1, 1), (1, 0)), start=1):
         schedule.table[1].copy_(torch.tensor(counts, device=device))
-        schedule.pools[0][:2].fill_(2 * step)
-        schedule.pools[0][2:].fill_(-99)
+        schedule.pools["carry"][:2].fill_(2 * step)
+        schedule.pools["carry"][2:].fill_(-99)
         captured.fill_(-88)
         x.fill_(step)
         y.fill_(step + 1)
         graph.replay()
         for lane, active in enumerate(counts):
             carry = 2 * step + 1
-            torch.testing.assert_close(schedule.pools[0][2 + lane], torch.full_like(y[lane], carry if active else -99))
+            torch.testing.assert_close(
+                schedule.pools["carry"][2 + lane], torch.full_like(y[lane], carry if active else -99)
+            )
             torch.testing.assert_close(captured[lane], torch.full_like(x[lane], 4 * step + 2 if active else -88))
 
 
@@ -594,6 +596,24 @@ class _IndexedResidual(pllm.Workload):
         ids = x[0, :1].long().remainder(8)
         values = bank.index_select(0, ids) + y
         return x + values, {"bank": bank.index_copy(0, ids, values)}
+
+
+def test_zero_sparse_admission_uses_only_the_shared_entry():
+    from pllm.contracts.request_identity import RequestIdentity
+    from pllm.testing import backend_facts, compile_execution
+
+    facts = backend_facts(3, device="cpu", layer_count=1, max_rows=2, pages=8, memory_bytes=1 << 20)
+    with compile_execution(_IndexedResidual(), facts, None) as execution:
+        pool = execution.arena.pools["memory"].sparse_entries[0]
+        with (
+            patch.object(pool, "materialize", side_effect=AssertionError("dense admission")),
+            patch.object(torch, "count_nonzero", side_effect=AssertionError("device scalar read")),
+        ):
+            requests = (RequestIdentity("zero", 0, 0),)
+            execution.admit(requests, None)
+        assert pool.live_entries == 1
+        execution.retire(requests, wait=True)
+        assert pool.live_entries == 0
 
 
 @pytest.mark.gpu
@@ -703,7 +723,7 @@ def test_ptts_private_pages_share_entries_and_preserve_pinned_source() -> None:
     src, dst = torch.from_numpy(slots).split(1)
     pool = storage.sparse_entries[0]
     pool.init_dense_slot(int(src.item()), torch.ones(128, 4))
-    storage.copy_from(0, storage.leased_tensors[0], src, dst)
+    storage.copy_from(0, None, src, dst)
     assert pool.live_entries == 128
     plan = _prepare_step(pool, [int(dst.item())], [int(dst.item())], 2)
     ids = torch.tensor([[3, 79]])
@@ -735,6 +755,10 @@ def test_sparse_entry_arena_rejects_raw_writes(device_name: str) -> None:
         (root,) = arena.writable_roots(token, initialize=True)
         root[0].fill_(7)
         arena.publish(token)
+        reader = arena.pin_exact(token.after_refs, stream)
+        with pytest.raises(ValueError, match="sparse field"):
+            arena.send_field(reader, token.after_refs[0], LayoutFieldId(0), Mock(), 0)
+        arena.release_pin(reader)
         torch.testing.assert_close(pool.materialize(torch.tensor(_live_slots(pool), device=device))[0], root[0])
         arena.retire(token.after_refs)
 
@@ -752,6 +776,9 @@ def test_sparse_staging_rollback_and_reuse() -> None:
             pool.prepare_step_into(buffers, [0], [0])
     assert pool.free_entries == free
     with patch.object(pool, "_record", side_effect=torch.OutOfMemoryError("completion event")):
+        with pytest.raises(torch.OutOfMemoryError):
+            pool.init_zero_slots((0, 1))
+        assert pool._zero_eid is None and pool._zero_holds == 0
         with pytest.raises(torch.OutOfMemoryError):
             pool.init_dense_slot(0, -start)
         with pytest.raises(torch.OutOfMemoryError):
@@ -777,7 +804,15 @@ def test_sparse_page_release_waits_for_last_holder() -> None:
     storage.hold(slots.reshape(1, 1))
     storage.release(slots.reshape(1, 1))
     assert _live_slots(pool) == slots.tolist()
-    storage.release(slots.reshape(1, 1))
+    with (
+        patch.object(pool, "retire_slots", side_effect=RuntimeError("busy")),
+        pytest.raises(RuntimeError, match="busy"),
+    ):
+        storage.release(slots.reshape(1, 1))
+    assert storage.free_count(0) == 1
+    assert _live_slots(pool) == slots.tolist()
+    storage.reclaim(storage._events, None)
+    assert storage.free_count(0) == 2
     assert _live_slots(pool) == []
 
 
@@ -792,21 +827,21 @@ def test_sparse_arena_reserves_only_entry_slab_and_maps(device_name: str) -> Non
         pools = arena.pools["memory"]
         usage = arena.usage()
         payload = pools.sparse_entries[0].entries.nbytes
-        allocated_maps = reserved_maps = pools.sparse_entries[0].entry_map.nbytes
-        assert pools.leased_tensors[0].numel() == 0
+        reserved_maps = pools.sparse_entries[0].entry_map.nbytes
+        assert 0 not in pools.dense_slabs
         assert usage.reserved_sparse_payload_bytes == payload
         assert usage.reserved_sparse_map_bytes == reserved_maps
-        assert usage.allocated_sparse_map_bytes == allocated_maps
+        assert usage.allocated_sparse_map_bytes == 0
         assert usage.reserved_bytes == payload + reserved_maps
         assert usage.reserved_padding_bytes == 0
-        assert sum(size for _, _, size in arena.allocation_ranges) == payload + allocated_maps
+        assert sum(size for _, _, size in arena.allocation_ranges) == payload + reserved_maps
         admission = arena.prepare_admission(("memory", "memory"), stream)
         with torch.cuda.stream(stream) if stream is not None else torch.no_grad():
             first, second = arena.writable_roots(admission, initialize=True)
-            assert arena.usage().allocated_sparse_map_bytes == allocated_maps
+            assert arena.usage().allocated_sparse_map_bytes == 2 * pools.sparse_entries[0].entry_map[0].nbytes
             first[0].index_copy_(0, torch.tensor([3], device=device), torch.full((1, 3), 7.0, device=device))
             assert second[0].count_nonzero() == 0
-        assert arena.usage().allocated_sparse_map_bytes == allocated_maps
+        assert arena.usage().allocated_sparse_map_bytes == 2 * pools.sparse_entries[0].entry_map[0].nbytes
         _, slots = arena.slot_matrix(admission, admission.after_refs)
         arena.publish(admission)
         dense = pools.sparse_entries[0].materialize(torch.as_tensor(slots[:, 0], device=device))

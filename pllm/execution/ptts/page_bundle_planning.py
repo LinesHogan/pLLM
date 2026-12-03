@@ -104,6 +104,14 @@ def page_stride_bytes(field: TensorFieldSpec) -> int:
     return (size + field.alignment_bytes - 1) // field.alignment_bytes * field.alignment_bytes
 
 
+def dense_slab_geometry(field: TensorFieldSpec, capacity: int) -> tuple[int, int, int]:
+    """Page stride, alignment and total backing length, in dtype elements."""
+    size = field.dtype.itemsize
+    stride = page_stride_bytes(field) // size
+    alignment = max(field.alignment_bytes // size, 1)
+    return stride, alignment, capacity * stride + alignment - 1
+
+
 # Standalone pools without a specialized workload reserve a 512-write prefill.
 DEFAULT_STEP_ENTRIES = 512
 
@@ -127,7 +135,7 @@ def sparse_entry_bytes(field: TensorFieldSpec, slot_capacity: int, step_entries:
 def field_reservation(field: TensorFieldSpec, pages: int, host: bool, step_entries: int) -> int:
     if field.sparse_dim is not None and not host:
         return sparse_entry_bytes(field, pages, step_entries)
-    return pages * page_stride_bytes(field) + max(field.alignment_bytes - field.dtype.itemsize, 0)
+    return dense_slab_geometry(field, pages)[2] * field.dtype.itemsize
 
 
 def version_capacity(lineages: int, history: int, *, written: bool) -> int:

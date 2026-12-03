@@ -10,7 +10,7 @@ from torch import Tensor
 from pllm.execution.cuda_graph import device_branch
 from pllm.execution.model_sites import ResidualRewrite, TensorTree
 from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool, SparseWritePlan
-from pllm.execution.residual_bucket import scatter_dense_fields, scatter_rows, token_arguments
+from pllm.execution.residual_bucket import scatter_rows, token_arguments
 from pllm.execution.residual_state import StepMemory
 from pllm.execution.sparse_step import SparseStepProgram
 from pllm.kernels.page_copy import copy_pages
@@ -26,15 +26,15 @@ class SparseStepExecution:
         memory: StepMemory,
         program: SparseStepProgram,
         entries: dict[str, SparseEntryPool],
-        pools: tuple[Tensor, ...],
+        pools: dict[str, Tensor],
         rows: Tensor,
     ) -> None:
         self.program = program.for_device(rows.device)
         self.entries = entries
         self.rows = rows
         self.fields = tuple(name for name, _ in memory.fields)
-        self.pools = tuple(zip(self.fields, pools, strict=True))
-        self.dense = {name: pool for name, pool in self.pools if name not in entries}
+        self.dense = pools
+        self.dense_indices = tuple(self.fields.index(name) for name in pools)
         self.changed = memory.written_fields
         self.sources = memory.bucket_sources(rewrite)
         self.buffers = {
@@ -114,7 +114,9 @@ class SparseStepExecution:
                 args = self._arguments(src, exemplar, packed, indices, x, y, invariants)
                 slots = {name: buf.sources.index_select(0, packed) for name, buf in self.buffers.items()}
                 output, dense, updates = self.program.run(args, self.entries, slots)
-                scatter_dense_fields(dense, self.changed, self.pools, dst, live, lanes)
+                for (name, pool), field in zip(self.dense.items(), self.dense_indices, strict=True):
+                    if name in self.changed and name in dense:
+                        scatter_rows(dense[name], pool, dst[field], live, lanes)
                 for name, (ids, values) in updates.items():
                     self._scatter(name, packed, slots[name], ids.long(), values, lanes, live)
                 scatter_rows(output.squeeze(1), written, indices, live, lanes)

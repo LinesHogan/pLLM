@@ -826,7 +826,7 @@ class ParameterOverlay:
         for reader in self.readers:
             target = math.targets.index(reader.binding.target)
             storage = arena.pools[str(math.resource)]
-            pools = storage.leased_tensors[target * width : (target + 1) * width]
+            pools = tuple(storage.dense_pool(i) for i in range(target * width, (target + 1) * width))
             invariants = {
                 name: (
                     view := views[target].read(arena.pools[resource].dense_pool(views[target].field), pooled=True)[0],

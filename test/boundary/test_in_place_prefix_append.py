@@ -159,7 +159,7 @@ def cpu_decode(arena: PageBundleArena, math: OverlayTransition, requests: int) -
     pools = arena.pools[math.resource]
     with patch("pllm.execution.overlay_batch.PinnedStaging", CPUStaging):
         return DecodeOverlay(
-            math, 0, pools.leased_tensors, {}, requests, TensorPolicy(), (), track_tail=pools.track_tail
+            math, 0, tuple(pools.dense_slabs.values()), {}, requests, TensorPolicy(), (), track_tail=pools.track_tail
         )
 
 
@@ -189,7 +189,7 @@ def test_decode_reuse_fork_and_abort_watermark_recovery() -> None:
     arena, math = arena_and_math()
     refs = arena.publish(arena.prepare_admission((RESOURCE,))).after_refs
     decode = cpu_decode(arena, math, 1)
-    pools = arena.pools[RESOURCE].leased_tensors
+    pools = tuple(arena.pools[RESOURCE].dense_slabs.values())
     original = arena.root(refs[0]).pages[TAIL]
     for length in range(2):
         write = arena.prepare_transition(refs, copy_fields=DeferCopies(), in_place_fields=(TAIL,))
@@ -466,7 +466,7 @@ def test_in_place_write_blocks_late_pin_and_abort_restores_exact_snapshot() -> N
     arena, math = arena_and_math()
     refs = arena.publish(arena.prepare_admission((RESOURCE,))).after_refs
     decode = cpu_decode(arena, math, 1)
-    pools = arena.pools[RESOURCE].leased_tensors
+    pools = tuple(arena.pools[RESOURCE].dense_slabs.values())
     for length in range(2):
         write = arena.prepare_transition(refs, copy_fields=DeferCopies(), in_place_fields=(TAIL,))
         prepare_decode(arena, decode, write)
@@ -656,7 +656,7 @@ def test_planned_incomplete_overlay_shares_carry_and_aborts(path: str) -> None:
         in_place_fields=reuse if path == "decode" else (),
     )
     batch = write_batch(arena, write, selected)
-    pools = arena.pools[RESOURCE].leased_tensors
+    pools = tuple(arena.pools[RESOURCE].dense_slabs.values())
     _, slots = batch.slot_matrix()
     carry, tail, target, length = (pool[slot] for pool, slot in zip(pools, slots[0], strict=True))
     operand = append_operand(math)
@@ -721,7 +721,7 @@ def test_overlay_carry_ownership_follows_each_selected_state(path: str, deferred
     write = arena.prepare_transition(refs, fields=fields, copy_fields=policy)
     batch = write_batch(arena, write, selected)
     run(batch)
-    pool = arena.pools[RESOURCE].leased_tensors[0]
+    pool = arena.pools[RESOURCE].dense_pool(0)
     shared, private = batch.slot_matrix()[1][:, 0]
     torch.testing.assert_close(pool[shared], torch.zeros_like(pool[shared]))
     torch.testing.assert_close(pool[private], torch.ones_like(pool[private]))

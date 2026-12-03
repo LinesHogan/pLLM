@@ -199,22 +199,44 @@ class SparseEntryPool:
         if not selected:
             return
         stream = self._stream(stream)
-        self.retire_slots(selected, stream, wait=True)
-        if self._zero_eid is None:
+        targets = set(selected)
+        if self._plan is not None and targets.intersection(self._plan.slots):
+            raise RuntimeError("cannot replace slots referenced by an uncommitted plan")
+        while self._pending_slots(targets):
+            self._flush_one()
+        indices = list(selected)
+        old = self._host_map[indices]
+        created = self._zero_eid is None
+        if created:
             self._zero_eid = int(self._allocate(1, stream)[0])
             self._zero_holds = 1
-            holds = len(selected) * self.num_entries - 1
-            with stream_scope(stream):
-                self.entries[self._zero_eid].zero_()
-        else:
-            holds = len(selected) * self.num_entries
         eid = self._zero_eid
-        self._hold(np.full((holds, 1), eid, dtype=np.int64))
+        assert eid is not None
+        held: Slots | None = None
         with stream_scope(stream):
-            for slot in selected:
-                self.entry_map[slot].fill_(eid)
-                self._host_map[slot].fill(eid)
-        self._record(stream)
+            try:
+                holds = np.full(old.size - int(created), eid, dtype=np.int64)
+                self._hold(holds)
+                held = holds
+                if created:
+                    self.entries[eid].zero_()
+                for slot in selected:
+                    self.entry_map[slot].fill_(eid)
+                event = self._record(stream)
+            except Exception:
+                try:
+                    for slot, previous in zip(selected, old, strict=True):
+                        self.entry_map[slot].copy_(torch.as_tensor(previous, device=self.entries.device))
+                finally:
+                    if stream is not None:
+                        stream.synchronize()
+                    if held is not None:
+                        self._release(held, None)
+                    if created:
+                        self._release(np.asarray([eid], dtype=np.int64), None)
+                raise
+        self._release(old, event)
+        self._host_map[indices] = eid
 
     def init_dense_slot(self, slot: int, dense_tensor: torch.Tensor, stream: torch.cuda.Stream | None = None) -> None:
         """Stage a complete replacement before changing any live map or payload."""
@@ -236,7 +258,7 @@ class SparseEntryPool:
                 event = self._record(stream)
             except Exception:
                 try:
-                    self.entry_map[slot] = torch.as_tensor(self._host_map[slot], device="cpu")
+                    self.entry_map[slot] = torch.as_tensor(self._host_map[slot], device=device)
                 finally:
                     self._rollback_allocation(allocated, stream)
                 raise

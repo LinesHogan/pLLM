@@ -324,7 +324,7 @@ def test_gated_schedule_declines_ad_operands() -> None:
     rewrite = binding(IdentityFields()).sites.rewrites[0]
     assert isinstance(rewrite.memory, StepMemory)
     schedule = object.__new__(StepMemorySchedule)
-    schedule.memory, schedule.storage, schedule.pools = rewrite.memory, None, (torch.ones(1, 3),)
+    schedule.memory, schedule.storage, schedule.pools = rewrite.memory, None, {"a": torch.ones(1, 3)}
     row = torch.ones(1, 3)
     assert schedule._can_run_gated(1, row, row, ())
     grad = row.clone().requires_grad_()
@@ -398,7 +398,7 @@ def test_sparse_token_program_matches_dense_recurrence_with_packed_chains() -> N
     pool.init_dense_slot(0, bank)
     pool.init_dense_slot(1, bank + 10)
     rows = torch.tensor([0, 2, 3, 1])
-    program = SparseStepExecution(rewrite, memory, memory.sparse_program, {"bank": pool}, (torch.empty(0),), rows)
+    program = SparseStepExecution(rewrite, memory, memory.sparse_program, {"bank": pool}, {}, rows)
     # One three-token chain and one independent request use different source and destination slots.
     table = torch.tensor([[0, 3], [3, 1], [0, 1], [2, 3]])
     program.prepare(table.numpy(), (3, 1))
