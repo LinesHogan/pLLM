@@ -120,8 +120,7 @@ class Workload:
         causal: CausalBinder | None = None,
         prefix_caching: bool = False,
     ) -> tuple[BackendCompileFacts, TensorDeclaration]:
-        """Measure and fund the declaration on this backend, then declare against the funded facts as workers do;
-        planning and binding reuse both."""
+        """Build the declaration once and select captured tasks using the funded timeline."""
         for path, component in component_workloads(self):
             required = component.required_publish_lag
             if required is not None and required != options.publish_lag:
@@ -129,28 +128,18 @@ class Workload:
                     f"{path or type(component).__name__} requires publish_lag={required}; the engine uses publish_lag={options.publish_lag}; all components must use the engine-wide lag"
                 )
         facts = _apply_options(facts, options)
-        measured = self.build(facts, causal=causal)
+        declaration = self.build(facts, causal=causal)
         if prefix_caching:
             BackendRequirements.from_model_reads(
-                measured.graph,
-                measured.effects,
-                external_states={*measured.imports, *(feed.resource for feed in measured.feeds)},
-                custom_attention=bool(measured.attention.methods),
+                declaration.graph,
+                declaration.effects,
+                external_states={*declaration.imports, *(feed.resource for feed in declaration.feeds)},
+                custom_attention=bool(declaration.attention.methods),
             ).check_prefix_cache()
-        timeline = _fund_attachment(measured, facts, reserve_resources(measured, facts, options), options)
+        timeline = _fund_attachment(declaration, facts, reserve_resources(declaration, facts, options), options)
         facts = replace(facts, timeline=timeline)
-        declaration = self.funded_declaration(facts, causal=causal)
-        declaration.gather_bytes = measured.gather_bytes
-        return facts, declaration
-
-    def funded_declaration(
-        self, facts: BackendCompileFacts, *, causal: CausalBinder | None = None
-    ) -> TensorDeclaration:
-        """The declaration on funded facts: tensor tasks funded resident memory run as captured CUDA graphs. The
-        driver and every worker process declare here, so their graphs agree."""
-        declaration = self.build(facts, causal=causal)
         declaration.select_capture(facts.timeline.task_resources)
-        return declaration
+        return facts, declaration
 
     def _export_handler(
         self, declaration: TensorDeclaration, graph: SemanticGraph
@@ -277,7 +266,7 @@ class Workload:
         plan = compile_page_bundle_plan(
             (graph, layouts),
             facts.timeline,
-            facts.providers,
+            facts.provider,
             facts.max_admitted_lineages,
             facts.state_page_budget_bytes,
             sparse_step_entries=tuple(
@@ -443,7 +432,7 @@ def _decode_tail_buffer_bytes(
         return 0
     pages = max(
         version_capacity(facts.max_admitted_lineages, 0, written=True),
-        max((provider.minimum_pages for provider in facts.providers), default=0),
+        facts.provider.minimum_pages,
     )
     requests = probe.max_packed_rows if probe.causal_domain is None else probe.causal_domain.requests
     from pllm.execution.overlay_batch import DecodeOverlay

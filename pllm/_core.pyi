@@ -6,12 +6,9 @@ import numpy as np
 import numpy.typing as npt
 
 def intern_tensor_layouts(request_json: str) -> str: ...
-def compile_schedule(graph_json: str, timeline_json: str, state_json: str | None = None) -> str: ...
-def compile_state_schedule(
-    graph_json: str,
-    timeline_json: str,
-    request_json: str,
-) -> tuple[str, str]: ...
+def compile_schedule(
+    graph_json: str, timeline_json: str, state_json: str | None = None, state_page_budget_bytes: int = 0
+) -> str: ...
 
 class RowLabeler:
     """Admission generations and bulk packed-row labeling owned by one session."""

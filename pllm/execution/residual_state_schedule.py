@@ -10,11 +10,12 @@ from torch import Tensor
 from torch.utils._pytree import tree_leaves, tree_map
 
 from pllm.contracts.packed_rows import PackedPhaseRowBatch
+from pllm.contracts.tensor_layout import TensorLayoutSpec
 from pllm.execution.cuda_graph import device_branch
 from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.gated_transition import execute_gated_transition
 from pllm.execution.model_sites import ResidualRewrite, ResultInput, SiteInput, TensorTree
-from pllm.execution.overlay_task import save_tail
+from pllm.execution.overlay_task import chunk_progress, save_tail
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.slot_pools import SlotPools
 from pllm.execution.residual_bucket import gather_site_inputs, scatter_dense_fields, scatter_rows, token_arguments
@@ -32,10 +33,25 @@ class StepMemorySchedule:
     def __init__(self, rewrite: ResidualRewrite, arena: PageBundleArena, requests: int, rows: int) -> None:
         memory = rewrite.memory
         assert isinstance(memory, StepMemory)
+        self._bind(rewrite, memory, arena.pools[memory.carry.resource], requests, rows)
+
+    @classmethod
+    def for_meta(cls, rewrite: ResidualRewrite, layout: TensorLayoutSpec, rows: int) -> StepMemorySchedule:
+        """Bind the lowered dense and indexed token programs to shape-only page storage."""
+        memory = rewrite.memory
+        assert isinstance(memory, StepMemory)
+        schedule = cls.__new__(cls)
+        schedule._bind(
+            rewrite, memory, SlotPools(layout, (rows,) * len(layout.fields), torch.device("meta")), rows, rows
+        )
+        schedule._counts = (1,) * rows
+        return schedule
+
+    def _bind(self, rewrite: ResidualRewrite, memory: StepMemory, storage: SlotPools, requests: int, rows: int) -> None:
         self.memory = memory
         self.rewrite = rewrite
         self.views = tuple(source.view for source in memory.carries)
-        self.storage: SlotPools | None = arena.pools[memory.carry.resource]
+        self.storage: SlotPools | None = storage
         dense = {
             name: source.view.read(self.storage.dense_pool(source.view.field), pooled=True)
             for name, source in memory.fields
@@ -279,13 +295,14 @@ class _ResidualBatch:
         joined = torch.vmap(partial(prepend_rows, chunk=size))(tails, (self.x, self.y), length)
         self.x, self.y = joined
         self.output = torch.zeros_like(self.x)
-        valid = length + count
-        trained = torch.div(valid, size, rounding_mode="floor") * size
+        progress = chunk_progress(length, count, size)
         for start in range(0, self.x.shape[1], size):
-            self.advance(start, start + size, (valid > start) & (count > 0), commit=trained >= start + size)
+            self.advance(
+                start, start + size, (progress.valid > start) & (count > 0), commit=progress.trained >= start + size
+            )
         indices = torch.arange(width, device=count.device) + length[:, None]
         result = torch.vmap(torch.index_select, in_dims=(0, None, 0))(self.output, 0, indices)
-        torch.vmap(save_tail)(tails, joined, length, valid, trained)
+        torch.vmap(save_tail)(tails, joined, length, progress)
         return result
 
     def advance(

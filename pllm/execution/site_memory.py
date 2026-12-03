@@ -16,11 +16,13 @@ from torch.fx.experimental.proxy_tensor import make_fx
 
 from pllm.contracts.packed_rows import PackedPhaseRowBatch
 from pllm.contracts.state_ref import StateRef
+from pllm.contracts.tensor_layout import TensorLayoutSpec
 from pllm.execution.cuda_graph import device_branch
 from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.model_sites import ResidualRewrite, SiteMemory, TensorTree
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.request_state import RequestStateSelection
+from pllm.execution.ptts.slot_pools import SlotPools
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.scan_execution import PreparedScan
 from pllm.execution.state_execution import StateTaskContext
@@ -108,14 +110,28 @@ class SiteMemorySchedule:
     def __init__(self, rewrite: ResidualRewrite, arena: PageBundleArena, requests: int, rows: int) -> None:
         memory = rewrite.memory
         assert isinstance(memory, SiteMemory)
+        self._bind(rewrite, memory, arena.pools[memory.carry.resource], requests, rows)
+        self.numerics = arena.plan.timeline.tensor_policy.allow_numerical_transforms
+
+    @classmethod
+    def for_meta(cls, rewrite: ResidualRewrite, layout: TensorLayoutSpec, rows: int) -> SiteMemorySchedule:
+        """Bind one decode row per request to shape-only page storage."""
+        memory = rewrite.memory
+        assert isinstance(memory, SiteMemory)
+        schedule = cls.__new__(cls)
+        schedule._bind(
+            rewrite, memory, SlotPools(layout, (rows,) * len(layout.fields), torch.device("meta")), rows, rows
+        )
+        schedule.numerics = False
+        schedule._counts = (1,) * rows
+        return schedule
+
+    def _bind(self, rewrite: ResidualRewrite, memory: SiteMemory, storage: SlotPools, requests: int, rows: int) -> None:
         self.memory: SiteMemory = memory
         self.name = rewrite.name
-        self.numerics = arena.plan.timeline.tensor_policy.allow_numerical_transforms
         self.update = memory.update(rewrite, rewrite.places[0])
         self.views = (memory.carry.view, *memory.pending)
-        self.pools = tuple(
-            view.read(arena.field_pool(memory.carry.resource, view.field), pooled=True) for view in self.views
-        )
+        self.pools = tuple(view.read(storage.raw_pool(view.field), pooled=True) for view in self.views)
         self.table = torch.zeros((2 + len(self.views), requests), dtype=torch.long, device=self.pools[0].device)
         self.rows = torch.zeros(rows, dtype=torch.long, device=self.pools[0].device)
         self.staging = PinnedStaging()

@@ -16,7 +16,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     host_step::register(m)?;
     slot_ledger::register(m)?;
     page_ledger::register(m)?;
-    planning::register(m)?;
     planning::scheduler::register(m)?;
     planning::tensor_layout::register(m)?;
     Ok(())

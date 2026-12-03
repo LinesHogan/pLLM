@@ -115,7 +115,7 @@ def backend_facts(
             targets=tuple(ProjectionShape(target, *widths) for target, widths in targets.items()),
         ),
         model_timeline(torch.device(device), capabilities),
-        (PageBundleProviderFacts(f"testing.{kind}@1", kind, pages),),
+        PageBundleProviderFacts(kind, pages),
         max_lineages,
         memory_bytes,
         7,

@@ -164,7 +164,7 @@ class BackendRequirements:
 class BackendCompileFacts:
     probe: ModelProbe
     timeline: SchedulerTimeline
-    providers: tuple[PageBundleProviderFacts, ...]
+    provider: PageBundleProviderFacts
     max_admitted_lineages: int
     state_page_budget_bytes: int
     initialization_seed: int

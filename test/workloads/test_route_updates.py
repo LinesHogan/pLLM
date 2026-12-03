@@ -16,7 +16,6 @@ from pllm.contracts.parameter_overlay import (
 )
 from pllm.contracts.semantic_graph import AnchorId
 from pllm.execution.ptts.page_bundle import PageBundleArena
-from pllm.execution.ptts.page_bundle_planning import PageBundleProviderFacts
 from pllm.execution.runtime_facts import model_timeline
 from test.backend_facts import assert_finite_resources
 from test.workloads.test_recirculation import FACTS, IDENTITIES, INPUTS, ROWS, VALUE, Decoder
@@ -27,7 +26,6 @@ ROUTE_FACTS = replace(
     FACTS,
     probe=replace(FACTS.probe, capabilities=CAPABILITIES, targets=(ProjectionShape(TARGET, 4, 4),)),
     timeline=model_timeline(torch.device("cpu"), CAPABILITIES),
-    providers=(PageBundleProviderFacts("test.route@1"),),
     state_page_budget_bytes=1 << 20,
 )
 

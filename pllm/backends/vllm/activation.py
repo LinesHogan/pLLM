@@ -16,9 +16,7 @@ from torch.nn import functional as F
 
 from pllm.contracts.backend_attachment import ActivationPatchBinding, DecodeRefresh, DecodeWindow
 from pllm.contracts.packed_rows import PackedPhaseRowBatch
-from pllm.contracts.request_identity import RequestIdentity
 from pllm.contracts.semantic_graph import StateResource
-from pllm.contracts.state_ref import StateRef
 from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.layer_route import (
     RouteSlotGather,
@@ -26,11 +24,10 @@ from pllm.execution.layer_route import (
     masked_patch_add_into,
     masked_patch_affine,
     masked_patch_affine_into,
-    requires_step_publish,
+    resolve_read_slots,
 )
-from pllm.execution.ptts.page_bundle import PageBundleArena, PagePin
+from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.request_state import RequestStateDirectory
-from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.state_execution import StateTaskContext
 
 
@@ -108,7 +105,6 @@ class VllmActivationPatch:
             if any(binding.route_resource is not None for binding in bindings)
             else None
         )
-        self._route_buffers: dict[tuple[StateResource, int, bool], torch.Tensor] = {}
 
     @property
     def read_buffers(self) -> list[torch.Tensor]:
@@ -131,8 +127,7 @@ class VllmActivationPatch:
         # Windows are relative to each request's rows in this invocation, matching
         # chunked prefill and retained replay as well as the ordinary full prompt.
         windows = self._row_windows(rows)
-        versions: dict[tuple[StateResource, RequestIdentity, bool, bool, bool], tuple[PagePin, StateRef]] = {}
-        routed_layers: dict[tuple[StateResource, int, bool], torch.Tensor] = {}
+        routes = self._route_gather.for_step(rows, context, directory) if self._route_gather is not None else None
         packed_range = np.arange(rows.total_rows, dtype=np.int64)
         for ordinal, patch in enumerate(self.patches.values()):
             binding = patch.binding
@@ -155,46 +150,26 @@ class VllmActivationPatch:
                         if routed
                         else (phase == 0 and binding.decode_refresh is DecodeRefresh.STEP)
                     )
-                    held_versions = tuple(
-                        self._version(
-                            binding.resource,
-                            identity,
-                            refresh,
-                            context,
-                            directory,
-                            versions,
-                            require_publish=(phase == 0),
-                            allow_import_persist=routed,
-                        )
-                        for identity in identities
-                    )
-                    pins, refs = zip(*held_versions, strict=True)
-                    _, slots = context.arena.slots(pins, np.arange(len(pins), dtype=np.int64), StateRefs.of(refs))
-                    host[1:, indices] = slots[inverse][:, [view.field for view in binding.fields]].T
-            if binding.route_resource is not None and binding.route_field is not None and rows.total_rows > 0:
-                assert self._route_gather is not None
-                route_latest = binding.route_refresh is DecodeRefresh.STEP
-                route_key = (binding.route_resource, int(binding.route_field.field), route_latest)
-                if route_key not in routed_layers:
-                    if route_key not in self._route_buffers:
-                        self._route_buffers[route_key] = torch.full(
-                            (patch.table.shape[1],), -1, dtype=torch.long, device=patch.table.device
-                        )
-                    buf = self._route_buffers[route_key]
-                    decode_selected = np.flatnonzero(selected & (windows[2] == 0))
-                    self._route_gather.gather(
-                        rows,
-                        packed_range,
-                        binding.route_resource,
-                        binding.route_field,
+                    _, slots = resolve_read_slots(
+                        identities,
+                        binding.resource,
                         context,
                         directory,
-                        latest=route_latest,
-                        out=buf,
-                        require_publish=bool(len(decode_selected)),
+                        latest=refresh,
+                        require_publish=(phase == 0),
+                        allow_import_persist=routed,
                     )
-                    routed_layers[route_key] = buf
-                patch.table[0, : rows.total_rows].mul_(routed_layers[route_key][: rows.total_rows] == binding.layer)
+                    host[1:, indices] = slots[inverse][:, [view.field for view in binding.fields]].T
+            if binding.route_resource is not None and binding.route_field is not None and rows.total_rows > 0:
+                assert routes is not None
+                layers = routes.layers_for(
+                    packed_range,
+                    binding.route_resource,
+                    binding.route_field,
+                    latest=binding.route_refresh is DecodeRefresh.STEP,
+                    require_publish=bool((selected & (windows[2] == 0)).any()),
+                )
+                patch.table[0, : rows.total_rows].mul_(layers[: rows.total_rows] == binding.layer)
 
     @staticmethod
     def _row_windows(rows: PackedPhaseRowBatch) -> np.ndarray[tuple[int, int], np.dtype[np.int64]]:
@@ -212,44 +187,6 @@ class VllmActivationPatch:
             windows[1, indices] = np.repeat(lengths, lengths)
             windows[2, indices] = phase
         return windows
-
-    @staticmethod
-    def _version(
-        resource: StateResource,
-        identity: RequestIdentity,
-        refresh: bool,
-        context: StateTaskContext,
-        directory: RequestStateDirectory,
-        versions: dict[tuple[StateResource, RequestIdentity, bool, bool, bool], tuple[PagePin, StateRef]],
-        *,
-        require_publish: bool = True,
-        allow_import_persist: bool = False,
-    ) -> tuple[PagePin, StateRef]:
-        key = resource, identity, refresh, require_publish, allow_import_persist
-        if key not in versions:
-            ((pin, ref),) = context.read_versions((identity,), resource, directory, latest=refresh)
-            if (
-                refresh
-                and require_publish
-                and ref in context.selection.for_resource(resource).refs
-                and context.held_input is None
-                and requires_step_publish(context.arena.plan, resource, allow_import_persist=allow_import_persist)
-            ):
-                raise RuntimeError(
-                    f'ActivationPatch(refresh="step") found no new version of {resource!r} at this decode step: the '
-                    "method that writes it before the forward did not publish one. Publish every decode step or use "
-                    'refresh="admission"'
-                )
-            # Keep the exact admission or publication version alive through this
-            # invocation, including custom-forward graph replays on other streams.
-            pin = context.pin_for(StateRefs.of((ref,)))
-            held = context.held_input
-            assert held is None or any(
-                identity == held_identity and ref in refs for held_identity, refs, _ in held.successful
-            )
-            context.injected_refs.setdefault(identity, set()).add(ref)
-            versions[key] = pin, ref
-        return versions[key]
 
     def presence(self, row: int) -> tuple[bool, ...]:
         """Which bindings patch this packed row when custom-forward waves are grouped."""

@@ -39,12 +39,8 @@ def bind_host(
     timeline: SchedulerTimeline,
 ) -> StateExecution:
     """Plan a host graph against `timeline` and bind its math to a page arena on `config.device`."""
-    providers = (
-        (PageBundleProviderFacts(f"page_bundle_{config.device.type}@1", StateDeviceKind(config.device.type)),)
-        if layouts.layouts
-        else ()
-    )
-    plan = compile_page_bundle_plan((graph, layouts), timeline, providers, 1, config.state_page_budget_bytes)
+    provider = PageBundleProviderFacts(StateDeviceKind(config.device.type))
+    plan = compile_page_bundle_plan((graph, layouts), timeline, provider, 1, config.state_page_budget_bytes)
     (anchor,) = (AnchorId(item.ordinal) for item in timeline.anchors if item.symbol == "host.next")
     return math.bind(PageBundleArena(plan, device=config.device), anchor)
 

@@ -6,6 +6,7 @@ import asyncio
 from collections import defaultdict
 from dataclasses import dataclass
 
+import numpy as np
 import pytest
 import torch
 
@@ -320,6 +321,7 @@ def test_layer_route_explain_and_step_refresh_page_budget() -> None:
 def test_layer_route_admission_pin_in_forward_and_custom_forward_cpu() -> None:
     from pllm.backends.vllm.activation import VllmActivationPatch
     from pllm.contracts.sampler import SamplerFeedback
+    from pllm.execution.layer_route import RouteSlotGather
     from pllm.execution.step_driver import StepDriver, StepOpen
     from pllm.testing_contracts import _resolve_routed_hidden, contract_facts, contract_step_input
 
@@ -394,6 +396,22 @@ def test_layer_route_admission_pin_in_forward_and_custom_forward_cpu() -> None:
         c0 = imp_driver.begin(s0, None)
         assert c0 is not None
         vllm_patch.prepare(s0.rows, c0, imp_dep.execution.directory)
+        # Reusing a tap port for a shorter selection or a different mask must preserve other taps' routes.
+        binding = imp_dep.attachment.spec.activation_bindings[0]
+        assert binding.route_resource is not None and binding.route_field is not None
+        routes = RouteSlotGather(5, torch.device("cpu")).for_step(s0.rows, c0, imp_dep.execution.directory)
+        route = binding.route_resource, binding.route_field
+        selected = np.array([2, 0, 3])
+        target = torch.empty(5, dtype=torch.long)
+        other = torch.empty_like(target)
+        routes.gather_into(selected, *route, latest=True, out=target, allowed_layers=(2, 6))
+        assert target.tolist() == [6, 6, 6, -1, -1]
+        routes.gather_into(selected[:1], *route, latest=True, out=target, allowed_layers=(2,))
+        assert target.tolist() == [-1] * 5
+        routes.gather_into(selected, *route, latest=True, out=other, allowed_layers=(2, 6))
+        routes.gather_into(selected, *route, latest=True, out=target, allowed_layers=(2,))
+        assert other.tolist() == [6, 6, 6, -1, -1]
+        assert target.tolist() == [-1] * 5
         imp_driver.after_forward(s0, None)
         imp_driver.commit()
 

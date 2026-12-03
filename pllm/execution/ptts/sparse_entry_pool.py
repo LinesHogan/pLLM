@@ -44,7 +44,7 @@ class SparseStepBuffers:
                 torch.empty((lanes, max_writes), dtype=torch.long, pin_memory=device.type == "cuda"),
                 torch.empty((lanes, max_writes), dtype=torch.long, pin_memory=device.type == "cuda"),
             )
-            for _ in range(depth)
+            for _ in range(0 if device.type == "meta" else depth)
         ]
 
 
@@ -113,6 +113,9 @@ class SparseEntryPool:
         entry_shape = (*shape[: self.dim], *shape[self.dim + 1 :])
         self.entries = torch.empty((entry_capacity, *entry_shape), dtype=dtype, device=device)
         self.entry_map = torch.full((slot_capacity, self.num_entries), -1, dtype=torch.int64, device=device)
+        # Shape-only execution traces device operations without leasing host entries.
+        if device.type == "meta":
+            slot_capacity = entry_capacity = 0
         self._host_map = np.full((slot_capacity, self.num_entries), -1, dtype=np.int64)
         self._entry_ledger = _core.SlotLedger([entry_capacity])
         self._events = PageEvents()

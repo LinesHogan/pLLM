@@ -19,7 +19,7 @@ from pllm.contracts.semantic_graph import TaskResourceFact
 from pllm.contracts.tensor_policy import TensorPolicy
 from pllm.execution.cuda_graph import device_branch
 from pllm.execution.cuda_stream import PinnedStaging
-from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate, required_chunk_fields
+from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate, chunk_progress, required_chunk_fields
 from pllm.execution.ptts.page_bundle import LazyRoots, ReuseGuard
 from pllm.execution.ptts.slot_pools import Slots, TailBounds
 from pllm.execution.scan import execute_scan
@@ -710,16 +710,23 @@ class DecodeOverlay:
         for name in columns:
             tail_field = self.math.buffers.index(f"_pending_rows_{name}")
             self.append(tail_field, slice(0, count), bound[name], lengths)
-        valid = lengths + counts
-        complete, remaining = (valid == chunk.chunk) & ~idle, valid % chunk.chunk
+        progress = chunk_progress(lengths, counts, chunk.chunk)
+        complete = progress.complete
         self.inherit_carry(carry_field, slice(0, count), complete)
         copy_pages(
-            remaining, self.pools[len_field], sources, self.table[width + len_field, :count].masked_fill(idle, -1)
+            progress.remaining,
+            self.pools[len_field],
+            sources,
+            self.table[width + len_field, :count].masked_fill(idle, -1),
         )
-        updates = complete.to(torch.int64)
-        trained = updates * chunk.chunk
         results = [
-            UpdateOutput(output[i : i + 1], complete[i], updates[i], trained[i], {"tail_rows": remaining[i]})
+            UpdateOutput(
+                output[i : i + 1],
+                complete[i],
+                progress.updates[i],
+                progress.trained[i],
+                {"tail_rows": progress.remaining[i]},
+            )
             for i in range(count)
         ]
         for index, result in enumerate(results):
@@ -807,11 +814,10 @@ class DecodeOverlay:
             output = self.read_full(state, *tails, *invariants).index_select(0, length.reshape(1))
         else:
             output = self.read_row(state, *rows, *invariants)
-        valid = length + count
-        complete, remaining = (valid == chunk.chunk) & ~idle, valid % chunk.chunk
+        progress = chunk_progress(length, count, chunk.chunk)
+        complete = progress.complete
         pool, slot = self.write_page(index, "_pending_length")
-        copy_pages(remaining.reshape(1), pool, self.source, slot.masked_fill(idle, -1))
+        copy_pages(progress.remaining.reshape(1), pool, self.source, slot.masked_fill(idle, -1))
         self.inherit_carry(self.math.buffers.index(self.math.arguments[carry]), slice(index, index + 1), complete)
         self.complete_row(index, complete, invariants)
-        updates = complete.to(torch.int64)
-        return UpdateOutput(output, complete, updates, updates * chunk.chunk, {"tail_rows": remaining})
+        return UpdateOutput(output, complete, progress.updates, progress.trained, {"tail_rows": progress.remaining})

@@ -24,6 +24,7 @@ from pllm.execution.custom_forward import (
     CustomForwardTask,
     SerialCustomForward,
 )
+from pllm.execution.ptts.page_bundle_planning import PageBundleProviderFacts
 from pllm.execution.runtime_facts import model_timeline
 from pllm.execution.step_input import StepInput
 from pllm.testing import RequestIdentity
@@ -42,7 +43,13 @@ PROBE = ModelProbe(
     causal_domain=CausalModelDomain(2, 3, 3),
 )
 FACTS = BackendCompileFacts(
-    PROBE, model_timeline(torch.device("cpu"), ("model/custom_forward@1",)), (), 2, 0, 0, layer_count=3
+    PROBE,
+    model_timeline(torch.device("cpu"), ("model/custom_forward@1",)),
+    PageBundleProviderFacts(),
+    2,
+    0,
+    0,
+    layer_count=3,
 )
 WORKLOAD = RecirculationWorkload(alpha=0.7, ramp_tokens=2)
 IDENTITIES = (RequestIdentity("prefill", 0, 0), RequestIdentity("decode", 1, 0))

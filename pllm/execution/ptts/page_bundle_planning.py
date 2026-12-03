@@ -18,7 +18,7 @@ from pllm.contracts.state_feed import FEED_SLOTS
 from pllm.contracts.state_representation import (
     StateDeviceKind,
     StateProviderPlan,
-    StateRepresentationRequest,
+    StateRepresentationDecision,
 )
 from pllm.contracts.tensor_layout import (
     TensorFieldSpec,
@@ -27,47 +27,54 @@ from pllm.contracts.tensor_layout import (
     TensorLayoutRequest,
     TensorLayoutSpec,
 )
-from pllm.execution.scheduler import compile_state_schedule, intern_tensor_layouts
+from pllm.execution.scheduler import compile_schedule, intern_tensor_layouts
 
 
 def compile_page_bundle_plan(
     declaration: tuple[SemanticGraph, TensorLayoutRequest],
     timeline: SchedulerTimeline,
-    providers: tuple["PageBundleProviderFacts", ...],
+    provider: "PageBundleProviderFacts",
     max_admitted_lineages: int,
     state_page_budget_bytes: int,
     *,
     sparse_step_entries: tuple[tuple[str, int, int], ...] = (),
 ) -> PlanBundle:
-    """Compile original declarations once; all choices remain Rust-owned.
-
-    How many old versions the post-sample overlap retains is a schedule fact (its largest read
-    distance) that does not depend on reservations or budgets. A first plan without budgets finds it;
-    the second plan reserves it and checks the budgets.
+    """Reserve state pages and compile against both budgets. A lagged schedule with no model
+    reads can retain extra boundary versions whose count is known only after placement.
     """
     graph, layouts = declaration
     layout_decision = intern_tensor_layouts(layouts)
-    request = partial(
-        _state_request, graph, layouts, layout_decision, providers, max_admitted_lineages, sparse_step_entries
+    reserve = partial(
+        _reserve_states, graph, layouts, layout_decision, provider, max_admitted_lineages, sparse_step_entries
     )
-    _, unbudgeted = compile_state_schedule(graph, replace(timeline, execution_peak_budget_bytes=None), request(0, 0))
-    history = max((task.read_distance for task in unbudgeted.tasks), default=0)
-    states, schedule = compile_state_schedule(graph, timeline, request(history, state_page_budget_bytes))
+    states = reserve(0)
+    schedule = None
+    if timeline.visibility is not None and timeline.visibility.lag > 0 and not graph.model_reads:
+        unbudgeted = compile_schedule(graph, replace(timeline, execution_peak_budget_bytes=None), state=states)
+        history = max((task.read_distance for task in unbudgeted.tasks), default=0)
+        if history:
+            states = reserve(history)
+        elif (state_page_budget_bytes == 0 or states.reserved_bytes <= state_page_budget_bytes) and (
+            timeline.execution_peak_budget_bytes is None
+            or unbudgeted.peak_memory_bytes <= timeline.execution_peak_budget_bytes
+        ):
+            schedule = unbudgeted
+    if schedule is None:
+        schedule = compile_schedule(graph, timeline, state=states, state_page_budget_bytes=state_page_budget_bytes)
     return PlanBundle(graph, timeline, schedule, states, layouts, layout_decision, sparse_step_entries)
 
 
-def _state_request(
+def _reserve_states(
     graph: SemanticGraph,
     layouts: TensorLayoutRequest,
     layout_decision: TensorLayoutDecision,
-    providers: tuple["PageBundleProviderFacts", ...],
+    provider: "PageBundleProviderFacts",
     max_admitted_lineages: int,
     sparse_step_entries: tuple[tuple[str, int, int], ...],
     history: int,
-    state_page_budget_bytes: int,
-) -> StateRepresentationRequest:
-    """Every provider's reservation for every state, after checking host tables fit host memory."""
-    candidates = tuple(
+) -> StateRepresentationDecision:
+    """Reserve one plan per state and check that host tables fit available memory."""
+    plans = tuple(
         provider.materialize_plan(
             resource=entry.resource,
             layout=entry.layout,
@@ -78,12 +85,8 @@ def _state_request(
             step_entries={field: count for name, field, count in sparse_step_entries if name == entry.resource},
         )
         for entry, binding in zip(layouts.layouts, layout_decision.bindings, strict=True)
-        for provider in providers
     )
-    host_bytes = sum(
-        max(candidate.host_bytes for candidate in candidates if candidate.resource == entry.resource)
-        for entry in layouts.layouts
-    )
+    host_bytes = sum(plan.host_bytes for plan in plans)
     if host_bytes:
         available = next(
             int(line.split()[1]) * 1024
@@ -94,9 +97,7 @@ def _state_request(
             raise ValueError(
                 'host tables do not fit available host memory; reduce the tables or declare placement="device"'
             )
-    return StateRepresentationRequest(
-        state_page_budget_bytes, tuple(binding.resource for binding in layout_decision.bindings), candidates
-    )
+    return StateRepresentationDecision(plans, sum(plan.reserved_bytes for plan in plans))
 
 
 def page_stride_bytes(field: TensorFieldSpec) -> int:
@@ -176,7 +177,6 @@ def written_while_requests_run(graph: SemanticGraph, resource: StateResource) ->
 class PageBundleProviderFacts:
     """Where state pages live. Test harnesses that hold extra pins set aside `minimum_pages` per state."""
 
-    provider_id: str
     device_kind: StateDeviceKind = StateDeviceKind.CPU
     minimum_pages: int = 0
 
@@ -230,14 +230,12 @@ class PageBundleProviderFacts:
         )
         return StateProviderPlan(
             resource=resource,
-            provider_id=self.provider_id,
             device_kind=self.device_kind,
             layout_id=binding.layout_id,
             max_admitted_lineages=lineages,
             page_capacities=capacities,
             reserved_bytes=0 if state.placement == "host" else reserved_bytes,
             host_bytes=reserved_bytes if state.placement == "host" else 0,
-            capture_stable=self.device_kind is StateDeviceKind.CUDA,
             capabilities=tuple(
                 sorted(
                     (

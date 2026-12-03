@@ -161,7 +161,7 @@ def compile_facts(
     facts = BackendCompileFacts(
         replace(probe, targets=shape.targets, position_states=requirements.position_states),
         replace(observed, reserved_bytes=required),
-        (PageBundleProviderFacts("page_bundle_cuda@1", probe.device_kind),),
+        PageBundleProviderFacts(probe.device_kind),
         config.max_num_seqs,
         memory_bytes,
         config.seed,

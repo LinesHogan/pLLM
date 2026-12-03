@@ -17,16 +17,14 @@ from pllm.contracts.parameter_overlay import ParameterOverlayOperator, Projectio
 from pllm.contracts.request_identity import RequestIdentity, RequestKeyField
 from pllm.contracts.semantic_graph import AnchorId, SemanticState, StateResource, StateScope, TaskSymbol
 from pllm.contracts.state_ref import LayoutId, LineageId, StateRef, VersionId
-from pllm.contracts.state_representation import StateRepresentationRequest
 from pllm.contracts.tensor_layout import LayoutFieldId, StateTensorLayout, TensorLayoutRequest
 from pllm.contracts.visibility import VisibilitySource
 from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate, OverlayTransition
 from pllm.execution.ptts.page_bundle import PageBundleArena
-from pllm.execution.ptts.page_bundle_planning import PageBundleProviderFacts
+from pllm.execution.ptts.page_bundle_planning import PageBundleProviderFacts, compile_page_bundle_plan
 from pllm.execution.ptts.slot_pools import Slots
 from pllm.execution.ptts.state_refs import StateRefs
-from pllm.execution.scheduler import compile_state_schedule, intern_tensor_layouts
 from pllm.execution.state_execution import MathBinding
 from pllm.execution.tensor_program import FunctionMath
 from test.dense_update import DenseUpdate, DenseUpdateConfig
@@ -94,32 +92,13 @@ def page_arena(*, heterogeneous: bool = False) -> PageBundleArena:
 
 def replan_states(plan, graph, layouts: TensorLayoutRequest, memory_bytes: int):
     """Plan a changed state set through the ordinary Rust state scheduler."""
-    bindings = intern_tensor_layouts(layouts)
-    provider = PageBundleProviderFacts("test.page_bundle@1", minimum_pages=6)
-    candidates = tuple(
-        provider.materialize_plan(
-            resource=entry.resource,
-            layout=entry.layout,
-            binding=binding,
-            max_admitted_lineages=2,
-            graph=graph,
-            history=0,
-        )
-        for entry, binding in zip(layouts.layouts, bindings.bindings, strict=True)
-    )
-    request = StateRepresentationRequest(
+    return compile_page_bundle_plan(
+        (graph, layouts),
+        plan.timeline,
+        PageBundleProviderFacts(minimum_pages=6),
+        2,
         memory_bytes,
-        tuple(p.resource for p in candidates),
-        candidates,
-    )
-    states, schedule = compile_state_schedule(graph, plan.timeline, request)
-    return replace(
-        plan,
-        semantic_graph=graph,
-        schedule=schedule,
-        states=states,
-        tensor_layout_request=layouts,
-        tensor_layout_decision=bindings,
+        sparse_step_entries=plan.sparse_step_entries,
     )
 
 

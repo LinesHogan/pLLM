@@ -30,7 +30,13 @@ from pllm.contracts.parameter_overlay import (
 from pllm.contracts.request_identity import RequestIdentity
 from pllm.contracts.semantic_graph import StateResource, StateScope
 from pllm.execution.cuda_stream import CudaStreamReadiness, PinnedStaging
-from pllm.execution.layer_route import RouteSlotGather, gate_owners_by_layer, gated_dense_add, gated_low_rank_add
+from pllm.execution.layer_route import (
+    RouteSlotGather,
+    gate_owners_by_layer,
+    gated_dense_add,
+    gated_low_rank_add,
+    resolve_read_slots,
+)
 from pllm.execution.overlay_batch import DecodeOverlay, decode_step_slots
 from pllm.execution.overlay_task import OverlayTransition, ProgramOverlay, ProjectionTask
 from pllm.execution.parameter_projection import (
@@ -46,7 +52,6 @@ from pllm.execution.parameter_projection import (
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.request_state import RequestStateDirectory
 from pllm.execution.ptts.slot_pools import Slots
-from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.state_execution import StateTaskContext
 from pllm.execution.tensor_frame import UpdateOutput
 from pllm.execution.torch_private import blas_workspace_bytes
@@ -784,8 +789,6 @@ class ParameterOverlay:
         self._route_gather = (
             RouteSlotGather(rows, arena.device) if any(binding.route is not None for binding in bindings) else None
         )
-        self._route_buffers: dict[tuple[str, int, bool], torch.Tensor] = {}
-        self._rows_capacity = rows
         self.operand_staging = PinnedStaging()
         self.task: ProjectionTask | None = None
         self.sources: Sequence[PackedPhaseRow] = ()
@@ -962,25 +965,19 @@ class ParameterOverlay:
         self.starts = np.flatnonzero(np.append(True, ordinals[1:] != ordinals[:-1]))
         self.sources = rows.inspect(self.starts)
         self.total_rows = rows.total_rows
-        routed_layers: dict[tuple[str, int, bool], torch.Tensor] = {}
+        routes = (
+            self._route_gather.for_step(rows, context, directory, stream=self.stream)
+            if self._route_gather is not None
+            else None
+        )
+        identities = tuple(row.identity for row in self.sources)
         packed_range = np.arange(rows.total_rows, dtype=np.int64)
         for reader in self._dynamic_readers:
             route = reader.binding.route
             latest = route is not None and route.refresh == "step"
-            versions = context.read_versions(
-                tuple(row.identity for row in self.sources),
-                StateResource(reader.binding.resource),
-                directory,
-                latest=latest,
+            refs, slots = resolve_read_slots(
+                identities, StateResource(reader.binding.resource), context, directory, latest=latest, pin_exact=latest
             )
-            pins = tuple(pin for pin, _ in versions)
-            refs = StateRefs.of(tuple(ref for _, ref in versions))
-            if latest:
-                pin = context.pin_for(refs)
-                pins = (pin,) * len(refs)
-                for row, ref in zip(self.sources, refs, strict=True):
-                    context.injected_refs.setdefault(row.identity, set()).add(ref)
-            _, slots = context.arena.slots(pins, np.arange(len(pins), dtype=np.int64), refs)
             reader.apply_count += rows.total_rows
             reader.updated_apply_count += int(np.diff(np.append(self.starts, rows.total_rows)) @ (refs.versions > 0))
             for value in (*reader.pools, reader.table, reader.captured, reader.desired):
@@ -989,29 +986,11 @@ class ParameterOverlay:
                 reader.routed_mid.record_stream(self.stream)
             reader.prepare(slots, self.starts, rows.total_rows)
             if route is not None and rows.total_rows > 0:
-                assert self._route_gather is not None and reader.binding.target.layer is not None
-                route_key = (route.resource, int(route.field.field), latest)
-                if route_key not in routed_layers:
-                    if route_key not in self._route_buffers:
-                        self._route_buffers[route_key] = torch.full(
-                            (self._rows_capacity,), -1, dtype=torch.long, device=self.device
-                        )
-                    buf = self._route_buffers[route_key]
-                    buf.record_stream(self.stream)
-                    self._route_gather.gather(
-                        rows,
-                        packed_range,
-                        StateResource(route.resource),
-                        route.field,
-                        context,
-                        directory,
-                        latest=latest,
-                        out=buf,
-                    )
-                    routed_layers[route_key] = buf
+                assert routes is not None and reader.binding.target.layer is not None
+                layers = routes.layers_for(packed_range, StateResource(route.resource), route.field, latest=latest)
                 gate_owners_by_layer(
                     reader.table[-reader.rows :],
-                    routed_layers[route_key],
+                    layers,
                     rows.total_rows,
                     reader.binding.target.layer,
                 )

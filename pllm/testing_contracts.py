@@ -891,10 +891,7 @@ def contract_facts(workload: Workload, config: ModelConfig) -> tuple[ModelShape,
         facts,
         probe=replace(facts.probe, device_kind=StateDeviceKind.CPU),
         timeline=model_timeline(torch.device("cpu"), SIMULATED_CAPABILITIES),
-        providers=tuple(
-            replace(provider, provider_id="testing.cpu@1", device_kind=StateDeviceKind.CPU)
-            for provider in facts.providers
-        ),
+        provider=replace(facts.provider, device_kind=StateDeviceKind.CPU),
     )
 
 

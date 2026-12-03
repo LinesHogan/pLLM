@@ -151,7 +151,7 @@ Boundary rule: tensors, CUDA streams/events, and IPC stay in Python; Rust owns n
 | `host_step.rs` | `ResourceProjection` + 8 batch functions (`row_plan`, `fill_table`, `rewind_versions`, `select_states`, etc.) | Bitmask key projection (`REQUEST_ID\|PROMPT_INDEX\|SAMPLE_INDEX\|ROUTE`), exact pinned-host `TableLayout` fill (`6*rows + fields*(2*states+1) + inputs`), GIL-released numeric kernels. |
 | `planning/tensor_layout.rs` | `intern_tensor_layouts` | Closed `#[serde(deny_unknown_fields)]` `TensorFieldSpec` (incl. optional `sparse_dim`), canonical ASCII JSON `BTreeSet` interning -> deterministic `LayoutId`. |
 | `planning/semantic_graph.rs` & `version_hazards.rs` | (internal to `compile_schedule`) | Validates `ConditionalInputGroup` feed chains; injects SSA producer edges, writer serialization, and WAR anti-dependence edges whenever a provider lacks `"state/exact_versions@1"`. |
-| `planning/scheduler.rs` & `state_representation.rs` | `compile_schedule`, `compile_state_schedule` | Kahn + Bellman-Ford anchor/lag propagation, capability-filtered implementation search, `Lane::Side` post-sample & prefetch placement, value-lifetime peak memory budgeting (with Main fallback), preemption recompute eligibility, and multi-provider state-representation search under `state_page_budget_bytes`. |
+| `planning/scheduler.rs` & `state_representation.rs` | `compile_schedule` | Kahn + Bellman-Ford anchor/lag propagation, capability-filtered implementation search, `Lane::Side` post-sample & prefetch placement, value-lifetime peak memory budgeting (with Main fallback), preemption recompute eligibility, and validation of state device placement and reserved bytes against `state_page_budget_bytes`. |
 
 ---
 

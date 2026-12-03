@@ -57,31 +57,51 @@ if TYPE_CHECKING:
     from pllm.execution.step_driver import StepDriver
 
 
+class ChunkProgress(NamedTuple):
+    """Row counts for a chunked update, kept on the input device."""
+
+    valid: torch.Tensor
+    updates: torch.Tensor
+    trained: torch.Tensor
+    remaining: torch.Tensor
+
+    @property
+    def complete(self) -> torch.Tensor:
+        return self.updates > 0
+
+
+def chunk_progress(previous_length: torch.Tensor, incoming_count: torch.Tensor | int, chunk_size: int) -> ChunkProgress:
+    """Device-resident valid rows, completed chunks, trained rows and leftover tail."""
+    valid = previous_length + incoming_count
+    updates = torch.div(valid, chunk_size, rounding_mode="floor")
+    trained = updates * chunk_size
+    return ChunkProgress(valid, updates, trained, valid - trained)
+
+
 def join_tail(
     tails: tuple[torch.Tensor, ...],
     rows: tuple[torch.Tensor, ...],
     length: torch.Tensor,
+    count: torch.Tensor | int,
     chunk: int,
-) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-    """Return bounded columns and their device-resident valid row count."""
-    return prepend_rows(tails, rows, length, chunk), length + len(rows[0])
+) -> tuple[tuple[torch.Tensor, ...], ChunkProgress]:
+    """Join the bounded columns and count progress using the live incoming rows."""
+    return prepend_rows(tails, rows, length, chunk), chunk_progress(length, count, chunk)
 
 
 def save_tail(
     tails: tuple[torch.Tensor, ...],
     rows: tuple[torch.Tensor, ...],
     length: torch.Tensor,
-    valid: torch.Tensor,
-    trained: torch.Tensor,
+    progress: ChunkProgress,
 ) -> torch.Tensor:
     """Save unfinished valid rows; capacity padding never becomes retained history."""
-    remaining = valid - trained
     for tail, values in zip(tails, rows, strict=True):
         positions = torch.arange(len(tail), device=length.device)
-        selected = values.index_select(0, (positions + trained).clamp_max(len(values) - 1))
-        tail.copy_(selected.masked_fill((positions >= remaining).view(-1, *((1,) * (tail.ndim - 1))), 0))
-    length.copy_(remaining)
-    return remaining
+        selected = values.index_select(0, (positions + progress.trained).clamp_max(len(values) - 1))
+        tail.copy_(selected.masked_fill((positions >= progress.remaining).view(-1, *((1,) * (tail.ndim - 1))), 0))
+    length.copy_(progress.remaining)
+    return progress.remaining
 
 
 def _safe_autograd_input(
@@ -168,34 +188,32 @@ class ChunkUpdate:
         rows = tuple(values[name] for name in columns)
         tails = tuple(values[f"_pending_rows_{name}"] for name in columns)
         length = values["_pending_length"]
-        joined, _ = join_tail(tails, rows, length, self.chunk)
-        valid = length + count
+        joined, progress = join_tail(tails, rows, length, count, self.chunk)
         positions = torch.arange(len(rows[0]), device=length.device) + length
-        trained = valid // self.chunk * self.chunk
         dest = values if destinations is None else destinations
         target = dest.get(carry)
         if (
             target is not None
             and not private_page
-            and not counted_carry_write(values[carry], target, trained, complete)
+            and not counted_carry_write(values[carry], target, progress.trained, complete)
         ):
             target = None
         tail_targets = tuple(dest[f"_pending_rows_{name}"] for name in columns)
         written_targets = (*tail_targets, dest["_pending_length"]) + (() if target is None else (target,))
         joined = tuple(_safe_autograd_input(row, written_targets) for row in joined)
         invariants = tuple(_safe_autograd_input(values[name], written_targets) for name in self.invariants)
-        updated, outputs = execute_scan(plan, values[carry], joined, invariants, trained, preserve_source=True)
+        updated, outputs = execute_scan(plan, values[carry], joined, invariants, progress.trained, preserve_source=True)
         # A single chunk needs no concatenation. Advanced indexing also supports
         # nested vmap lanes with symbolic batch sizes on this readout.
         output = outputs[0][positions] if len(outputs) == 1 else torch.stack(outputs).flatten(0, 1)[positions]
         if target is not None and not (updated is values[carry] and same_carry_view(updated, target)):
             publish_carry(target, updated)
-        remaining = save_tail(tail_targets, joined, dest["_pending_length"], valid, trained)
+        remaining = save_tail(tail_targets, joined, dest["_pending_length"], progress)
         return UpdateOutput(
             output,
-            trained > 0,
-            trained // self.chunk,
-            trained,
+            progress.complete,
+            progress.updates,
+            progress.trained,
             {"tail_rows": remaining},
         )
 
@@ -224,7 +242,8 @@ class ChunkUpdate:
         carry, *columns = self.arguments
         pending = offset % self.chunk
         total = pending + len(values[columns[0]])
-        full = total // self.chunk * self.chunk
+        updates, leftover = divmod(total, self.chunk)
+        full = updates * self.chunk
         guarded = torch.compiler.is_compiling() or any(needs_serial_scan(values[name]) for name in columns)
         readout = None if guarded else self.readout(values)
         # A selected (non-serial) scan is specialized for a device-counted capacity shape.
@@ -258,9 +277,9 @@ class ChunkUpdate:
                 target = None
             outputs.extend(scanned)
         trained = length.new_full((), full)
-        remaining = length.new_full((), total - full)
+        remaining = length.new_full((), leftover)
         staged: tuple[torch.Tensor, ...] = ()
-        if total > full:
+        if leftover:
             # Stage every column before publication: even distinct NumPy storages can overlap.
             staged = tuple(torch.zeros_like(tail) for tail in tail_targets)
             for saved, tail, row, reuse in zip(staged, tail_targets, rows, reused, strict=True):
@@ -268,14 +287,14 @@ class ChunkUpdate:
                     saved[:pending].copy_(tail[:pending])
                     saved[pending:total].copy_(row)
                 else:
-                    saved[: total - full].copy_(row[full:])
+                    saved[:leftover].copy_(row[full:])
             readout = self._readout(updated, *staged, *invariants)
             tail_output = (
                 private_step(self.step, updated, (*staged, *invariants), None)[1]
                 if readout is None
                 else readout(_safe_autograd_input(updated, written_targets, carry=True), *staged, *invariants)
             )
-            outputs.append(tail_output[: total - full])
+            outputs.append(tail_output[:leftover])
         output = torch.cat(outputs)[pending:]
         if target is not None:
             publish_carry(target, updated)
@@ -286,7 +305,7 @@ class ChunkUpdate:
             for tail in tail_targets:
                 tail.zero_()
         length.copy_(remaining)
-        return UpdateOutput(output, trained > 0, trained // self.chunk, trained, {"tail_rows": remaining})
+        return UpdateOutput(output, trained > 0, length.new_full((), updates), trained, {"tail_rows": remaining})
 
 
 def overlay_apply(effect: ProjectionDelta, hidden: torch.Tensor, values: Tensors) -> torch.Tensor:

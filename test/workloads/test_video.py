@@ -113,9 +113,7 @@ def binding_case(*, alias=False, write_failure=False, runtime=False, missing=Non
         from pllm.execution.storage_policy import synthesize_physical_layouts
 
         b.finalize_layouts(*synthesize_physical_layouts(b.logical_states, {}))
-    plan = compile_page_bundle_plan(
-        (b.graph, b.layouts), timeline, (PageBundleProviderFacts("video.binding@1"),), 1, 65536
-    )
+    plan = compile_page_bundle_plan((b.graph, b.layouts), timeline, PageBundleProviderFacts(), 1, 65536)
     math = FunctionMath(
         {"inject": lambda roots, keys: None},
         lambda value: value.rows.request_rows,

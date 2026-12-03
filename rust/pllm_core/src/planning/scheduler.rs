@@ -5,7 +5,9 @@ use super::semantic_graph::{
     InputSource, OutputKind, RequestKeyField, SemanticGraph, SemanticTask, StateEffectKind,
     StateScope, Timeline, VisibilityKind,
 };
-use super::state_representation::{decode_decision as decode_state, StateRepresentationDecision};
+use super::state_representation::{
+    check_decision, decode_decision as decode_state, StateRepresentationDecision,
+};
 use super::version_hazards;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -754,16 +756,20 @@ fn build_decision(
 }
 
 #[pyfunction]
-#[pyo3(signature = (graph_json, timeline_json, state_json=None))]
+#[pyo3(signature = (graph_json, timeline_json, state_json=None, state_page_budget_bytes=0))]
 fn compile_schedule(
     graph_json: &str,
     timeline_json: &str,
     state_json: Option<&str>,
+    state_page_budget_bytes: u64,
 ) -> PyResult<String> {
     let graph = decode_graph(graph_json).map_err(error)?;
     let timeline = decode_timeline(timeline_json).map_err(error)?;
     let state = state_json.map(decode_state).transpose().map_err(error)?;
     validate_graph(&graph).map_err(error)?;
+    if let Some(state) = &state {
+        check_decision(state, state_page_budget_bytes).map_err(error)?;
+    }
     let decision = compile(&graph, &timeline, state.as_ref()).map_err(error)?;
     canonical_ascii_json(&decision).map_err(error)
 }
@@ -940,13 +946,17 @@ mod tests {
             "capabilities": [],
             "anchors": (0..4).map(|i| json!({"symbol": format!("a{i}"), "ordinal": i})).collect::<Vec<_>>()
         }).to_string()).unwrap();
-        let state = super::decode_state(&json!({
-            "reserved_bytes": 32,
-            "plans": [{"resource": "state", "provider_id": "pages",
-                "device_kind": "cpu", "layout_id": 0,
-                "max_admitted_lineages": 1, "page_capacities": [3],
-                "reserved_bytes": 32, "capture_stable": false, "capabilities": ["state/exact_versions@1"]}]
-        }).to_string()).unwrap();
+        let state = super::decode_state(
+            &json!({
+                "reserved_bytes": 32,
+                "plans": [{"resource": "state",
+                    "device_kind": "cpu", "layout_id": 0,
+                    "max_admitted_lineages": 1, "page_capacities": [3],
+                    "reserved_bytes": 32, "capabilities": ["state/exact_versions@1"]}]
+            })
+            .to_string(),
+        )
+        .unwrap();
         let permutations = [
             [0, 1, 2],
             [0, 2, 1],

@@ -151,8 +151,7 @@ class StepMemory:
         """Legacy chunk= semantics with separate dtype-preserving carry tensors."""
         length = state["_pending_length"]
         tails = (state["_pending_rows_x"], state["_pending_rows_y"])
-        joined, valid = join_tail(tails, (x, y), length, self.chunk)
-        trained = torch.div(valid, self.chunk, rounding_mode="floor") * self.chunk
+        joined, progress = join_tail(tails, (x, y), length, len(x), self.chunk)
         positions = torch.arange(len(x), device=x.device) + length
         outputs: list[torch.Tensor] = []
         written = tuple(map(str, self.written_fields))
@@ -161,7 +160,7 @@ class StepMemory:
             rows = joined[0][start : start + self.chunk]
             readout = torch.zeros_like(rows)
             outputs.append(readout)
-            if not len(x) or (not x.is_meta and not bool(valid > start)):
+            if not len(x) or (not x.is_meta and not bool(progress.valid > start)):
                 continue
             output, updated = self.invoke(
                 rewrite,
@@ -174,13 +173,13 @@ class StepMemory:
             readout.copy_(output)
             for key in written:
                 value = current[key]
-                value.copy_(torch.where(trained >= start + self.chunk, updated[key], value))
+                value.copy_(torch.where(progress.trained >= start + self.chunk, updated[key], value))
         current = {
             **current,
             **{k: state[k].clone() for k in ("_pending_rows_x", "_pending_rows_y", "_pending_length")},
         }
         save_tail(
-            (current["_pending_rows_x"], current["_pending_rows_y"]), joined, current["_pending_length"], valid, trained
+            (current["_pending_rows_x"], current["_pending_rows_y"]), joined, current["_pending_length"], progress
         )
         return torch.cat(outputs).index_select(0, positions), current
 

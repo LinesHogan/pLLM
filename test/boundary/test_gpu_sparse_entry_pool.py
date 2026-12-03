@@ -354,6 +354,19 @@ class _IndexedResidual(pllm.Workload):
         return x + values, {"bank": bank.index_copy(0, ids, values)}
 
 
+def test_explain_traces_indexed_entry_kernels() -> None:
+    from pllm.backends.vllm.site_estimates import estimate_sites
+
+    facts = backend_facts(3, device="cpu", layer_count=1, max_rows=2, pages=8, memory_bytes=1 << 20)
+    binding = _IndexedResidual().build(facts)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+        counts = estimate_sites(binding, facts)
+    operations = {event.key for event in profile.key_averages()}
+    assert counts["step"][0] > 0
+    assert {"pllm::sparse_entry_gather", "pllm::sparse_entry_scatter"} <= operations
+    assert "pllm::sparse_entry_materialize" not in operations
+
+
 def test_zero_sparse_admission_uses_only_the_shared_entry():
     facts = backend_facts(3, device="cpu", layer_count=1, max_rows=2, pages=8, memory_bytes=1 << 20)
     with compile_execution(_IndexedResidual(), facts, None) as execution:
