@@ -40,8 +40,7 @@ from pllm.kernels.adamw import AdamWConfig
 from pllm.kernels.page_copy import copy_pages
 from pllm.testing import RequestIdentity, step_input
 from pllm.workload import read_workload
-from test.boundary.test_write_contract import refs
-from test.state_fixtures import multistate
+from test.state_fixtures import multistate, refs
 
 
 def page_reader(function, observe=None):

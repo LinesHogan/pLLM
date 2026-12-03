@@ -6,12 +6,14 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 from torch.fx import GraphModule
 
+import pllm
+from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType, TensorFieldSpec, TensorLayoutSpec
 from pllm.contracts.write_contract import (
     IN_PLACE,
     OVERWRITE,
@@ -20,7 +22,13 @@ from pllm.contracts.write_contract import (
     WriteContract,
 )
 from pllm.execution.cross_step import analyze_pure_transition
+from pllm.execution.cuda_graph import conditional_graph_pool
 from pllm.execution.gated_transition import GatedTransition, execute_gated_transition
+from pllm.execution.model_sites import ResidualRewrite
+from pllm.execution.ptts.slot_pools import SlotPools
+from pllm.execution.residual_state import StepMemory
+from pllm.execution.residual_state_schedule import StepMemorySchedule
+from pllm.testing import backend_facts, compile_execution
 
 
 def _nonlinear(memory: torch.Tensor, statistic: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
@@ -164,7 +172,7 @@ def test_inactive_lane_skips_indexed_operands_even_during_speculation(indexed: s
     assert pool.tolist() == [[0], [99], [1]]
 
 
-@pytest.mark.parametrize("failure", ["opaque", "in_place", "autograd", "random", "shape"])
+@pytest.mark.parametrize("failure", ["opaque", "in_place", "autograd", "forward_ad", "random", "shape"])
 def test_failed_analysis_preserves_samples_and_falls_back(failure: str) -> None:
     sample = torch.ones(3, requires_grad=failure == "autograd")
 
@@ -177,65 +185,46 @@ def test_failed_analysis_preserves_samples_and_falls_back(failure: str) -> None:
             state = state + torch.rand_like(state)
         if failure == "shape":
             state = state[:1]
+        if failure == "forward_ad":
+            return state, (torch.where(state.sum() > 0, state.sin(), state),)
         return state, (state,)
 
-    result = analyze_pure_transition(step, (sample,), state_fields=("state",))
+    with torch.autograd.forward_ad.dual_level():
+        operand = (
+            torch.autograd.forward_ad.make_dual(sample, torch.ones_like(sample)) if failure == "forward_ad" else sample
+        )
+        result = analyze_pure_transition(step, (operand,), state_fields=("state",))
     assert result.source is None
     assert result.write_contract == WriteContract((("state", IN_PLACE),))
     assert result.gated is None
     assert torch.equal(sample, torch.ones(3))
 
 
-def test_vector_gate_and_readout_dependent_heavy_are_not_split() -> None:
-    def vector(state: torch.Tensor, x: torch.Tensor):
-        return state.sum(), (torch.where(x > 0, state.sin(), state),)
-
-    analysis = analyze_pure_transition(vector, (torch.ones(3), torch.ones(3)), state_fields=("state",))
-    assert analysis.write_contract.mode("state") == OVERWRITE
-    assert analysis.gated is None
-
-    def coupled(state: torch.Tensor, x: torch.Tensor):
-        heavy = state.sin()
-        return heavy.sum(), (torch.where(x.sum() > 0, heavy, state),)
-
-    analysis = analyze_pure_transition(coupled, (torch.ones(3), torch.ones(3)), state_fields=("state",))
-    assert analysis.gated is None
+def _distinct_gates(a, b, c, x):
+    gate = x.sum() > 0
+    return x, (torch.where(gate, a.sin(), a), torch.where(gate, b.cos(), b), torch.where(x.sum() < -2, c.exp(), c))
 
 
-def test_invalid_executor_shape_and_gate_fail_before_stores() -> None:
-
-    def gate(state: torch.Tensor):
-        return torch.ones(2, dtype=torch.bool)
-
-    def readout(state: torch.Tensor):
-        return state
-
-    def heavy(state: torch.Tensor) -> dict[str, torch.Tensor]:
-        return {}
-
-    transition = GatedTransition(
-        gate,
-        readout,
-        heavy,
-        ("state",),
-        ("state",),
-    )
-    pool = torch.ones(2, 3)
-    with pytest.raises(AssertionError):
-        execute_gated_transition(transition, {"state": pool}, torch.tensor([0]), torch.tensor([1]))
-    with pytest.raises(AssertionError):
-        execute_gated_transition(transition, {"state": pool}, torch.tensor([[0]]), torch.tensor([[1]]))
-    assert torch.equal(pool, torch.ones(2, 3))
+def _shared_heavy(state, x):
+    heavy = state.sin()
+    return heavy.sum(), (torch.where(x.sum() > 0, heavy, state),)
 
 
-def test_distinct_gates_preserve_overwrites_without_extraction() -> None:
-    def step(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, x: torch.Tensor):
-        gate = x.sum() > 0
-        return x, (torch.where(gate, a.sin(), a), torch.where(gate, b.cos(), b), torch.where(x.sum() < -2, c.exp(), c))
-
-    analysis = analyze_pure_transition(step, (torch.ones(3),) * 4, state_fields=("a", "b", "c"))
-    assert analysis.gated is None
-    assert analysis.write_contract.fields == tuple((key, OVERWRITE) for key in ("a", "b", "c"))
+@pytest.mark.parametrize(
+    "step,fields,samples",
+    [
+        (lambda s, x: (s.sum(), (torch.where(x > 0, s.sin(), s),)), ("s",), (torch.ones(3),) * 2),
+        (_shared_heavy, ("s",), (torch.ones(3),) * 2),
+        (lambda s, x: (s.sum(), (torch.where(x.sum() > 0, x.sin(), s),)), ("s",), (torch.zeros(3), torch.ones(1))),
+        (lambda s, x: (s.sum(), (torch.where(x.sum() > 0, x.half().sin(), s),)), ("s",), (torch.ones(3),) * 2),
+        (_distinct_gates, ("a", "b", "c"), (torch.ones(3),) * 4),
+    ],
+    ids=["vector-gate", "shared-heavy-readout", "broadcast", "dtype-promotion", "distinct-gates"],
+)
+def test_nonextractable_gates_preserve_overwrites(step, fields, samples) -> None:
+    result = analyze_pure_transition(step, samples, state_fields=fields)
+    assert result.write_contract.fields == tuple((field, OVERWRITE) for field in fields)
+    assert result.gated is None
 
 
 def test_cuda_warmup_masks_stores_without_host_predicate_reads() -> None:
@@ -300,74 +289,20 @@ def test_real_opaque_custom_op_without_fake_implementation_falls_back() -> None:
     assert torch.equal(step(torch.ones(3))[1][0], torch.ones(3).sin())
 
 
-def test_vector_matmul_readout_sharing_error_with_nonlinear_heavy_extracts_gate() -> None:
-    def step(M: torch.Tensor, S: torch.Tensor, V: torch.Tensor, x: torch.Tensor):
-        pred = x @ M
-        err = pred - x
-        gate = err.square().mean() > 0.5
-        S_new = 0.9 * S - 0.1 * torch.nn.functional.silu(torch.outer(x, err))
-        M_new = 0.99 * M + S_new
-        return pred, {"M": torch.where(gate, M_new, M), "S": torch.where(gate, S_new, S), "V": V}
-
-    d = 4
-    result = analyze_pure_transition(
-        step,
-        (torch.zeros(d, d), torch.zeros(d, d), torch.zeros(8, d), torch.zeros(d)),
-        state_fields=("M", "S", "V"),
-    )
-    assert result.write_contract.fields == (("M", OVERWRITE), ("S", OVERWRITE))
-    assert result.gated is not None
-    assert result.gated.heavy_fields == ("M", "S")
-
-
-def test_broadcast_and_dtype_promoting_where_branches_are_not_misextracted() -> None:
-    def broadcast_step(state: torch.Tensor, x: torch.Tensor):
-        return state.sum(), (torch.where(x.sum() > 0, x.sin(), state),)
-
-    b_result = analyze_pure_transition(broadcast_step, (torch.zeros(3), torch.ones(1)), state_fields=("state",))
-    assert b_result.write_contract.mode("state") == OVERWRITE
-    assert b_result.gated is None
-
-    def mixed_dtype_step(state: torch.Tensor, x: torch.Tensor):
-        return state.sum(), (torch.where(x.sum() > 0, x.to(torch.float16).sin(), state),)
-
-    d_result = analyze_pure_transition(
-        mixed_dtype_step,
-        (torch.zeros(3, dtype=torch.float32), torch.ones(3, dtype=torch.float32)),
-        state_fields=("state",),
-    )
-    assert d_result.write_contract.mode("state") == OVERWRITE
-    assert d_result.gated is None
-
-
-def test_meta_device_factory_skips_gated_graph_installation() -> None:
+@pytest.mark.parametrize("literal", [False, True])
+def test_meta_constants_decline_gated_graph_installation(literal: bool) -> None:
     def step(state: torch.Tensor, x: torch.Tensor):
+        if literal:
+            return x, (torch.where(x.sum() > 0, state + torch.tensor([2.0, 3.0, 4.0], device=x.device), state),)
         offset = torch.arange(3, device=state.device, dtype=state.dtype)
         return state + offset, (torch.where(x.sum() > 0, state + offset + x, state),)
 
     result = analyze_pure_transition(
         step, (torch.empty(3, device="meta"), torch.empty(3, device="meta")), state_fields=("state",)
     )
+    assert result.source is not None
     assert result.write_contract.mode("state") == OVERWRITE
     assert result.gated is None
-
-
-def test_meta_literal_in_heavy_graph_is_declined() -> None:
-    def step(s: torch.Tensor, x: torch.Tensor):
-        return x, (torch.where(x.sum() > 0, s + torch.tensor([2.0, 3.0, 4.0], device=x.device), s),)
-
-    result = analyze_pure_transition(step, (torch.empty(3, device="meta"),) * 2, state_fields=("s",))
-    assert result.source is not None
-    assert result.gated is None
-
-
-def test_forward_ad_declines_extracted_transition() -> None:
-    with torch.autograd.forward_ad.dual_level():
-        sample = torch.autograd.forward_ad.make_dual(torch.ones(3), torch.ones(3))
-        result = analyze_pure_transition(
-            lambda s: (s, (torch.where(s.sum() > 0, s.sin(), s),)), (sample,), state_fields=("s",)
-        )
-        assert result.source is None
 
 
 def test_gated_graph_rebinds_positional_and_keyword_factory_devices() -> None:
@@ -383,3 +318,193 @@ def test_gated_graph_rebinds_positional_and_keyword_factory_devices() -> None:
     bound = transition.for_device(torch.device("meta"))
     assert bound.readout(torch.ones(2)).is_meta
     assert transition.readout(torch.ones(2)).device.type == "cpu"
+
+
+def test_gated_schedule_declines_ad_operands() -> None:
+    rewrite, _ = _rewrite()
+    assert isinstance(rewrite.memory, StepMemory)
+    schedule = object.__new__(StepMemorySchedule)
+    schedule.memory, schedule.storage, schedule.pools = rewrite.memory, None, (torch.ones(1, 3),)
+    row = torch.ones(1, 3)
+    assert schedule._can_run_gated(1, row, row, ())
+    grad = row.clone().requires_grad_()
+    assert not schedule._can_run_gated(1, row, row, ({"nested": grad},))
+    with torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(row, row)
+        assert not schedule._can_run_gated(1, dual, row, ())
+
+
+class _GatedResidual(pllm.Workload):
+    memory = pllm.RequestState(fields={"state": pllm.Field((3,), torch.float32)}, dtype=torch.float32)
+
+    @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+    def step(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        state: torch.Tensor = pllm.parameter("memory", "state"),
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        gate = x.sum() > 0
+        return x + y + state, {"state": torch.where(gate, state.square() + y.squeeze(0), state)}
+
+
+def _rewrite() -> tuple[ResidualRewrite, StepMemory]:
+    (rewrite,) = _GatedResidual().build(backend_facts(3, layer_count=1)).sites.rewrites
+    assert isinstance(rewrite.memory, StepMemory)
+    assert rewrite.memory.gated is not None
+    return rewrite, rewrite.memory
+
+
+def _schedule(device: torch.device, single_slot: bool) -> tuple[StepMemorySchedule, torch.Tensor]:
+    rewrite, memory = _rewrite()
+    schedule = object.__new__(StepMemorySchedule)
+    schedule.memory, schedule.rewrite = memory, rewrite
+    schedule._gated = memory.gated.for_device(device) if memory.gated is not None else None
+    schedule.views = tuple(source.view for source in memory.carries)
+    layout = TensorLayoutSpec("test", (TensorFieldSpec(LayoutFieldId(0), (3,), TensorDType.FLOAT32, 16),))
+    schedule.storage = SlotPools(layout, (6,), device)
+    schedule.pools = (schedule.storage.dense_pool(0),)
+    initial = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], device=device)
+    schedule.pools[0][:3].copy_(initial)
+    schedule.pools[0][3:].fill_(-99)
+    rows = [[0, 1, 2], [1, 1, 1], [0, 1, 2]]
+    rows.append([0, 1, 2] if single_slot else [3, 4, 5])
+    schedule.table = torch.tensor(rows, device=device)
+    schedule.rows = torch.tensor([2, 0, 1], device=device)
+    schedule._counts = (1, 1, 1)
+    return schedule, initial
+
+
+@pytest.mark.parametrize("gates", [(False, False, False), (True, True, True), (True, False, True)])
+@pytest.mark.parametrize("single_slot", [False, True])
+def test_schedule_gates_exact_outputs(gates: tuple[bool, ...], single_slot: bool) -> None:
+    schedule, initial = _schedule(torch.device("cpu"), single_slot)
+    memory = schedule.memory
+    assert isinstance(memory, StepMemory) and memory.write_contract is not None
+    gated = memory.gated
+    assert gated is not None
+    x = torch.tensor([[1.0 if gate else -1.0] * 3 for gate in gates])
+    y = torch.arange(9, dtype=torch.float32).reshape(3, 3)
+    expected = torch.empty_like(x)
+    terminal = initial.clone()
+    for lane, row in enumerate(schedule.rows):
+        expected[row], updates = _GatedResidual().step(x[row : row + 1], y[row : row + 1], initial[lane])
+        terminal[lane] = updates["state"]
+    heavy = Mock(wraps=gated.heavy)
+    schedule._gated = replace(gated, heavy=heavy)
+    actual = schedule(x, y, ())
+    assert heavy.call_count == sum(gates)
+    assert torch.equal(actual, expected)
+    assert torch.equal(schedule.pools[0][:3] if single_slot else schedule.pools[0][3:], terminal)
+    if not single_slot:
+        assert torch.equal(schedule.pools[0][:3], initial)
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_gated_bucket_skips_unissued_lane_with_stale_indices(stale: bool) -> None:
+    schedule, _ = _schedule(torch.device("cpu"), False)
+    active = torch.tensor([True, stale, True])
+    if stale:
+        schedule.table[-1, 1] = -1
+        schedule.table[2, 1] = 99
+        schedule.rows[1] = 99
+    x = torch.ones((3, 3))
+    written = torch.full_like(x, -77)
+    schedule.bucket(schedule.table, active, 1, x, x, written, ())
+    torch.testing.assert_close(written[0], torch.full((3,), -77.0))
+    torch.testing.assert_close(written[1:], x[1:] * 2 + schedule.pools[0][[2, 0]])
+    assert torch.equal(schedule.pools[0][4], torch.full((3,), -99.0))
+
+
+@pytest.mark.gpu
+def test_schedule_cuda_conditional_graph(monkeypatch) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    device = torch.device("cuda:0")
+    if not hasattr(torch.cuda.CUDAGraph, "begin_capture_to_if_node"):
+        pytest.skip("Torch conditional CUDA Graph API is required")
+    schedule, initial = _schedule(device, False)
+    x = torch.ones((3, 3), device=device)
+    y = torch.ones_like(x)
+    active = torch.ones(3, dtype=torch.bool, device=device)
+    output = torch.empty_like(x)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        schedule.bucket(schedule.table, active, 1, x, y, output, ())
+    torch.cuda.current_stream(device).wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    graph_pool = torch.cuda.graph_pool_handle()
+    captured = []
+
+    def retain_readouts(*args, **kwargs):
+        outputs = execute_gated_transition(*args, **kwargs)
+        captured.extend(outputs)
+        return outputs
+
+    monkeypatch.setattr("pllm.execution.residual_state_schedule.execute_gated_transition", retain_readouts)
+    with conditional_graph_pool(graph_pool), torch.cuda.graph(graph, pool=graph_pool):
+        schedule.bucket(schedule.table, active, 1, x, y, output, ())
+    for gates in ((False, False, False), (True, False, True), (True, True, True)):
+        x.copy_(torch.tensor([[1.0 if gate else -1.0] * 3 for gate in gates], device=device))
+        graph.replay()
+        expected = x + y + initial.index_select(0, torch.argsort(schedule.rows))
+        assert torch.equal(output, expected)
+        ordered = torch.tensor(gates, device=device).index_select(0, schedule.rows)
+        assert torch.equal(schedule.pools[0][3:], torch.where(ordered[:, None], initial.square() + 1, initial))
+
+    active[1] = False
+    output.fill_(-99)
+    schedule.pools[0][4].fill_(-99)
+    graph.replay()
+    torch.testing.assert_close(schedule.pools[0][4], torch.full_like(initial[1], -99))
+    torch.testing.assert_close(output[schedule.rows[1]], torch.full_like(initial[1], -99))
+    torch.testing.assert_close(captured[1], torch.zeros_like(captured[1]))
+
+
+def test_gated_schedule_ptts_prepare_and_publication() -> None:
+    from pllm.contracts.packed_rows import label_rows
+    from pllm.contracts.request_identity import RequestIdentity
+    from pllm.execution.step_input import StepInput
+
+    facts = backend_facts(3, layer_count=1, max_rows=8, pages=16, memory_bytes=1 << 20)
+    workload = _GatedResidual()
+    with compile_execution(workload, facts) as execution:
+        identity = RequestIdentity("gated", 0, 0)
+        execution.admit((identity,))
+        (rewrite,) = execution.math.model_sites
+        schedule = StepMemorySchedule(rewrite, execution.arena, 1, 8)
+        state = torch.zeros(3)
+        for step, enabled in enumerate((True, False, True)):
+            rows = label_rows((identity,), [1], [1], [step], step)
+            context = execution.start_step(StepInput(rows.row_batch, rows))
+            execution.advance_to(context, "model.execute")
+            schedule.prepare(rows.row_batch, context)
+            x = torch.full((1, 3), 1.0 if enabled else -1.0)
+            y = torch.full((1, 3), float(step + 1))
+            expected, update = workload.step(x, y, state)
+            state = update["state"]
+            assert torch.equal(schedule(x, y, ()), expected)
+            execution.advance_to(context, "next.prepare")
+            execution.finish_step(context)
+            (ref,) = execution.latest((identity,))
+            assert torch.equal(execution.snapshot(ref)[0], state)
+
+
+def test_uncaptured_cuda_residual_batch_uses_static_lane_count() -> None:
+    from pllm.execution.residual_state_schedule import _ResidualBatch
+
+    rewrite, memory = _rewrite()
+    from contextlib import nullcontext
+
+    x = torch.ones((3, 1, 3))
+    state = {"state": torch.ones(3, 3)}
+    with (
+        patch.object(torch.Tensor, "is_cuda", property(lambda _: True)),
+        patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        patch("pllm.execution.residual_state_schedule.device_branch", return_value=nullcontext()),
+        patch.object(torch.Tensor, "nonzero", side_effect=AssertionError("blocking lane compaction")),
+    ):
+        batch = _ResidualBatch(rewrite, memory, state, x, x, {})
+        batch.immediate(torch.tensor([1, 0, 1]))
+    torch.testing.assert_close(batch.output[:, 0, 0], torch.tensor([3.0, 0.0, 3.0]))

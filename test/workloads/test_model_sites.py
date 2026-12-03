@@ -10,6 +10,8 @@ from torch import nn
 
 import pllm
 from pllm import testing
+from pllm.backends.vllm.architecture import sublayer_norms
+from pllm.backends.vllm.model_sites import ModelSites
 from pllm.contracts.packed_rows import label_rows
 from pllm.execution.step_input import StepInput
 
@@ -106,8 +108,6 @@ def oracle(body: Body, workload: FastWeightMemory, tokens: torch.Tensor) -> tupl
 
 @pytest.mark.parametrize("chunk", (1, 2, 3))
 def test_stateful_custom_residual_matches_serial_chunk_oracle(chunk: int) -> None:
-    from pllm.backends.vllm.architecture import sublayer_norms
-    from pllm.backends.vllm.model_sites import ModelSites
 
     torch.manual_seed(0)
     body, workload = Body(), FastWeightMemory(chunk=chunk)
@@ -196,8 +196,6 @@ def test_stateful_residual_declares_independently_of_method_order_and_rejects_im
 
 
 def test_later_stateless_consumer_reads_staged_carry_field():
-    from pllm.backends.vllm.architecture import sublayer_norms
-    from pllm.backends.vllm.model_sites import ModelSites
 
     class Consumer(pllm.Workload):
         memory = pllm.RequestState({"a": (WIDTH,), "b": (WIDTH,)}, dtype=torch.float64)
@@ -234,9 +232,6 @@ def test_later_stateless_consumer_reads_staged_carry_field():
 
 
 def test_layer_results_have_distinct_arguments_and_writable_hook_operands(monkeypatch):
-    from pllm.backends.vllm.architecture import sublayer_norms
-    from pllm.backends.vllm.model_sites import ModelSites
-    from pllm.backends.vllm.site_estimates import estimate_sites
     from pllm.execution.task_memory import meta_site_arguments
 
     class Routed(pllm.Workload):
@@ -252,8 +247,10 @@ def test_layer_results_have_distinct_arguments_and_writable_hook_operands(monkey
     owner = Routed()
     binding = owner.build(facts)
     arguments = meta_site_arguments(binding, facts)
-    assert [arguments[("mlp", layer), "consume"]["depth"] for layer in (1, 2)] == [1, 2]
-    assert estimate_sites(binding, facts)["consume"][0] >= 0
+    x = torch.ones(1, WIDTH, dtype=torch.float64)
+    for layer in (1, 2):
+        kwargs = {**arguments[("mlp", layer), "consume"], "route": 3 * x}
+        torch.testing.assert_close(owner.consume(x, x, **kwargs), x * (2 + 3 * layer))
     body = Body()
     model = SimpleNamespace(model=body)
     decoder = SimpleNamespace(model=model, norms=tuple(norm.forward for norm in sublayer_norms(model)))
@@ -265,14 +262,17 @@ def test_layer_results_have_distinct_arguments_and_writable_hook_operands(monkey
             assert all(any(v is t for t in writes) for v in sites.result_values.values())
 
         monkeypatch.setattr("pllm.backends.vllm.model_sites.model_site", check)
+        sites.count = 1
+        for rewrite in execution.math.model_sites:
+            (source,) = rewrite.results
+            sites.result_values[source][:1].fill_(3)
+            (place,) = rewrite.places
+            torch.testing.assert_close(rewrite.call_write(place, sites, x, x), x * (2 + 3 * place[1]))
         sites.run_hook(0, [], [])
         sites.close()
 
 
 def test_sparse_memories_release_earlier_leases_when_later_prepare_fails(monkeypatch):
-    from pllm.backends.vllm.architecture import sublayer_norms
-    from pllm.backends.vllm.model_sites import ModelSites
-    from pllm.backends.vllm.site_estimates import estimate_sites
 
     class Pair(pllm.Workload):
         first = pllm.RequestState({"bank": pllm.Field((8, WIDTH), sparse_dim=0)}, dtype=torch.float64)
@@ -288,7 +288,6 @@ def test_sparse_memories_release_earlier_leases_when_later_prepare_fails(monkeyp
 
     facts = testing.backend_facts(WIDTH, dtype=torch.float64, layer_count=LAYERS, memory_bytes=1 << 20)
     owner = Pair()
-    assert set(estimate_sites(owner.build(facts), facts)) == {"one", "two"}
     body = Body()
     model = SimpleNamespace(model=body)
     decoder = SimpleNamespace(model=model, norms=tuple(norm.forward for norm in sublayer_norms(model)))
@@ -309,9 +308,14 @@ def test_sparse_memories_release_earlier_leases_when_later_prepare_fails(monkeyp
             assert pool.free_entries < free
             raise ValueError("later memory prepare failed")
 
-        monkeypatch.setattr(second, "prepare", fail)
-        with pytest.raises(ValueError, match="later memory"):
-            sites.prepare(rows.row_batch, context, execution.directory)
+        with monkeypatch.context() as fault:
+            fault.setattr(second, "prepare", fail)
+            with pytest.raises(ValueError, match="later memory"):
+                sites.prepare(rows.row_batch, context, execution.directory)
+        assert pool.free_entries == free
+        sites.prepare(rows.row_batch, context, execution.directory)
+        assert pool.free_entries < free
+        sites.finish_step(abort=True)
         assert pool.free_entries == free
         execution.cancel_step(context)
         sites.close()

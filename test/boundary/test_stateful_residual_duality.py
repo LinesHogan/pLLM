@@ -2,25 +2,33 @@
 
 from __future__ import annotations
 
-# Boundary tests inspect internal binding and runtime ownership.
-# pyright: reportPrivateUsage=false
-import inspect
 from dataclasses import replace
-from typing import Any, assert_type
+from types import SimpleNamespace
+from typing import Any, NamedTuple
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import pllm
 from pllm import testing
-from pllm.contracts.write_contract import IN_PLACE, OVERWRITE
+
+# Boundary tests inspect internal binding and runtime ownership.
+# pyright: reportPrivateUsage=false
+from pllm.contracts.packed_rows import label_rows
+from pllm.contracts.request_identity import RequestIdentity
+from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType, TensorFieldSpec, TensorLayoutSpec
+from pllm.contracts.write_contract import IN_PLACE, OVERWRITE, PREFIX_APPEND, FieldWriteMode
+from pllm.execution.cuda_graph import conditional_graph_pool
 from pllm.execution.declaration import Dimensions
 from pllm.execution.model_sites import ResidualRewrite
+from pllm.execution.ptts.slot_pools import SlotPools
 from pllm.execution.residual_state import StepMemory
 from pllm.execution.residual_state_schedule import StepMemorySchedule
+from pllm.execution.step_input import StepInput
 from pllm.execution.tensor_declaration import TensorDeclaration
 from pllm.execution.workload_lowering import lower_workload
-from pllm.explain_advice import lookahead as _lookahead
+from pllm.testing import backend_facts, compile_execution
 from pllm.workload import read_workload
 
 
@@ -113,22 +121,27 @@ def test_multifield_partial_dictionary_and_sequential_prefill() -> None:
     assert final["a"].dtype == torch.float32 and final["b"].dtype == torch.bfloat16
 
 
+def _record_chunks(rewrite, memory):
+    lengths = []
+
+    def record(name, rule):
+        def measured(x, *args, **kwargs):
+            lengths.append((name, len(x)))
+            return rule(x, *args, **kwargs)
+
+        return measured
+
+    assert memory.rule is not None
+    return (
+        replace(rewrite, write=record("step", rewrite.write)),
+        replace(memory, rule=record("chunk", memory.rule)),
+        lengths,
+    )
+
+
 def test_chunk_dispatch_tail_decode_and_equivalence() -> None:
     rewrite, memory = _memory(QuadraticCarry())
-    calls: list[tuple[str, int]] = []
-    step, rule = rewrite.write, memory.rule
-    assert rule is not None
-
-    def token(*args: Any, **kwargs: Any) -> Any:
-        calls.append(("step", len(args[0])))
-        return step(*args, **kwargs)
-
-    def chunk(*args: Any, **kwargs: Any) -> Any:
-        calls.append(("chunk", len(args[0])))
-        return rule(*args, **kwargs)
-
-    rewrite = replace(rewrite, write=token)
-    memory = replace(memory, rule=chunk)
+    rewrite, memory, calls = _record_chunks(rewrite, memory)
     x, y, state = _samples()
     actual, final = memory.run(rewrite, rewrite.places[0], state, x, y)
     assert calls == [("chunk", 4), ("chunk", 4), ("step", 1), ("step", 1)]
@@ -137,8 +150,7 @@ def test_chunk_dispatch_tail_decode_and_equivalence() -> None:
     assert calls == [("step", 1)]
     sequential, terminal = memory.run(rewrite, rewrite.places[0], state, x, y, use_chunks=False)
     torch.testing.assert_close(actual, sequential)
-    for name in state:
-        torch.testing.assert_close(final[name], terminal[name])
+    torch.testing.assert_close(final, terminal)
     owner = QuadraticCarry()
     testing.check_chunk_rule_equivalence(owner.step, owner.step_chunk, x[:4], y[:4], state=state)
 
@@ -198,13 +210,6 @@ class EarlyRouter(CoupledFields):
         return x + y + updated, {"a": updated}
 
 
-def test_lookahead_explanation() -> None:
-    binding = _binding(EarlyRouter())
-    assert all("2 layers of scheduling slack" in line for line in _lookahead(binding))
-    assert all("route" in line for line in _lookahead(binding))
-    assert len(binding.graph.tasks) == 4  # Two independent carried states; no pre-forward route task.
-
-
 def test_multi_layer_shared_step_memory_is_rejected() -> None:
     class SharedAcrossLayers(CoupledFields):
         @pllm.custom_residual(site="mlp", layers=(4, 8), state="memory")
@@ -242,27 +247,7 @@ def test_omitted_in_place_field_is_written() -> None:
     assert memory.written_fields == dict.fromkeys(("a", "b", "c"), IN_PLACE)
 
 
-def test_counted_schedule_matches_unpadded_recurrence() -> None:
-    rewrite, memory = _memory(QuadraticCarry())
-    schedule = object.__new__(StepMemorySchedule)
-    schedule.memory, schedule.rewrite = memory, rewrite
-    x, y, state = _samples()
-    for count in (0, 1, 3, 4, 7, 10):
-        terminal, actual = schedule.counted(
-            {k: v.clone()[None] for k, v in state.items()}, x[None], y[None], torch.tensor([count]), {}
-        )
-        expected, final = memory.run(rewrite, rewrite.places[0], state, x[:count], y[:count])
-        torch.testing.assert_close(actual[0, :count], expected)
-        for name in state:
-            torch.testing.assert_close(terminal[name][0], final[name])
-
-
 def test_ptts_omitted_field_keeps_slot_and_runtime_dispatch() -> None:
-    from pllm.contracts.packed_rows import label_rows
-    from pllm.contracts.request_identity import RequestIdentity
-    from pllm.execution.step_input import StepInput
-    from pllm.testing import backend_facts, compile_execution
-
     workload = QuadraticCarry()
     facts = backend_facts(3, layer_count=1, max_rows=16, pages=16, memory_bytes=1 << 20)
     with compile_execution(workload, facts) as execution:
@@ -271,20 +256,7 @@ def test_ptts_omitted_field_keeps_slot_and_runtime_dispatch() -> None:
         (rewrite,) = execution.math.model_sites
         assert isinstance(rewrite.memory, StepMemory)
         schedule = StepMemorySchedule(rewrite, execution.arena, 2, 16)
-        calls: list[str] = []
-        token, block = rewrite.write, rewrite.memory.rule
-        assert block is not None
-
-        def counted_token(*args: Any, **kwargs: Any) -> Any:
-            calls.append("step")
-            return token(*args, **kwargs)
-
-        def counted_block(*args: Any, **kwargs: Any) -> Any:
-            calls.append("chunk")
-            return block(*args, **kwargs)
-
-        schedule.rewrite = replace(rewrite, write=counted_token)
-        schedule.memory = replace(rewrite.memory, rule=counted_block)
+        schedule.rewrite, schedule.memory, calls = _record_chunks(rewrite, rewrite.memory)
         x, y, state = _samples()
         state["c"].zero_()  # Declared initialization.
         for step_id, count in enumerate((10, 1, 3)):
@@ -300,7 +272,7 @@ def test_ptts_omitted_field_keeps_slot_and_runtime_dispatch() -> None:
             schedule.prepare(rows.row_batch, context)
             calls.clear()
             actual = schedule(x[:count], y[:count], ())
-            assert calls == ["chunk"] * (count // 4) + ["step"] * (count % 4)
+            assert calls == [("chunk", 4)] * (count // 4) + [("step", 1)] * (count % 4)
             expected, state = rewrite.memory.run(rewrite, rewrite.places[0], state, x[:count], y[:count])
             torch.testing.assert_close(actual, expected)
             execution.advance_to(context, "next.prepare")
@@ -315,40 +287,11 @@ def _configured_size(owner: Any) -> int:
     return owner.size
 
 
-@pytest.mark.parametrize("setting", [4, pllm.cfg("size"), _configured_size])
+@pytest.mark.parametrize("setting", [4, pllm.cfg("size"), _configured_size, 0, -1, True])
 def test_chunk_setting_conventions(setting: Any) -> None:
-    class Configured(CoupledState):
+    class Configured(CoupledFields):
         size = 4
 
-        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
-        def step(
-            self: CoupledState,
-            x: torch.Tensor,
-            y: torch.Tensor,
-            a: torch.Tensor = pllm.parameter("memory", "a"),
-            b: torch.Tensor = pllm.parameter("memory", "b"),
-            c: torch.Tensor = pllm.parameter("memory", "c"),
-        ) -> Any:
-            return CoupledState.step(self, x, y, a, b, c)
-
-        @step.chunk_rule(chunk=setting)
-        def block(
-            self,
-            x: torch.Tensor,
-            y: torch.Tensor,
-            a: torch.Tensor = pllm.parameter("memory", "a"),
-            b: torch.Tensor = pllm.parameter("memory", "b"),
-            c: torch.Tensor = pllm.parameter("memory", "c"),
-        ) -> Any:
-            return QuadraticCarry().step_chunk(x, y, a, b, c)
-
-    _, memory = _memory(Configured())
-    assert memory.chunk == 4
-
-
-@pytest.mark.parametrize("setting", [0, -1, True])
-def test_invalid_chunk_setting(setting: int) -> None:
-    class Invalid(CoupledFields):
         @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
         def step(self, x: torch.Tensor, y: torch.Tensor, a: torch.Tensor = pllm.parameter("memory", "a")) -> Any:
             return x + y, {"a": a + y.sum(0)}
@@ -357,20 +300,18 @@ def test_invalid_chunk_setting(setting: int) -> None:
         def block(self, x: torch.Tensor, y: torch.Tensor, a: torch.Tensor = pllm.parameter("memory", "a")) -> Any:
             return self.step(x, y, a)
 
-    with pytest.raises((ValueError, TypeError), match="positive|int"):
-        _binding(Invalid())
+    if isinstance(setting, int) and (setting < 1 or isinstance(setting, bool)):
+        with pytest.raises((ValueError, TypeError), match="positive|int"):
+            _binding(Configured())
+    else:
+        assert _memory(Configured())[1].chunk == 4
 
 
 def test_layer_hooks_compute_and_consume_auxiliary_results() -> None:
-    from types import SimpleNamespace
     from typing import cast
 
     from pllm.backends.vllm.architecture import CausalLM, Decoder, sublayer_norms
     from pllm.backends.vllm.model_sites import ModelSites
-    from pllm.contracts.packed_rows import label_rows
-    from pllm.contracts.request_identity import RequestIdentity
-    from pllm.execution.step_input import StepInput
-    from pllm.testing import backend_facts, compile_execution
 
     class Norm(torch.nn.Module):
         def __init__(self) -> None:
@@ -419,40 +360,6 @@ def test_layer_hooks_compute_and_consume_auxiliary_results() -> None:
         execution.advance_to(context, "next.prepare")
         execution.finish_step(context)
         sites.close()
-
-
-def test_explain_renders_lookahead() -> None:
-    from pllm.backends.vllm.model_shape import ModelShape
-    from pllm.explanation import explain_facts
-    from pllm.testing import backend_facts
-
-    facts = backend_facts(3, layer_count=10, vocab_size=16, max_rows=8, pages=16, memory_bytes=1 << 20)
-    report = explain_facts(
-        EarlyRouter(),
-        pllm.ModelConfig("generic", dtype="float32", max_num_seqs=2),
-        ModelShape("GenericDecoder", 3, 10, 16, 16, ()),
-        facts,
-        (),
-    )
-    assert "route: computed after layer 2, consumed at layer 4; 2 layers of scheduling slack" in str(report)
-    assert "route: computed after layer 6, consumed at layer 8; 2 layers of scheduling slack" in str(report)
-
-
-def test_layer_auxiliary_reads_instance_module() -> None:
-    class ModuleRouter(EarlyRouter):
-        projection = pllm.InstanceState(init=pllm.FromModule(lambda d: torch.nn.Linear(d.hidden_size, d.hidden_size)))
-
-        @pllm.on_layer(layers=(4, 8), offset=-2)
-        def route(self, x: torch.Tensor = pllm.residual(), projection: Any = pllm.module("projection")) -> torch.Tensor:
-            return projection(x).sigmoid()
-
-    binding = _binding(ModuleRouter())
-    assert "projection" in binding.graph.model_reads
-    for rewrite in binding.sites.rewrites:
-        (result,) = rewrite.results
-        assert result.shape == (3,)
-        assert result.producer is not None
-        assert result.producer.source_layer == rewrite.places[0][1] - 2
 
 
 @pytest.mark.parametrize("error", ["unknown", "dtype", "shape"])
@@ -507,8 +414,7 @@ def test_multifield_legacy_chunk_preserves_pending_rows() -> None:
         output, current = memory.run(rewrite, rewrite.places[0], current, x[start:stop], y[start:stop])
         outputs.append(output)
     torch.testing.assert_close(torch.cat(outputs), whole)
-    for name in terminal:
-        torch.testing.assert_close(current[name], terminal[name])
+    torch.testing.assert_close(current, terminal)
     assert current["c"] is state["c"]
     assert int(current["_pending_length"]) == 2
 
@@ -536,24 +442,13 @@ def test_mapped_counted_schedule_mixed_lengths() -> None:
 
 @pytest.mark.parametrize("kind", ["mutation", "future", "undeclared"])
 def test_invalid_layer_auxiliary(kind: str) -> None:
-    class MutatingRouter(EarlyRouter):
-        @pllm.on_layer(layers=(4, 8), offset=-2)
-        def route(self, x: torch.Tensor = pllm.residual()) -> torch.Tensor:
-            return x.add_(1)
+    class InvalidRouter(EarlyRouter):
+        @pllm.on_layer(layers=(5, 8) if kind == "undeclared" else (4, 8), offset=-2)
+        def route(self, x: torch.Tensor = pllm.residual(3) if kind == "future" else pllm.residual()) -> torch.Tensor:
+            return x.add_(1) if kind == "mutation" else x
 
-    class FutureRouter(EarlyRouter):
-        @pllm.on_layer(layers=(4, 8), offset=-2)
-        def route(self, x: torch.Tensor = pllm.residual(3)) -> torch.Tensor:
-            return x
-
-    class WrongTargetRouter(EarlyRouter):
-        @pllm.on_layer(layers=(5, 8), offset=-2)
-        def route(self, x: torch.Tensor = pllm.residual()) -> torch.Tensor:
-            return x
-
-    workload = {"mutation": MutatingRouter, "future": FutureRouter, "undeclared": WrongTargetRouter}[kind]()
     with pytest.raises(ValueError, match="pure|available|not declared"):
-        _binding(workload)
+        _binding(InvalidRouter())
 
 
 def test_legacy_single_field_dictionary_omission_is_read_only() -> None:
@@ -584,34 +479,6 @@ def test_legacy_single_field_dictionary_omission_is_read_only() -> None:
     output = memory.update(rewrite, rewrite.places[0])(**values, x=x[:5], y=y[:5])
     torch.testing.assert_close(output.output, x[:5] + y[:5] + carry)
     torch.testing.assert_close(carry, torch.ones(3))
-
-
-def test_residual_decorator_preserves_method_signatures() -> None:
-    class TypedResidual:
-        @pllm.custom_residual(site="mlp")
-        def stateless(self, x: torch.Tensor, y: torch.Tensor, *, scale: float = 1.0) -> torch.Tensor:
-            return x + scale * y
-
-        @pllm.custom_residual(site="mlp", state="memory")
-        def step(
-            self, x: torch.Tensor, y: torch.Tensor, *, scale: float = 1.0
-        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-            return x + scale * y, {"carry": x}
-
-        @step.chunk_rule(chunk=2)
-        def block(
-            self, x: torch.Tensor, y: torch.Tensor, *, scale: float = 1.0
-        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-            return self.step(x, y, scale=scale)
-
-    owner = TypedResidual()
-    x = torch.ones(1, 3)
-    assert_type(owner.stateless(x, x, scale=2.0), torch.Tensor)
-    assert_type(owner.step(x, x, scale=2.0), tuple[torch.Tensor, dict[str, torch.Tensor]])
-    assert_type(TypedResidual.step(owner, x, x), tuple[torch.Tensor, dict[str, torch.Tensor]])
-    assert_type(owner.block(x, x), tuple[torch.Tensor, dict[str, torch.Tensor]])
-    assert tuple(inspect.signature(owner.step).parameters) == ("x", "y", "scale")
-    assert tuple(inspect.signature(TypedResidual.step).parameters) == ("self", "x", "y", "scale")
 
 
 def test_on_layer_rejects_value_input_and_skipped_custom_forward_segments() -> None:
@@ -650,13 +517,12 @@ def test_on_layer_rejects_value_input_and_skipped_custom_forward_segments() -> N
 def test_explain_handles_gated_residual_and_auxiliary_module() -> None:
     from pllm.backends.vllm.model_shape import ModelShape
     from pllm.explanation import explain_facts
-    from pllm.testing import backend_facts
 
-    class GatedModuleRouter(pllm.Workload):
+    class GatedModuleRouter(EarlyRouter):
         projection = pllm.InstanceState(init=pllm.FromModule(lambda d: torch.nn.Linear(d.hidden_size, d.hidden_size)))
         memory = pllm.RequestState({"carry": (3,)})
 
-        @pllm.on_layer(layers=(4,), offset=-2)
+        @pllm.on_layer(layers=(4, 8), offset=-2)
         def route(self, x: torch.Tensor = pllm.residual(), projection: Any = pllm.module("projection")) -> torch.Tensor:
             return projection(x).sigmoid()
 
@@ -671,42 +537,30 @@ def test_explain_handles_gated_residual_and_auxiliary_module() -> None:
             gate = x.sum() > 0
             return x + y + carry + 0.01 * route, {"carry": torch.where(gate, carry + y.squeeze(0), carry)}
 
-    facts = backend_facts(3, layer_count=6, vocab_size=16, max_rows=8, pages=16, memory_bytes=1 << 20)
+    binding = _binding(GatedModuleRouter())
+    assert "projection" in binding.graph.model_reads
+    for rewrite in binding.sites.rewrites:
+        (result,) = rewrite.results
+        assert result.shape == (3,) and result.producer is not None
+        assert result.producer.source_layer == rewrite.places[0][1] - 2
+    facts = backend_facts(3, layer_count=10, vocab_size=16, max_rows=8, pages=16, memory_bytes=1 << 20)
     report = explain_facts(
         GatedModuleRouter(),
         pllm.ModelConfig("generic", dtype="float32", max_num_seqs=2),
-        ModelShape("GenericDecoder", 3, 6, 16, 16, ()),
+        ModelShape("GenericDecoder", 3, 10, 16, 16, ()),
         facts,
         (),
     )
     assert report.peak_memory_bytes > 0
-    assert "route: computed after layer 2, consumed at layer 4" in str(report)
+    for start, end in ((2, 4), (6, 8)):
+        assert f"route: computed after layer {start}, consumed at layer {end}; 2 layers of scheduling slack" in str(
+            report
+        )
 
 
 def test_step_memory_cuda_dispatch_path_accepts_structured_on_layer_results() -> None:
-
-    class DictRouter(pllm.Workload):
-        memory = pllm.RequestState({"carry": (3,)})
-
-        @pllm.on_layer(layers=(2,), offset=-1)
-        def route(self, x: torch.Tensor = pllm.residual()) -> dict[str, torch.Tensor]:
-            return {"scale": x.sigmoid(), "bias": x * 0.1}
-
-        @pllm.custom_residual(site="mlp", layers=(2,), state="memory")
-        def step(
-            self,
-            x: torch.Tensor,
-            y: torch.Tensor,
-            carry: torch.Tensor = pllm.parameter("memory", "carry"),
-            route: dict[str, torch.Tensor] = pllm.result("route"),
-        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-            next_carry = carry + route["scale"].squeeze(0) + route["bias"].squeeze(0)
-            return x + y + next_carry, {"carry": next_carry}
-
-    binding = _binding(DictRouter())
-    (rewrite,) = binding.sites.rewrites
-    memory = rewrite.memory
-    assert isinstance(memory, StepMemory)
+    owner = StructuredMemory(structured=True)
+    rewrite, memory = _memory(owner)
     schedule = object.__new__(StepMemorySchedule)
     schedule.memory, schedule.rewrite = memory, rewrite
     schedule.views = tuple(source.view for source in memory.carries)
@@ -714,15 +568,14 @@ def test_step_memory_cuda_dispatch_path_accepts_structured_on_layer_results() ->
     schedule.pools = (torch.zeros(2, 3),)
     schedule.table = torch.tensor([[0], [2], [0], [1]], dtype=torch.long)
     schedule.rows = torch.tensor([0, 1], dtype=torch.long)
-    schedule._counts = (2,)
     x = torch.arange(6, dtype=torch.float32).reshape(2, 3)
     y = torch.ones_like(x)
-    aux = {"scale": x.sigmoid(), "bias": x * 0.1}
-    schedule._counts = None  # Exercise the bucket dispatch used during capture.
+    aux = owner.route(x)
+    schedule._counts = None  # Use the bucket dispatch selected during capture.
     actual = schedule(x, y, (aux,))
-    expected, final = memory.run(rewrite, rewrite.places[0], {"carry": torch.zeros(3)}, x, y, {rewrite.results[0]: aux})
-    torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(schedule.pools[0][1], final["carry"])
+    expected_bank = (0.5 * x + x[:, :1]).cumsum(0)
+    torch.testing.assert_close(actual, x + y + expected_bank)
+    torch.testing.assert_close(schedule.pools[0][1], expected_bank[-1])
 
 
 def test_mutating_carry_readouts_are_token_snapshots() -> None:
@@ -786,10 +639,6 @@ def test_padded_counted_skips_invalid_cursor_and_incomplete_chunk() -> None:
 
 
 def test_sparse_schedule_replacement_cannot_mutate_omitted_dense_page() -> None:
-    from types import SimpleNamespace
-
-    from pllm.execution.ptts.slot_pools import SlotPools
-
     class Alias(pllm.Workload):
         memory = pllm.RequestState({"a": (3,), "b": (3,), "c": pllm.Field((3,), sparse_dim=0)})
 
@@ -825,3 +674,215 @@ def test_inference_mode_on_layer_and_legacy_lowering() -> None:
     with torch.inference_mode():
         assert _binding(EarlyRouter()).sites.rewrites
         assert _binding(FastWeightMemory()).sites.rewrites
+
+
+class RoutedRows(NamedTuple):
+    ids: torch.Tensor
+    weights: torch.Tensor
+
+
+class StructuredMemory(pllm.Workload):
+    memory = pllm.RequestState(fields={"bank": (3,)}, dtype=torch.float32)
+
+    def __init__(self, structured: bool) -> None:
+        self.structured = structured
+
+    @pllm.on_layer(layers=(1,), offset=-1)
+    def route(self, x: torch.Tensor = pllm.residual()) -> Any:
+        rows = RoutedRows(x[:, :1].long(), x * 0.5)
+        return {"rows": [rows]} if self.structured else tuple(rows)
+
+    @pllm.custom_residual(site="mlp", layers=(1,), state="memory")
+    def step(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        bank: torch.Tensor = pllm.parameter("memory", "bank"),
+        route: Any = pllm.result("route"),
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        ids, weights = route["rows"][0] if self.structured else route
+        updates = (weights + ids).cumsum(0) + bank
+        return x + y + updates, {"bank": updates[-1]}
+
+    @step.chunk_rule(chunk=4)
+    def block(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        bank: torch.Tensor = pllm.parameter("memory", "bank"),
+        route: Any = pllm.result("route"),
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        return self.step(x, y, bank, route)
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_structured_results_bind_and_flow_through_model_buffers(structured: bool) -> None:
+    from pllm.backends.vllm.model_sites import ModelSites
+    from pllm.execution.model_sites import EarlierInput
+
+    rewrite, memory = _memory(StructuredMemory(structured))
+    (source,) = rewrite.results
+    assert source.producer is not None and source.row_bytes == 20
+    x = torch.arange(30, dtype=torch.float32).reshape(10, 3)
+    sites = object.__new__(ModelSites)
+    sites._result_sources = (source,)
+    sites._prefetch = {}
+    sites.result_values = {source: source.allocate(10, "cpu")}
+    sites.count, sites.rows = 10, None
+    sites.earlier_values = {item: x for _, item in source.producer.inputs if isinstance(item, EarlierInput)}
+    sites.produce(("mlp", 0))
+    result = sites.result(source)
+    ids, weights = result["rows"][0] if structured else result
+    torch.testing.assert_close(ids, x[:, :1].long())
+    torch.testing.assert_close(weights, 0.5 * x)
+    output, terminal = memory.run(rewrite, rewrite.places[0], {"bank": torch.zeros(3)}, x, x, {source: result})
+    expected_bank = (0.5 * x + x[:, :1]).cumsum(0)
+    torch.testing.assert_close(output, 2 * x + expected_bank)
+    torch.testing.assert_close(terminal["bank"], expected_bank[-1])
+    if structured:
+        assert isinstance(result["rows"][0], RoutedRows)
+    schedule = object.__new__(StepMemorySchedule)
+    schedule.memory, schedule.rewrite = memory, rewrite
+    from torch.utils._pytree import tree_map
+
+    state, padded = schedule.counted(
+        {"bank": torch.zeros(1, 3)},
+        x[None],
+        x[None],
+        torch.tensor([7]),
+        {source: tree_map(lambda t: t.unsqueeze(0), result)},
+    )
+    torch.testing.assert_close(padded[0, :7], 2 * x[:7] + expected_bank[:7])
+    torch.testing.assert_close(state["bank"][0], expected_bank[6])
+
+
+def test_step_memory_swaps_aliased_fields_simultaneously() -> None:
+    class SwapMemory(pllm.Workload):
+        memory = pllm.RequestState({"a": (4, 3), "b": (4, 3)}, dtype=torch.float32)
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(
+            self,
+            x: torch.Tensor,
+            y: torch.Tensor,
+            a: torch.Tensor = pllm.parameter("memory", "a"),
+            b: torch.Tensor = pllm.parameter("memory", "b"),
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            return x + y, {"a": b, "b": a}
+
+    with compile_execution(SwapMemory(), backend_facts(3, layer_count=1)) as execution:
+        (rewrite,) = execution.math.model_sites
+        schedule = StepMemorySchedule(rewrite, execution.arena, requests=1, rows=1)
+        a, b = (pool[0] for pool in schedule.pools)
+        a.fill_(1)
+        b.fill_(2)
+        schedule.table = torch.tensor([[0], [1], [0], [0], [0], [0]])
+        schedule.rows = torch.tensor([0])
+        schedule._counts = (1,)
+        x = torch.zeros(1, 3)
+        schedule(x, x, ())
+        torch.testing.assert_close(a, torch.full_like(a, 2))
+        torch.testing.assert_close(b, torch.ones_like(b))
+
+
+class DenseCarry(pllm.Workload):
+    memory = pllm.RequestState(fields={"value": (3,)})
+
+    @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+    def step(
+        self, x: torch.Tensor, y: torch.Tensor, value: torch.Tensor = pllm.parameter("memory", "value")
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        return x + value, {"value": value + y.sum(0)}
+
+
+@pytest.mark.parametrize("mode", [OVERWRITE, PREFIX_APPEND(0, 3)])
+def test_step_memory_reads_source_and_writes_destination_without_precopy(mode: FieldWriteMode) -> None:
+    identity = testing.RequestIdentity("write", 0, 0)
+    facts = testing.backend_facts(3, layer_count=1, max_rows=8, pages=6, memory_bytes=1 << 20)
+    with testing.compile_execution(DenseCarry(), facts) as execution:
+        execution.admit((identity,))
+        (rewrite,) = execution.math.model_sites
+        memory = rewrite.memory
+        assert isinstance(memory, StepMemory) and memory.write_contract is not None
+        # Both modes use the same full-result schedule; test its split-slot transport independently.
+        contract = replace(memory.write_contract, fields=(("value", mode),))
+        rewrite = replace(rewrite, memory=replace(memory, write_contract=contract))
+        schedule = StepMemorySchedule(rewrite, execution.arena, 1, 8)
+        rows = label_rows((identity,), [1], [1], [0], 0)
+        pool = execution.arena.pools[memory.carry.resource]
+        with patch.object(pool, "copy_from", wraps=pool.copy_from) as copy:
+            context = execution.start_step(StepInput(rows.row_batch, rows))
+            execution.advance_to(context, "model.execute")
+            assert copy.call_count == 0
+            write = context.pending_write(memory.carry.resource)
+            assert write is not None and write.deferred is not None
+            schedule.prepare(rows.row_batch, context)
+            src, dst = int(schedule.table[2, 0]), int(schedule.table[3, 0])
+            assert src != dst
+            pool.tensors[0][dst].fill_(123)
+            output = schedule(torch.ones(1, 3), torch.ones(1, 3), ())
+            torch.testing.assert_close(output, torch.ones(1, 3))
+            torch.testing.assert_close(pool.tensors[0][src], torch.zeros(3))
+            torch.testing.assert_close(pool.tensors[0][dst], torch.ones(3))
+            execution.advance_to(context, "next.prepare")
+            execution.finish_step(context)
+            assert copy.call_count == 0
+
+
+@pytest.mark.gpu
+def test_step_memory_dense_bucket_cuda_graph_capture() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    device = torch.device("cuda:0")
+
+    class UngatedStepMemory(pllm.Workload):
+        memory = pllm.RequestState({"carry": (3,)})
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(
+            self, x: torch.Tensor, y: torch.Tensor, carry: torch.Tensor = pllm.parameter("memory", "carry")
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            next_carry = 0.5 * carry + y.squeeze(0)
+            return x + y + next_carry, {"carry": next_carry}
+
+    binding = TensorDeclaration("generic", Dimensions(3, 16, layer_count=1))
+    lower_workload(read_workload(UngatedStepMemory()), binding)
+    (rewrite,) = binding.sites.rewrites
+    assert isinstance(rewrite.memory, StepMemory)
+    schedule = object.__new__(StepMemorySchedule)
+    schedule.memory, schedule.rewrite = rewrite.memory, rewrite
+    schedule.views = tuple(source.view for source in rewrite.memory.carries)
+    layout = TensorLayoutSpec("test", (TensorFieldSpec(LayoutFieldId(0), (3,), TensorDType.FLOAT32, 16),))
+    schedule.storage = SlotPools(layout, (4,), device)
+    schedule.pools = (schedule.storage.dense_pool(0),)
+    schedule.pools[0][:2].zero_()
+    schedule.table = torch.tensor([[0, 1], [1, 1], [0, 1], [2, 3]], device=device)
+    schedule.rows = torch.tensor([0, 1], device=device)
+    schedule._counts = (1, 1)
+    x = torch.ones((2, 3), device=device)
+    y = torch.full((2, 3), 2.0, device=device)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        schedule(x, y, ())
+        schedule._counts = (2,)
+        schedule.table[1].copy_(torch.tensor([2, 0], device=device))
+        schedule(x, y, ())
+    torch.cuda.current_stream(device).wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    graph_pool = torch.cuda.graph_pool_handle()
+    with conditional_graph_pool(graph_pool), torch.cuda.graph(graph, stream=stream, pool=graph_pool):
+        captured = schedule(x, y, ())
+
+    for step, counts in enumerate(((0, 1), (1, 1), (1, 0)), start=1):
+        schedule.table[1].copy_(torch.tensor(counts, device=device))
+        schedule.pools[0][:2].fill_(2 * step)
+        schedule.pools[0][2:].fill_(-99)
+        captured.fill_(-88)
+        x.fill_(step)
+        y.fill_(step + 1)
+        graph.replay()
+        for lane, active in enumerate(counts):
+            carry = 2 * step + 1
+            torch.testing.assert_close(schedule.pools[0][2 + lane], torch.full_like(y[lane], carry if active else -99))
+            torch.testing.assert_close(captured[lane], torch.full_like(x[lane], 4 * step + 2 if active else -88))

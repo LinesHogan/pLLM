@@ -1,6 +1,6 @@
 """The production In-Place TTT overlay runs a bound region scan with page publication.
 
-Its outputs match the workload's own chunk transition bitwise on CPU and CUDA, and
+Its outputs match an independent serial PyTorch recurrence on CPU and CUDA, and
 the measured region-tuning policy is signed into the backend facts.
 """
 
@@ -33,10 +33,14 @@ from pllm.contracts.parameter_overlay import (
 from pllm.contracts.tensor_policy import TensorPolicy
 from pllm.execution.compile_facts import BackendCompileFacts
 from pllm.execution.cuda_graph import conditional_graph_pool, device_branch
+from pllm.execution.cuda_stream import PinnedStaging
+from pllm.execution.overlay_batch import DecodeOverlay
 from pllm.execution.overlay_task import ChunkUpdate, ProgramOverlay
+from pllm.execution.ptts.slot_pools import TailBounds
 from pllm.execution.ptts.state_refs import StateRefs
-from pllm.execution.scan import ScanContext, ScanTemplate
+from pllm.execution.scan import ScanContext, ScanTemplate, prepare_scan
 from pllm.execution.scan_analysis import analyze
+from pllm.execution.scan_execution import PreparedScan
 from pllm.execution.torch_private import (
     MemoryTrace,
     captured_blas,
@@ -46,7 +50,9 @@ from pllm.execution.torch_private import (
     load_graph_extension,
     tensor_has_overlap,
 )
+from pllm.kernels.page_copy import copy_pages
 from pllm.testing import RequestIdentity, backend_facts
+from pllm.workloads.gated_delta import GatedDeltaConfig, GatedDeltaWorkload
 from test.dense_update import DenseUpdate, DenseUpdateConfig
 from test.workloads.test_inplace_ttt import projection_input
 
@@ -63,6 +69,20 @@ def facts_for(device, dtype):
         dtype=dtype,
         targets={TARGET: (7, 5)},
     )
+
+
+def _increment_carry(w, x):
+    return w.add_(1), x + w
+
+
+def _chunk_inputs(carry, rows, tail, *, length=None, **invariants):
+    return {
+        "w": carry,
+        "x": rows,
+        "_pending_rows_x": tail,
+        "_pending_length": torch.tensor(0) if length is None else length,
+        **invariants,
+    }
 
 
 class _CarryCopies(TorchDispatchMode):
@@ -91,11 +111,11 @@ def test_bound_scan_matches_original_chunk_math_bitwise(device, dtype, numerics)
     facts = facts_for(device, dtype)
     facts = replace(facts, timeline=replace(facts.timeline, tensor_policy=TensorPolicy(numerics)))
     execution = workload.compile_backend(facts).execution
-    reference_transition = ScanContext(TensorPolicy(False), 8, device).bind(workload.build(facts).overlay_math.function)
     stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
     identity = RequestIdentity("region", 0, 0)
     (ref,) = execution.admit((identity,), stream)
-    reference = tuple(t.clone() for t in execution.snapshot(ref, stream))
+    delta, input_tail, target_tail, length = (torch.zeros_like(t) for t in execution.snapshot(ref, stream))
+    pending = 0
     generator = torch.Generator(device=device).manual_seed(127)
     # A transposed (non-contiguous) base weight, as vLLM linear layers store it.
     base = torch.randn((7, 5), dtype=dtype, device=device, generator=generator).T
@@ -108,14 +128,23 @@ def test_bound_scan_matches_original_chunk_math_bitwise(device, dtype, numerics)
     ):
         hidden = torch.randn(rows, 7, dtype=dtype, device=device, generator=generator)
         desired = torch.randn(rows, 5, dtype=dtype, device=device, generator=generator)
-        expected = reference_transition(
-            delta=reference[0],
-            inputs=hidden,
-            targets=desired,
-            _pending_rows_inputs=reference[1],
-            _pending_rows_targets=reference[2],
-            _pending_length=reference[3],
-        )
+        inputs = torch.cat((input_tail[:pending], hidden))
+        targets = torch.cat((target_tail[:pending], desired))
+        chunk = workload.config.chunk_size
+        trained = len(inputs) // chunk * chunk
+        outputs = []
+        for start in range(0, len(inputs), chunk):
+            x, y = inputs[start : start + chunk], targets[start : start + chunk]
+            # The authored GEMM always sees a full chunk, including the zero-padded tail.
+            padded = torch.nn.functional.pad(x, (0, 0, 0, chunk - len(x)))
+            outputs.append((padded @ delta.to(x.dtype).T)[: len(x)])
+            if len(x) == chunk:
+                delta = delta + (workload.config.learning_rate * (y.T @ x)).to(delta)
+        expected = torch.cat(outputs)[pending:]
+        pending = len(inputs) - trained
+        input_tail.zero_()[:pending].copy_(inputs[trained:])
+        target_tail.zero_()[:pending].copy_(targets[trained:])
+        length.fill_(pending)
         operand = ProjectionOperands(
             identity,
             TARGET,
@@ -141,16 +170,16 @@ def test_bound_scan_matches_original_chunk_math_bitwise(device, dtype, numerics)
         arena.wait_release(arena.release_pin(pin))
         got = result.targets[0].update
         tolerance = {"rtol": 0.02, "atol": 0.001} if numerics else {"rtol": 0, "atol": 0}
-        torch.testing.assert_close(got.output, expected.output, **tolerance)
+        torch.testing.assert_close(got.output, expected, **tolerance)
         assert (got.changed, got.update_count, got.trained_rows, got.metrics) == (
-            expected.changed,
-            expected.update_count,
-            expected.trained_rows,
-            expected.metrics,
+            trained > 0,
+            trained // chunk,
+            trained,
+            {"tail_rows": pending},
         )
         assert result.before_ref == ref and result.after_ref.version_id == ref.version_id + 1
         ref = result.after_ref
-        for a, b in zip(execution.snapshot(ref, stream), reference, strict=True):
+        for a, b in zip(execution.snapshot(ref, stream), (delta, input_tail, target_tail, length), strict=True):
             torch.testing.assert_close(a, b, **tolerance)
     execution.retire((identity,))
     assert execution.arena.active_states == 0
@@ -274,7 +303,6 @@ def test_counted_gated_tail_keeps_inactive_chunks_and_never_reads_device_counts(
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     from pllm.kernels.head_overlay import head_correction
-    from pllm.workloads.gated_delta import GatedDeltaConfig, GatedDeltaWorkload
 
     target = Projection("q_proj", 0)
     workload = GatedDeltaWorkload(GatedDeltaConfig((target,), head_width=4, chunk_size=4))
@@ -458,8 +486,6 @@ def test_scan_preserves_alias_gradient_edges_and_tangents():
 
 
 def test_forward_dual_carry_keeps_serial_scan_and_tangent():
-    from pllm.execution.scan import prepare_scan
-
     def step(w, x):
         return w + x.sum(0), x + w
 
@@ -524,12 +550,7 @@ def test_chunk_prepare_checks_row_autograd_before_sampling():
     prepare = context.bind(chunk.prepare)
     with FakeTensorMode(), torch.autograd.forward_ad.dual_level():
         x = torch.ones(2, 2, device="cuda:0")
-        values = {
-            "w": x[0].clone(),
-            "x": x,
-            "_pending_rows_x": x[:1],
-            "_pending_length": x.new_zeros((), dtype=torch.long),
-        }
+        values = _chunk_inputs(x[0].clone(), x, x[:1], length=x.new_zeros((), dtype=torch.long))
         assert prepare(values).analysis is not None
         dual = torch.autograd.forward_ad.make_dual(x, torch.ones_like(x))
         assert prepare({**values, "x": dual}).analysis is None
@@ -600,8 +621,6 @@ def test_counted_scan_accepts_sparse_invariant(count, device_name):
 
 
 def test_prepared_counted_cpu_scan_compiles_fullgraph():
-    from pllm.execution.scan_execution import PreparedScan
-
     prepared = torch.compile(PreparedScan(_aliased_readout, 1), backend="eager", fullgraph=True)
     carry = torch.tensor([2.0])
     for count in (0, 1):
@@ -648,7 +667,7 @@ def test_counted_inplace_candidate_only_commits_complete_chunks(destination, row
     chunk = ChunkUpdate(step, 4, ("w", "x"))
     source = torch.zeros(1)
     x = torch.arange(rows).float().view(-1, 1)
-    values = {"w": source, "x": x, "_pending_rows_x": torch.zeros(3, 1), "_pending_length": torch.tensor(0)}
+    values = _chunk_inputs(source, x, torch.zeros(3, 1))
     dest = None
     if destination != "implicit":
         dest = {key: values[key].clone() for key in ("_pending_rows_x", "_pending_length")}
@@ -674,20 +693,12 @@ def test_counted_inplace_candidate_only_commits_complete_chunks(destination, row
 
 @pytest.mark.parametrize("contiguous", (False, True))
 def test_incomplete_chunk_preserves_saved_carry_view(contiguous):
-    def step(w, x):
-        return w.add_(1), x + w
-
-    chunk = ChunkUpdate(step, 4, ("w", "x"))
+    chunk = ChunkUpdate(_increment_carry, 4, ("w", "x"))
     leaf = torch.ones(1, requires_grad=True)
     source = leaf * 2
     saved = source.square()
     version = source._version
-    values = {
-        "w": source,
-        "x": torch.ones(1, 1),
-        "_pending_rows_x": torch.zeros(3, 1),
-        "_pending_length": torch.tensor(0),
-    }
+    values = _chunk_inputs(source, torch.ones(1, 1), torch.zeros(3, 1))
     dest = {**values, "w": source.view_as(source)}
     plan = chunk.prepare(values)
     result = (
@@ -700,16 +711,11 @@ def test_incomplete_chunk_preserves_saved_carry_view(contiguous):
 
 @pytest.mark.parametrize("counts", ((0, 0), (0, 2)))
 def test_mapped_chunk_publishes_only_trained_carries(counts):
-    from pllm.execution.scan_execution import PreparedScan
-
-    def step(w, x):
-        return w.add_(1), x + w
-
-    chunk = ChunkUpdate(step, 2, ("w", "x"))
-    plan = PreparedScan(step, chunk.chunk)
+    chunk = ChunkUpdate(_increment_carry, 2, ("w", "x"))
+    plan = PreparedScan(_increment_carry, chunk.chunk)
 
     def one(w, x, count):
-        values = {"w": w, "x": x, "_pending_rows_x": x.new_zeros((1, 1)), "_pending_length": count.new_zeros(())}
+        values = _chunk_inputs(w, x, x.new_zeros((1, 1)), length=count.new_zeros(()))
         return chunk.counted(plan, count, values, {**values, "w": w.view_as(w)}).trained_rows
 
     source = torch.ones(2, 1)
@@ -728,19 +734,13 @@ def test_incomplete_implicit_carry_saved_for_another_gradient(device_name):
     if device_name.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA required")
 
-    def step(w, x):
-        return w.add_(1), x + w
-
     source = torch.ones(1, device=device_name)
     leaf = torch.ones_like(source, requires_grad=True)
     saved = (leaf * source).sum()
-    chunk = ChunkUpdate(step, 2, ("w", "x"))
-    values = {
-        "w": source,
-        "x": source.new_ones((1, 1)),
-        "_pending_rows_x": source.new_zeros((1, 1)),
-        "_pending_length": source.new_zeros((), dtype=torch.long),
-    }
+    chunk = ChunkUpdate(_increment_carry, 2, ("w", "x"))
+    values = _chunk_inputs(
+        source, source.new_ones((1, 1)), source.new_zeros((1, 1)), length=source.new_zeros((), dtype=torch.long)
+    )
     result = chunk(**values)
     assert not result.changed and source._version == 0
     saved.backward()
@@ -751,21 +751,11 @@ def test_incomplete_implicit_carry_saved_for_another_gradient(device_name):
 def test_compiled_counted_chunk_with_implicit_destination(fullgraph, private_page):
     from torch._dynamo.exc import Unsupported, UserError
 
-    from pllm.execution.scan_execution import PreparedScan
-
-    def step(w, x):
-        return w.add_(1), x + w
-
-    chunk = ChunkUpdate(step, 2, ("w", "x"))
-    plan = PreparedScan(step, 2)
+    chunk = ChunkUpdate(_increment_carry, 2, ("w", "x"))
+    plan = PreparedScan(_increment_carry, 2)
 
     def run(source, count):
-        values = {
-            "w": source,
-            "x": source.new_ones((2, 1)),
-            "_pending_rows_x": source.new_zeros((1, 1)),
-            "_pending_length": count.new_zeros(()),
-        }
+        values = _chunk_inputs(source, source.new_ones((2, 1)), source.new_zeros((1, 1)), length=count.new_zeros(()))
         return chunk.counted(plan, count, values, private_page=private_page).trained_rows
 
     compiled = torch.compile(run, backend="eager", fullgraph=fullgraph)
@@ -793,10 +783,7 @@ def test_compiled_counted_chunk_with_implicit_destination(fullgraph, private_pag
 
 @pytest.mark.parametrize("layout", ("interleaved", "transposed", "separate", "numpy"))
 def test_empty_counted_chunk_copies_distinct_carry_views(layout):
-    def step(w, x):
-        return w.add_(1), x + w
-
-    chunk = ChunkUpdate(step, 2, ("w", "x"))
+    chunk = ChunkUpdate(_increment_carry, 2, ("w", "x"))
     bank = torch.arange(8.0)
     if layout == "numpy":
         array = np.arange(4, dtype=np.float32).reshape(2, 2)
@@ -807,20 +794,13 @@ def test_empty_counted_chunk_copies_distinct_carry_views(layout):
         source = bank[:4].view(2, 2)
         target = source.T if layout == "transposed" else bank[4:].view_as(source)
     expected = source.clone()
-    values = {
-        "w": source,
-        "x": source.new_ones((1, *source.shape)),
-        "_pending_rows_x": source.new_zeros((1, *source.shape)),
-        "_pending_length": torch.tensor(0),
-    }
+    values = _chunk_inputs(source, source.new_ones((1, *source.shape)), source.new_zeros((1, *source.shape)))
     result = chunk.counted(chunk.prepare(values), torch.tensor(1), values, {**values, "w": target})
     assert int(result.trained_rows) == 0
     torch.testing.assert_close(target, expected, atol=0, rtol=0)
 
 
 def test_empty_mapped_chunk_copies_between_rows_and_columns():
-    from pllm.execution.scan_execution import PreparedScan
-
     def step(w, x):
         return w + 1, x + w
 
@@ -828,7 +808,7 @@ def test_empty_mapped_chunk_copies_between_rows_and_columns():
     plan = PreparedScan(step, 2)
 
     def one(w, target, x, count):
-        values = {"w": w, "x": x, "_pending_rows_x": torch.zeros_like(x), "_pending_length": count.new_zeros(())}
+        values = _chunk_inputs(w, x, torch.zeros_like(x), length=count.new_zeros(()))
         return chunk.counted(plan, count, values, {**values, "w": target}).trained_rows
 
     bank = torch.arange(4.0).view(2, 2)
@@ -848,12 +828,7 @@ def test_incomplete_contiguous_chunk_copies_to_transposed_carry(external_storage
     source = torch.from_numpy(array)
     target = torch.from_numpy(array.T) if external_storage else source.T
     expected = source.clone()
-    values = {
-        "w": source,
-        "x": torch.ones(1, 2),
-        "_pending_rows_x": torch.zeros(3, 2),
-        "_pending_length": torch.tensor(0),
-    }
+    values = _chunk_inputs(source, torch.ones(1, 2), torch.zeros(3, 2))
     assert chunk.readout(values) is not None
     result = chunk.contiguous(values, chunk.prepare(values), 0, {**values, "w": target})
     assert int(result.trained_rows) == 0
@@ -866,12 +841,7 @@ def test_contiguous_tail_reads_transposed_updated_carry():
         return w.T, x + w.reshape(-1)[:2]
 
     chunk = ChunkUpdate(step, 2, ("w", "x"))
-    values = {
-        "w": torch.arange(4.0).view(2, 2),
-        "x": torch.arange(6.0).view(3, 2),
-        "_pending_rows_x": torch.zeros(1, 2),
-        "_pending_length": torch.tensor(0),
-    }
+    values = _chunk_inputs(torch.arange(4.0).view(2, 2), torch.arange(6.0).view(3, 2), torch.zeros(1, 2))
     reference = {key: value.clone() for key, value in values.items()}
     plan = chunk.prepare(values)
     expected = chunk.counted(plan, torch.tensor(3), reference)
@@ -891,7 +861,7 @@ def test_carry_publication_preserves_matmul_gradient(storage, contiguous, rows):
         source, target = torch.arange(8.0).view(2, 2, 2).unbind()
     expected = source + rows // 2
     x = torch.ones(rows, 2, requires_grad=True)
-    values = {"w": source, "x": x, "_pending_rows_x": torch.zeros(1, 2), "_pending_length": torch.tensor(0)}
+    values = _chunk_inputs(source, x, torch.zeros(1, 2))
     plan, dest = chunk.prepare(values), {**values, "w": target}
     result = (
         chunk.contiguous(values, plan, 0, dest) if contiguous else chunk.counted(plan, torch.tensor(rows), values, dest)
@@ -906,13 +876,7 @@ def test_chunk_publication_preserves_saved_invariant(contiguous):
     chunk = ChunkUpdate(lambda w, x, bias: (w + 1, x @ bias), 2, ("w", "x"), ("bias",))
     bias = torch.arange(4.0).reshape(2, 2)
     x = torch.ones_like(bias, requires_grad=True)
-    values = {
-        "w": torch.zeros_like(bias),
-        "bias": bias,
-        "x": x,
-        "_pending_rows_x": torch.zeros(1, 2),
-        "_pending_length": torch.tensor(0),
-    }
+    values = _chunk_inputs(torch.zeros_like(bias), x, torch.zeros(1, 2), bias=bias)
     plan, dest = chunk.prepare(values), {**values, "w": bias}
     result = (
         chunk.contiguous(values, plan, 0, dest) if contiguous else chunk.counted(plan, torch.tensor(2), values, dest)
@@ -927,13 +891,7 @@ def test_pending_row_publication_preserves_invariant(contiguous, rows):
     chunk = ChunkUpdate(lambda w, x, b: (w + 1, x @ b), 2, ("w", "x"), ("b",))
     array = np.array([[1, 2], [3, 4]], dtype=np.float32)
     x = torch.ones(rows, 2, requires_grad=rows == 2)
-    values = {
-        "w": torch.tensor(0.0),
-        "x": x,
-        "b": torch.from_numpy(array),
-        "_pending_rows_x": torch.zeros(1, 2),
-        "_pending_length": torch.tensor(0),
-    }
+    values = _chunk_inputs(torch.tensor(0.0), x, torch.zeros(1, 2), b=torch.from_numpy(array))
     dest = {**values, "_pending_rows_x": torch.from_numpy(array)}
     with torch.set_grad_enabled(rows == 2):
         plan = chunk.prepare(values)
@@ -955,7 +913,7 @@ def test_incomplete_carry_ignores_singleton_strides():
     leaf = torch.ones_like(source, requires_grad=True)
     saved = (leaf * source).sum()
     x = torch.ones_like(source)
-    values = {"w": source, "x": x, "_pending_rows_x": torch.zeros_like(x), "_pending_length": torch.tensor(0)}
+    values = _chunk_inputs(source, x, torch.zeros_like(x))
     assert source.stride() != target.stride()
     chunk.counted(chunk.prepare(values), torch.tensor(1), values, {**values, "w": target}, complete=False)
     assert a._version == 0
@@ -967,13 +925,7 @@ def test_counted_chunk_materializes_invariant_readout_before_publishing():
     chunk = ChunkUpdate(lambda w, x, bias: (w + 10, bias.view_as(x)), 2, ("w", "x"), ("bias",))
     bias = torch.arange(4.0).reshape(2, 2)
     x = torch.zeros_like(bias)
-    values = {
-        "w": x.clone(),
-        "x": x,
-        "bias": bias,
-        "_pending_rows_x": torch.zeros(1, 2),
-        "_pending_length": torch.tensor(0),
-    }
+    values = _chunk_inputs(x.clone(), x, torch.zeros(1, 2), bias=bias)
     result = chunk.counted(chunk.prepare(values), torch.tensor(2), values, {**values, "w": bias})
     assert result.output.tolist() == [[0, 1], [2, 3]]
     assert bias.tolist() == [[10, 10], [10, 10]]
@@ -987,7 +939,7 @@ def test_contiguous_chunk_materializes_exclusive_readout_before_publishing():
     source = torch.arange(4.0).view(2, 2)
     expected = source.clone()
     x = torch.zeros_like(source)
-    values = {"w": source, "x": x, "_pending_rows_x": torch.zeros_like(x), "_pending_length": torch.tensor(0)}
+    values = _chunk_inputs(source, x, torch.zeros_like(x))
     result = chunk.contiguous(values, chunk.prepare(values), 0, {**values, "w": source.T})
     torch.testing.assert_close(result.output, expected, atol=0, rtol=0)
     torch.testing.assert_close(source.T, expected + 10, atol=0, rtol=0)
@@ -1009,13 +961,7 @@ def test_contiguous_tail_preserves_custom_backward(operand):
         return w + 1, _SevenfoldBackward.apply(w + x + bias)
 
     chunk = ChunkUpdate(step, 2, ("w", "x"), ("bias",))
-    values = {
-        "w": torch.ones(1),
-        "x": torch.ones(1),
-        "bias": torch.ones(1),
-        "_pending_rows_x": torch.zeros(2),
-        "_pending_length": torch.tensor(0),
-    }
+    values = _chunk_inputs(torch.ones(1), torch.ones(1), torch.zeros(2), bias=torch.ones(1))
     leaf = values[operand].requires_grad_()
     result = chunk.contiguous(values, chunk.prepare(values), 0)
     assert torch.autograd.grad(result.output.sum(), leaf)[0].item() == 7.0
@@ -1026,12 +972,7 @@ def test_contiguous_tail_rechecks_cached_readout_weight():
     chunk = ChunkUpdate(lambda w, x: (w, x + _SevenfoldBackward.apply(weight)), 2, ("w", "x"))
 
     def run():
-        values = {
-            "w": torch.tensor(1.0),
-            "x": torch.ones(1),
-            "_pending_rows_x": torch.zeros(2),
-            "_pending_length": torch.tensor(0),
-        }
+        values = _chunk_inputs(torch.tensor(1.0), torch.ones(1), torch.zeros(2))
         return chunk.contiguous(values, chunk.prepare(values), 0).output
 
     assert run().item() == 3.0
@@ -1046,12 +987,7 @@ def test_contiguous_tail_preserves_custom_backward_on_updated_carry():
         return w + weight, x + _SevenfoldBackward.apply(w)
 
     chunk = ChunkUpdate(step, 2, ("w", "x"))
-    values = {
-        "w": torch.tensor(1.0),
-        "x": torch.ones(3),
-        "_pending_rows_x": torch.zeros(2),
-        "_pending_length": torch.tensor(0),
-    }
+    values = _chunk_inputs(torch.tensor(1.0), torch.ones(3), torch.zeros(2))
     # A readout prepared while the weight is frozen remains cached when it starts training.
     assert chunk.readout(values) is not None
     weight.requires_grad_()
@@ -1063,12 +999,7 @@ def test_contiguous_tail_preserves_custom_backward_on_updated_carry():
 def test_incomplete_contiguous_tail_reads_differentiable_carry():
     chunk = ChunkUpdate(lambda w, x: (w + 1, x * w), 2, ("w", "x"))
     source = torch.tensor(2.0, requires_grad=True)
-    values = {
-        "w": source,
-        "x": torch.tensor([3.0]),
-        "_pending_rows_x": torch.zeros(1),
-        "_pending_length": torch.tensor(0),
-    }
+    values = _chunk_inputs(source, torch.tensor([3.0]), torch.zeros(1))
     result = chunk.contiguous(values, chunk.prepare(values), 0, {**values, "w": source.detach()})
     result.output.sum().backward()
     torch.testing.assert_close(source.grad, torch.tensor(3.0), atol=0, rtol=0)
@@ -1103,7 +1034,7 @@ def test_incomplete_counted_chunk_preserves_unfolded_leaf_gradient(backend, view
     chunk = ChunkUpdate(lambda w, x: (w, x + w[1, 0]), 2, ("w", "x"))
 
     def run(w, x):
-        values = {"w": w, "x": x, "_pending_rows_x": torch.zeros_like(x), "_pending_length": torch.tensor(0)}
+        values = _chunk_inputs(w, x, torch.zeros_like(x))
         return chunk.counted(chunk.prepare(values), torch.tensor(1), values, complete=False).output
 
     leaf = torch.arange(3.0).unfold(0, 2, 1).detach().requires_grad_()
@@ -1124,7 +1055,7 @@ def _mutate_first_coordinate(w):
 
 def _counted_readout(step, w):
     chunk = ChunkUpdate(step, 2, ("w", "x"))
-    values = {"w": w, "x": torch.zeros(1), "_pending_rows_x": torch.zeros(1), "_pending_length": torch.tensor(0)}
+    values = _chunk_inputs(w, torch.zeros(1), torch.zeros(1))
     return chunk.counted(chunk.prepare(values), torch.tensor(1), values, complete=False).output.sum()
 
 
@@ -1161,12 +1092,7 @@ def test_view_of_second_unsafe_chunk_preserves_leaf_gradient(backend):
     root = torch.tensor([3.0]).expand(4).detach().requires_grad_()
     w = torch.unsafe_chunk(root, 2)[1]
     w2 = w.view_as(w)
-    readout = _read_second_coordinate
-    scan = (
-        torch.compile(readout, backend=backend, fullgraph=True, dynamic=True, isolate_recompiles=True)
-        if backend
-        else readout
-    )
+    scan = _compile_counted(_read_second_coordinate, backend)
     output = scan(w2)
     assert output.item() == 3.0
     output.sum().backward()
@@ -1177,12 +1103,7 @@ def test_view_of_second_unsafe_chunk_preserves_leaf_gradient(backend):
 def test_dense_carry_preserves_sparse_leaf_gradient(backend):
     sparse = torch.tensor([3.0, 4.0]).to_sparse().requires_grad_()
     w = sparse.to_dense()
-    readout = _read_second_coordinate
-    scan = (
-        torch.compile(readout, backend=backend, fullgraph=True, dynamic=True, isolate_recompiles=True)
-        if backend
-        else readout
-    )
+    scan = _compile_counted(_read_second_coordinate, backend)
     output = scan(w)
     assert output.item() == 4.0
     output.sum().backward()
@@ -1352,7 +1273,7 @@ def test_incomplete_counted_chunk_preserves_overlap_introduced_by_unfold(backend
     chunk = ChunkUpdate(step, 2, ("w", "x"))
 
     def run(w):
-        values = {"w": w, "x": torch.zeros(1), "_pending_rows_x": torch.zeros(1), "_pending_length": torch.tensor(0)}
+        values = _chunk_inputs(w, torch.zeros(1), torch.zeros(1))
         return chunk.counted(chunk.prepare(values), torch.tensor(1), values, complete=False).output
 
     scan = torch.compile(run, backend=backend, fullgraph=True, dynamic=True) if backend else run
@@ -1367,7 +1288,7 @@ def test_incomplete_counted_chunk_preserves_overlap_introduced_by_unfold(backend
 def test_complete_contiguous_chunk_preserves_unfolded_leaf_gradient():
     chunk = ChunkUpdate(lambda w, x: (w, x + w[1, 0]), 2, ("w", "x"))
     w = torch.arange(3.0).unfold(0, 2, 1).detach().requires_grad_()
-    values = {"w": w, "x": torch.zeros(2), "_pending_rows_x": torch.zeros(1), "_pending_length": torch.tensor(0)}
+    values = _chunk_inputs(w, torch.zeros(2), torch.zeros(1))
     result = chunk.contiguous(values, chunk.prepare(values), 0)
     assert result.output.tolist() == [1.0, 1.0]
     result.output.sum().backward()
@@ -1472,7 +1393,7 @@ def test_nested_mapped_two_chunk_readout(backend):
     chunk = ChunkUpdate(lambda w, x: (w, x + w[1]), 2, ("w", "x"))
 
     def run(w):
-        values = {"w": w, "x": torch.arange(3.0), "_pending_rows_x": torch.zeros(1), "_pending_length": torch.tensor(0)}
+        values = _chunk_inputs(w, torch.arange(3.0), torch.zeros(1))
         return chunk.counted(chunk.prepare(values), torch.tensor(1), values, complete=False).output
 
     scan = _compile_counted(torch.vmap(torch.vmap(run)), backend)
@@ -1495,7 +1416,7 @@ def test_counted_chunk_preserves_expanded_candidate_aliases(implicit):
     source = torch.tensor([4.0]).expand(2)
     target = source if implicit else torch.empty(2)
     x = torch.zeros(1, 2)
-    values = {"w": source, "x": x, "_pending_rows_x": x[:0], "_pending_length": torch.tensor(0)}
+    values = _chunk_inputs(source, x, x[:0])
     result = chunk.counted(
         chunk.prepare(values), torch.tensor(1), values, None if implicit else {**values, "w": target}
     )
@@ -1508,7 +1429,7 @@ def test_counted_chunk_rejects_inconsistent_expanded_destination():
     chunk = ChunkUpdate(lambda w, x: (w + x[0], x), 1, ("w", "x"))
     source = torch.tensor([4.0]).expand(2)
     x = torch.tensor([[1.0, 2.0]])
-    values = {"w": source, "x": x, "_pending_rows_x": x[:0], "_pending_length": torch.tensor(0)}
+    values = _chunk_inputs(source, x, x[:0])
     with pytest.raises(RuntimeError, match="agree across expanded destination axes"):
         chunk.counted(chunk.prepare(values), torch.tensor(1), values)
     assert source.tolist() == [4, 4]
@@ -1523,7 +1444,7 @@ def test_counted_chunk_keeps_overlapping_unfold_coordinates(compiled):
     chunk = ChunkUpdate(step, 1, ("w", "x"))
 
     def run(w, x):
-        values = {"w": w, "x": x, "_pending_rows_x": x[:0], "_pending_length": torch.tensor(0)}
+        values = _chunk_inputs(w, x, x[:0])
         return chunk.counted(chunk.prepare(values), torch.tensor(2), values, complete=True).output
 
     scan = torch.compile(run, backend="eager", fullgraph=True, dynamic=True) if compiled else run
@@ -1534,13 +1455,11 @@ def test_counted_chunk_keeps_overlapping_unfold_coordinates(compiled):
 
 
 def test_counted_chunk_clones_interleaved_unfold_per_lane():
-    from pllm.execution.scan_execution import PreparedScan
-
     chunk = ChunkUpdate(lambda w, x: (w, x + w[0, 1]), 1, ("w", "x"))
     plan = PreparedScan(chunk.step, 1)
 
     def run(w, x):
-        values = {"w": w, "x": x, "_pending_rows_x": x[:0], "_pending_length": x.new_zeros((), dtype=torch.long)}
+        values = _chunk_inputs(w, x, x[:0], length=x.new_zeros((), dtype=torch.long))
         return chunk.counted(plan, torch.tensor(2), values, {k: v for k, v in values.items() if k != "w"}).output
 
     w = torch.arange(6.0).reshape(3, 2).T.unfold(1, 2, 1)
@@ -1548,13 +1467,11 @@ def test_counted_chunk_clones_interleaved_unfold_per_lane():
 
 
 def test_dynamic_counted_chunk_clones_transposed_carry():
-    from pllm.execution.scan_execution import PreparedScan
-
     chunk = ChunkUpdate(lambda w, x: (w + 1, x + w[0, 0]), 2, ("w", "x"))
     plan = PreparedScan(chunk.step, 2)
 
     def run(w, x):
-        values = {"w": w, "x": x, "_pending_rows_x": torch.zeros_like(x), "_pending_length": torch.tensor(0)}
+        values = _chunk_inputs(w, x, torch.zeros_like(x))
         return chunk.counted(plan, torch.tensor(1), values, complete=False).output
 
     compiled = torch.compile(run, backend="eager", fullgraph=True, dynamic=True)
@@ -1584,14 +1501,12 @@ def test_counted_chunk_clones_only_unique_expanded_coordinates():
 
 @pytest.mark.parametrize("backend", ("eager", "aot_eager"))
 def test_known_incomplete_chunk_compiles_for_separate_and_aliased_pages(backend):
-    from pllm.execution.scan_execution import PreparedScan
-
     chunk = ChunkUpdate(lambda w, x: (w + 1, x + w), 2, ("w", "x"))
     plan = PreparedScan(chunk.step, 2)
 
     def run(w, target):
         x = torch.zeros_like(w)
-        values = {"w": w, "x": x, "_pending_rows_x": x.clone(), "_pending_length": torch.tensor(0)}
+        values = _chunk_inputs(w, x, x.clone())
         return chunk.counted(plan, torch.tensor(1), values, {**values, "w": target}, complete=False).output
 
     compiled = torch.compile(run, backend=backend, fullgraph=True)
@@ -1604,8 +1519,6 @@ def test_known_incomplete_chunk_compiles_for_separate_and_aliased_pages(backend)
 
 @pytest.mark.parametrize("transposed", (True, False), ids=("transposed", "detached"))
 def test_incomplete_counted_chunk_compiles_with_carry_view(transposed):
-    from pllm.execution.scan_execution import PreparedScan
-
     def step(w, x):
         return w + 1, x @ w
 
@@ -1614,7 +1527,7 @@ def test_incomplete_counted_chunk_compiles_with_carry_view(transposed):
 
     def run(w, count):
         x = w.new_ones((1, 2))
-        values = {"w": w, "x": x, "_pending_rows_x": torch.zeros_like(x), "_pending_length": count.new_zeros(())}
+        values = _chunk_inputs(w, x, torch.zeros_like(x), length=count.new_zeros(()))
         target = w.T if transposed else w.detach()
         return chunk.counted(plan, count, values, {**values, "w": target}, complete=False).output
 
@@ -1649,21 +1562,11 @@ def test_capturing_an_implicit_carry_write_preserves_version():
 
 
 def test_fake_tracing_requires_completion_for_an_implicit_carry():
-    from pllm.execution.scan_execution import PreparedScan
-
-    def step(w, x):
-        return w.add_(1), x + w
-
-    chunk = ChunkUpdate(step, 2, ("w", "x"))
-    plan = PreparedScan(step, 2)
+    chunk = ChunkUpdate(_increment_carry, 2, ("w", "x"))
+    plan = PreparedScan(_increment_carry, 2)
 
     def run(w, count):
-        values = {
-            "w": w,
-            "x": w.new_ones((1, 1)),
-            "_pending_rows_x": w.new_zeros((1, 1)),
-            "_pending_length": count.new_zeros(()),
-        }
+        values = _chunk_inputs(w, w.new_ones((1, 1)), w.new_zeros((1, 1)), length=count.new_zeros(()))
         return chunk.counted(plan, count, values).trained_rows
 
     source = torch.ones(1)
@@ -1692,7 +1595,7 @@ def test_counted_scan_admission_includes_speculative_carry():
         prepare(step, carry, (rows,), 1, valid_rows=count, preserve_source=True)
 
     chunk = ChunkUpdate(step, 1, ("w", "x"))
-    values = {"w": carry, "x": rows, "_pending_rows_x": rows[:0], "_pending_length": torch.tensor(0)}
+    values = _chunk_inputs(carry, rows, rows[:0])
     with pytest.raises(ValueError, match="increase the scan execution budget"):
         limited.bind(chunk.prepare)(values)
     funded = ScanContext(TensorPolicy(False), 2, torch.device("cuda"), 16 << 20, blas_workspace_bytes=0)
@@ -1770,11 +1673,6 @@ def test_site_memory_one_keeps_count_on_device(device_name, grad_enabled):
 
 @pytest.mark.parametrize("layout", ("expanded", "transposed"))
 def test_decode_completion_publishes_strided_carry(device_name, layout):
-    from pllm.execution.cuda_stream import PinnedStaging
-    from pllm.execution.overlay_batch import DecodeOverlay
-    from pllm.execution.ptts.slot_pools import TailBounds
-    from pllm.execution.scan_execution import PreparedScan
-
     if device_name.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA required")
     math = (
@@ -1797,7 +1695,6 @@ def test_decode_completion_publishes_strided_carry(device_name, layout):
     pools[0][0].copy_(torch.arange(16, device=device_name).view(4, 4))
     pools[1][1].fill_(2)
     expected = pools[0][0].new_full((4, 4), 16) if layout == "expanded" else pools[0][0].T.clone()
-    from pllm.kernels.page_copy import copy_pages
 
     def publish(source, *args):
         assert source[0].is_contiguous()
@@ -1832,11 +1729,7 @@ def test_decode_readout_narrows_only_independent_rows(read):
 @pytest.mark.parametrize("dense", (False, True))
 def test_decode_graph_only_scans_completing_lanes(device_name, dense):
     """A fresh carry can inherit on one replay and be overwritten on the next."""
-    from pllm.execution.cuda_stream import PinnedStaging
-    from pllm.execution.overlay_batch import DecodeOverlay
-    from pllm.execution.ptts.slot_pools import TailBounds
     from pllm.execution.scan_analysis import DenseReadout
-    from pllm.execution.scan_execution import PreparedScan
     from pllm.execution.step_capture import capture_graph
 
     device = torch.device(device_name)
@@ -1972,7 +1865,6 @@ def test_decode_append_touches_only_prefix_and_stale_rows(device_name):
 def test_overlay_tile_clears_padded_counts_across_staging_rotation():
     """Shrinking active request counts across PinnedStaging rotation must not leak stale row counts into padding."""
     from pllm.execution.overlay_batch import OverlayTile
-    from pllm.workloads.gated_delta import GatedDeltaConfig, GatedDeltaWorkload
 
     q_target = Projection("q_proj", 0)
     facts = backend_facts(6, device="cpu", pages=6, memory_bytes=65536, max_rows=8, targets={q_target: (6, 6)})
@@ -2019,7 +1911,7 @@ def native_probe(tmp_path_factory):
         pytest.skip("needs the CUDA Torch workspace maps")
     with pytest.MonkeyPatch.context() as patcher:
         patcher.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path_factory.mktemp("conditional_extensions")))
-        yield load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+        yield _workspace_probe()
 
 
 def test_cleanup_worker_allows_normal_process_exit(native_probe):
@@ -2085,8 +1977,6 @@ def test_scoped_workspace_restores_only_live_eager_entries(native_probe):
 
 
 def test_captured_blas_only_prepares_compute():
-    from pllm.kernels.page_copy import copy_pages
-
     worker = Mock()
     scope = worker.workspaces.return_value
     values = torch.ones(2, 2)
@@ -2231,9 +2121,13 @@ def _wait_for_pool_release(pool, device):
         time.sleep(0.02)
 
 
+def _workspace_probe():
+    return load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+
+
 def _check_mid_body_blas_eviction(device):
     torch.backends.cuda.cublas_workspace_size(4 << 20)
-    probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+    probe = _workspace_probe()
     case = _BranchMatmul(1, device, probe=probe)
     torch._C._cuda_clearCublasWorkspaces()
     assert case.scratch and case.scratch <= case.worker_allocations().keys()
@@ -2246,7 +2140,7 @@ def _check_mid_body_blas_eviction(device):
 
 
 def _check_joined_stream_matmul(device):
-    probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+    probe = _workspace_probe()
     torch.backends.cuda.cublas_workspace_size(4 << 20)
     side = torch.cuda.Stream(device=device)
     pred = torch.ones((), dtype=torch.bool, device=device)
@@ -2376,7 +2270,7 @@ def _check_joined_stream_matmul(device):
 
 
 def _check_threaded_stream_matmul(device, *, per_thread=False):
-    probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+    probe = _workspace_probe()
     torch.backends.cuda.cublas_workspace_size(4 << 20)
     side = torch.cuda.Stream(device=device)
     handle = probe.per_thread_stream if per_thread else side.cuda_stream
@@ -2458,7 +2352,7 @@ def _live_workspace_addresses(device, pool=None):
 
 
 def _check_per_thread_matmul_warmed_inside_branch(device):
-    probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+    probe = _workspace_probe()
     torch.backends.cuda.cublas_workspace_size(4 << 20)
     worker, handle = probe.ThreadMatmul(), probe.per_thread_stream
     left, right = (torch.full((512, 512), n, device=device) for n in (2.0, 3.0))
@@ -2502,7 +2396,7 @@ def _check_per_thread_matmul_warmed_inside_branch(device):
 
 
 def _check_unrelated_per_thread_matmul(device):
-    probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+    probe = _workspace_probe()
     eager, joined = probe.ThreadMatmul(), probe.ThreadMatmul()
     side = torch.cuda.Stream(device=device)
     pred = torch.ones((), dtype=torch.bool, device=device)
@@ -2565,7 +2459,7 @@ def _check_unrelated_per_thread_matmul(device):
 
 
 def _check_threaded_copy(device):
-    probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+    probe = _workspace_probe()
     worker = probe.ThreadMatmul()
     side = torch.cuda.Stream(device=device)
     source = torch.arange(8, device=device)
@@ -2590,9 +2484,6 @@ def _check_threaded_copy(device):
 
 
 def _check_copy_only_decode_lanes(device):
-    from pllm.execution.overlay_batch import DecodeOverlay
-    from pllm.execution.ptts.slot_pools import TailBounds
-
     lanes = 32
     math = DenseUpdate(DenseUpdateConfig((TARGET,), chunk_size=3)).build(facts_for(device, torch.float32)).overlay_math
     pools = tuple(torch.zeros((2 * lanes, *shape), device=device) for shape in ((5, 7), (3, 7), (3, 5), ()))
@@ -2762,7 +2653,7 @@ def _check_branch_pool_reclamation(device):
 
 
 def _check_nested_stream_workspace_eviction(device):
-    probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+    probe = _workspace_probe()
     torch.backends.cuda.cublas_workspace_size(4 << 20)
     worker, side = probe.ThreadMatmul(), torch.cuda.Stream(device=device)
     pred = torch.ones((), dtype=torch.bool, device=device)
@@ -2782,7 +2673,7 @@ def _check_nested_stream_workspace_eviction(device):
 
 
 def _check_branch_matmul_with_other_pool(device):
-    probe = load_graph_extension(Path(__file__).with_name("conditional_workspace_probe.cpp"), "pllm_workspace_probe")
+    probe = _workspace_probe()
     torch.backends.cuda.cublas_workspace_size(4 << 20)
     pred = torch.ones((), dtype=torch.bool, device=device)
     left, right, out = (torch.ones((64, 64), device=device) for _ in range(3))

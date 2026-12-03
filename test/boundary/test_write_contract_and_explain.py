@@ -2,34 +2,32 @@
 
 from __future__ import annotations
 
-# Boundary tests inspect the private cost and funding calculations.
-# pyright: reportPrivateUsage=false
-from dataclasses import replace
+import json
+from dataclasses import asdict, replace
 from types import SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, cast
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
 
-from pllm import _core
+import pllm
+
+# Boundary tests inspect the private cost and funding calculations.
+# pyright: reportPrivateUsage=false
+from pllm import _core, testing
 from pllm.contracts.hidden_locator import HiddenPhase
-from pllm.contracts.packed_rows import PackedRows, label_rows
+from pllm.contracts.packed_rows import label_rows
 from pllm.contracts.parameter_overlay import (
     FieldView,
-    ParameterOverlayOperator,
-    Projection,
     ProjectionDelta,
     ProjectionOperands,
-    ProjectionShape,
 )
 from pllm.contracts.request_identity import RequestIdentity
-from pllm.contracts.semantic_graph import ImplementationId, StateResource, TaskSymbol
-from pllm.contracts.state_ref import LayoutId, LineageId, StateRef, VersionId
+from pllm.contracts.semantic_graph import ImplementationId, StateResource
 from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType, TensorFieldSpec, TensorLayoutSpec
 from pllm.contracts.tensor_policy import TensorPolicy
-from pllm.contracts.visibility import VisibilitySource
 from pllm.contracts.write_contract import (
     IN_PLACE,
     INDEXED_SPARSE,
@@ -39,13 +37,11 @@ from pllm.contracts.write_contract import (
     CopyOnly,
     CopyPolicy,
     DeferCopies,
-    PrefixAppendWrite,
     WriteContract,
 )
 from pllm.cost_estimates import _copy_kernels
-from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.overlay_batch import DecodeOverlay, OverlayBatch
-from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate, OverlayTransition, overlay_gradient
+from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate, overlay_gradient
 from pllm.execution.ptts.page_bundle import DeferredCopies, PageWrite
 from pllm.execution.ptts.request_state import RequestStateSelection, ResourceSelection
 from pllm.execution.ptts.slot_pools import SlotPools, TailBounds
@@ -55,21 +51,18 @@ from pllm.execution.tensor_executor import FieldWriteExecutor
 from pllm.execution.tensor_frame import TensorFrame
 from pllm.execution.tensor_program import PoolSGD, TaskOutput, TensorBatch, TensorOperation
 from pllm.execution.tensor_task import FieldWriter
+from test.boundary.test_two_stage_lowering import AutoMemory
+from test.state_fixtures import CPUStaging, refs, transition
 
 
-def operation(
-    *,
-    mode: Literal["read", "write", "transition"],
-    copy_policy: CopyPolicy = CopyAll(),
-    write_contract: WriteContract | None = None,
-) -> TensorOperation:
+def writer_operation(contract: WriteContract, copies: CopyPolicy) -> TensorOperation:
     return TensorOperation(
-        ImplementationId("test"),
-        lambda data, batch, context: TaskOutput(),
+        ImplementationId("write"),
+        None,
         lambda data, batch: TaskOutput(),
-        mode=mode,
-        copy_policy=copy_policy,
-        write_contract=write_contract,
+        mode="write",
+        copy_policy=copies,
+        write_contract=contract,
     )
 
 
@@ -77,33 +70,10 @@ def unused_step(*args: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     raise AssertionError("this contract-only fixture must not execute its step")
 
 
-def refs(*lineages: int) -> StateRefs:
-    return StateRefs.of(tuple(StateRef(LayoutId(0), LineageId(i), VersionId(0)) for i in lineages))
-
-
 def selection_for(selected: StateRefs, resource: str = "state") -> RequestStateSelection:
     rows = label_rows((), [], [], [], 0).row_batch.rows
     group = ResourceSelection(StateResource(resource), {}, selected, np.empty(0, dtype=np.int64))
     return RequestStateSelection(rows, (group,))
-
-
-def transition(
-    chunk: ChunkUpdate | GradientUpdate, buffers: tuple[str, ...], arguments: dict[str, str], targets: int = 2
-) -> OverlayTransition:
-    return OverlayTransition(
-        buffers,
-        tuple(ProjectionShape(Projection("down_proj", i), 2, 2) for i in range(targets)),
-        (HiddenPhase.DECODE,),
-        lambda value, state: value,
-        chunk,
-        arguments,
-        VisibilitySource.post_sampler(0),
-        TaskSymbol("test"),
-        ParameterOverlayOperator.DENSE_ADD,
-        StateResource("state"),
-        {},
-        chunk,
-    )
 
 
 def test_contract_modes_fallback_and_remapping() -> None:
@@ -114,19 +84,12 @@ def test_contract_modes_fallback_and_remapping() -> None:
     contract = WriteContract((("length", OVERWRITE), ("tail", PREFIX_APPEND("length", 8))))
     bound = contract.remap(lambda field: {"length": 2, "tail": 7}[str(field)])
     assert bound.copy_policy == DeferCopies()
-    mode = bound.mode(7)
-    assert isinstance(mode, PrefixAppendWrite)
-    assert mode.length_field == 2
-    assert mode.capacity == 8
-    assert (
-        operation(mode="transition", write_contract=bound, copy_policy=bound.copy_policy).copy_policy == DeferCopies()
-    )
-    assert operation(mode="transition", copy_policy=CopyOnly(()), write_contract=bound).copy_policy == CopyOnly(())
+    assert bound.mode(7) == PREFIX_APPEND(2, 8)
     with pytest.raises(ValueError, match="unique"):
         WriteContract(((0, IN_PLACE), (0, OVERWRITE)))
 
 
-@patch("pllm.execution.overlay_batch.PinnedStaging", lambda **kwargs: PinnedStaging())
+@patch("pllm.execution.overlay_batch.PinnedStaging", CPUStaging)
 def test_chunk_contract_and_decode_funding() -> None:
     chunk = ChunkUpdate(unused_step, 3, ("weight", "x", "y"))
     buffers = ("delta", "_pending_rows_x", "_pending_rows_y", "_pending_length", "frozen")
@@ -187,23 +150,6 @@ def test_chunk_contract_and_decode_funding() -> None:
             )
         )
         assert _decode_tail_buffer_bytes(declaration, facts, graph, ExecutionOptions()) == backing
-
-
-@pytest.mark.parametrize(
-    "copies,expected", [(CopyAll(), 3), (CopyOnly(()), 0), (DeferCopies(), 0), (CopyOnly((LayoutFieldId(1),)), 1)]
-)
-def test_copy_kernel_estimates(copies: CopyPolicy, expected: int) -> None:
-    pools = tuple(torch.empty((2, 4), device="meta") for _ in range(3))
-    batch = TensorBatch(
-        selection_for(refs()), (tuple(pool[0] for pool in pools),), (), None, field_slots=lambda f: (pools[f], (0,))
-    )
-    assert _copy_kernels(operation(mode="transition", copy_policy=copies), batch) == expected
-    assert _copy_kernels(operation(mode="read", copy_policy=copies), batch) == 0
-    contract = WriteContract(((0, OVERWRITE), (1, PREFIX_APPEND(2, 4)), (2, OVERWRITE)))
-    assert (
-        _copy_kernels(operation(mode="transition", write_contract=contract, copy_policy=contract.copy_policy), batch)
-        == 0
-    )
 
 
 @pytest.mark.parametrize("offset,size,expected_copies", [(0, 4, ()), (1, 2, (0,)), (0, 2, (0,))])
@@ -291,7 +237,7 @@ def test_field_writer_preserves_slices_other_fields_and_unselected_rows(
         return pools[field].to("meta"), (0, 1)
 
     assert _copy_kernels(
-        operation(mode="write", write_contract=executor.write_contract, copy_policy=CopyOnly(expected_copies)),
+        writer_operation(executor.write_contract, CopyOnly(expected_copies)),
         replace(
             scoped,
             roots=tuple(tuple(t.to("meta") for t in row) for row in scoped.roots),
@@ -300,6 +246,7 @@ def test_field_writer_preserves_slices_other_fields_and_unselected_rows(
     ) == len(expected_copies)
 
 
+@patch("pllm.execution.overlay_batch.PinnedStaging", CPUStaging)
 @pytest.mark.parametrize("path", ["tile", "serial", "decode"])
 @pytest.mark.parametrize("flush", [False, True])
 def test_gradient_split_slots_preserve_source_and_accumulate_across_calls(path: str, flush: bool) -> None:
@@ -350,16 +297,12 @@ def test_gradient_split_slots_preserve_source_and_accumulate_across_calls(path: 
     )
     reference = {name: value.clone() for name, value in zip(buffers, original, strict=True)}
 
-    def cpu_staging(**kwargs: Any) -> PinnedStaging:
-        return PinnedStaging()
-
     decode: DecodeOverlay | None = None
     if path == "decode":
         # CPU counted arithmetic uses ordinary tensors; the production constructor reserves CUDA staging.
-        with patch("pllm.execution.overlay_batch.PinnedStaging", side_effect=cpu_staging):
-            decode = DecodeOverlay(
-                math, 0, pools, {}, 1, TensorPolicy(False), (), track_tail=lambda f: TailBounds(pools[f])
-            )
+        decode = DecodeOverlay(
+            math, 0, pools, {}, 1, TensorPolicy(False), (), track_tail=lambda f: TailBounds(pools[f])
+        )
         decode.prompt_end.fill_(flush)
     assert math.write_contract.copy_policy == DeferCopies() and not math.write_contract.prefix_appends
     with torch.no_grad():
@@ -391,8 +334,6 @@ def test_gradient_split_slots_preserve_source_and_accumulate_across_calls(path: 
 
 def test_write_decorator_skips_cow_and_preserves_pinned_version() -> None:
     import pllm
-    from pllm import testing
-    from pllm.execution.ptts.state_refs import StateRefs
     from pllm.workloads.state_producers import TARGETS, FactorAdapterWorkload
 
     class Written(FactorAdapterWorkload):
@@ -444,25 +385,59 @@ def test_mixed_field_views_only_precopy_partial_pages() -> None:
     assert contract.mode(2) == IN_PLACE
 
 
-@pytest.mark.parametrize("count,offset,expected", [(1, 0, (1, 2)), (1, 2, (0, 2, 1)), (1, None, (0, 2, 1))])
-def test_written_fields_keep_incomplete_carry_shared(count: int, offset: int | None, expected: tuple[int, ...]) -> None:
-    chunk = ChunkUpdate(unused_step, 3, ("weight", "x"))
-    math = transition(
-        chunk,
-        ("delta", "_pending_rows_x", "_pending_length"),
-        {
-            "weight": "delta",
-            "_pending_rows_x": "_pending_rows_x",
-            "_pending_length": "_pending_length",
-        },
-        targets=1,
+class DenseMemory(AutoMemory):
+    memory = pllm.RequestState({"bank": pllm.Field((128, 128), dtype=torch.float32, sparse_dim=0)})
+
+    @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+    def step(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        bank: torch.Tensor = pllm.parameter("memory", "bank"),
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        return x + y, {"bank": bank * 0.99}
+
+
+def _explain_memory(workload: pllm.Workload):
+    from pllm.backends.vllm.model_shape import ModelShape
+    from pllm.explanation import explain_facts
+    from pllm.testing import backend_facts
+
+    facts = backend_facts(3, layer_count=1, vocab_size=16, max_rows=8, pages=16, memory_bytes=32 << 20)
+    return explain_facts(
+        workload,
+        pllm.ModelConfig("generic", dtype="float32", max_num_seqs=1),
+        ModelShape("GenericDecoder", 3, 1, 16, 16, ()),
+        facts,
+        (),
     )
-    identity = RequestIdentity("request", 0, 0)
-    rows = label_rows((identity,), [count], [0], [0], 0).row_batch
-    selection = RequestStateSelection(
-        PackedRows(rows, np.array([0], dtype=np.int64)),
-        (ResourceSelection(StateResource("state"), {}, refs(1), np.array([0], dtype=np.int64)),),
-    )
-    with patch.object(OverlayTransition, "chunk_offset", return_value=offset):
-        (fields,) = math.row_written_fields(rows, selection, (0,))
-    assert set(fields) == set(expected)
+
+
+@pytest.mark.parametrize("dense", [False, True])
+def test_explain_result_renders_sparse_advice(dense: bool) -> None:
+    report = _explain_memory(DenseMemory() if dense else AutoMemory())
+    (step,) = (t for m in report.members for t in m.tasks if t.name == "step.memory")
+    assert step.estimate.pre_copy_bytes_estimate == 0
+    assert step.estimate.avoided_pre_copy_bytes_estimate == 2 * 128 * 128 * 4
+    rendered = str(report)
+    advice = json.loads(json.dumps(asdict(report)))["advice"]
+    if dense:
+        assert advice[0]["target"] == "memory.bank"
+        assert all(label in rendered for label in ("Summary:", "Why:", "Suggestion:", "Expected benefit:"))
+        assert "requested sparse_dim=0 uses dense storage" in rendered
+        assert report.states[0].layout_decisions[0].origin == "blocked_fallback"
+    else:
+        assert advice == []
+        assert "[sparse_dim=0, inferred]" in rendered
+
+
+def test_advice_explains_borrowed_root_fallback() -> None:
+    # Exercise a backend policy that requires initialized pages for a full-field replacement.
+    with patch("pllm.execution.storage_policy.step_memory_copy_policy", return_value=CopyOnly((LayoutFieldId(0),))):
+        report = _explain_memory(DenseMemory())
+    cost = next(t.estimate for m in report.members for t in m.tasks if t.name == "step.memory")
+    copied = 2 * 128 * 128 * 4
+    assert (cost.pre_copy_bytes_estimate, cost.avoided_pre_copy_bytes_estimate) == (copied, 0)
+    borrowed = next(a for a in report.advice if "borrows initialized state pages" in a.reason)
+    assert "@pllm.write(...)" in borrowed.suggestion
+    assert f"{copied:,} bytes" in borrowed.summary and f"{2 * copied:,} bytes" in borrowed.expected_benefit

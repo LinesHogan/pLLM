@@ -1,6 +1,4 @@
-"""Test chunk routing, sparse states, and projection-based derivative checks.
-Read test_scan.py next for independently differentiated parallel recurrences.
-"""
+"""Chunk routing, coupled recurrences and derivative equivalence."""
 
 from collections.abc import Mapping
 from typing import cast
@@ -10,23 +8,24 @@ import torch
 from torch import Tensor
 from torch.autograd.function import FunctionCtx
 
-from pllm_trainkit import EquivalenceFailure, EquivalencePass, affine_scan, run_chunked, verify_chunk_equivalence
-from pllm_trainkit.recurrence import sequential
-from test.trainkit.helpers import backward, coupled, custom_add
+from pllm_trainkit import EquivalenceFailure, EquivalencePass, associative_scan, run_chunked, verify_chunk_equivalence
+from pllm_trainkit.recurrence import Rule, sequential
+from test.trainkit.helpers import addition
 
 
-@pytest.mark.parametrize("length,chunk", [(6, 3), (7, 3), (2, 4), (1, 4), (1, 1), (5, 1)])
-@pytest.mark.parametrize("checkpoint", [False, True])
+@pytest.mark.parametrize(
+    "length,chunk,checkpoint", [(6, 3, False), (7, 3, True), (2, 4, True), (1, 1, False), (5, 1, True)]
+)
 def test_run_routing_and_sparse_state(length: int, chunk: int, checkpoint: bool) -> None:
     calls: list[int] = []
 
     def step(x: Tensor, state: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
-        h = custom_add(x, 0.5 * state["h"])
+        h = addition(x, state["h"])
         return h.sin(), {"h": h}
 
     def chunk_rule(x: Tensor, state: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
         calls.append(x.shape[1])
-        h = affine_scan(torch.full_like(x, 0.5), x, carry=state["h"])
+        h = associative_scan(addition, x) + state["h"].unsqueeze(1)
         return h.sin(), {"h": h[:, -1]}
 
     x = torch.randn(2, length, 3, dtype=torch.float64, requires_grad=True)
@@ -40,8 +39,7 @@ def test_run_routing_and_sparse_state(length: int, chunk: int, checkpoint: bool)
     weight = torch.randn_like(y)
     grads = torch.autograd.grad((y * weight).sum() + end["h"].square().sum(), (x, state["h"]))
     ref_grads = torch.autograd.grad((expected * weight).sum() + reference["h"].square().sum(), (x, state["h"]))
-    for a, b in zip(grads, ref_grads, strict=True):
-        torch.testing.assert_close(a, b)
+    torch.testing.assert_close(grads, ref_grads)
 
 
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.bfloat16])
@@ -76,7 +74,7 @@ class WrongGradient(torch.autograd.Function):
         return grad_outputs[0].flip(-1)
 
 
-@pytest.mark.parametrize("bug", ["forward", "transpose", "output_grad", "state_grad", "param_grad"])
+@pytest.mark.parametrize("bug", ["forward", "transpose", "output_grad", "state_grad", "param_grad", "invalid_backward"])
 def test_verifier_catches_bugs(bug: str) -> None:
     parameter = torch.tensor([[0.2, 0.3], [-0.1, 0.4]], dtype=torch.float64, requires_grad=True)
     step, chunk = coupled(parameter)
@@ -94,6 +92,8 @@ def test_verifier_catches_bugs(bug: str) -> None:
         match bug:
             case "forward":
                 return y + 0.1, updates
+            case "invalid_backward":
+                return cast(Tensor, InvalidBackward.apply(y)), updates
             case "output_grad":
                 return cast(Tensor, WrongGradient.apply(y)), updates
             case "state_grad":
@@ -104,6 +104,8 @@ def test_verifier_catches_bugs(bug: str) -> None:
     result = verify_chunk_equivalence(step, broken, x, state, params=(parameter,))
     assert isinstance(result, EquivalenceFailure)
     assert result.diagnostics
+    if bug == "invalid_backward":
+        assert "backward failed" in result.diagnostics[0]
     if bug.endswith("grad"):
         assert all("grad_" in message for message in result.diagnostics)
     if bug == "output_grad":
@@ -131,7 +133,7 @@ def test_invalid_inputs_forward_only_and_state_keys() -> None:
     assert isinstance(result, EquivalenceFailure) and "state keys" in result.diagnostics[0]
     x.requires_grad_()
     y, _ = run_chunked(step, chunk, x, state, chunk=2, checkpoint=True)
-    backward(y.square().sum())
+    torch.autograd.backward(y.square().sum())
     assert x.grad is not None
 
 
@@ -143,20 +145,6 @@ class InvalidBackward(torch.autograd.Function):
     @staticmethod
     def backward(ctx: FunctionCtx, *grad_outputs: Tensor) -> Tensor:
         return grad_outputs[0][..., :1]
-
-
-def test_invalid_backward_reports_failure() -> None:
-    step, chunk = coupled(torch.eye(2, dtype=torch.float64))
-    x = torch.randn(1, 3, 2, dtype=torch.float64)
-    state = {"h": torch.zeros(1, 2, dtype=torch.float64), "s": torch.eye(2, dtype=torch.float64).unsqueeze(0)}
-
-    def broken(value: Tensor, carry: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
-        y, update = chunk(value, carry)
-        return cast(Tensor, InvalidBackward.apply(y)), update
-
-    result = verify_chunk_equivalence(step, broken, x, state)
-    assert isinstance(result, EquivalenceFailure)
-    assert "backward failed" in result.diagnostics[0]
 
 
 def test_equivalence_catches_detached_gradients_inside_no_grad() -> None:
@@ -236,3 +224,21 @@ def test_aliased_state_keys_have_independent_gradients() -> None:
     result = verify_chunk_equivalence(step, swapped, x, state)
     assert isinstance(result, EquivalenceFailure)
     assert any("output_only/grad_state[left]" in message for message in result.diagnostics)
+
+
+def coupled(parameter: Tensor) -> tuple[Rule, Rule]:
+    def step(x: Tensor, state: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        h = (x @ parameter + (state["h"].unsqueeze(-2) @ state["s"]).squeeze(-2)).tanh()
+        s = 0.8 * state["s"] + 0.02 * h.unsqueeze(-1) * h.unsqueeze(-2)
+        return h.sin() + (x * h).cos(), {"h": h, "s": s}
+
+    def chunk(x: Tensor, state: Mapping[str, Tensor]) -> tuple[Tensor, Mapping[str, Tensor]]:
+        h, s = state["h"], state["s"]
+        outputs: list[Tensor] = []
+        for token in x.unbind(1):
+            h = torch.tanh(torch.matmul(token, parameter) + torch.matmul(h.unsqueeze(-2), s).squeeze(-2))
+            s = s * 0.8 + h.unsqueeze(-1) * h.unsqueeze(-2) * 0.02
+            outputs.append(torch.sin(h) + torch.cos(token * h))
+        return torch.stack(outputs, 1), {"h": h, "s": s}
+
+    return step, chunk

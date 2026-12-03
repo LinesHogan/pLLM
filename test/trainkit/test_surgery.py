@@ -1,7 +1,6 @@
-"""Test reversible residual attachment and explicit checkpoint-safe layer execution.
-Read test_surgery_ops.py for custom ops, compilation, streams, and input validation.
-"""
+"""Residual attachment, checkpointed layer history and stream algebra."""
 
+from collections.abc import Callable
 from copy import deepcopy
 from typing import cast
 
@@ -9,8 +8,8 @@ import pytest
 import torch
 from torch import Tensor, nn
 
-from pllm_trainkit import ResidualWrapper, attach_residual, run_layers
-from test.trainkit.helpers import backward
+from pllm_trainkit import ResidualWrapper, attach_residual, collapse_streams, expand_streams, run_layers
+from test.trainkit.helpers import Add, addition, custom_add
 
 
 class Combine(nn.Module):
@@ -42,7 +41,7 @@ def test_attach_gradients_restore_and_registration() -> None:
         assert "0.combine.scale" in dict(model.named_parameters())
         y = cast(Tensor, model(x))
         torch.testing.assert_close(y, x + combine.scale * base(x))
-        backward(y.square().sum())
+        torch.autograd.backward(y.square().sum())
     assert model[0] is base
     assert x.grad is not None and combine.scale.grad is not None
     assert cast(nn.Linear, base).weight.grad is not None
@@ -79,8 +78,11 @@ def test_looped_history_checkpoint_exact_gradients_and_side_effects() -> None:
         states.append(value)
         if depth in (1, 4):
             ref_taps[depth] = value
-    backward(y.square().sum() + sum(t.square().sum() for t in taps.values()))
-    backward(states[-1].square().sum() + sum(t.square().sum() for t in ref_taps.values()))
+    assert taps.keys() == ref_taps.keys()
+    for depth, expected in ref_taps.items():
+        assert torch.equal(taps[depth], expected)
+    torch.autograd.backward(y.square().sum() + sum(t.square().sum() for t in taps.values()))
+    torch.autograd.backward(states[-1].square().sum() + sum(t.square().sum() for t in ref_taps.values()))
     assert events == list(range(len(order)))
     assert torch.equal(y, states[-1])
     assert x.grad is not None and ref_x.grad is not None
@@ -99,7 +101,7 @@ def test_tap_policies(checkpoint: bool) -> None:
     assert kept[0].requires_grad
     assert not detached[0].requires_grad
     torch.testing.assert_close(kept[0], detached[0])
-    backward(kept[0].sum())
+    torch.autograd.backward(kept[0].sum())
     assert layers[0].scale.grad is not None and layers[1].scale.grad is None
     assert y.requires_grad
 
@@ -112,5 +114,81 @@ def test_checkpoint_backward_after_attachment_scope() -> None:
     with attach_residual(model, combine, names=("0",)):
         y, _ = run_layers(list(model), x, checkpoint=True)
     assert model[0] is layer
-    backward(y.sum())
+    torch.autograd.backward(y.sum())
     assert combine.scale.grad is not None and layer.scale.grad is not None
+
+
+def test_arbitrary_combines() -> None:
+    for combine in (Add, custom_add, cast(Callable[[Tensor, Tensor], Tensor], addition)):
+        x = torch.randn(2, 3, requires_grad=True)
+        wrapper = ResidualWrapper(nn.Identity(), combine)
+        y = wrapper.forward(x)
+        assert torch.equal(y, x * 2)
+        torch.autograd.backward(y.sum())
+        assert x.grad is not None and torch.equal(x.grad, torch.full_like(x, 2))
+
+
+def test_compile_residual_and_history() -> None:
+    wrapper = ResidualWrapper(nn.Tanh(), custom_add)
+    compiled = torch.compile(wrapper, backend="eager", fullgraph=True)
+    x = torch.ones(3, requires_grad=True)
+    y = compiled(x)
+    torch.testing.assert_close(y, x + x.tanh())
+    torch.autograd.backward(y.sum())
+    assert x.grad is not None
+    layers = [Layer(), Layer()]
+
+    def execute(value: Tensor) -> Tensor:
+        result, taps = run_layers(layers, value, schedule=(0, 1, 0), lookahead=2, taps=(0,), checkpoint=True)
+        return result + taps[0]
+
+    compiled_layers = torch.compile(execute, backend="eager", fullgraph=True)
+    actual_x = torch.ones(3, dtype=torch.float64, requires_grad=True)
+    reference_x = actual_x.detach().clone().requires_grad_()
+    actual, expected = compiled_layers(actual_x), execute(reference_x)
+    assert torch.equal(actual, expected)
+    ga = torch.autograd.grad(actual.sum(), (actual_x, *(layer.scale for layer in layers)))
+    gb = torch.autograd.grad(expected.sum(), (reference_x, *(layer.scale for layer in layers)))
+    for a, b in zip(ga, gb, strict=True):
+        assert torch.equal(a, b)
+
+
+def test_expand_collapse_gradients() -> None:
+    x = torch.arange(24.0).reshape(2, 3, 4).requires_grad_()
+    streams = expand_streams(x, 3)
+    assert streams.shape == (2, 3, 3, 4)
+    assert streams.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()
+    assert torch.equal(collapse_streams(streams), x)
+    weights = torch.tensor([0.5, 1.0, 1.5], requires_grad=True)
+    collapsed = collapse_streams(streams, weights=weights)
+    assert torch.equal(collapsed, x * 3)
+    torch.autograd.backward(collapsed.sum())
+    assert x.grad is not None and torch.equal(x.grad, torch.full_like(x, 3))
+    assert weights.grad is not None and torch.equal(weights.grad, x.detach().sum().expand(3))
+    x.grad = None
+    torch.autograd.backward(collapse_streams(streams).sum())
+    assert x.grad is not None and torch.equal(x.grad, torch.ones_like(x))
+
+
+def test_empty_schedule_and_validation() -> None:
+    x = torch.ones(2)
+    y, taps = run_layers([], x)
+    assert y is x and taps == {}
+    with pytest.raises(ValueError, match="schedule"):
+        run_layers([Layer()], x, schedule=(1,))
+    with pytest.raises(ValueError, match="lookahead"):
+        run_layers([Layer()], x, lookahead=-1)
+    with pytest.raises(ValueError, match="tap"):
+        run_layers([Layer()], x, taps=(1,))
+    with pytest.raises(ValueError, match="positive"):
+        expand_streams(x, 0)
+    with pytest.raises(ValueError, match="stream axis"):
+        collapse_streams(x)
+    with pytest.raises(ValueError, match="weights"):
+        collapse_streams(torch.ones(2, 3), weights=torch.ones(3))
+    model = nn.Sequential(nn.Sequential(nn.Identity()))
+    for names in [(), ("missing",), ("0", "0.0")]:
+        with pytest.raises(ValueError):
+            with attach_residual(model, custom_add, names=names):
+                pass
+    assert isinstance(model[0], nn.Sequential)

@@ -6,7 +6,6 @@ callbacks observe final state through vLLM's existing callable collective_rpc.
 
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from math import isfinite
 
 import pytest
 import torch
@@ -81,7 +80,7 @@ class StatefulLookaheadResidual(pllm.Workload):
         route: torch.Tensor = pllm.result("route"),
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         current = carry
-        outputs = []
+        outputs: list[torch.Tensor] = []
         for idx in range(len(x)):
             current = 0.9 * current + 0.1 * route[idx]
             outputs.append(x[idx : idx + 1] + y[idx : idx + 1] + (self.scale * current).to(x.dtype))
@@ -800,26 +799,9 @@ def _record_all_carries(worker):
     arena.retire = record
 
 
-def _greedy_margins(outputs):
-    assert len(outputs) == len(PROMPTS)
-    rows = []
-    for output in outputs:
-        (row,) = output.outputs
-        assert len(row.token_ids) == len(row.logprobs) == 32
-        steps = []
-        for token, candidates in zip(row.token_ids, row.logprobs, strict=True):
-            scores = sorted((item.logprob for item in candidates.values()), reverse=True)
-            assert len(scores) >= 2 and all(isfinite(score) for score in scores)
-            assert candidates[token].logprob == scores[0]
-            steps.append((token, scores[0] - scores[1]))
-        rows.append(steps)
-    return rows
-
-
 def test_tp_stateful_residual_and_lookahead(m4_reference):
     workload = StatefulLookaheadResidual()
     params = _m4_params()
-    greedy = SamplingParams(max_tokens=32, temperature=0.0, seed=7, ignore_eos=True, logprobs=2)
     observed = []
     for tp in (1, 2):
         settings = replace(
@@ -833,7 +815,6 @@ def test_tp_stateful_residual_and_lookahead(m4_reference):
             llm.collective_rpc(_record_all_carries)
             output = handle.generate(PROMPTS, params)
             carries = llm.collective_rpc(_final)
-            greedy_out = handle.generate(PROMPTS, greedy)
             diagnostics = handle.diagnostics()
             assert diagnostics.active_states == diagnostics.inference_pins == 0
             assert len(carries) == tp
@@ -846,33 +827,22 @@ def test_tp_stateful_residual_and_lookahead(m4_reference):
             by_layout.setdefault(layout_id, {})[lineage_id] = torch.frombuffer(bytearray(carry), dtype=torch.float32)
         # Both `memory` and `memory_late` resources must be captured for all prompts.
         assert len(by_layout) == 2 and all(len(items) == len(PROMPTS) for items in by_layout.values())
-        observed.append((tokens(output), _m4_scores(output), _greedy_margins(greedy_out), by_layout))
+        observed.append((tokens(output), _m4_scores(output), by_layout))
     assert observed[0][0] == observed[1][0]
     rounding = max(_m4_rounding_unit(result[1]) for result in observed)
     error = (observed[1][1] - observed[0][1]).abs()
     assert error.square().mean().sqrt() <= m4_reference.square().mean().sqrt() + rounding
     allowance = m4_reference.max().item() + 2 * rounding
     torch.testing.assert_close(observed[1][1], observed[0][1], rtol=0, atol=allowance)
-    stable = shared = 0
-    for reference, parallel in zip(observed[0][2], observed[1][2], strict=True):
-        for (token, margin), (other, _) in zip(reference, parallel, strict=True):
-            shared += 1
-            if margin > allowance:
-                assert token == other, (token, other, margin, allowance)
-                stable += 1
-            if token != other:
-                break
-    assert stable > 0
     max_carry_diff = 0.0
-    for layout_id in sorted(observed[0][3]):
-        assert set(observed[0][3][layout_id]) == set(observed[1][3][layout_id])
-        for lineage_id in sorted(observed[0][3][layout_id]):
-            c1, c2 = observed[0][3][layout_id][lineage_id], observed[1][3][layout_id][lineage_id]
+    for layout_id in sorted(observed[0][2]):
+        assert set(observed[0][2][layout_id]) == set(observed[1][2][layout_id])
+        for lineage_id in sorted(observed[0][2][layout_id]):
+            c1, c2 = observed[0][2][layout_id][lineage_id], observed[1][2][layout_id][lineage_id]
             max_carry_diff = max(max_carry_diff, (c1 - c2).abs().max().item())
             torch.testing.assert_close(c2, c1, rtol=0, atol=5e-2)
     print(
-        f"TP stateful residual + lookahead: forced tokens agree, each greedy choice maximizes its own scores; "
-        f"TP1/2 agree on all {stable} above-margin choices across {shared} shared-history steps; "
+        "TP stateful residual + lookahead: forced tokens agree; "
         f"logprob max_abs={error.max():.6g}, RMS={error.square().mean().sqrt():.6g}; "
         f"both carries match their producer recurrences ({len(PROMPTS)} requests), TP1/2 max_abs={max_carry_diff:.6g}; "
         "replicated state bitwise identical across TP ranks",

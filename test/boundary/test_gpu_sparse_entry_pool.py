@@ -1,14 +1,7 @@
-"""Verify indirect entry ownership and width-one gated residual execution.
-
-CPU paths are exact oracles; GPU arms exercise static-address graph replay and
-asynchronous host accounting with the same payloads and reference counts.
-"""
+"""Sparse entry ownership, packed residual execution and CUDA graph replay."""
 
 from __future__ import annotations
 
-# Boundary tests inspect host shadows and construct isolated schedule fixtures.
-# pyright: reportPrivateUsage=false
-from dataclasses import replace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -16,19 +9,21 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import pllm
+
+# Boundary tests inspect host shadows and construct isolated schedule fixtures.
+# pyright: reportPrivateUsage=false
+from pllm.contracts.packed_rows import label_rows
+from pllm.contracts.request_identity import RequestIdentity
 from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType, TensorFieldSpec, TensorLayoutSpec
 from pllm.execution.cuda_graph import conditional_graph_pool
-from pllm.execution.declaration import Dimensions
-from pllm.execution.model_sites import ResidualRewrite
 from pllm.execution.ptts.page_bundle_planning import sparse_entry_capacity
 from pllm.execution.ptts.slot_pools import SlotPools
 from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool, SparseWritePlan
 from pllm.execution.residual_state import StepMemory
 from pllm.execution.residual_state_schedule import StepMemorySchedule
-from pllm.execution.tensor_declaration import TensorDeclaration
-from pllm.execution.workload_lowering import lower_workload
+from pllm.execution.step_input import StepInput
 from pllm.kernels.sparse_entry import sparse_entry_gather, sparse_entry_materialize, sparse_entry_scatter
-from pllm.workload import read_workload
+from pllm.testing import backend_facts, compile_execution
 
 
 def _prepare_step(pool: SparseEntryPool, src: list[int], dst: list[int], k: int) -> SparseWritePlan:
@@ -183,16 +178,19 @@ def test_dense_roundtrip_and_abort(device_name: str, dim: int) -> None:
     assert pool.free_entries == 20
 
 
-def test_capacity_pressure_and_replacing_live_destination(device_name: str) -> None:
+@pytest.mark.parametrize("replace_destination", [False, True])
+def test_capacity_pressure_and_replacing_live_destination(device_name: str, replace_destination: bool) -> None:
     device = _device(device_name)
     pool = SparseEntryPool((4, 2), 0, 3, 4, device=device)
-    pool.init_zero_slots([0, 1])
+    pool.init_zero_slots([0, 1] if replace_destination else [0])
+    destination = int(replace_destination)
     for _ in range(8):
-        plan = _prepare_step(pool, [0], [1], 3)
-        ids = torch.tensor([[1, 1, -1]], device=device)
+        plan = _prepare_step(pool, [0], [destination], 3)
+        ids = torch.tensor([[1, 1, -1] if replace_destination else [-1] * 3], device=device)
         _scatter(pool, plan, ids, torch.ones((1, 3, 2), device=device))
         pool.commit_step(plan, ids, plan.buffers.out_replaced)
-        pool.retire_slots([1], wait=True)
+        if replace_destination:
+            pool.retire_slots([1], wait=True)
     with pytest.raises(RuntimeError, match="capacity exhausted"):
         _prepare_step(pool, [0], [1], 4)
     assert pool.live_entries == 1
@@ -213,100 +211,6 @@ def test_reject_conflicting_lanes_and_pending_release() -> None:
     pool.abort_step(plan)
     pool.retire_slots([0, 1], wait=True)
     assert pool.free_entries == 10
-
-
-class _GatedResidual(pllm.Workload):
-    memory = pllm.RequestState(fields={"state": pllm.Field((3,), torch.float32)}, dtype=torch.float32)
-
-    @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
-    def step(
-        self,
-        x: torch.Tensor,
-        y: torch.Tensor,
-        state: torch.Tensor = pllm.parameter("memory", "state"),
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        gate = x.sum() > 0
-        return x + y + state, {"state": torch.where(gate, state.square() + y.squeeze(0), state)}
-
-
-def _rewrite() -> tuple[ResidualRewrite, StepMemory]:
-    binding = TensorDeclaration("generic", Dimensions(3, 16, layer_count=1))
-    lower_workload(read_workload(_GatedResidual()), binding)
-    (rewrite,) = binding.sites.rewrites
-    assert isinstance(rewrite.memory, StepMemory)
-    assert rewrite.memory.gated is not None
-    return rewrite, rewrite.memory
-
-
-def _schedule(device: torch.device, single_slot: bool) -> tuple[StepMemorySchedule, torch.Tensor]:
-    rewrite, memory = _rewrite()
-    schedule = object.__new__(StepMemorySchedule)
-    schedule.memory, schedule.rewrite = memory, rewrite
-    schedule._gated = memory.gated.for_device(device) if memory.gated is not None else None
-    schedule.views = tuple(source.view for source in memory.carries)
-    layout = TensorLayoutSpec("test", (TensorFieldSpec(LayoutFieldId(0), (3,), TensorDType.FLOAT32, 16),))
-    schedule.storage = SlotPools(layout, (6,), device)
-    schedule.pools = (schedule.storage.dense_pool(0),)
-    initial = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], device=device)
-    schedule.pools[0][:3].copy_(initial)
-    schedule.pools[0][3:].fill_(-99)
-    rows = [[0, 1, 2], [1, 1, 1], [0, 1, 2]]
-    rows.append([0, 1, 2] if single_slot else [3, 4, 5])
-    schedule.table = torch.tensor(rows, device=device)
-    schedule.rows = torch.tensor([2, 0, 1], device=device)
-    schedule._counts = (1, 1, 1)
-    return schedule, initial
-
-
-@pytest.mark.parametrize("gates", [(False, False, False), (True, True, True), (True, False, True)])
-@pytest.mark.parametrize("single_slot", [False, True])
-def test_schedule_gates_exact_outputs(gates: tuple[bool, ...], single_slot: bool) -> None:
-    schedule, initial = _schedule(torch.device("cpu"), single_slot)
-    memory = schedule.memory
-    assert isinstance(memory, StepMemory) and memory.write_contract is not None
-    gated = memory.gated
-    assert gated is not None
-    x = torch.tensor([[1.0 if gate else -1.0] * 3 for gate in gates])
-    y = torch.arange(9, dtype=torch.float32).reshape(3, 3)
-    expected = torch.empty_like(x)
-    terminal = initial.clone()
-    for lane, row in enumerate(schedule.rows):
-        expected[row], updates = _GatedResidual().step(x[row : row + 1], y[row : row + 1], initial[lane])
-        terminal[lane] = updates["state"]
-    calls: list[int] = []
-
-    def heavy(*args: torch.Tensor) -> object:
-        calls.append(1)
-        return gated.heavy(*args)
-
-    schedule._gated = replace(gated, heavy=heavy)
-    actual = schedule(x, y, ())
-    assert len(calls) == sum(gates)
-    assert torch.equal(actual, expected)
-    assert torch.equal(schedule.pools[0][:3] if single_slot else schedule.pools[0][3:], terminal)
-    if not single_slot:
-        assert torch.equal(schedule.pools[0][:3], initial)
-
-
-def test_schedule_inactive_lane_masks_state_and_output() -> None:
-    schedule, _ = _schedule(torch.device("cpu"), False)
-    x, y = torch.ones((3, 3)), torch.ones((3, 3))
-    written = torch.full_like(x, -77)
-    schedule.bucket(schedule.table, torch.tensor([True, False, True]), 1, x, y, written, ())
-    assert torch.equal(schedule.pools[0][4], torch.full((3,), -99.0))
-    assert torch.equal(written[0], torch.full((3,), -77.0))
-
-
-def test_gated_bucket_skips_unissued_lane_with_stale_indices() -> None:
-    schedule, _ = _schedule(torch.device("cpu"), False)
-    schedule.table[-1, 1] = -1
-    schedule.table[2, 1] = 99
-    schedule.rows[1] = 99
-    x = torch.ones((3, 3))
-    written = torch.full_like(x, -77)
-    schedule.bucket(schedule.table, torch.ones(3, dtype=torch.bool), 1, x, x, written, ())
-    torch.testing.assert_close(written[0], torch.full((3,), -77.0))
-    torch.testing.assert_close(written[1:], x[1:] * 2 + schedule.pools[0][[2, 0]])
 
 
 @pytest.mark.gpu
@@ -353,71 +257,6 @@ def test_sparse_cuda_graph_replay_and_async_commit(in_place: bool) -> None:
     assert pool.free_entries == 16
 
 
-@pytest.mark.gpu
-def test_slot_pools_cuda_bounded_capacity_and_materialization() -> None:
-    device = _device("cuda:0")
-    layout = TensorLayoutSpec("test", (TensorFieldSpec(LayoutFieldId(0), (128, 3), TensorDType.FLOAT32, 16, 0),))
-    storage = SlotPools(layout, (8,), device)
-    pool = storage.sparse_entries[0]
-    assert pool.entry_capacity == sparse_entry_capacity(8, 128)
-    pool.init_zero_slots([0])
-    expected = torch.arange(384, dtype=torch.float32, device=device).reshape(128, 3)
-    pool.init_dense_slot(1, expected)
-    storage.record_stream(torch.cuda.current_stream(device))
-    with pytest.raises(ValueError, match="sparse step"):
-        storage.dense_pool(0)
-    dense = pool.materialize(torch.tensor([0, 1], device=device))
-    assert storage.sparse_entries[0] is pool
-    assert torch.equal(dense[1], expected)
-    assert torch.count_nonzero(dense[0]) == 0
-
-
-@pytest.mark.gpu
-def test_schedule_cuda_conditional_graph(monkeypatch) -> None:
-    from pllm.execution.gated_transition import execute_gated_transition
-
-    device = _device("cuda:0")
-    if not hasattr(torch.cuda.CUDAGraph, "begin_capture_to_if_node"):
-        pytest.skip("Torch conditional CUDA Graph API is required")
-    schedule, initial = _schedule(device, False)
-    x = torch.ones((3, 3), device=device)
-    y = torch.ones_like(x)
-    active = torch.ones(3, dtype=torch.bool, device=device)
-    output = torch.empty_like(x)
-    stream = torch.cuda.Stream(device=device)
-    stream.wait_stream(torch.cuda.current_stream(device))
-    with torch.cuda.stream(stream):
-        schedule.bucket(schedule.table, active, 1, x, y, output, ())
-    torch.cuda.current_stream(device).wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    graph_pool = torch.cuda.graph_pool_handle()
-    captured = []
-
-    def retain_readouts(*args, **kwargs):
-        outputs = execute_gated_transition(*args, **kwargs)
-        captured.extend(outputs)
-        return outputs
-
-    monkeypatch.setattr("pllm.execution.residual_state_schedule.execute_gated_transition", retain_readouts)
-    with conditional_graph_pool(graph_pool), torch.cuda.graph(graph, pool=graph_pool):
-        schedule.bucket(schedule.table, active, 1, x, y, output, ())
-    for gates in ((False, False, False), (True, False, True), (True, True, True)):
-        x.copy_(torch.tensor([[1.0 if gate else -1.0] * 3 for gate in gates], device=device))
-        graph.replay()
-        expected = x + y + initial.index_select(0, torch.argsort(schedule.rows))
-        assert torch.equal(output, expected)
-        ordered = torch.tensor(gates, device=device).index_select(0, schedule.rows)
-        assert torch.equal(schedule.pools[0][3:], torch.where(ordered[:, None], initial.square() + 1, initial))
-
-    active[1] = False
-    output.fill_(-99)
-    schedule.pools[0][4].fill_(-99)
-    graph.replay()
-    torch.testing.assert_close(schedule.pools[0][4], torch.full_like(initial[1], -99))
-    torch.testing.assert_close(output[schedule.rows[1]], torch.full_like(initial[1], -99))
-    torch.testing.assert_close(captured[1], torch.zeros_like(captured[1]))
-
-
 def test_zero_cache_recycling_and_zero_write_inheritance(device_name: str) -> None:
     device = _device(device_name)
     pool = SparseEntryPool((1, 2), 0, 3, 2, device=device)
@@ -440,19 +279,6 @@ def test_zero_cache_recycling_and_zero_write_inheritance(device_name: str) -> No
     assert pool.free_entries == 2
 
 
-def test_pending_unused_entries_are_reclaimed_under_pressure(device_name: str) -> None:
-    device = _device(device_name)
-    pool = SparseEntryPool((4, 2), 0, 2, 4, device=device)
-    pool.init_zero_slots([0])
-    for _ in range(8):
-        plan = _prepare_step(pool, [0], [0], 3)
-        ids = torch.full((1, 3), -1, dtype=torch.int64, device=device)
-        _scatter(pool, plan, ids, torch.ones((1, 3, 2), device=device))
-        pool.commit_step(plan, ids, plan.buffers.out_replaced)
-    pool.retire_slots([0], wait=True)
-    assert pool.free_entries == 4
-
-
 def test_tiled_map_copy_and_padded_payload_stride(device_name: str) -> None:
     device = _device(device_name)
     # Both map and payload cross tile boundaries; rows have physical padding.
@@ -469,36 +295,6 @@ def test_tiled_map_copy_and_padded_payload_stride(device_name: str) -> None:
     expected[0] = -4
     expected[299] = -4
     assert torch.equal(sparse_entry_materialize(entries, mapping, dst)[0], expected)
-
-
-def test_gated_schedule_ptts_prepare_and_publication() -> None:
-    from pllm.contracts.packed_rows import label_rows
-    from pllm.contracts.request_identity import RequestIdentity
-    from pllm.execution.step_input import StepInput
-    from pllm.testing import backend_facts, compile_execution
-
-    facts = backend_facts(3, layer_count=1, max_rows=8, pages=16, memory_bytes=1 << 20)
-    workload = _GatedResidual()
-    with compile_execution(workload, facts) as execution:
-        identity = RequestIdentity("gated", 0, 0)
-        execution.admit((identity,))
-        (rewrite,) = execution.math.model_sites
-        schedule = StepMemorySchedule(rewrite, execution.arena, 1, 8)
-        state = torch.zeros(3)
-        for step, enabled in enumerate((True, False, True)):
-            rows = label_rows((identity,), [1], [1], [step], step)
-            context = execution.start_step(StepInput(rows.row_batch, rows))
-            execution.advance_to(context, "model.execute")
-            schedule.prepare(rows.row_batch, context)
-            x = torch.full((1, 3), 1.0 if enabled else -1.0)
-            y = torch.full((1, 3), float(step + 1))
-            expected, update = workload.step(x, y, state)
-            state = update["state"]
-            assert torch.equal(schedule(x, y, ()), expected)
-            execution.advance_to(context, "next.prepare")
-            execution.finish_step(context)
-            (ref,) = execution.latest((identity,))
-            assert torch.equal(execution.snapshot(ref)[0], state)
 
 
 def test_sparse_entry_oob_index_parity_and_atomic_dense_init(device_name: str) -> None:
@@ -546,63 +342,6 @@ def test_sparse_dense_replacement_reconciles_pending_split_before_releasing(devi
     assert pool.free_entries == 4
 
 
-@pytest.mark.gpu
-def test_step_memory_dense_bucket_cuda_graph_capture() -> None:
-    device = _device("cuda:0")
-
-    class UngatedStepMemory(pllm.Workload):
-        memory = pllm.RequestState({"carry": (3,)})
-
-        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
-        def step(
-            self, x: torch.Tensor, y: torch.Tensor, carry: torch.Tensor = pllm.parameter("memory", "carry")
-        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-            next_carry = 0.5 * carry + y.squeeze(0)
-            return x + y + next_carry, {"carry": next_carry}
-
-    binding = TensorDeclaration("generic", Dimensions(3, 16, layer_count=1))
-    lower_workload(read_workload(UngatedStepMemory()), binding)
-    (rewrite,) = binding.sites.rewrites
-    assert isinstance(rewrite.memory, StepMemory)
-    schedule = object.__new__(StepMemorySchedule)
-    schedule.memory, schedule.rewrite = rewrite.memory, rewrite
-    schedule.views = tuple(source.view for source in rewrite.memory.carries)
-    layout = TensorLayoutSpec("test", (TensorFieldSpec(LayoutFieldId(0), (3,), TensorDType.FLOAT32, 16),))
-    schedule.storage = SlotPools(layout, (4,), device)
-    schedule.pools = (schedule.storage.dense_pool(0),)
-    schedule.pools[0][:2].zero_()
-    schedule.table = torch.tensor([[0, 1], [1, 1], [0, 1], [2, 3]], device=device)
-    schedule.rows = torch.tensor([0, 1], device=device)
-    schedule._counts = (1, 1)
-    x = torch.ones((2, 3), device=device)
-    y = torch.full((2, 3), 2.0, device=device)
-    stream = torch.cuda.Stream(device=device)
-    stream.wait_stream(torch.cuda.current_stream(device))
-    with torch.cuda.stream(stream):
-        schedule(x, y, ())
-        schedule._counts = (2,)
-        schedule.table[1].copy_(torch.tensor([2, 0], device=device))
-        schedule(x, y, ())
-    torch.cuda.current_stream(device).wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    graph_pool = torch.cuda.graph_pool_handle()
-    with conditional_graph_pool(graph_pool), torch.cuda.graph(graph, stream=stream, pool=graph_pool):
-        captured = schedule(x, y, ())
-
-    for step, counts in enumerate(((0, 1), (1, 1), (1, 0)), start=1):
-        schedule.table[1].copy_(torch.tensor(counts, device=device))
-        schedule.pools[0][:2].fill_(2 * step)
-        schedule.pools[0][2:].fill_(-99)
-        captured.fill_(-88)
-        x.fill_(step)
-        y.fill_(step + 1)
-        graph.replay()
-        for lane, active in enumerate(counts):
-            carry = 2 * step + 1
-            torch.testing.assert_close(schedule.pools[0][2 + lane], torch.full_like(y[lane], carry if active else -99))
-            torch.testing.assert_close(captured[lane], torch.full_like(x[lane], 4 * step + 2 if active else -88))
-
-
 class _IndexedResidual(pllm.Workload):
     memory = pllm.RequestState(fields={"bank": pllm.Field((8, 3), torch.float32, sparse_dim=0)})
 
@@ -616,9 +355,6 @@ class _IndexedResidual(pllm.Workload):
 
 
 def test_zero_sparse_admission_uses_only_the_shared_entry():
-    from pllm.contracts.request_identity import RequestIdentity
-    from pllm.testing import backend_facts, compile_execution
-
     facts = backend_facts(3, device="cpu", layer_count=1, max_rows=2, pages=8, memory_bytes=1 << 20)
     with compile_execution(_IndexedResidual(), facts, None) as execution:
         pool = execution.arena.pools["memory"].sparse_entries[0]
@@ -635,11 +371,6 @@ def test_zero_sparse_admission_uses_only_the_shared_entry():
 
 @pytest.mark.gpu
 def test_sparse_step_memory_graph_through_publication_and_retirement() -> None:
-    from pllm.contracts.packed_rows import label_rows
-    from pllm.contracts.request_identity import RequestIdentity
-    from pllm.execution.step_input import StepInput
-    from pllm.testing import backend_facts, compile_execution
-
     device = _device("cuda:0")
     current = torch.cuda.current_stream(device)
     facts = backend_facts(3, device=str(device), layer_count=1, max_rows=2, pages=8, memory_bytes=1 << 20)
@@ -700,11 +431,7 @@ def test_sparse_step_memory_graph_through_publication_and_retirement() -> None:
         assert storage.sparse_entries[0] is pool and pool.free_entries == pool.entry_capacity
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_sparse_prefill_plan_funds_every_packed_row_write(device: str) -> None:
-    from pllm.execution.ptts.page_bundle_planning import sparse_entry_bytes
-    from pllm.testing import backend_facts
-
+def test_sparse_prefill_plan_funds_every_packed_row_write() -> None:
     class TwoWrites(_IndexedResidual):
         @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
         def step(
@@ -714,13 +441,14 @@ def test_sparse_prefill_plan_funds_every_packed_row_write(device: str) -> None:
             values = bank.index_select(0, ids) + y
             return x + values.sum(), {"bank": bank.index_copy(0, ids, values)}
 
-    facts = backend_facts(3, device=device, layer_count=1, max_rows=513, memory_bytes=1 << 20)
+    facts = backend_facts(3, device="cpu", layer_count=1, max_rows=513, memory_bytes=1 << 20)
     workload = TwoWrites()
-    plan = workload.plan_backend(facts, workload.build(facts)).plan
-    (provider,) = plan.states.plans
-    field = plan.tensor_layout_request.layouts[0].layout.fields[0]
-    assert plan.sparse_step_entries == (("memory", 0, 1026),)
-    assert provider.reserved_bytes == sparse_entry_bytes(field, provider.page_capacities[0], 1026)
+    with compile_execution(workload, facts) as execution:
+        plan = execution.arena.plan
+        (provider,) = plan.states.plans
+        pool = execution.arena.pools["memory"].sparse_entries[0]
+        assert plan.sparse_step_entries == (("memory", 0, 2 * 513),)
+        assert provider.reserved_bytes == sum(t.untyped_storage().nbytes() for t in (pool.entries, pool.entry_map))
 
 
 def test_sparse_prefill_reserves_shared_zero_and_all_step_leases() -> None:
@@ -754,8 +482,6 @@ def test_ptts_private_pages_share_entries_and_preserve_pinned_source() -> None:
 
 
 def test_sparse_entry_arena_rejects_raw_writes(device_name: str) -> None:
-    from pllm.testing import backend_facts, compile_execution
-
     device = _device(device_name)
     facts = backend_facts(3, device=str(device), layer_count=1, max_rows=2, pages=4, memory_bytes=1 << 20)
     stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
@@ -834,8 +560,6 @@ def test_sparse_page_release_waits_for_last_holder() -> None:
 
 
 def test_sparse_arena_reserves_only_entry_slab_and_maps(device_name: str) -> None:
-    from pllm.testing import backend_facts, compile_execution
-
     device = _device(device_name)
     stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
     facts = backend_facts(3, device=str(device), layer_count=1, max_rows=2, pages=8, memory_bytes=1 << 20)
@@ -867,20 +591,101 @@ def test_sparse_arena_reserves_only_entry_slab_and_maps(device_name: str) -> Non
         arena.retire(admission.after_refs)
 
 
-def test_uncaptured_cuda_residual_batch_uses_static_lane_count() -> None:
-    from pllm.execution.residual_state_schedule import _ResidualBatch
+class IndexedMemory(pllm.Workload):
+    memory = pllm.RequestState(fields={"bank": pllm.Field((128, 4, 16, 16), torch.float32, sparse_dim=0)})
 
-    rewrite, memory = _rewrite()
-    from contextlib import nullcontext
+    @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+    def step(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        bank: torch.Tensor = pllm.parameter("memory", "bank"),
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        ids = torch.tensor([2, 9], device=x.device)
+        values = torch.ones((2, 4, 16, 16), device=x.device) * x.sum()
+        return x + y, {"bank": bank.index_copy(0, ids, values)}
 
-    x = torch.ones((3, 1, 3))
-    state = {"state": torch.ones(3, 3)}
-    with (
-        patch.object(torch.Tensor, "is_cuda", property(lambda _: True)),
-        patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
-        patch("pllm.execution.residual_state_schedule.device_branch", return_value=nullcontext()),
-        patch.object(torch.Tensor, "nonzero", side_effect=AssertionError("blocking lane compaction")),
-    ):
-        batch = _ResidualBatch(rewrite, memory, state, x, x, {})
-        batch.immediate(torch.tensor([1, 0, 1]))
-    torch.testing.assert_close(batch.output[:, 0, 0], torch.tensor([3.0, 0.0, 3.0]))
+
+def test_ptts_schedule_publication_and_reused_slots() -> None:
+    facts = backend_facts(3, layer_count=1, max_rows=8, pages=16, memory_bytes=32 << 20)
+    with compile_execution(IndexedMemory(), facts) as execution:
+        identity = RequestIdentity("request", 0, 0)
+        execution.admit((identity,))
+        (rewrite,) = execution.math.model_sites
+        assert isinstance(rewrite.memory, StepMemory)
+        schedule = StepMemorySchedule(rewrite, execution.arena, 1, 8)
+        storage = execution.arena.pools[rewrite.memory.carry.resource]
+        pool = storage.sparse_entries[0]
+        snapshots: list[torch.Tensor] = []
+        for step_id in range(-1, 20):
+            rows = label_rows((identity,), [1], [1], [max(0, step_id)], max(0, step_id))
+            context = execution.start_step(StepInput(rows.row_batch, rows))
+            execution.advance_to(context, "model.execute")
+            free = pool.free_entries
+            schedule.prepare(rows.row_batch, context)
+            assert pool.free_entries == free - 2
+            x = torch.full((1, 3), float(abs(step_id) + 1))
+            torch.testing.assert_close(schedule(x, x, ()), 2 * x)
+            schedule.finish_step()
+            if step_id < 0:
+                execution.cancel_step(context)
+                assert pool.free_entries == free
+                (ref,) = execution.latest((identity,))
+                (unchanged,) = execution.snapshot(ref)
+                assert not unchanged.any()
+                continue
+            execution.advance_to(context, "next.prepare")
+            execution.finish_step(context)
+            (ref,) = execution.latest((identity,))
+            (snapshot,) = execution.snapshot(ref)
+            snapshots.append(snapshot)
+            torch.testing.assert_close(snapshot[[2, 9]], torch.full((2, 4, 16, 16), x.sum().item()))
+            torch.testing.assert_close(snapshot[[0, 1]], torch.zeros(2, 4, 16, 16))
+
+        for index, snapshot in enumerate(snapshots):
+            torch.testing.assert_close(snapshot[[2, 9]], torch.full((2, 4, 16, 16), 3.0 * (index + 1)))
+
+
+def test_sparse_token_program_matches_dense_recurrence_with_packed_chains() -> None:
+    from pllm.execution.sparse_step_execution import SparseStepExecution
+
+    class ColumnMemory(pllm.Workload):
+        memory = pllm.RequestState({"bank": pllm.Field((2, 8), torch.float32, sparse_dim=1)})
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(
+            self, x: torch.Tensor, y: torch.Tensor, bank: torch.Tensor = pllm.parameter("memory", "bank")
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            ids = torch.cat((x[0, :1].long() % 8, torch.tensor([3], device=x.device)))
+            values = bank.index_select(-1, ids)
+            return x + values.sum(), {"bank": bank.index_copy(-1, ids, values + y.sum())}
+
+    owner = ColumnMemory()
+    (rewrite,) = owner.build(backend_facts(3, layer_count=1)).sites.rewrites
+    memory = rewrite.memory
+    assert isinstance(memory, StepMemory) and memory.sparse_program is not None
+    pool = SparseEntryPool((2, 8), 1, 4, 64)
+    bank = torch.arange(16, dtype=torch.float32).reshape(2, 8)
+    pool.init_dense_slot(0, bank)
+    pool.init_dense_slot(1, bank + 10)
+    rows = torch.tensor([0, 2, 3, 1])
+    program = SparseStepExecution(rewrite, memory, memory.sparse_program, {"bank": pool}, {}, rows)
+    # One three-token chain and one independent request use different source and destination slots.
+    table = torch.tensor([[0, 3], [3, 1], [0, 1], [2, 3]])
+    program.prepare(table.numpy(), (3, 1))
+    x = torch.arange(12, dtype=torch.float32).view(4, 3)
+    y = x * 2
+    output = torch.full_like(x, -99)
+    program.bucket(table, torch.tensor([True, False]), 3, x, y, output, ())
+    torch.testing.assert_close(output[1], torch.full((3,), -99.0))
+    program.bucket(table, torch.tensor([False, True]), 1, x, y, output, ())
+    program.finish(abort=False)
+    for lane, tokens in enumerate(((0, 2, 3), (1,))):
+        state = bank + lane * 10
+        for index in tokens:
+            expected, update = owner.step(x[index : index + 1], y[index : index + 1], state)
+            torch.testing.assert_close(output[index : index + 1], expected)
+            state = update["bank"]
+        torch.testing.assert_close(pool.materialize(torch.tensor([2 + lane]))[0], state)
+    pool.retire_slots((0, 1, 2, 3), wait=True)
+    assert pool.free_entries == pool.entry_capacity

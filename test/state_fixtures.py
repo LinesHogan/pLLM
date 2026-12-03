@@ -5,6 +5,7 @@ from __future__ import annotations
 import weakref
 from dataclasses import dataclass, replace
 
+import numpy as np
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -12,13 +13,18 @@ from pllm import testing
 from pllm.config import ExecutionOptions
 from pllm.contracts.hidden_locator import HiddenPhase
 from pllm.contracts.packed_rows import PackedPhaseRow
-from pllm.contracts.parameter_overlay import Projection
+from pllm.contracts.parameter_overlay import ParameterOverlayOperator, Projection, ProjectionShape
 from pllm.contracts.request_identity import RequestIdentity, RequestKeyField
-from pllm.contracts.semantic_graph import AnchorId, SemanticState, StateResource, StateScope
+from pllm.contracts.semantic_graph import AnchorId, SemanticState, StateResource, StateScope, TaskSymbol
+from pllm.contracts.state_ref import LayoutId, LineageId, StateRef, VersionId
 from pllm.contracts.state_representation import StateRepresentationRequest
 from pllm.contracts.tensor_layout import LayoutFieldId, StateTensorLayout, TensorLayoutRequest
+from pllm.contracts.visibility import VisibilitySource
+from pllm.execution.cuda_stream import PinnedStaging
+from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate, OverlayTransition
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.page_bundle_planning import PageBundleProviderFacts
+from pllm.execution.ptts.slot_pools import Slots
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.scheduler import compile_state_schedule, intern_tensor_layouts
 from pllm.execution.state_execution import MathBinding
@@ -210,3 +216,46 @@ def assert_multistate_reclaimed(execution):
     assert execution.directory.active_count == execution.arena.active_states == 0
     assert execution.directory.inference_pin_count == 0
     assert usage.private_versions == usage.pinned_versions == usage.pending_receipts == 0
+
+
+class CPUStaging(PinnedStaging):
+    """Exercise decode tables on CPU without allocating a CUDA staging ring."""
+
+    def __init__(self, *, capacity: int = 0, slots: int = 0) -> None:
+        self.host = np.zeros(capacity, dtype=np.int64)
+
+    def take(self, size: int) -> Slots:
+        self.host = np.zeros(size, dtype=np.int64)
+        return self.host
+
+    def copy_to(self, destination: torch.Tensor) -> None:
+        destination.copy_(torch.tensor(self.host).reshape(destination.shape))
+
+
+def transition(
+    chunk: ChunkUpdate | GradientUpdate,
+    buffers: tuple[str, ...],
+    arguments: dict[str, str],
+    targets: int = 2,
+    *,
+    inputs: int = 2,
+    resource: str = "state",
+) -> OverlayTransition:
+    return OverlayTransition(
+        buffers,
+        tuple(ProjectionShape(Projection("down_proj", i), inputs, 2) for i in range(targets)),
+        (HiddenPhase.DECODE,),
+        lambda value, state: value,
+        chunk,
+        arguments,
+        VisibilitySource.post_sampler(0),
+        TaskSymbol("test"),
+        ParameterOverlayOperator.DENSE_ADD,
+        StateResource(resource),
+        {},
+        chunk,
+    )
+
+
+def refs(*lineages: int) -> StateRefs:
+    return StateRefs.of(tuple(StateRef(LayoutId(0), LineageId(i), VersionId(0)) for i in lineages))

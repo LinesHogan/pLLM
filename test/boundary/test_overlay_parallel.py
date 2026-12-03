@@ -7,10 +7,14 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from pllm.execution.overlay_parallel import _check_graphs
 
 
-def _check(update):
+def _check(update, *, replicated_target=False):
     graphs = []
     for width in (8, 4):
-        tensors = (torch.empty(3, width), torch.empty(5, width), torch.empty(5, width))
+        tensors = (
+            torch.empty(3, width),
+            torch.empty(5, width),
+            torch.empty(3, 5) if replicated_target else torch.empty(5, width),
+        )
         graph = make_fx(update, tracing_mode="fake")(*tensors).graph
         graph.eliminate_dead_code()
         graphs.append(tuple(graph.nodes))
@@ -118,3 +122,18 @@ def test_rejects_narrowing_partial_sum(source, result):
 
     with pytest.raises(ValueError, match="aten.sum"):
         _check(update)
+
+
+@pytest.mark.parametrize(
+    "readout,reason",
+    [
+        (lambda partial, target: partial.square(), "aten.pow"),
+        (lambda partial, target: partial * partial, "aten.mul"),
+        (lambda partial, target: target.float(), "replicated readout"),
+        (lambda partial, target: torch.div(partial, 3.0, rounding_mode="floor"), "aten.div"),
+        (lambda partial, target: torch.zeros_like(target).fill_(1.0), "replicated readout"),
+    ],
+)
+def test_row_parallel_chunk_readout_must_sum_across_ranks(readout, reason):
+    with pytest.raises(ValueError, match=reason):
+        _check(lambda x, w, target: (w, readout(x @ w.T, target)), replicated_target=True)

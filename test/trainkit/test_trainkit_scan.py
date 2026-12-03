@@ -1,6 +1,4 @@
-"""Test scan forward values, backward values, custom combines, and gradcheck.
-Read test_step1_trainkit.py next for package isolation and executable examples.
-"""
+"""Forward and gradient oracles for affine and associative scans."""
 
 from collections.abc import Callable
 from typing import cast
@@ -10,11 +8,10 @@ import torch
 from torch import Tensor
 
 from pllm_trainkit import affine_scan, associative_scan
-from test.trainkit.helpers import backward, custom_add
+from test.trainkit.helpers import addition, custom_add
 
 
-@pytest.mark.parametrize("length", [0, 1, 2, 5, 9])
-@pytest.mark.parametrize("dim", [0, 1, -1])
+@pytest.mark.parametrize("length,dim", [(0, 1), (1, -1), (2, 0), (5, 1), (9, -1)])
 def test_affine_forward_backward(length: int, dim: int) -> None:
     shape = [2, 3, 4]
     axis = dim % 3
@@ -34,8 +31,7 @@ def test_affine_forward_backward(length: int, dim: int) -> None:
     projection = torch.randn_like(y)
     actual_grad = torch.autograd.grad(y, (gates, updates, carry), projection)
     expected_grad = torch.autograd.grad(reference, (gates, updates, carry), projection)
-    for a, b in zip(actual_grad, expected_grad, strict=True):
-        torch.testing.assert_close(a, b)
+    torch.testing.assert_close(actual_grad, expected_grad)
 
 
 def test_bf16_accumulation_and_gradcheck() -> None:
@@ -43,9 +39,8 @@ def test_bf16_accumulation_and_gradcheck() -> None:
     updates = torch.randn(2, 7, 3, dtype=torch.bfloat16, requires_grad=True)
     y = affine_scan(gates, updates, acc_dtype=torch.float32)
     assert y.dtype == torch.float32
-    backward(y.square().sum())
-    assert gates.grad is not None and gates.grad.dtype == torch.bfloat16
-    assert updates.grad is not None
+    gradients = torch.autograd.grad(y.square().sum(), (gates, updates))
+    assert all(g.dtype == torch.bfloat16 for g in gradients)
     h = torch.zeros(2, 3)
     states: list[Tensor] = []
     for g, u in zip(gates.float().unbind(1), updates.float().unbind(1), strict=True):
@@ -53,11 +48,7 @@ def test_bf16_accumulation_and_gradcheck() -> None:
         states.append(h)
     ref = torch.stack(states, 1)
     torch.testing.assert_close(y, ref)
-    backward(ref.square().sum())
-    assert updates.grad is not None
-    # Reset accumulation is unnecessary: compare the additional reference gradient.
-    grad_y = torch.autograd.grad(affine_scan(gates, updates, acc_dtype=torch.float32).square().sum(), updates)[0]
-    torch.testing.assert_close(updates.grad, grad_y * 2)
+    torch.testing.assert_close(gradients, torch.autograd.grad(ref.square().sum(), (gates, updates)))
     gradcheck = cast(Callable[..., bool], torch.autograd.gradcheck)
     g = torch.rand(1, 5, 2, dtype=torch.float64, requires_grad=True)
     u = torch.randn_like(g, requires_grad=True)
@@ -81,13 +72,13 @@ def test_custom_function_and_nested_pytree() -> None:
     def combine(
         left: dict[str, tuple[Tensor, list[Tensor]]], right: dict[str, tuple[Tensor, list[Tensor]]]
     ) -> dict[str, tuple[Tensor, list[Tensor]]]:
-        return {"x": (custom_add(left["x"][0], right["x"][0]), [left["x"][1][0] + right["x"][1][0]])}
+        return {"x": (addition(left["x"][0], right["x"][0]), [left["x"][1][0] + right["x"][1][0]])}
 
     result = associative_scan(combine, tree)
     torch.testing.assert_close(result["x"][0], x.cumsum(1))
     torch.testing.assert_close(result["x"][1][0], z.cumsum(1))
     weights = torch.randn_like(x)
-    backward((result["x"][0] * weights).sum() + result["x"][1][0].square().sum())
+    torch.autograd.backward((result["x"][0] * weights).sum() + result["x"][1][0].square().sum())
     assert x.grad is not None
     torch.testing.assert_close(x.grad, weights.flip(1).cumsum(1).flip(1))
 

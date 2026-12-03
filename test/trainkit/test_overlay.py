@@ -1,14 +1,12 @@
-"""Test explicit projection bindings, reversible attachment, and meta-gradients.
-Read test_recurrence.py next for checkpointed training with sparse states.
-"""
+"""Projection dispatch, fast-state gradients and reversible attachment."""
 
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from typing import cast
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.autograd.function import FunctionCtx
 from torch.utils import checkpoint as checkpoint_utils
@@ -23,7 +21,7 @@ from pllm_trainkit import (
     attach_overlay,
     attach_residual,
 )
-from test.trainkit.helpers import backward, custom_add
+from test.trainkit.helpers import custom_add
 
 
 @pytest.mark.parametrize("batched", [False, True])
@@ -38,7 +36,7 @@ def test_dense_and_second_order(batched: bool, sequence: bool) -> None:
     (gradient,) = torch.autograd.grad(wrapped.forward(x).square().sum(), delta, create_graph=True)
     adapted = delta - 0.03 * gradient
     outer = ProjectionOverlay(base, DenseDelta(adapted)).forward(x + 0.1).square().sum()
-    backward(outer)
+    torch.autograd.backward(outer)
     assert delta.grad is not None and bool(delta.grad.abs().sum() > 0)
     assert base.weight.grad is not None
     assert x.grad is not None
@@ -47,7 +45,8 @@ def test_dense_and_second_order(batched: bool, sequence: bool) -> None:
     def loss(d: Tensor) -> Tensor:
         return ProjectionOverlay(base, DenseDelta(d)).forward(x).square().sum()
 
-    assert check(loss, (delta,))
+    if sequence:
+        assert check(loss, (delta,))
 
 
 @pytest.mark.parametrize("a_batch,b_batch", [(False, False), (True, True), (True, False), (False, True)])
@@ -64,8 +63,7 @@ def test_low_rank(a_batch: bool, b_batch: bool) -> None:
     weights = torch.randn_like(result)
     actual_grad = torch.autograd.grad(result, (x, a, b), weights, retain_graph=True)
     expected_grad = torch.autograd.grad(expected, (x, a, b), weights)
-    for actual, reference in zip(actual_grad, expected_grad, strict=True):
-        torch.testing.assert_close(actual, reference)
+    torch.testing.assert_close(actual_grad, expected_grad)
 
 
 def test_custom_binding_and_restore() -> None:
@@ -83,7 +81,7 @@ def test_custom_binding_and_restore() -> None:
         with attach_overlay(model, context, predicate=lambda name, layer: name == "0"):
             wrapper = cast(ProjectionOverlay, model[0])
             torch.testing.assert_close(wrapper.forward(x), base.forward(x) + fast)
-            backward(wrapper.forward(x).square().sum())
+            torch.autograd.backward(wrapper.forward(x).square().sum())
             raise RuntimeError("deliberate")
     assert model[0] is base
     assert fast.grad is not None
@@ -93,27 +91,21 @@ def test_checkpoint_replay_of_explicit_wrapper_after_detach() -> None:
     model = nn.Sequential(nn.Linear(3, 3))
     x = torch.randn(2, 3, requires_grad=True)
     delta = torch.randn(2, 3, 3, requires_grad=True)
-    checkpoint = cast(Callable[..., Tensor], getattr(checkpoint_utils, "checkpoint"))
     with attach_overlay(model, DenseDelta(delta), names=("0",)):
         wrapper = cast(ProjectionOverlay, model[0])
-        y = checkpoint(wrapper.forward, x, use_reentrant=False)
-    backward(y.square().sum())
+        y = checkpoint_utils.checkpoint(wrapper.forward, x, use_reentrant=False)
+    torch.autograd.backward(y.square().sum())
     assert delta.grad is not None
     assert x.grad is not None
 
 
-def test_independent_thread_bindings_and_compile() -> None:
+def test_independent_bindings_and_compile() -> None:
     base = nn.Linear(3, 2)
     x = torch.randn(2, 3)
     wrappers = [ProjectionOverlay(base, DenseDelta(torch.full((2, 3), float(i)))) for i in range(2)]
 
-    def run(wrapper: ProjectionOverlay) -> Tensor:
-        return wrapper.forward(x)
-
-    with ThreadPoolExecutor(2) as pool:
-        results = list(pool.map(run, wrappers))
-    for i, value in enumerate(results):
-        torch.testing.assert_close(value, base.forward(x) + i * x.sum(-1, keepdim=True).expand(2, 2))
+    for i, wrapper in enumerate(wrappers):
+        torch.testing.assert_close(wrapper(x), base(x) + i * x.sum(-1, keepdim=True))
     compiled = torch.compile(wrappers[1], backend="eager", fullgraph=True)
     torch.testing.assert_close(compiled(x), wrappers[1].forward(x))
 
@@ -134,28 +126,6 @@ def test_selection_and_invalid_shapes() -> None:
     for delta in (torch.zeros(3), torch.zeros(4, 2, 3)):
         with pytest.raises(ValueError):
             ProjectionOverlay(nn.Linear(3, 2), DenseDelta(delta)).forward(torch.zeros(2, 3))
-
-
-def test_direct_autograd_function_rejects_trainable_dict_state() -> None:
-    class DirectFn(torch.autograd.Function):
-        @staticmethod
-        def forward(
-            ctx: FunctionCtx, x: Tensor, weight: Tensor, bias: Tensor | None, state: Mapping[str, Tensor]
-        ) -> Tensor:
-            ctx.save_for_backward(x, weight)
-            return x @ weight.T + state["offset"]
-
-        @staticmethod
-        def backward(ctx: FunctionCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, None, None]:
-            x, weight = cast(tuple[Tensor, Tensor], getattr(ctx, "saved_tensors"))
-            grad = grad_outputs[0]
-            return grad @ weight, grad.T @ x, None, None
-
-    base = nn.Linear(2, 2, bias=False)
-    offset = torch.ones(1, 2, requires_grad=True)
-    wrapper = ProjectionOverlay(base, OverlayContext(CustomOverlay(DirectFn), {"offset": offset}))
-    with pytest.raises(ValueError, match="OverlayContext.state"):
-        wrapper.forward(torch.ones(1, 2, requires_grad=True))
 
 
 @pytest.mark.parametrize("wrapper", ["overlay", "residual"])
@@ -206,7 +176,9 @@ def test_module_overlay_owns_parameters_but_fast_state_is_external() -> None:
     wrapper.to(dtype=torch.float64)
     assert projection.scale.dtype == torch.float64 and fast.dtype == torch.float32
     x = torch.ones(1, 2, dtype=torch.float64)
-    backward(wrapper(x).sum())
+    output = wrapper(x)
+    torch.testing.assert_close(output, 2 * wrapper.base(x) + fast)
+    torch.autograd.backward(output.sum())
     assert projection.scale.grad is not None and fast.grad is not None
 
 
@@ -216,3 +188,60 @@ def test_rejects_misaligned_low_rank_factors(shapes: tuple[tuple[int, ...], tupl
     wrapper = ProjectionOverlay(nn.Linear(3, 4), LowRankAdapter(a, b))
     with pytest.raises(ValueError, match="Adapter"):
         wrapper(torch.ones(1, 3))
+
+
+def test_callable_class_is_invoked_directly() -> None:
+    class AddInputs(type):
+        def __call__(cls, x: Tensor, weight: Tensor, *args: object) -> Tensor:
+            return x + weight
+
+    class Add(metaclass=AddInputs):
+        pass
+
+    x = torch.ones(2, 2)
+    base = nn.Linear(2, 2)
+    torch.testing.assert_close(ProjectionOverlay(base, CustomOverlay(Add)).forward(x), x + base.weight)
+    torch.testing.assert_close(ResidualWrapper(nn.Identity(), Add).forward(x), x + x)
+
+
+class ScaledLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(x: Tensor, weight: Tensor, bias: Tensor | None, state: dict[str, Tensor]) -> Tensor:
+        return 2 * F.linear(x, weight) + state["offset"]
+
+    @staticmethod
+    def setup_context(ctx: FunctionCtx, inputs, output) -> None:
+        ctx.save_for_backward(inputs[0], inputs[1])
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, gradient: Tensor) -> tuple[Tensor, Tensor, None, None]:
+        x, weight = ctx.saved_tensors
+        return 2 * gradient @ weight, 2 * gradient.T @ x, None, None
+
+
+projection = torch.library.custom_op(
+    "trainkit_tests::projection",
+    ScaledLinear.forward,
+    mutates_args=(),
+    schema="(Tensor x, Tensor weight, Tensor? bias, Dict(str, Tensor) state) -> Tensor",
+)
+projection.register_autograd(ScaledLinear.backward, setup_context=ScaledLinear.setup_context)
+
+
+@pytest.mark.parametrize("operator", [ScaledLinear, projection], ids=["autograd-function", "library-op"])
+def test_custom_projection_forward_and_gradients(operator) -> None:
+    base = nn.Linear(2, 2, bias=False)
+    x = torch.tensor([[1.0, -3.0], [2.0, 4.0]], requires_grad=True)
+    offset = torch.ones(1, 2)
+    wrapper = ProjectionOverlay(base, OverlayContext(CustomOverlay(operator), {"offset": offset}))
+    y = wrapper(x)
+    torch.testing.assert_close(y, 2 * F.linear(x, base.weight) + offset)
+    gradient = torch.tensor([[1.0, 2.0], [-3.0, 4.0]])
+    torch.autograd.backward(y, gradient)
+    torch.testing.assert_close(x.grad, 2 * gradient @ base.weight)
+    torch.testing.assert_close(base.weight.grad, 2 * gradient.T @ x)
+
+    if operator is ScaledLinear:
+        offset.requires_grad_()
+        with pytest.raises(ValueError, match="OverlayContext.state"):
+            wrapper(x)

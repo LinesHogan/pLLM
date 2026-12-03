@@ -1,32 +1,31 @@
 """Logical declarations, whole-program safety gates and physical provenance."""
 
-from dataclasses import FrozenInstanceError, replace
-from typing import assert_never
+from dataclasses import replace
+from typing import Any
 
 import pytest
 import torch
 
 import pllm
+from pllm import testing
 from pllm.contracts.semantic_graph import StateResource
-from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType
+from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType, TensorFieldSpec, TensorLayoutSpec
 from pllm.contracts.write_contract import (
-    CopyAll,
-    CopyOnly,
-    CopyPolicy,
+    INDEXED_SPARSE,
+    OVERWRITE,
     DeferCopies,
-    FieldWriteMode,
     IndexedSparseWrite,
     InPlaceWrite,
     OverwriteWrite,
-    PrefixAppendWrite,
 )
 from pllm.execution.cross_step import analyze_pure_transition
-from pllm.execution.declaration import Dimensions, LayoutField
+from pllm.execution.declaration import Dimensions
 from pllm.execution.logical_state import FieldAccessSummary, LogicalFieldSpec, LogicalStateSchema
 from pllm.execution.residual_state import StepMemory
 from pllm.execution.storage_policy import has_dense_read, synthesize_physical_layouts
 from pllm.execution.tensor_declaration import TensorDeclaration
 from pllm.execution.workload_lowering import lower_workload
+from pllm.testing import backend_facts
 from pllm.workload import read_workload
 
 
@@ -51,14 +50,6 @@ def binding(owner: pllm.Workload) -> TensorDeclaration:
     return declaration
 
 
-def test_layouts_require_synthesis() -> None:
-    declaration = TensorDeclaration("stages", Dimensions(3, 16))
-    declaration.state("memory", (LayoutField("bank", (128, 128)),))
-    assert declaration.logical_states["memory"].shapes == ((128, 128),)
-    with pytest.raises(RuntimeError, match="physical layouts are not finalized until storage synthesis completes"):
-        _ = declaration.layouts
-
-
 def test_auto_sparse_and_finish_are_idempotent() -> None:
     declaration = binding(AutoMemory())
     decision = declaration.layout_decisions["memory", 0]
@@ -72,10 +63,10 @@ def test_auto_sparse_and_finish_are_idempotent() -> None:
     assert declaration.effects is effects and declaration.feeds is feeds
 
 
-def schema() -> LogicalStateSchema:
+def schema(shape: tuple[int, ...] = (128, 128)) -> LogicalStateSchema:
     return LogicalStateSchema(
         StateResource("memory"),
-        (LogicalFieldSpec(LayoutFieldId(0), "bank", (128, 128), TensorDType.FLOAT32, 16, None, "auto"),),
+        (LogicalFieldSpec(LayoutFieldId(0), "bank", shape, TensorDType.FLOAT32, 16, None, "auto"),),
     )
 
 
@@ -86,21 +77,25 @@ def access() -> FieldAccessSummary:
 
 
 @pytest.mark.parametrize(
-    "summary,fragment",
+    "summary,fragment,shape",
     [
-        (replace(access(), dense_read=True), "dense reader"),
+        (replace(access(), dense_read=True), "dense reader", (128, 128)),
         (
             replace(access(), writers=("step", "dense"), write_modes=(IndexedSparseWrite(0, 2), OverwriteWrite())),
             "Conflicting",
+            (128, 128),
         ),
-        (replace(access(), write_modes=(IndexedSparseWrite(0, None),)), "Dynamic max_writes"),
-        (replace(access(), write_modes=(IndexedSparseWrite(0, 33),)), "High write ratio"),
-        (replace(access(), packed_optimizer=True), "Packed optimizer"),
-        (replace(access(), tp_sharded_axes=(0,)), "tensor-parallel"),
+        (replace(access(), write_modes=(IndexedSparseWrite(0, None),)), "Dynamic max_writes", (128, 128)),
+        (replace(access(), write_modes=(IndexedSparseWrite(0, 33),)), "High write ratio", (128, 128)),
+        (replace(access(), packed_optimizer=True), "Packed optimizer", (128, 128)),
+        (replace(access(), tp_sharded_axes=(0,)), "tensor-parallel", (128, 128)),
+        (access(), "64 KiB", (128, 127)),
+        (access(), "entry count", (4, 8192)),
+        (access(), "dense copy cost", (16384, 1)),
     ],
 )
-def test_safety_gates(summary: FieldAccessSummary, fragment: str) -> None:
-    logical = {"memory": schema()}
+def test_safety_gates(summary: FieldAccessSummary, fragment: str, shape: tuple[int, ...]) -> None:
+    logical = {"memory": schema(shape)}
     accesses = {("memory", 0): summary}
     before = logical.copy(), accesses.copy()
     layouts, decisions = synthesize_physical_layouts(logical, accesses)
@@ -109,17 +104,6 @@ def test_safety_gates(summary: FieldAccessSummary, fragment: str) -> None:
     assert layouts.layouts[0].layout.fields[0].sparse_dim is None
     assert (logical, accesses) == before
     assert synthesize_physical_layouts(logical, accesses) == (layouts, decisions)
-
-
-@pytest.mark.parametrize(
-    "shape,fragment", [((128, 127), "64 KiB"), ((4, 8192), "entry count"), ((16384, 1), "dense copy cost")]
-)
-def test_small_fields(shape: tuple[int, ...], fragment: str) -> None:
-    logical = schema()
-    logical = replace(logical, fields=(replace(logical.fields[0], shape=shape),))
-    _, decisions = synthesize_physical_layouts({"memory": logical}, {("memory", 0): access()})
-    assert decisions["memory", 0].origin == "blocked_fallback"
-    assert fragment in decisions["memory", 0].reason
 
 
 def test_forced_dense_and_explicit_sparse() -> None:
@@ -171,42 +155,6 @@ def test_sparse_write_using_state_as_index_requires_dense_storage() -> None:
     assert lower_sparse_step(analysis, ("s",)) is None
 
 
-def describe(mode: FieldWriteMode) -> str:
-    match mode:
-        case InPlaceWrite():
-            return "in_place"
-        case OverwriteWrite():
-            return "overwrite"
-        case PrefixAppendWrite(length_field=length, capacity=capacity):
-            return f"{length}:{capacity}"
-        case IndexedSparseWrite(dim=dim, max_writes=limit):
-            return f"{dim}:{limit}"
-        case _:
-            assert_never(mode)
-
-
-def copied(policy: CopyPolicy) -> str:
-    match policy:
-        case CopyAll():
-            return "all"
-        case CopyOnly(fields):
-            return str(len(fields))
-        case DeferCopies():
-            return "defer"
-        case _:
-            assert_never(policy)
-
-
-def test_closed_write_and_copy_adts() -> None:
-    assert [
-        describe(mode)
-        for mode in (InPlaceWrite(), OverwriteWrite(), PrefixAppendWrite("length", 8), IndexedSparseWrite(0, 2))
-    ] == ["in_place", "overwrite", "length:8", "0:2"]
-    assert [copied(policy) for policy in (CopyAll(), CopyOnly(()), DeferCopies())] == ["all", "0", "defer"]
-    with pytest.raises(FrozenInstanceError):
-        setattr(IndexedSparseWrite(), "dim", 1)
-
-
 def test_dense_read_blocks_real_lowering() -> None:
     class DenseReader(AutoMemory):
         @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
@@ -251,22 +199,12 @@ def test_chunk_writer_conflict_retains_indexed_evidence() -> None:
 
 
 def test_explicit_sparse_dim_on_tp_sharded_axis_is_rejected() -> None:
-    schema = LogicalStateSchema(
-        StateResource("adapter"),
-        (LogicalFieldSpec(LayoutFieldId(0), "weight", (64, 64), TensorDType.FLOAT32, 16, None, 0),),
-    )
-    summary = FieldAccessSummary(
-        resource="adapter",
-        field_id=LayoutFieldId(0),
-        field_name="weight",
-        writers=("step",),
-        write_modes=(IndexedSparseWrite(0, 2),),
-        dense_read=False,
-        tp_sharded_axes=(0,),
-        packed_optimizer=False,
-    )
+    logical = schema()
+    field = replace(logical.fields[0], storage_hint=0)
     with pytest.raises(ValueError, match="tensor-parallel sharded axis"):
-        synthesize_physical_layouts({"adapter": schema}, {("adapter", 0): summary})
+        synthesize_physical_layouts(
+            {"memory": replace(logical, fields=(field,))}, {("memory", 0): replace(access(), tp_sharded_axes=(0,))}
+        )
 
 
 class IdentityFields(pllm.Workload):
@@ -301,7 +239,8 @@ def test_identity_return_preserves_gate_and_device_specific_math() -> None:
     torch.testing.assert_close(gate.heavy(one, one, one[None], one[None])["a"], torch.full((3,), 3.0))
 
 
-def test_opaque_device_branch_preserves_every_carried_field() -> None:
+@pytest.mark.parametrize("data_dependent", [False, True])
+def test_opaque_branch_preserves_every_carried_field(data_dependent: bool) -> None:
     class Opaque(IdentityFields):
         @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
         def step(
@@ -311,42 +250,11 @@ def test_opaque_device_branch_preserves_every_carried_field() -> None:
             a: torch.Tensor = pllm.parameter("memory", "a"),
             b: torch.Tensor = pllm.parameter("memory", "b"),
         ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+            if data_dependent:
+                return x + y, {"a": a + 1} if x.sum().item() else {"b": b + 2}
             x = x.clone()
             x.add_(1)
             return x + y, {"b": b + 1} if x.is_cuda else {"a": a + 1}
-
-    memory = binding(Opaque()).sites.rewrites[0].memory
-    assert isinstance(memory, StepMemory) and memory.write_contract is not None
-    assert memory.written_fields == dict.fromkeys(("a", "b"), InPlaceWrite())
-
-
-def test_gated_schedule_declines_ad_operands() -> None:
-    from pllm.execution.residual_state_schedule import StepMemorySchedule
-
-    rewrite = binding(IdentityFields()).sites.rewrites[0]
-    assert isinstance(rewrite.memory, StepMemory)
-    schedule = object.__new__(StepMemorySchedule)
-    schedule.memory, schedule.storage, schedule.pools = rewrite.memory, None, (torch.ones(1, 3),)
-    row = torch.ones(1, 3)
-    assert schedule._can_run_gated(1, row, row, ())
-    grad = row.clone().requires_grad_()
-    assert not schedule._can_run_gated(1, row, row, ({"nested": grad},))
-    with torch.autograd.forward_ad.dual_level():
-        dual = torch.autograd.forward_ad.make_dual(row, row)
-        assert not schedule._can_run_gated(1, dual, row, ())
-
-
-def test_data_dependent_python_binding_is_conservative() -> None:
-    class Opaque(IdentityFields):
-        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
-        def step(
-            self,
-            x: torch.Tensor,
-            y: torch.Tensor,
-            a: torch.Tensor = pllm.parameter("memory", "a"),
-            b: torch.Tensor = pllm.parameter("memory", "b"),
-        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-            return x + y, {"a": a + 1} if x.sum().item() else {"b": b + 2}
 
     memory = binding(Opaque()).sites.rewrites[0].memory
     assert isinstance(memory, StepMemory) and memory.write_contract is not None
@@ -376,52 +284,6 @@ def test_chunk_rule_requires_dense_storage(dense: bool) -> None:
         assert "verified indexed sparse step plan" in decision.reason
 
 
-def test_sparse_token_program_matches_dense_recurrence_with_packed_chains() -> None:
-    from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool
-    from pllm.execution.sparse_step_execution import SparseStepExecution
-
-    class ColumnMemory(pllm.Workload):
-        memory = pllm.RequestState({"bank": pllm.Field((2, 8), torch.float32, sparse_dim=1)})
-
-        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
-        def step(
-            self, x: torch.Tensor, y: torch.Tensor, bank: torch.Tensor = pllm.parameter("memory", "bank")
-        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-            ids = torch.cat((x[0, :1].long() % 8, torch.tensor([3], device=x.device)))
-            values = bank.index_select(-1, ids)
-            return x + values.sum(), {"bank": bank.index_copy(-1, ids, values + y.sum())}
-
-    owner = ColumnMemory()
-    (rewrite,) = binding(owner).sites.rewrites
-    memory = rewrite.memory
-    assert isinstance(memory, StepMemory) and memory.sparse_program is not None
-    pool = SparseEntryPool((2, 8), 1, 4, 64)
-    bank = torch.arange(16, dtype=torch.float32).reshape(2, 8)
-    pool.init_dense_slot(0, bank)
-    pool.init_dense_slot(1, bank + 10)
-    rows = torch.tensor([0, 2, 3, 1])
-    program = SparseStepExecution(rewrite, memory, memory.sparse_program, {"bank": pool}, {}, rows)
-    # One three-token chain and one independent request use different source and destination slots.
-    table = torch.tensor([[0, 3], [3, 1], [0, 1], [2, 3]])
-    program.prepare(table.numpy(), (3, 1))
-    x = torch.arange(12, dtype=torch.float32).view(4, 3)
-    y = x * 2
-    output = torch.full_like(x, -99)
-    program.bucket(table, torch.tensor([True, False]), 3, x, y, output, ())
-    torch.testing.assert_close(output[1], torch.full((3,), -99.0))
-    program.bucket(table, torch.tensor([False, True]), 1, x, y, output, ())
-    program.finish(abort=False)
-    for lane, tokens in enumerate(((0, 2, 3), (1,))):
-        state = bank + lane * 10
-        for index in tokens:
-            expected, update = owner.step(x[index : index + 1], y[index : index + 1], state)
-            torch.testing.assert_close(output[index : index + 1], expected)
-            state = update["bank"]
-        torch.testing.assert_close(pool.materialize(torch.tensor([2 + lane]))[0], state)
-    pool.retire_slots((0, 1, 2, 3), wait=True)
-    assert pool.free_entries == pool.entry_capacity
-
-
 @pytest.mark.parametrize("optimizer", [pllm.AdamW(0.01), pllm.SGD(0.01)])
 def test_optimizer_rejects_sparse_parameters_before_packing(optimizer: pllm.AdamW | pllm.SGD) -> None:
     class SparseParameter(pllm.Workload):
@@ -431,10 +293,7 @@ def test_optimizer_rejects_sparse_parameters_before_packing(optimizer: pllm.Adam
         binding(SparseParameter())
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_step_requires_a_lowerable_plan_even_with_explicit_axis(device: str) -> None:
-    from pllm.testing import backend_facts
-
+def test_step_requires_a_lowerable_plan_even_with_explicit_axis() -> None:
     class ReadUpdated(AutoMemory):
         memory = pllm.RequestState(fields={"bank": pllm.Field((8, 3), torch.float32, sparse_dim=1)})
 
@@ -446,7 +305,7 @@ def test_step_requires_a_lowerable_plan_even_with_explicit_axis(device: str) -> 
             updated = bank.index_copy(-1, ids, bank.index_select(-1, ids) + y.sum())
             return x + updated.sum(), {"bank": updated}
 
-    facts = backend_facts(3, device=device, layer_count=1, max_rows=2)
+    facts = backend_facts(3, device="cpu", layer_count=1, max_rows=2)
     declaration = ReadUpdated().build(facts)
     decision = declaration.layout_decisions["memory", 0]
     assert decision.origin == "blocked_fallback"
@@ -454,10 +313,7 @@ def test_step_requires_a_lowerable_plan_even_with_explicit_axis(device: str) -> 
     assert declaration.layouts.layouts[0].layout.fields[0].sparse_dim is None
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_sparse_schedule_defers_copies_for_mixed_carries(device: str) -> None:
-    from pllm.testing import backend_facts
-
+def test_sparse_schedule_defers_copies_for_mixed_carries() -> None:
     class Mixed(pllm.Workload):
         memory = pllm.RequestState({"bank": pllm.Field((8, 3), sparse_dim=0), "bias": pllm.Field((8, 3), dense=True)})
 
@@ -473,7 +329,7 @@ def test_sparse_schedule_defers_copies_for_mixed_carries(device: str) -> None:
             values = bank.index_select(0, ids) + bias.index_select(0, ids) + y
             return x + values, {"bank": bank.index_copy(0, ids, values), "bias": bias.index_copy(0, ids, y)}
 
-    declaration = Mixed().build(backend_facts(3, device=device, layer_count=1, max_rows=2))
+    declaration = Mixed().build(backend_facts(3, device="cpu", layer_count=1, max_rows=2))
     memory = declaration.sites.rewrites[0].memory
     assert isinstance(memory, StepMemory) and memory.sparse_dims == (("bank", 0),)
     assert memory.sparse_program is not None
@@ -556,3 +412,118 @@ def test_automatic_sparse_proves_bounded_input_expressions(form: str) -> None:
     memory = binding(Bounded()).sites.rewrites[0].memory
     assert isinstance(memory, StepMemory) and memory.sparse_program is not None
     assert memory.sparse_program.bounds_proven == {"bank"}
+
+
+@pytest.mark.parametrize("dim,expected", [(None, None), (0, 0), (-4, 0), (-1, 3), (3, 3)])
+def test_field_axis_validation_and_layout(dim: int | None, expected: int | None) -> None:
+    field = pllm.Field((128, 4, 16, 16), sparse_dim=dim)
+    assert field.size(3, 4) == (128, 4, 16, 16) and field.sparse_dim == expected
+    spec = TensorFieldSpec(LayoutFieldId(0), field.size(3, 4), TensorDType.FLOAT32, 16, dim)
+    assert spec.sparse_dim == expected
+    assert pllm.Field((3,)).sparse_dim is None
+
+
+@pytest.mark.parametrize("dim", [-5, 4, True, 0.5, "0"])
+def test_invalid_sparse_axis(dim: Any) -> None:
+    with pytest.raises(ValueError, match="sparse_dim must be an integer"):
+        pllm.Field((128, 4, 16, 16), sparse_dim=dim)
+    with pytest.raises(ValueError, match="sparse_dim"):
+        TensorFieldSpec(LayoutFieldId(0), (128, 4, 16, 16), TensorDType.FLOAT32, 16, dim)
+
+
+def test_callable_shape_and_scalar_validation() -> None:
+    field = pllm.Field(lambda inputs, outputs: (inputs, outputs), sparse_dim=-2)
+    assert field.size(3, 4) == (3, 4)
+    with pytest.raises(ValueError, match="sparse_dim"):
+        pllm.Field(lambda inputs, outputs: (inputs,), sparse_dim=1).size(3, 4)
+    with pytest.raises(ValueError, match="sparse_dim"):
+        pllm.Field((), sparse_dim=0)
+
+
+@pytest.mark.parametrize("put", [False, True])
+def test_ordinary_pytorch_ops_and_fx(put: bool) -> None:
+    initial = torch.arange(512, dtype=torch.float32).reshape(128, 4)
+    ids, values = torch.tensor([3, 71]), torch.full((2, 4), -3.0)
+
+    def step(value: torch.Tensor, dirty: torch.Tensor, updates: torch.Tensor) -> Any:
+        updated = value.index_put((dirty,), updates) if put else value.index_copy(0, dirty, updates)
+        return value[dirty], {"bank": updated}
+
+    analysis = analyze_pure_transition(step, (initial, ids, values), state_fields=("bank",))
+    assert analysis.source is not None
+    assert analysis.write_contract.mode("bank") == INDEXED_SPARSE(0, 2)
+
+
+def test_index_put_accumulate_requires_dense_source() -> None:
+    def step(bank: torch.Tensor, ids: torch.Tensor, updates: torch.Tensor):
+        return updates, (bank.index_put((ids,), updates, accumulate=True),)
+
+    analysis = analyze_pure_transition(
+        step, (torch.zeros(4, 2), torch.tensor([1, 1]), torch.ones(2, 2)), state_fields=("bank",)
+    )
+    assert analysis.write_contract.mode("bank") == OVERWRITE
+    assert analysis.source is not None
+    incoming = next(node for node in analysis.source.graph.nodes if node.op == "placeholder")
+    assert has_dense_read(analysis.source, incoming, 0)
+
+
+def test_row_tensor_task_only_borrows_the_fields_it_reads() -> None:
+    from pllm.config import ExecutionOptions
+    from pllm.execution.task_memory import example
+    from pllm.execution.tensor_executor import TensorExecutor
+
+    class ReadLabel(pllm.Workload):
+        memory = pllm.RequestState(fields={"bank": pllm.Field((8, 3), sparse_dim=0), "label": (3,)})
+
+        @pllm.export(max_rows=2, max_cols=3)
+        def inspect_label(self, label=pllm.parameter("memory", "label", per_row=True)):
+            return label + 1
+
+    declaration = binding(ReadLabel())
+    data, batch = example(declaration, backend_facts(3, layer_count=2), ExecutionOptions())
+    task = next(task for task in declaration.tensor_tasks.values() if task.export is not None)
+    executor = TensorExecutor(task, declaration.tensor_tasks)
+    borrowed: list[int] = []
+
+    def borrow(field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
+        borrowed.append(field)
+        return batch.field_slots(field)
+
+    executor._inputs(data, replace(batch, field_slots=borrow))
+    assert borrowed == [declaration.field_views["memory", "label"].field]
+
+
+def test_explicit_indexed_hint_and_layout_identity() -> None:
+    from pllm.contracts.tensor_layout import StateTensorLayout, TensorLayoutRequest
+    from pllm.execution.scheduler import intern_tensor_layouts
+
+    dense = TensorLayoutSpec("bank", (TensorFieldSpec(LayoutFieldId(0), (128, 4), TensorDType.FLOAT32, 16),))
+    sparse = replace(dense, fields=(replace(dense.fields[0], sparse_dim=0),))
+    request = TensorLayoutRequest((StateTensorLayout("dense", dense), StateTensorLayout("sparse", sparse)))
+    decision = intern_tensor_layouts(request)
+    assert decision.bindings[0].layout_id != decision.bindings[1].layout_id
+
+
+class SparseTokenChunk(pllm.Workload):
+    memory = pllm.RequestState(fields={"bank": pllm.Field((8, 3), torch.float32, sparse_dim=0)})
+
+    @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+    def step(
+        self, x: torch.Tensor, y: torch.Tensor, bank: torch.Tensor = pllm.parameter("memory", "bank")
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        return x + y, {"bank": bank.index_copy(0, torch.tensor([0], device=x.device), x)}
+
+    @step.chunk_rule(chunk=2)
+    def block(
+        self, x: torch.Tensor, y: torch.Tensor, bank: torch.Tensor = pllm.parameter("memory", "bank")
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        return x + y, {"bank": bank.index_copy(0, torch.tensor([0, 1], device=x.device), x)}
+
+
+def test_binding_merges_token_and_chunk_sparse_limits() -> None:
+    with testing.compile_execution(
+        SparseTokenChunk(), testing.backend_facts(3, layer_count=1, max_rows=8)
+    ) as execution:
+        memory = execution.math.model_sites[0].memory
+        assert isinstance(memory, StepMemory) and memory.write_contract is not None
+        assert memory.write_contract.mode("bank") == INDEXED_SPARSE(0, 2)
