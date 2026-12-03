@@ -9,7 +9,7 @@ import pytest
 import torch
 from torch import Tensor, nn
 
-from pllm_trainkit import Detached, KeepGrad, LayerTap, ResidualWrapper, attach_residual, run_layers
+from pllm_trainkit import ResidualWrapper, attach_residual, run_layers
 from test.trainkit.helpers import backward
 
 
@@ -69,9 +69,7 @@ def test_looped_history_checkpoint_exact_gradients_and_side_effects() -> None:
     def on_step(depth: int, value: Tensor) -> None:
         events.append(depth)
 
-    y, taps = run_layers(
-        layers, x, schedule=order, lookahead=2, checkpoint=True, taps=(LayerTap(1), LayerTap(4)), on_step=on_step
-    )
+    y, taps = run_layers(layers, x, schedule=order, lookahead=2, checkpoint=True, taps=(1, 4), on_step=on_step)
     # Independent reference retains every h_l and selects h_(l-2) explicitly.
     states = [ref_x]
     ref_taps: dict[int, Tensor] = {}
@@ -96,8 +94,8 @@ def test_looped_history_checkpoint_exact_gradients_and_side_effects() -> None:
 def test_tap_policies(checkpoint: bool) -> None:
     x = torch.ones(3, dtype=torch.float64, requires_grad=True)
     layers = [Layer(), Layer()]
-    y, kept = run_layers(layers, x, taps=(LayerTap(0),), tap_policy=KeepGrad(), checkpoint=checkpoint)
-    _, detached = run_layers(layers, x, taps=(LayerTap(0),), tap_policy=Detached(), checkpoint=checkpoint)
+    y, kept = run_layers(layers, x, taps=(0,), detach_taps=False, checkpoint=checkpoint)
+    _, detached = run_layers(layers, x, taps=(0,), detach_taps=True, checkpoint=checkpoint)
     assert kept[0].requires_grad
     assert not detached[0].requires_grad
     torch.testing.assert_close(kept[0], detached[0])

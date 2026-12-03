@@ -9,7 +9,7 @@ import pytest
 import torch
 from torch import Tensor, nn
 
-from pllm_trainkit import LayerTap, ResidualWrapper, attach_residual, collapse_streams, expand_streams, run_layers
+from pllm_trainkit import ResidualWrapper, attach_residual, collapse_streams, expand_streams, run_layers
 from test.trainkit.helpers import Add, backward, custom_add
 from test.trainkit.test_custom_ops import addition
 from test.trainkit.test_surgery import Layer
@@ -37,7 +37,7 @@ def test_compile_residual_and_history() -> None:
     layers = [Layer(), Layer()]
 
     def execute(value: Tensor) -> Tensor:
-        result, taps = run_layers(layers, value, schedule=(0, 1, 0), lookahead=2, taps=(LayerTap(0),), checkpoint=True)
+        result, taps = run_layers(layers, value, schedule=(0, 1, 0), lookahead=2, taps=(0,), checkpoint=True)
         return result + taps[0]
 
     compiled_layers = compile_fn(execute, backend="eager", fullgraph=True)
@@ -77,7 +77,7 @@ def test_empty_schedule_and_validation() -> None:
     with pytest.raises(ValueError, match="lookahead"):
         run_layers([Layer()], x, lookahead=-1)
     with pytest.raises(ValueError, match="tap"):
-        run_layers([Layer()], x, taps=(LayerTap(1),))
+        run_layers([Layer()], x, taps=(1,))
     with pytest.raises(ValueError, match="positive"):
         expand_streams(x, 0)
     with pytest.raises(ValueError, match="stream axis"):

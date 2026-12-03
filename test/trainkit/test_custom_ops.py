@@ -10,6 +10,7 @@ from torch import Tensor, nn
 from torch.autograd.function import FunctionCtx
 
 from pllm_trainkit import CustomOverlay, OverlayContext, ProjectionOverlay, associative_scan, run_chunked
+from pllm_trainkit.surgery import ResidualWrapper
 from test.trainkit.helpers import backward
 
 
@@ -31,6 +32,20 @@ class Projection(torch.autograd.Function):
 class CustomModule(nn.Module):
     def forward(self, x: Tensor, weight: Tensor, bias: Tensor | None, state: Mapping[str, Tensor]) -> Tensor:
         return x @ weight.T + state["offset"]
+
+
+def test_callable_class_is_invoked_directly() -> None:
+    class AddInputs(type):
+        def __call__(cls, x: Tensor, weight: Tensor, *args: object) -> Tensor:
+            return x + weight
+
+    class Add(metaclass=AddInputs):
+        pass
+
+    x = torch.ones(2, 2)
+    base = nn.Linear(2, 2)
+    torch.testing.assert_close(ProjectionOverlay(base, CustomOverlay(Add)).forward(x), x + base.weight)
+    torch.testing.assert_close(ResidualWrapper(nn.Identity(), Add).forward(x), x + x)
 
 
 def test_function_class_and_module() -> None:

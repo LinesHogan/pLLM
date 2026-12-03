@@ -9,7 +9,7 @@ import torch
 from torch import Tensor
 from torch.autograd.function import FunctionCtx
 
-from pllm_trainkit._rules import Rule
+from pllm_trainkit.recurrence import Rule
 
 
 class BackwardTensor(Protocol):

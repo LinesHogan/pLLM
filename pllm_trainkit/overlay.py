@@ -1,11 +1,7 @@
-"""Own reversible linear projection wrappers with explicit, immutable bindings.
-Read recurrence.py next for checkpointed training loops using these projections.
-"""
+"""Reversible linear projection wrappers with explicit, immutable bindings."""
 
-from __future__ import annotations
-
-from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Protocol, TypeAlias, cast
@@ -13,7 +9,7 @@ from typing import Protocol, TypeAlias, cast
 import torch
 from torch import Tensor, nn
 
-from pllm_trainkit._attachment import selected_slots
+from pllm_trainkit._attachment import attach_slots
 
 
 class OverlayFunction(Protocol):
@@ -40,10 +36,12 @@ class CustomOverlay:
     is_function_class: bool
 
     def __init__(self, fn: OverlayFunction | type[torch.autograd.Function]) -> None:
-        is_cls = isinstance(fn, type)
-        callable_fn = cast(OverlayFunction, getattr(fn, "apply")) if is_cls else fn
-        object.__setattr__(self, "fn", callable_fn)
-        object.__setattr__(self, "is_function_class", is_cls)
+        if isinstance(fn, type) and issubclass(fn, torch.autograd.Function):
+            object.__setattr__(self, "fn", fn.apply)  # pyright: ignore[reportUnknownMemberType]
+            object.__setattr__(self, "is_function_class", True)
+        else:
+            object.__setattr__(self, "fn", fn)
+            object.__setattr__(self, "is_function_class", False)
 
 
 OverlayMode: TypeAlias = DenseDelta | LowRankAdapter | CustomOverlay
@@ -82,8 +80,7 @@ class ProjectionOverlay(nn.Module):
     def __init__(self, base: nn.Linear, context: OverlayContext | OverlayMode) -> None:
         super().__init__()
         self.base = base
-        self.context = context if isinstance(context, OverlayContext) else OverlayContext(context, {})
-
+        self.context = context if isinstance(context, OverlayContext) else OverlayContext(context)
         mode = self.context.mode
         self.custom_projection = mode.fn if isinstance(mode, CustomOverlay) else None
 
@@ -116,27 +113,24 @@ class ProjectionOverlay(nn.Module):
                 return self.custom_projection(x, self.base.weight, self.base.bias, dict(self.context.state))
 
 
-@contextmanager
 def attach_overlay(
     model: nn.Module,
     context: OverlayContext | OverlayMode,
     *,
     names: tuple[str, ...] = (),
     predicate: Callable[[str, nn.Linear], bool] | None = None,
-) -> Generator[nn.Module, None, None]:
+) -> AbstractContextManager[nn.Module]:
     """Select exact paths or leaf names, or a predicate; restore even on failure.
 
     Structural attachment needs exclusive access to this model. Keep this scope
     around backward when checkpointing a callable that looks modules up on model.
     Separate ProjectionOverlay instances provide concurrent explicit bindings.
     """
-    replacements = selected_slots(model, nn.Linear, names, predicate)
-    if not replacements:
-        raise ValueError("No linear projections matched")
-    try:
-        for parent, name, base in replacements:
-            setattr(parent, name, ProjectionOverlay(base, context))
-        yield model
-    finally:
-        for parent, name, base in reversed(replacements):
-            setattr(parent, name, base)
+    return attach_slots(
+        model,
+        nn.Linear,
+        names,
+        predicate,
+        lambda base: ProjectionOverlay(base, context),
+        "No linear projections matched",
+    )

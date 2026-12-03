@@ -10,7 +10,7 @@ from torch import Tensor, nn
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from pllm_trainkit import LayerTap, attach_residual, run_layers
+from pllm_trainkit import attach_residual, run_layers
 
 
 class Layer(nn.Module):
@@ -32,9 +32,7 @@ x = torch.randn(2, 3, 4, generator=gen, requires_grad=True)
 layers = nn.ModuleList([Layer() for _ in range(4)])
 scale = nn.Parameter(torch.tensor(0.2))
 with attach_residual(layers, combine, names=("branch",)):
-    y, taps = run_layers(
-        list(layers), x, schedule=(0, 1, 2, 1, 2, 3), lookahead=2, taps=(LayerTap(2),), checkpoint=True
-    )
+    y, taps = run_layers(list(layers), x, schedule=(0, 1, 2, 1, 2, 3), lookahead=2, taps=(2,), checkpoint=True)
     loss = y.square().mean() + taps[2].square().mean()
     torch.autograd.backward(loss)
 assert x.grad is not None and scale.grad is not None

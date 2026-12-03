@@ -11,7 +11,7 @@ from torch import Tensor
 from torch.autograd.function import FunctionCtx
 
 from pllm_trainkit import EquivalenceFailure, EquivalencePass, affine_scan, run_chunked, verify_chunk_equivalence
-from pllm_trainkit._rules import sequential
+from pllm_trainkit.recurrence import sequential
 from test.trainkit.helpers import backward, coupled, custom_add
 
 

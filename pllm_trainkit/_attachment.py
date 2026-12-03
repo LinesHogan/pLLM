@@ -1,6 +1,7 @@
 """Resolve path selections to physical module slots for temporary training wrappers."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from typing import TypeVar, cast
 
 from torch import nn
@@ -42,3 +43,26 @@ def selected_slots(
     if disjoint and any(path.startswith(ancestor + ".") for path in selected for ancestor in selected):
         raise ValueError("Residual targets must not contain one another")
     return replacements
+
+
+@contextmanager
+def attach_slots(
+    model: nn.Module,
+    kind: type[ModuleT],
+    names: tuple[str, ...],
+    predicate: Callable[[str, ModuleT], bool] | None,
+    wrap: Callable[[ModuleT], nn.Module],
+    empty_message: str,
+    *,
+    disjoint: bool = False,
+) -> Generator[nn.Module, None, None]:
+    replacements = selected_slots(model, kind, names, predicate, disjoint=disjoint)
+    if not replacements:
+        raise ValueError(empty_message)
+    try:
+        for parent, name, base in replacements:
+            setattr(parent, name, wrap(base))
+        yield model
+    finally:
+        for parent, name, base in reversed(replacements):
+            setattr(parent, name, base)

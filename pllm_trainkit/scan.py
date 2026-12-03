@@ -1,16 +1,24 @@
-"""Own differentiable inclusive parallel scans over tensor PyTrees.
-Read examples/05_differentiable_scan.py next for accumulation and custom combines.
-"""
+"""Differentiable inclusive parallel scans over tensor PyTrees."""
 
 from collections.abc import Callable
-from typing import TypeVar
+from typing import TypeVar, cast
 
 import torch
 from torch import Tensor
-
-from pllm_trainkit._tree import flatten, rebuild
+from torch.utils import _pytree
 
 T = TypeVar("T")
+_flatten = cast(Callable[[object], tuple[list[object], _pytree.TreeSpec]], _pytree.tree_flatten)
+_unflatten = cast(Callable[[list[Tensor], _pytree.TreeSpec], object], _pytree.tree_unflatten)
+
+
+def _tensor_leaves(tree: object) -> tuple[list[Tensor], _pytree.TreeSpec]:
+    leaves, spec = _flatten(tree)
+    if not all(isinstance(leaf, Tensor) for leaf in leaves):
+        raise TypeError("Scan PyTrees must contain only Tensor leaves")
+    if not leaves:
+        raise ValueError("Scan requires at least one Tensor leaf")
+    return cast(list[Tensor], leaves), spec
 
 
 def associative_scan(combine: Callable[[T, T], T], elems: T, *, dim: int = 1) -> T:
@@ -20,7 +28,11 @@ def associative_scan(combine: Callable[[T, T], T], elems: T, *, dim: int = 1) ->
     and operate independently across the scan dimension. Leaves can differ in rank.
     Floating-point reassociation may differ from a sequential evaluation.
     """
-    leaves, spec = flatten(elems)
+    leaves, spec = _tensor_leaves(elems)
+
+    def rebuild(values: list[Tensor]) -> T:
+        return cast(T, _unflatten(values, spec))
+
     axes: list[int] = []
     for leaf in leaves:
         if not -leaf.ndim <= dim < leaf.ndim:
@@ -33,14 +45,14 @@ def associative_scan(combine: Callable[[T, T], T], elems: T, *, dim: int = 1) ->
     while stride < length:
         left = [v.narrow(d, 0, length - stride) for v, d in zip(leaves, axes, strict=True)]
         right = [v.narrow(d, stride, length - stride) for v, d in zip(leaves, axes, strict=True)]
-        merged, merged_spec = flatten(combine(rebuild(left, spec, elems), rebuild(right, spec, elems)))
+        merged, merged_spec = _tensor_leaves(combine(rebuild(left), rebuild(right)))
         if merged_spec != spec:
             raise ValueError("combine must preserve the input PyTree structure")
         if any(a.shape != b.shape for a, b in zip(merged, right, strict=True)):
             raise ValueError("combine must preserve leaf shapes")
         leaves = [torch.cat((v.narrow(d, 0, stride), m), dim=d) for v, m, d in zip(leaves, merged, axes, strict=True)]
         stride *= 2
-    return rebuild(leaves, spec, elems)
+    return rebuild(leaves)
 
 
 def _affine_combine(left: tuple[Tensor, Tensor], right: tuple[Tensor, Tensor]) -> tuple[Tensor, Tensor]:

@@ -1,24 +1,67 @@
-"""Run sparse writes with one working table and a reversible, duplicate-safe log.
-Read _sparse_types.py for the callable contract, validation, and memory counts.
-"""
+"""Run sparse writes with one working table and a reversible, duplicate-safe log."""
 
 from collections.abc import Callable
-from typing import cast
+from dataclasses import dataclass
+from typing import Protocol, cast
 
 import torch
 from torch import Tensor
 from torch.autograd.function import FunctionCtx
 
 from pllm_trainkit._gradients import projected_gradients
-from pllm_trainkit._sparse_types import (
-    SparseChunkFunction,
-    SparseChunkOutput,
-    SparseMemoryStats,
-    SparseSpec,
-    canonicalize,
-)
 
 __all__ = ["SparseChunkFunction", "SparseChunkOutput", "SparseMemoryStats", "run_sparse_chunks"]
+
+
+@dataclass(frozen=True)
+class SparseChunkOutput:
+    output: Tensor
+    indices: Tensor
+    values: Tensor
+
+
+class SparseChunkFunction(Protocol):
+    def __call__(self, table: Tensor, x_chunk: Tensor, /, *params: Tensor) -> SparseChunkOutput: ...
+
+
+@dataclass(frozen=True)
+class SparseMemoryStats:
+    """Count table entries along sparse_dim, excluding inputs, outputs and indices.
+
+    entries_total is N; entries_saved is sum(U_t); dense_equivalent_entries is C*N.
+    The working table and backward scratch each occupy N additional entries.
+    """
+
+    entries_total: int
+    entries_saved: int
+    dense_equivalent_entries: int
+
+
+@dataclass(frozen=True)
+class _SparseSpec:
+    fn: SparseChunkFunction
+    dim: int
+
+
+def _canonicalize(step: SparseChunkOutput, table: Tensor, dim: int) -> tuple[Tensor, Tensor]:
+    indices = step.indices
+    if indices.ndim != 1 or indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError("indices must be a one-dimensional int32 or int64 tensor")
+    if indices.device != table.device:
+        raise ValueError("indices must be on the table device")
+    expected = list(table.shape)
+    expected[dim] = indices.numel()
+    if list(step.values.shape) != expected:
+        raise ValueError("values shape must replace sparse_dim with the number of indices")
+    if step.values.dtype != table.dtype or step.values.device != table.device:
+        raise ValueError("values must match the table dtype and device")
+    if bool(((indices < 0) | (indices >= table.shape[dim])).any()):
+        raise ValueError("indices are outside the table")
+    unique = cast(Callable[..., tuple[Tensor, Tensor]], getattr(torch, "unique"))
+    ids, inverse = unique(indices.long(), sorted=True, return_inverse=True)
+    positions = torch.arange(indices.numel(), device=indices.device)
+    last = torch.full_like(ids, -1).scatter_reduce_(0, inverse, positions, reduce="amax")
+    return ids, last
 
 
 def _accumulate(total: Tensor | None, contribution: Tensor | None) -> Tensor | None:
@@ -33,7 +76,7 @@ def _accumulate(total: Tensor | None, contribution: Tensor | None) -> Tensor | N
 class _SparseLoop(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx: FunctionCtx, spec: SparseSpec, table: Tensor, chunks: Tensor, *params: Tensor
+        ctx: FunctionCtx, spec: _SparseSpec, table: Tensor, chunks: Tensor, *params: Tensor
     ) -> tuple[Tensor, Tensor, SparseMemoryStats]:
         ctx.set_materialize_grads(False)
         working = table.clone()
@@ -42,7 +85,7 @@ class _SparseLoop(torch.autograd.Function):
         saved = 0
         for chunk in chunks.unbind(0):
             step = spec.fn(working, chunk, *params)
-            ids, last = canonicalize(step, working, spec.dim)
+            ids, last = _canonicalize(step, working, spec.dim)
             old = working.index_select(spec.dim, ids).clone()
             # Outputs may alias the working table; preserve their pre-write value.
             outputs.append(step.output.clone())
@@ -58,14 +101,14 @@ class _SparseLoop(torch.autograd.Function):
             "autocast_state",
             (device_type, torch.is_autocast_enabled(device_type), torch.get_autocast_dtype(device_type)),
         )
-        stats = SparseMemoryStats(table.shape[spec.dim], saved, spec.chunks * table.shape[spec.dim])
+        stats = SparseMemoryStats(table.shape[spec.dim], saved, chunks.shape[0] * table.shape[spec.dim])
         return torch.stack(outputs), working, stats
 
     @staticmethod
     def backward(ctx: FunctionCtx, *grad_outputs: Tensor | None) -> tuple[Tensor | None, ...]:
         if torch.is_grad_enabled():
             raise RuntimeError("run_sparse_chunks supports first-order gradients only")
-        spec = cast(SparseSpec, getattr(ctx, "spec"))
+        spec = cast(_SparseSpec, getattr(ctx, "spec"))
         count = cast(int, getattr(ctx, "param_count"))
         device_type, autocast_enabled, autocast_dtype = cast(
             tuple[str, bool, torch.dtype], getattr(ctx, "autocast_state")
@@ -79,7 +122,7 @@ class _SparseLoop(torch.autograd.Function):
         grad_x = None
         grad_params: list[Tensor | None] = [None] * count
         _, table_grad, chunk_grad, *param_grads = cast(tuple[bool, ...], getattr(ctx, "needs_input_grad"))
-        for t in reversed(range(spec.chunks)):
+        for t in reversed(range(chunks.shape[0])):
             ids, last, old = records[3 * t : 3 * t + 3]
             working.index_copy_(spec.dim, ids, old)
             with torch.enable_grad():
@@ -129,7 +172,7 @@ def run_sparse_chunks(
         raise ValueError("sparse_dim is outside the table rank")
     if chunks.ndim == 0 or chunks.shape[0] == 0:
         raise ValueError("chunks must have a nonempty leading chunk dimension")
-    spec = SparseSpec(chunk_fn, sparse_dim % table.ndim, chunks.shape[0])
+    spec = _SparseSpec(chunk_fn, sparse_dim % table.ndim)
     outputs, final, stats = cast(
         tuple[Tensor, Tensor, SparseMemoryStats],
         _SparseLoop.apply(spec, table, chunks, *params),  # pyright: ignore[reportUnknownMemberType]

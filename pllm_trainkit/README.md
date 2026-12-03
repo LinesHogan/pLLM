@@ -13,7 +13,7 @@ package never imports `pllm`, serving backends, or the parent compiled extension
 
 | Tool | Entry points | CPU example |
 | --- | --- | --- |
-| Residual and layer surgery | `attach_residual`, `run_layers`, `LayerTap`, stream helpers | [01](examples/01_residual_and_looped_depth.py) |
+| Residual and layer surgery | `attach_residual`, `run_layers`, stream helpers | [01](examples/01_residual_and_looped_depth.py) |
 | Fast-weight overlays | `attach_overlay`, `ProjectionOverlay` | [02](examples/02_fast_weight_overlay_ttt.py) |
 | Chunk execution and verification | `run_chunked`, `verify_chunk_equivalence` | [03](examples/03_dual_chunk_equivalence.py) |
 | Sparse state undo log | `run_sparse_chunks`, `SparseChunkOutput` | [04](examples/04_sparse_state_undo_log.py) |
@@ -40,7 +40,7 @@ checkpoint replay looks up child modules on the model.
 ```python
 y, tapped = run_layers(
     layers, x, schedule=(0, 1, 2, 1, 2, 3), lookahead=2,
-    checkpoint=True, taps=(LayerTap(2),), tap_policy=KeepGrad(),
+    checkpoint=True, taps=(2,), detach_taps=False,
 )
 loss = y.square().mean() + tapped[2].square().mean()
 ```
@@ -49,8 +49,8 @@ Each layer implements `forward(x, *, depth: int, history: tuple[Tensor, ...])`.
 `depth` counts executions, not layer identities. At execution `l`, `x` is `h_l`;
 `history` contains `h_max(0,l-d), ..., h_(l-1)`, oldest first. With `d=2`,
 `history[0]` is `h_(l-2)` once two previous inputs exist. History is empty at the
-first layer. Taps select outputs by execution depth; `LayerTap(2)` returns `h_3`.
-`KeepGrad()` retains their graph; `Detached()` returns detached views.
+first layer. Taps select outputs by execution depth; `taps=(2,)` captures `h_3`.
+Taps retain their graph by default. Set `detach_taps=True` to capture detached views.
 
 Checkpointing uses `use_reentrant=False` and captures each module and its depth.
 Layers must be replay-safe. Put counters and logging in `on_step(depth, output)`,
