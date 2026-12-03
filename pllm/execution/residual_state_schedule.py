@@ -41,7 +41,7 @@ class StepMemorySchedule(SiteMemorySchedule):
         self.storage: SlotPools | None = arena.pools[memory.carry.resource]
         self.pools = tuple(
             self.storage.leased_tensors[view.field]
-            if view.field in self.storage.sparse or view.field in self.storage.sparse_entries
+            if view.field in self.storage.sparse_entries
             else view.read(self.storage.dense_pool(view.field), pooled=True)
             for view in self.views
         )
@@ -55,9 +55,9 @@ class StepMemorySchedule(SiteMemorySchedule):
         if entries:
             program = memory.sparse_program
             if program is None or set(program.writes) != set(entries):
-                raise ValueError("GPU sparse state requires a lowered indexed residual for every sparse carry")
+                raise ValueError("Sparse state requires a lowered indexed residual for every sparse carry")
             self._sparse_step = SparseStepExecution(rewrite, memory, program, entries, self.pools, self.rows)
-        slots = 3 if entries else 0
+        slots = 3 if entries and self.table.is_cuda else 0
         self.staging = PinnedStaging(capacity=self.table.numel(), slots=slots, wait_if_busy=True)
         self.row_staging = PinnedStaging(capacity=rows, slots=slots, wait_if_busy=True)
         self._counts = None
@@ -131,65 +131,10 @@ class StepMemorySchedule(SiteMemorySchedule):
 
     def __call__(self, stream: Tensor, branch: Tensor, invariants: tuple[TensorTree, ...]) -> Tensor:
         counts = self._counts
-        if counts is not None:
-            if self._use_cpu_sparse(stream):
-                return self._run_cpu_sparse(stream, branch, invariants, counts)
-            if self._use_cpu_exact(stream):
-                return self._run_cpu_exact(stream, branch, invariants, counts)
-        return super().__call__(stream, branch, invariants)
-
-    def _use_cpu_sparse(self, stream: Tensor) -> bool:
-        return stream.device.type == "cpu" and self.storage is not None and bool(self.storage.sparse)
-
-    @staticmethod
-    def _use_cpu_exact(stream: Tensor) -> bool:
         # Shape estimation on the meta device also uses exact host counts.
-        return not stream.is_cuda
-
-    def _run_cpu_sparse(
-        self, stream: Tensor, branch: Tensor, invariants: tuple[TensorTree, ...], counts: tuple[int, ...]
-    ) -> Tensor:
-        storage = self.storage
-        assert storage is not None
-        memory = self._step_memory
-        written = torch.empty_like(stream)
-        sources = memory.bucket_sources(self.rewrite)
-        for lane, count in enumerate(counts):
-            if not count:
-                continue
-            start = int(self.table[0, lane])
-            indices = self.rows[start : start + count]
-            width = len(self.views)
-            slots = tuple(int(slot) for slot in self.table[2 : 2 + width, lane].unbind())
-            destinations = tuple(int(slot) for slot in self.destination_slots(self.table)[:, lane].unbind())
-            state = {
-                name: storage.sparse_view(source.view.field, slot)
-                for (name, source), slot in zip(memory.fields, slots, strict=True)
-            }
-
-            extras = dict(gather_site_inputs(sources, invariants, indices))
-            output, updated = memory.run(
-                self.rewrite,
-                self.rewrite.places[0],
-                {
-                    name: value.clone() if dst >= 0 and dst != src else value
-                    for (name, value), src, dst in zip(state.items(), slots, destinations, strict=True)
-                },
-                stream.index_select(0, indices),
-                branch.index_select(0, indices),
-                extras,
-            )
-            # Snapshot all replacements before copying so simultaneous swaps ({"a": b, "b": a}) stay atomic.
-            staged = {
-                name: updated[name].clone()
-                for (name, _), src, slot in zip(memory.fields, slots, destinations, strict=True)
-                if slot >= 0 and (slot != src or updated[name] is not state[name])
-            }
-            for (name, source), slot in zip(memory.fields, destinations, strict=True):
-                if name in staged:
-                    storage.sparse_view(source.view.field, slot).copy_(staged[name])
-            written.index_copy_(0, indices, output)
-        return written
+        if counts is not None and not stream.is_cuda:
+            return self._run_cpu_exact(stream, branch, invariants, counts)
+        return super().__call__(stream, branch, invariants)
 
     def _run_cpu_exact(
         self, stream: Tensor, branch: Tensor, invariants: tuple[TensorTree, ...], counts: tuple[int, ...]
@@ -216,7 +161,7 @@ class StepMemorySchedule(SiteMemorySchedule):
             and not memory.buffered
             and memory.recurrence is not None
             and memory.recurrence.gated is not None
-            and (self.storage is None or (not self.storage.sparse and not self.storage.sparse_entries))
+            and (self.storage is None or not self.storage.sparse_entries)
             and not any(
                 needs_serial_scan(t)
                 for t in (*self.pools, stream, branch, *tree_leaves(invariants))

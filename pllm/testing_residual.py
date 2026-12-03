@@ -9,8 +9,11 @@ from pllm.contracts.write_contract import FieldKey
 from pllm.execution.gated_transition import execute_gated_transition
 from pllm.execution.model_sites import DepthInput, ResultInput, SiteInput, StateInput, TensorTree
 from pllm.execution.module_graph import ModuleCall
+from pllm.execution.ptts.page_bundle_planning import sparse_entry_capacity
+from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool
 from pllm.execution.residual_state import StepMemory
 from pllm.execution.residual_state_schedule import StepMemorySchedule
+from pllm.execution.sparse_step_execution import SparseStepExecution
 from pllm.execution.task_memory import seeded_site_state
 from pllm.execution.tensor_declaration import TensorDeclaration
 
@@ -83,9 +86,27 @@ def _check_bucket(
     table = torch.stack([src * width, count, *([src] * len(state)), *destinations])
     schedule.pools = tuple(torch.stack([value] * lanes + [torch.ones_like(value)] * lanes) for value in state.values())
     schedule.rows = torch.arange(lanes * width)
+    bucket = schedule.bucket
+    sparse = None
+    if program := memory.sparse_program:
+        rows = schedule.rows.view(lanes, width)[torch.arange(width) < count[:, None]]
+        table[0] = count.cumsum(0) - count
+        entries: dict[str, SparseEntryPool] = {}
+        for (name, _), values in zip(memory.fields, schedule.pools, strict=True):
+            if name in program.writes:
+                mode = program.writes[name]
+                shape = tuple(values.shape[1:])
+                capacity = sparse_entry_capacity(len(values), shape[mode.dim], len(rows) * (mode.max_writes or 0))
+                pool = SparseEntryPool(shape, mode.dim, len(values), capacity, dtype=values.dtype)
+                for slot, value in enumerate(values):
+                    pool.init_dense_slot(slot, value)
+                entries[name] = pool
+        sparse = SparseStepExecution(schedule.rewrite, memory, program, entries, schedule.pools, rows)
+        sparse.prepare(table.numpy(), lengths)
+        bucket = sparse.bucket
     actual = torch.zeros_like(x)
     sources = (*memory.invariants(schedule.rewrite), *schedule.rewrite.results)
-    schedule.bucket(
+    bucket(
         table,
         count > 0,
         width,
@@ -94,6 +115,11 @@ def _check_bucket(
         actual.flatten(0, 1),
         tuple(extras[source] for source in sources),
     )
+    if sparse is not None:
+        sparse.finish(abort=False)
+        for name, pool in sparse.entries.items():
+            field = sparse.fields.index(name)
+            schedule.pools[field].copy_(pool.materialize(torch.arange(2 * lanes)))
     for lane, length in enumerate(lengths):
         final = _fresh(state)
         for token in range(length):

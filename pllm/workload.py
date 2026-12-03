@@ -283,8 +283,7 @@ class Workload:
             sparse_step_entries=tuple(
                 (resource, field, facts.probe.max_packed_rows * mode.max_writes)
                 for (resource, field), decision in declaration.layout_decisions.items()
-                if facts.device.type == "cuda"
-                and decision.resolved_sparse_dim is not None
+                if decision.resolved_sparse_dim is not None
                 and isinstance(mode := decision.inferred_mode, IndexedSparseWrite)
                 and mode.max_writes is not None
             ),

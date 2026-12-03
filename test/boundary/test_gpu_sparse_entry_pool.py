@@ -21,14 +21,36 @@ from pllm.execution.cuda_graph import conditional_graph_pool
 from pllm.execution.declaration import Dimensions
 from pllm.execution.model_sites import ResidualRewrite
 from pllm.execution.ptts.page_bundle_planning import sparse_entry_capacity
-from pllm.execution.ptts.slot_pools import PageSlot, SlotPools
-from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool
+from pllm.execution.ptts.slot_pools import SlotPools
+from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool, SparseWritePlan
 from pllm.execution.residual_state import StepMemory
 from pllm.execution.residual_state_schedule import StepMemorySchedule
 from pllm.execution.tensor_declaration import TensorDeclaration
 from pllm.execution.workload_lowering import lower_workload
 from pllm.kernels.sparse_entry import sparse_entry_gather, sparse_entry_materialize, sparse_entry_scatter
 from pllm.workload import read_workload
+
+
+def _prepare_step(pool: SparseEntryPool, src: list[int], dst: list[int], k: int) -> SparseWritePlan:
+    return pool.prepare_step_into(pool.step_buffers(len(src), k), src, dst)
+
+
+def _scatter(pool: SparseEntryPool, plan: SparseWritePlan, ids: torch.Tensor, values: torch.Tensor) -> None:
+    sparse_entry_scatter(
+        pool.entries,
+        pool.entry_map,
+        plan.buffers.sources,
+        plan.buffers.destinations,
+        ids,
+        values,
+        plan.buffers.new_eids,
+        plan.buffers.out_replaced,
+    )
+
+
+def _live_slots(pool: SparseEntryPool) -> list[int]:
+    pool.collect_completed(wait=True)
+    return (pool._host_map >= 0).any(axis=1).nonzero()[0].tolist()
 
 
 def _device(name: str) -> torch.device:
@@ -101,36 +123,36 @@ def test_pool_lifecycle_exact_conservation(device_name: str, dim: int) -> None:
     assert pool.live_entries == 1
     ids = torch.tensor([[1, 1, -1], [0, -1, -1]], device=device)
     values = torch.arange(18, dtype=torch.float32, device=device).reshape(2, 3, 3)
-    plan = pool.prepare_step([0, 1], [3, -1], 3)
-    pool.scatter(plan, ids, values)
-    pool.commit_step(plan, ids, plan.out_replaced)
-    # release_slots fences only pending deltas that touch these slots.
-    pool.release_slots([0])
+    plan = _prepare_step(pool, [0, 1], [3, -1], 3)
+    _scatter(pool, plan, ids, values)
+    pool.commit_step(plan, ids, plan.buffers.out_replaced)
+    # retire_slots(wait=True) fences only pending deltas that touch these slots.
+    pool.retire_slots([0], wait=True)
     assert pool.live_entries == 2  # One shared zero plus the last duplicate.
     expected = torch.zeros((4, 3), device=device)
     expected[1] = values[0, 1]
     assert torch.equal(pool.materialize(torch.tensor([3], device=device))[0], expected.movedim(0, dim))
     assert (pool._host_map[3, [0, 2, 3]] == pool._host_map[1, [0, 2, 3]]).all()
-    plan = pool.prepare_step([3], [4], 1)
+    plan = _prepare_step(pool, [3], [4], 1)
     next_ids = torch.tensor([[2]], device=device)
     next_values = torch.full((1, 1, 3), 19.0, device=device)
-    pool.scatter(plan, next_ids, next_values)
-    pool.commit_step(plan, next_ids, plan.out_replaced)
-    pool.release_slots([3])
+    _scatter(pool, plan, next_ids, next_values)
+    pool.commit_step(plan, next_ids, plan.buffers.out_replaced)
+    pool.retire_slots([3], wait=True)
     assert pool.live_entries == 3
     expected[2] = 19
     assert torch.equal(pool.materialize(torch.tensor([4], device=device))[0], expected.movedim(0, dim))
-    plan = pool.prepare_step([4], [4], 2)
+    plan = _prepare_step(pool, [4], [4], 2)
     ids_in_place = torch.tensor([[1, -1]], device=device)
-    pool.scatter(plan, ids_in_place, torch.full((1, 2, 3), 23.0, device=device))
-    pool.commit_step(plan, ids_in_place, plan.out_replaced)
+    _scatter(pool, plan, ids_in_place, torch.full((1, 2, 3), 23.0, device=device))
+    pool.commit_step(plan, ids_in_place, plan.buffers.out_replaced)
     expected[1] = 23
     assert torch.equal(pool.materialize(torch.tensor([4], device=device))[0], expected.movedim(0, dim))
-    pool.release_slots([1, 2, 4])
+    pool.retire_slots([1, 2, 4], wait=True)
     assert pool.free_entries == 16 and pool.live_entries == 0
     pool.init_zero_slots([0])
     assert pool.live_entries == 1
-    pool.release_slots([0])
+    pool.retire_slots([0], wait=True)
     assert pool.free_entries == 16
 
 
@@ -142,22 +164,22 @@ def test_dense_roundtrip_and_abort(device_name: str, dim: int) -> None:
     pool.init_dense_slot(0, dense)
     assert torch.equal(pool.materialize(torch.tensor([0], device=device))[0], dense)
     initial = pool.free_entries
-    plan = pool.prepare_step([0, -1], [1, -1], 3)
+    plan = _prepare_step(pool, [0, -1], [1, -1], 3)
     pool.abort_step(plan)
     assert pool.free_entries == initial
     with pytest.raises(ValueError, match="consumed"):
         pool.abort_step(plan)
     # Executed split-slot cancellation restores the old destination map.
     pool.init_zero_slots([1])
-    plan = pool.prepare_step([0], [1], 2)
-    pool.scatter(
-        plan, torch.tensor([[0, 0]], device=device), torch.ones((1, 2, *pool.entries.shape[1:]), device=device)
+    plan = _prepare_step(pool, [0], [1], 2)
+    _scatter(
+        pool, plan, torch.tensor([[0, 0]], device=device), torch.ones((1, 2, *pool.entries.shape[1:]), device=device)
     )
     pool.abort_step(plan)
     assert torch.count_nonzero(pool.materialize(torch.tensor([1], device=device))) == 0
-    plan = pool.prepare_step([0], [0], 1)
+    plan = _prepare_step(pool, [0], [0], 1)
     pool.abort_step(plan)  # Aborting before an in-place scatter is safe.
-    pool.release_slots([0, 1])
+    pool.retire_slots([0, 1], wait=True)
     assert pool.free_entries == 20
 
 
@@ -166,15 +188,15 @@ def test_capacity_pressure_and_replacing_live_destination(device_name: str) -> N
     pool = SparseEntryPool((4, 2), 0, 3, 4, device=device)
     pool.init_zero_slots([0, 1])
     for _ in range(8):
-        plan = pool.prepare_step([0], [1], 3)
+        plan = _prepare_step(pool, [0], [1], 3)
         ids = torch.tensor([[1, 1, -1]], device=device)
-        pool.scatter(plan, ids, torch.ones((1, 3, 2), device=device))
-        pool.commit_step(plan, ids, plan.out_replaced)
-        pool.release_slots([1])
+        _scatter(pool, plan, ids, torch.ones((1, 3, 2), device=device))
+        pool.commit_step(plan, ids, plan.buffers.out_replaced)
+        pool.retire_slots([1], wait=True)
     with pytest.raises(RuntimeError, match="capacity exhausted"):
-        pool.prepare_step([0], [1], 4)
+        _prepare_step(pool, [0], [1], 4)
     assert pool.live_entries == 1
-    pool.release_slots([0])
+    pool.retire_slots([0], wait=True)
     assert pool.free_entries == 4
 
 
@@ -182,14 +204,14 @@ def test_reject_conflicting_lanes_and_pending_release() -> None:
     pool = SparseEntryPool((4, 2), 0, 3, 10)
     pool.init_zero_slots([0, 1])
     with pytest.raises(AssertionError):
-        pool.prepare_step([0, 0], [1, 1], 1)
+        _prepare_step(pool, [0, 0], [1, 1], 1)
     with pytest.raises(AssertionError):
-        pool.prepare_step([0, 1], [1, 0], 1)
-    plan = pool.prepare_step([0], [2], 1)
+        _prepare_step(pool, [0, 1], [1, 0], 1)
+    plan = _prepare_step(pool, [0], [2], 1)
     with pytest.raises(RuntimeError, match="uncommitted"):
-        pool.release_slots([0])
+        pool.retire_slots([0], wait=True)
     pool.abort_step(plan)
-    pool.release_slots([0, 1])
+    pool.retire_slots([0, 1], wait=True)
     assert pool.free_entries == 10
 
 
@@ -294,40 +316,40 @@ def test_sparse_cuda_graph_replay_and_async_commit(in_place: bool) -> None:
     pool = SparseEntryPool((4, 3), 0, 3, 16, device=device)
     pool.init_zero_slots([0])
     destination = 0 if in_place else 1
-    plan = pool.prepare_step([0], [destination], 3)
+    plan = _prepare_step(pool, [0], [destination], 3)
     ids = torch.tensor([[1, 1, -1]], device=device)
     values = torch.arange(9, dtype=torch.float32, device=device).reshape(1, 3, 3)
     stream = torch.cuda.Stream(device=device)
-    plan.destinations.fill_(-1)
+    plan.buffers.destinations.fill_(-1)
     stream.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(stream):
-        pool.scatter(plan, ids, values)
-        pool.gather(plan.destinations, ids)
-        pool.materialize(plan.destinations)
+        _scatter(pool, plan, ids, values)
+        pool.gather(plan.buffers.destinations, ids)
+        pool.materialize(plan.buffers.destinations)
     torch.cuda.current_stream(device).wait_stream(stream)
-    plan.destinations.fill_(destination)
+    plan.buffers.destinations.fill_(destination)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        pool.scatter(plan, ids, values)
-        gathered = pool.gather(plan.destinations, ids)
-        dense = pool.materialize(plan.destinations)
+        _scatter(pool, plan, ids, values)
+        gathered = pool.gather(plan.buffers.destinations, ids)
+        dense = pool.materialize(plan.buffers.destinations)
     # The same captured buffers serve fresh leases for every replay.
     for iteration in range(3):
         if iteration:
-            fresh = pool.prepare_step([0], [destination], 3)
-            plan.new_eids.copy_(fresh.new_eids)
+            fresh = _prepare_step(pool, [0], [destination], 3)
+            plan.buffers.new_eids.copy_(fresh.buffers.new_eids)
         else:
             fresh = plan
         with patch.object(torch.cuda.Event, "synchronize", side_effect=AssertionError("hot-path host wait")):
             graph.replay()
-            pool.commit_step(fresh, ids, plan.out_replaced)
-        pool.release_slots([destination])
+            pool.commit_step(fresh, ids, plan.buffers.out_replaced)
+        pool.retire_slots([destination], wait=True)
         if in_place:
             pool.init_zero_slots([0])
         assert pool.live_entries == 1
         assert torch.equal(gathered[0, :2].cpu(), values[0, 1].cpu().expand(2, 3))
         assert torch.equal(dense[0, 1].cpu(), values[0, 1].cpu())
-    pool.release_slots([0])
+    pool.retire_slots([0], wait=True)
     assert pool.free_entries == 16
 
 
@@ -383,20 +405,20 @@ def test_zero_cache_recycling_and_zero_write_inheritance(device_name: str) -> No
     pool = SparseEntryPool((1, 2), 0, 3, 2, device=device)
     pool.init_zero_slots([0])
     for value in (7.0, 9.0):
-        plan = pool.prepare_step([0], [0], 1)
+        plan = _prepare_step(pool, [0], [0], 1)
         ids = torch.tensor([[0]], device=device)
-        pool.scatter(plan, ids, torch.full((1, 1, 2), value, device=device))
-        pool.commit_step(plan, ids, plan.out_replaced)
+        _scatter(pool, plan, ids, torch.full((1, 1, 2), value, device=device))
+        pool.commit_step(plan, ids, plan.buffers.out_replaced)
     # The original zero ID now contains a nonzero payload after clock-hand reuse.
     pool.init_zero_slots([1])
     assert torch.count_nonzero(pool.materialize(torch.tensor([1], device=device))) == 0
-    plan = pool.prepare_step([0], [2], 0)
+    plan = _prepare_step(pool, [0], [2], 0)
     ids = torch.empty((1, 0), dtype=torch.int64, device=device)
-    pool.scatter(plan, ids, torch.empty((1, 0, 2), device=device))
-    pool.commit_step(plan, ids, plan.out_replaced)
-    pool.release_slots([0])
+    _scatter(pool, plan, ids, torch.empty((1, 0, 2), device=device))
+    pool.commit_step(plan, ids, plan.buffers.out_replaced)
+    pool.retire_slots([0], wait=True)
     assert torch.equal(pool.materialize(torch.tensor([2], device=device))[0], torch.full((1, 2), 9.0, device=device))
-    pool.release_slots([1, 2])
+    pool.retire_slots([1, 2], wait=True)
     assert pool.free_entries == 2
 
 
@@ -405,11 +427,11 @@ def test_pending_unused_entries_are_reclaimed_under_pressure(device_name: str) -
     pool = SparseEntryPool((4, 2), 0, 2, 4, device=device)
     pool.init_zero_slots([0])
     for _ in range(8):
-        plan = pool.prepare_step([0], [0], 3)
+        plan = _prepare_step(pool, [0], [0], 3)
         ids = torch.full((1, 3), -1, dtype=torch.int64, device=device)
-        pool.scatter(plan, ids, torch.ones((1, 3, 2), device=device))
-        pool.commit_step(plan, ids, plan.out_replaced)
-    pool.release_slots([0])
+        _scatter(pool, plan, ids, torch.ones((1, 3, 2), device=device))
+        pool.commit_step(plan, ids, plan.buffers.out_replaced)
+    pool.retire_slots([0], wait=True)
     assert pool.free_entries == 4
 
 
@@ -465,11 +487,11 @@ def test_sparse_entry_oob_index_parity_and_atomic_dense_init(device_name: str) -
     device = _device(device_name)
     pool = SparseEntryPool((4, 3), 0, 2, 6, device=device)
     pool.init_zero_slots([0])
-    plan = pool.prepare_step([0], [0], 3)
+    plan = _prepare_step(pool, [0], [0], 3)
     ids = torch.tensor([[1, 4, -1]], device=device)
     values = torch.tensor([[[1.0, 2.0, 3.0], [9.0, 9.0, 9.0], [8.0, 8.0, 8.0]]], device=device)
-    pool.scatter(plan, ids, values)
-    pool.commit_step(plan, ids, plan.out_replaced)
+    _scatter(pool, plan, ids, values)
+    pool.commit_step(plan, ids, plan.buffers.out_replaced)
     gathered = pool.gather(torch.tensor([0], device=device), ids)
     torch.testing.assert_close(gathered[0, 0].cpu(), torch.tensor([1.0, 2.0, 3.0]))
     torch.testing.assert_close(gathered[0, 1].cpu(), torch.zeros(3))
@@ -481,7 +503,7 @@ def test_sparse_entry_oob_index_parity_and_atomic_dense_init(device_name: str) -
     materialized = pool.materialize(torch.tensor([0], device=device))[0].cpu()
     torch.testing.assert_close(materialized[1], torch.tensor([1.0, 2.0, 3.0]))
     torch.testing.assert_close(materialized[0], torch.zeros(3))
-    pool.release_slots([0, 1])
+    pool.retire_slots([0, 1], wait=True)
     assert pool.free_entries == 6
 
 
@@ -490,16 +512,19 @@ def test_sparse_dense_replacement_reconciles_pending_split_before_releasing(devi
     pool = SparseEntryPool((4, 1), 0, 2, 4, device=device)
     original = torch.arange(1.0, 5.0, device=device).reshape(4, 1)
     pool.init_dense_slot(0, original)
-    plan = pool.prepare_step([0], [1], 0)
+    with pytest.raises(RuntimeError, match="capacity exhausted"):
+        pool.init_dense_slot(0, -original)
+    torch.testing.assert_close(pool.materialize(torch.tensor([0], device=device))[0], original)
+    plan = _prepare_step(pool, [0], [1], 0)
     ids = torch.empty((1, 0), dtype=torch.long, device=device)
-    pool.scatter(plan, ids, torch.empty((1, 0, 1), device=device))
+    _scatter(pool, plan, ids, torch.empty((1, 0, 1), device=device))
     with patch.object(pool, "collect_completed", return_value=None):
-        pool.commit_step(plan, ids, plan.out_replaced)
+        pool.commit_step(plan, ids, plan.buffers.out_replaced)
         with pytest.raises(RuntimeError, match="sparse entry capacity exhausted"):
             pool.init_dense_slot(0, 2 * original)
     torch.testing.assert_close(pool.materialize(torch.tensor([0], device=device))[0], original)
     torch.testing.assert_close(pool.materialize(torch.tensor([1], device=device))[0], original)
-    pool.release_slots([0, 1])
+    pool.retire_slots([0, 1], wait=True)
     assert pool.free_entries == 4
 
 
@@ -639,7 +664,8 @@ def test_sparse_step_memory_graph_through_publication_and_retirement() -> None:
         assert storage.sparse_entries[0] is pool and pool.free_entries == pool.entry_capacity
 
 
-def test_sparse_prefill_plan_funds_every_packed_row_write() -> None:
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_sparse_prefill_plan_funds_every_packed_row_write(device: str) -> None:
     from pllm.execution.ptts.page_bundle_planning import sparse_entry_bytes
     from pllm.testing import backend_facts
 
@@ -652,7 +678,7 @@ def test_sparse_prefill_plan_funds_every_packed_row_write() -> None:
             values = bank.index_select(0, ids) + y
             return x + values.sum(), {"bank": bank.index_copy(0, ids, values)}
 
-    facts = backend_facts(3, device="cuda", layer_count=1, max_rows=513, memory_bytes=1 << 20)
+    facts = backend_facts(3, device=device, layer_count=1, max_rows=513, memory_bytes=1 << 20)
     workload = TwoWrites()
     plan = workload.plan_backend(facts, workload.build(facts)).plan
     (provider,) = plan.states.plans
@@ -667,7 +693,27 @@ def test_sparse_prefill_reserves_shared_zero_and_all_step_leases() -> None:
     plan = pool.prepare_step_into(pool.step_buffers(512, 1), [0] + [1] * 511, [1] * 512, sequential=True)
     assert len(plan.allocated) == 512
     pool.abort_step(plan)
-    pool.release_slots([0])
+    pool.retire_slots([0], wait=True)
+    assert pool.free_entries == pool.entry_capacity
+
+
+def test_ptts_private_pages_share_entries_and_preserve_pinned_source() -> None:
+    layout = TensorLayoutSpec("test", (TensorFieldSpec(LayoutFieldId(0), (128, 4), TensorDType.FLOAT32, 16, 0),))
+    storage = SlotPools(layout, (2,), torch.device("cpu"))
+    slots, _ = storage.allocate(0, 2, None)
+    src, dst = torch.from_numpy(slots).split(1)
+    pool = storage.sparse_entries[0]
+    pool.init_dense_slot(int(src.item()), torch.ones(128, 4))
+    storage.copy_from(0, storage.leased_tensors[0], src, dst)
+    assert pool.live_entries == 128
+    plan = _prepare_step(pool, [int(dst.item())], [int(dst.item())], 2)
+    ids = torch.tensor([[3, 79]])
+    _scatter(pool, plan, ids, torch.full((1, 2, 4), 9.0))
+    pool.commit_step(plan, ids, plan.buffers.out_replaced)
+    assert pool.live_entries == 130
+    torch.testing.assert_close(pool.materialize(src)[0], torch.ones(128, 4))
+    torch.testing.assert_close(pool.gather(dst, ids), torch.full((1, 2, 4), 9.0))
+    storage.release(slots.reshape(-1, 1))
     assert pool.free_entries == pool.entry_capacity
 
 
@@ -680,23 +726,17 @@ def test_sparse_entry_arena_rejects_raw_writes(device_name: str) -> None:
     with compile_execution(_IndexedResidual(), facts, stream) as execution:
         arena = execution.arena
         storage = arena.pools["memory"]
-        # Use the same entry-backed writer on workers without CUDA.
-        pool = (
-            storage.sparse_entries[0]
-            if device.type == "cuda"
-            else SparseEntryPool((8, 3), 0, storage.capacities[0], 64)
-        )
-        with patch.dict(storage.sparse_entries, {0: pool}):
-            token = arena.prepare_admission(("memory",), stream)
-            with pytest.raises(ValueError, match="initialize=True"):
-                arena.writable_roots(token)
-            with pytest.raises(ValueError, match="sparse step"):
-                arena.write_field(token, 0, LayoutFieldId(0))
-            assert storage.sparse_entries[0] is pool
-            (root,) = arena.writable_roots(token, initialize=True)
-            root[0].fill_(7)
-            arena.publish(token)
-            torch.testing.assert_close(pool.materialize(torch.tensor(pool.live_slots, device=device))[0], root[0])
+        pool = storage.sparse_entries[0]
+        token = arena.prepare_admission(("memory",), stream)
+        with pytest.raises(ValueError, match="initialize=True"):
+            arena.writable_roots(token)
+        with pytest.raises(ValueError, match="sparse step"):
+            arena.write_field(token, 0, LayoutFieldId(0))
+        assert storage.sparse_entries[0] is pool
+        (root,) = arena.writable_roots(token, initialize=True)
+        root[0].fill_(7)
+        arena.publish(token)
+        torch.testing.assert_close(pool.materialize(torch.tensor(_live_slots(pool), device=device))[0], root[0])
         arena.retire(token.after_refs)
 
 
@@ -721,9 +761,9 @@ def test_sparse_staging_rollback_and_reuse() -> None:
     assert pool.free_entries == free
     for _ in range(2):
         plan = pool.prepare_step_into(buffers, [0], [0])
-        assert plan.new_eids.data_ptr() == buffers.new_eids.data_ptr()
+        assert plan.buffers.new_eids.data_ptr() == buffers.new_eids.data_ptr()
         ids = torch.tensor([[1], [-1], [-1]])
-        pool.scatter(plan, ids, torch.full((3, 1, 2), 93.0))
+        _scatter(pool, plan, ids, torch.full((3, 1, 2), 93.0))
         pool.abort_step(plan)
         torch.testing.assert_close(pool.materialize(torch.tensor([0]))[0], start)
         assert pool.free_entries == free
@@ -732,14 +772,14 @@ def test_sparse_staging_rollback_and_reuse() -> None:
 def test_sparse_page_release_waits_for_last_holder() -> None:
     layout = TensorLayoutSpec("test", (TensorFieldSpec(LayoutFieldId(0), (3, 2), TensorDType.FLOAT32, 16, 0),))
     storage = SlotPools(layout, (2,), torch.device("cpu"))
-    slots, generations = storage.allocate(0, 1, None)
-    key = (0, int(slots[0]))
-    storage.tensor(0, PageSlot(key[1], int(generations[0]))).fill_(9)
+    slots, _ = storage.allocate(0, 1, None)
+    pool = storage.sparse_entries[0]
+    pool.init_dense_slot(int(slots[0]), torch.full((3, 2), 9.0))
     storage.hold(slots.reshape(1, 1))
     storage.release(slots.reshape(1, 1))
-    assert key in storage._sparse_pages
+    assert _live_slots(pool) == slots.tolist()
     storage.release(slots.reshape(1, 1))
-    assert key not in storage._sparse_pages
+    assert _live_slots(pool) == []
 
 
 def test_sparse_arena_reserves_only_entry_slab_and_maps(device_name: str) -> None:
@@ -751,15 +791,9 @@ def test_sparse_arena_reserves_only_entry_slab_and_maps(device_name: str) -> Non
     with compile_execution(_IndexedResidual(), facts, stream) as execution:
         arena = execution.arena
         pools = arena.pools["memory"]
-        (pages,) = pools.capacities
         usage = arena.usage()
-        if device.type == "cpu":
-            payload = pools.sparse[0].entries.nbytes
-            reserved_maps = (pages + 1) * 8 * 8
-            allocated_maps = 8 * 8
-        else:
-            payload = pools.sparse_entries[0].entries.nbytes
-            allocated_maps = reserved_maps = pools.sparse_entries[0].entry_map.nbytes
+        payload = pools.sparse_entries[0].entries.nbytes
+        allocated_maps = reserved_maps = pools.sparse_entries[0].entry_map.nbytes
         assert pools.leased_tensors[0].numel() == 0
         assert usage.reserved_sparse_payload_bytes == payload
         assert usage.reserved_sparse_map_bytes == reserved_maps
@@ -770,19 +804,13 @@ def test_sparse_arena_reserves_only_entry_slab_and_maps(device_name: str) -> Non
         admission = arena.prepare_admission(("memory", "memory"), stream)
         with torch.cuda.stream(stream) if stream is not None else torch.no_grad():
             first, second = arena.writable_roots(admission, initialize=True)
-            # CPU forks initially share the immutable seed map.
             assert arena.usage().allocated_sparse_map_bytes == allocated_maps
             first[0].index_copy_(0, torch.tensor([3], device=device), torch.full((1, 3), 7.0, device=device))
             assert second[0].count_nonzero() == 0
-        if device.type == "cpu":
-            assert arena.usage().allocated_sparse_map_bytes == allocated_maps + 8 * 8
+        assert arena.usage().allocated_sparse_map_bytes == allocated_maps
         _, slots = arena.slot_matrix(admission, admission.after_refs)
         arena.publish(admission)
-        assert bool(pools.sparse or pools.sparse_entries)
-        if device.type == "cuda":
-            dense = pools.sparse_entries[0].materialize(torch.as_tensor(slots[:, 0], device=device))
-        else:
-            dense = pools.tensors[0][torch.as_tensor(slots[:, 0])]
+        dense = pools.sparse_entries[0].materialize(torch.as_tensor(slots[:, 0], device=device))
         torch.testing.assert_close(dense[0, 3], torch.full((3,), 7.0, device=device))
         assert dense[1].count_nonzero() == 0
         arena.retire(admission.after_refs)

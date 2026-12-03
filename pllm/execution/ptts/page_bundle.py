@@ -409,7 +409,7 @@ class PageBundleArena:
                 writer_fields=states[resource].writer_fields,
                 step_entries={field: count for name, field, count in plan.sparse_step_entries if name == resource},
             )
-        self._indirect_pools = tuple(pools for pools in self.pools.values() if pools.sparse or pools.sparse_entries)
+        self._indirect_pools = tuple(pools for pools in self.pools.values() if pools.sparse_entries)
         self.resource_names = tuple(self._plans)
         self._resource_ids = {resource: index for index, resource in enumerate(self.resource_names)}
         mutable = {
@@ -470,16 +470,8 @@ class PageBundleArena:
             for tensor in (
                 *pools.leased_tensors,
                 *(tensor for pool in pools.sparse_entries.values() for tensor in (pool.entries, pool.entry_map)),
-                *(pool.entries for pool in pools.sparse.values()),
             )
             if tensor.untyped_storage().nbytes()
-        ) + tuple(
-            ("cpu", pointer, size)
-            for pools in self.pools.values()
-            for field in pools.sparse
-            for allocations in pools.cpu_sparse_allocations(field)
-            for pointer, size in allocations
-            if size
         )
 
     def usage(self) -> PageBundleUsage:
@@ -513,7 +505,7 @@ class PageBundleArena:
             for field in pool.layout.fields
         }
         reserved = sum(selected.reserved_bytes for selected in self._plans.values())
-        sparse_payload = sparse_maps = allocated_maps = live_payload = padding = 0
+        sparse_payload = sparse_maps = live_payload = padding = 0
         occupied = live_pages | private_pages | retiring_pages
         for resource, pools in self.pools.items():
             if self._plans[resource].host_bytes:
@@ -523,17 +515,7 @@ class PageBundleArena:
                     entries = pools.sparse_entries[field]
                     sparse_payload += entries.entries.nbytes
                     sparse_maps += entries.entry_map.nbytes
-                    allocated_maps += entries.entry_map.nbytes
                     live_payload += entries.live_entries * entries.entries[0].nbytes
-                elif field in pools.sparse:
-                    cpu = pools.sparse[field]
-                    sparse_payload += cpu.entries.nbytes
-                    sparse_maps += (pools.capacities[field] + 1) * cpu.count * 8
-                    maps, cached = pools.cpu_sparse_allocations(field)
-                    allocated_maps += sum(size for _, size in maps)
-                    live_payload += (len(cpu.entries) - cpu.free_count) * cpu.entry_bytes + sum(
-                        size for _, size in cached
-                    )
                 else:
                     slab = pools.leased_tensors[field]
                     padding += slab.untyped_storage().nbytes() - slab.nbytes
@@ -549,7 +531,7 @@ class PageBundleArena:
             padding,
             sparse_payload,
             sparse_maps,
-            allocated_maps,
+            sparse_maps,
             sum(pool.free_count(field) for pool in self.pools.values() for field in range(len(pool.leased_tensors))),
             len(live_pages),
             len(private_pages),

@@ -20,7 +20,6 @@ from pllm.execution.admission import WindowBackpressure
 from pllm.execution.ptts.page_bundle_planning import DEFAULT_STEP_ENTRIES, page_stride_bytes, sparse_entry_capacity
 from pllm.execution.ptts.page_events import PageEvents as PageEvents
 from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool
-from pllm.execution.sparse_field import SparseFieldPool, sparse_allocations, sparse_tensor, sparse_version
 from pllm.kernels.page_copy import copy_pages
 
 
@@ -96,8 +95,18 @@ class SlotPools:
         self.writer_fields = writer_fields
         self._host_tensors: list[torch.Tensor] = []
         tensors: list[torch.Tensor] = []
-        for field, capacity in zip(layout.fields, capacities, strict=True):
-            if field.sparse_dim is not None and device.type in ("cuda", "cpu") and not host:
+        self.sparse_entries: dict[int, SparseEntryPool] = {}
+        for index, (field, capacity) in enumerate(zip(layout.fields, capacities, strict=True)):
+            if field.sparse_dim is not None and not host:
+                count = field.shape[field.sparse_dim]
+                self.sparse_entries[index] = SparseEntryPool(
+                    field.shape,
+                    field.sparse_dim,
+                    capacity,
+                    sparse_entry_capacity(capacity, count, step_entries.get(index, DEFAULT_STEP_ENTRIES)),
+                    dtype=field.dtype.torch,
+                    device=device,
+                )
                 tensors.append(torch.empty((0, *field.shape), device=device, dtype=field.dtype.torch))
                 continue
             mapped = host and device.type == "cuda"
@@ -119,33 +128,8 @@ class SlotPools:
         self.tail_bounds: dict[int, TailBounds] = {}
         self._raw_fields: set[int] = set()
         self._borrow_cutoffs: dict[int, Slots] = {}
-        self.sparse: dict[int, SparseFieldPool] = {}
-        self.sparse_entries: dict[int, SparseEntryPool] = {}
-        self._sparse_pages: dict[tuple[int, int], torch.Tensor] = {}
-        for index, (field, capacity) in enumerate(zip(layout.fields, capacities, strict=True)):
-            if field.sparse_dim is not None and device.type == "cuda" and not host:
-                count = field.shape[field.sparse_dim]
-                self.sparse_entries[index] = SparseEntryPool(
-                    field.shape,
-                    field.sparse_dim,
-                    capacity,
-                    sparse_entry_capacity(capacity, count, step_entries.get(index, DEFAULT_STEP_ENTRIES)),
-                    dtype=field.dtype.torch,
-                    device=device,
-                )
-            # Eager CPU dispatch retains private entry-granular tensor handles.
-            if field.sparse_dim is not None and device.type == "cpu" and not host:
-                pool = SparseFieldPool(
-                    torch.zeros(field.shape, dtype=field.dtype.torch),
-                    field.sparse_dim,
-                    # Reserve seed, all C page slots, and live recurrence/swap working versions.
-                    capacity=max((capacity + 4) * field.shape[field.sparse_dim], 1),
-                )
-                self.sparse[index] = pool
-                self._sparse_pages[index, -1] = sparse_tensor(pool.initial_version())
         self.ledger = _core.SlotLedger(list(capacities))
-        self._indirect_fields = (*self.sparse_entries, *self.sparse)
-        for field_id in self._indirect_fields:
+        for field_id in self.sparse_entries:
             self.ledger.track_releases(field_id)
         self._events = PageEvents()
 
@@ -153,7 +137,7 @@ class SlotPools:
     def tensors(self) -> tuple[torch.Tensor, ...]:
         """Unrestricted physical storage. Slot-aware kernels use leased_tensors and maintain the watermarks."""
         self._expose_storage()
-        for field in (*self.sparse_entries, *self.sparse):
+        for field in self.sparse_entries:
             self.dense_pool(field)
         return self.leased_tensors
 
@@ -220,32 +204,13 @@ class SlotPools:
         """Copy selected source rows into leased slots; negative destinations disable padded entries."""
         if field in self.sparse_entries:
             entries = self.sparse_entries[field]
-            source_rows, destinations = rows.cpu(), slots.cpu()
+            source_rows, destinations = rows.cpu().numpy(), slots.cpu().numpy()
             if source is self.leased_tensors[field]:
                 entries.copy_slots(source_rows, destinations)
             else:
-                for row, target in zip(source_rows.unbind(), destinations.unbind(), strict=True):
+                for row, target in zip(source_rows, destinations, strict=True):
                     if target >= 0:
                         entries.init_dense_slot(int(target), source[int(row)])
-            return
-        if field in self.sparse:
-            # Drop the previous destination handle before allocating its replacement.
-            selected = [
-                self.sparse_view(field, int(row)) if source is self.leased_tensors[field] else source[int(row)]
-                for row in (int(row) for row in rows.unbind())
-            ]
-            for value, slot in zip(selected, (int(slot) for slot in slots.unbind()), strict=True):
-                if slot < 0:
-                    continue
-                self._sparse_pages.pop((field, slot), None)
-                version = sparse_version(value)
-                pool = self.sparse[field]
-                if version is not None and version.pool is pool:
-                    self._sparse_pages[field, slot] = sparse_tensor(pool.fork(version))
-                else:
-                    seed = sparse_version(self._sparse_pages[field, -1])
-                    assert seed is not None
-                    self._sparse_pages[field, slot] = sparse_tensor(pool.write_dense(seed, value))
             return
         destination = self.dense_pool(field)
         bounds = self.tail_bounds.get(field)
@@ -268,7 +233,7 @@ class SlotPools:
         tensors = self._host_tensors if host and self._host_tensors else self.leased_tensors
         return tuple(
             self.sparse_view(field, slot, writable=writable and not initialize)
-            if alive and (field in self.sparse or field in self.sparse_entries)
+            if alive and field in self.sparse_entries
             else tensor[slot]
             if alive
             else torch.empty(tensor.shape[1:], dtype=tensor.dtype, device="meta")
@@ -284,52 +249,19 @@ class SlotPools:
             entries.order()
             slots = torch.tensor([slot], dtype=torch.long, device=entries.entries.device)
             return entries.materialize(slots)[0]
-        if field not in self.sparse:
-            return self.leased_tensors[field][slot]
-        key = field, slot
-        if key not in self._sparse_pages:
-            seed = sparse_version(self._sparse_pages[field, -1])
-            assert seed is not None
-            self._sparse_pages[key] = sparse_tensor(self.sparse[field].fork(seed))
-        return self._sparse_pages[key]
+        return self.leased_tensors[field][slot]
 
     def zero_slots(self, field: int, slots: torch.Tensor) -> None:
         if field in self.sparse_entries:
-            self.sparse_entries[field].init_zero_slots(slots.cpu())
-            return
-        if field in self.sparse:
-            for slot in (int(slot) for slot in slots.unbind()):
-                self._sparse_pages.pop((field, slot), None)
+            self.sparse_entries[field].init_zero_slots(slots.cpu().numpy())
             return
         self.dense_pool(field).index_fill_(0, slots, 0)
 
     def dense_pool(self, field: int) -> torch.Tensor:
-        """Materialize a field before handing its stable storage to dense kernels."""
+        """Return stable storage for a dense field."""
         if field in self.sparse_entries:
             raise ValueError("sparse-entry fields require writable_roots(initialize=True) or sparse step execution")
-        if field not in self.sparse:
-            return self.leased_tensors[field]
-        dense = _dense_slab(self.layout.fields[field], self.capacities[field], self.leased_tensors[field].device)
-        for (index, slot), value in tuple(self._sparse_pages.items()):
-            if index == field:
-                if slot >= 0:
-                    dense[slot].copy_(value)
-                del self._sparse_pages[index, slot]
-        del self.sparse[field]
-        self.leased_tensors = (*self.leased_tensors[:field], dense, *self.leased_tensors[field + 1 :])
-        return dense
-
-    def cpu_sparse_allocations(self, field: int) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
-        """Distinct immutable maps and dense values currently owned by the field's page handles."""
-        maps: set[tuple[int, int]] = set()
-        values: set[tuple[int, int]] = set()
-        for (index, _), page in self._sparse_pages.items():
-            if index == field:
-                mapping, cached = sparse_allocations(page)
-                maps.add(mapping)
-                if cached is not None:
-                    values.add(cached)
-        return maps, values
+        return self.leased_tensors[field]
 
     def record_stream(self, stream: torch.cuda.Stream) -> None:
         """Retain dense and indirect storage on every declared consumer stream."""
@@ -350,18 +282,16 @@ class SlotPools:
         completed = self._events.completed()
         retained = self.ledger.release(slots, self._events.add(completion), completed)
         self._events.retain(retained)
-        if self._indirect_fields:
+        if self.sparse_entries:
             self.reclaim(self._events)
 
     def reclaim(self, events: PageEvents) -> None:
         """Drop only the final physical hold, ordering map writes after every page reader."""
         retired: dict[int, list[int]] = {}
         for field, slot, waits in self.ledger.take_releases():
-            if field in self.sparse_entries:
-                stream = torch.cuda.current_stream(self.sparse_entries[field].entries.device)
-                events.order(np.asarray(waits, dtype=np.int64), stream)
-                retired.setdefault(field, []).append(slot)
-            else:
-                self._sparse_pages.pop((field, slot), None)
+            device = self.sparse_entries[field].entries.device
+            stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
+            events.order(np.asarray(waits, dtype=np.int64), stream)
+            retired.setdefault(field, []).append(slot)
         for field, slots in retired.items():
             self.sparse_entries[field].retire_slots(slots)

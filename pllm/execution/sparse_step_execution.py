@@ -1,4 +1,4 @@
-"""Own fixed GPU buffers and execute lowered indexed residual updates on packed token rows."""
+"""Own fixed device buffers and execute lowered indexed residual updates on packed token rows."""
 
 from __future__ import annotations
 
@@ -66,6 +66,8 @@ class SparseStepExecution:
                 src: list[int] = []
                 dst: list[int] = []
                 for lane, count in enumerate(counts):
+                    if not count:
+                        continue
                     before = int(table[2 + field, lane])
                     after = int(table[2 + len(self.fields) + field, lane])
                     src.append(before)

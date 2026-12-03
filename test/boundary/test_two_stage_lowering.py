@@ -137,9 +137,9 @@ def test_forced_dense_and_explicit_sparse() -> None:
     _, decisions = synthesize_physical_layouts(
         {"memory": logical}, {("memory", 0): replace(access(), write_modes=(OverwriteWrite(),))}
     )
-    assert decisions["memory", 0].origin == "explicit"
-    assert decisions["memory", 0].resolved_sparse_dim == 0
-    assert "Dense fallback" in decisions["memory", 0].reason
+    assert decisions["memory", 0].origin == "blocked_fallback"
+    assert decisions["memory", 0].resolved_sparse_dim is None
+    assert "verified indexed sparse step plan" in decisions["memory", 0].reason
 
 
 @pytest.mark.parametrize("dense", [False, True])
@@ -352,7 +352,7 @@ def test_data_dependent_python_binding_is_conservative() -> None:
 
 
 @pytest.mark.parametrize("dense", [False, True])
-def test_chunk_identity_return_blocks_sparse_only_for_dense_reads(dense: bool) -> None:
+def test_chunk_rule_requires_dense_storage(dense: bool) -> None:
     class ChunkReader(AutoMemory):
         @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
         def step(
@@ -367,9 +367,11 @@ def test_chunk_identity_return_blocks_sparse_only_for_dense_reads(dense: bool) -
             return x + y + (bank.sum() if dense else 0), {"bank": bank}
 
     decision = binding(ChunkReader()).layout_decisions["memory", 0]
-    assert decision.resolved_sparse_dim == (None if dense else 0)
+    assert decision.resolved_sparse_dim is None
     if dense:
         assert "dense reader" in decision.reason
+    else:
+        assert "verified indexed sparse step plan" in decision.reason
 
 
 def test_sparse_token_program_matches_dense_recurrence_with_packed_chains() -> None:
@@ -414,7 +416,7 @@ def test_sparse_token_program_matches_dense_recurrence_with_packed_chains() -> N
             torch.testing.assert_close(output[index : index + 1], expected)
             state = update["bank"]
         torch.testing.assert_close(pool.materialize(torch.tensor([2 + lane]))[0], state)
-    pool.release_slots((0, 1, 2, 3))
+    pool.retire_slots((0, 1, 2, 3), wait=True)
     assert pool.free_entries == pool.entry_capacity
 
 
@@ -427,7 +429,8 @@ def test_optimizer_rejects_sparse_parameters_before_packing(optimizer: pllm.Adam
         binding(SparseParameter())
 
 
-def test_cuda_step_requires_a_lowerable_plan_even_with_explicit_axis() -> None:
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_step_requires_a_lowerable_plan_even_with_explicit_axis(device: str) -> None:
     from pllm.testing import backend_facts
 
     class ReadUpdated(AutoMemory):
@@ -441,7 +444,7 @@ def test_cuda_step_requires_a_lowerable_plan_even_with_explicit_axis() -> None:
             updated = bank.index_copy(-1, ids, bank.index_select(-1, ids) + y.sum())
             return x + updated.sum(), {"bank": updated}
 
-    facts = backend_facts(3, device="cuda", layer_count=1, max_rows=2)
+    facts = backend_facts(3, device=device, layer_count=1, max_rows=2)
     declaration = ReadUpdated().build(facts)
     decision = declaration.layout_decisions["memory", 0]
     assert decision.origin == "blocked_fallback"
@@ -449,7 +452,8 @@ def test_cuda_step_requires_a_lowerable_plan_even_with_explicit_axis() -> None:
     assert declaration.layouts.layouts[0].layout.fields[0].sparse_dim is None
 
 
-def test_cuda_sparse_schedule_defers_copies_for_mixed_carries() -> None:
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_sparse_schedule_defers_copies_for_mixed_carries(device: str) -> None:
     from pllm.testing import backend_facts
 
     class Mixed(pllm.Workload):
@@ -467,7 +471,7 @@ def test_cuda_sparse_schedule_defers_copies_for_mixed_carries() -> None:
             values = bank.index_select(0, ids) + bias.index_select(0, ids) + y
             return x + values, {"bank": bank.index_copy(0, ids, values), "bias": bias.index_copy(0, ids, y)}
 
-    declaration = Mixed().build(backend_facts(3, device="cuda", layer_count=1, max_rows=2))
+    declaration = Mixed().build(backend_facts(3, device=device, layer_count=1, max_rows=2))
     memory = declaration.sites.rewrites[0].memory
     assert isinstance(memory, StepMemory) and memory.sparse_dims == (("bank", 0),)
     assert memory.sparse_program is not None

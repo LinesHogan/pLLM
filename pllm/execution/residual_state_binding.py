@@ -55,7 +55,7 @@ class StepMemoryAnalysis:
     rewrites: tuple[ResidualRewrite, ...]
     dense_reads: frozenset[tuple[str, int]]
     write_contracts: tuple[tuple[str, WriteContract], ...]
-    gpu_sparse_fields: frozenset[tuple[str, int]]
+    verified_sparse_fields: frozenset[tuple[str, int]]
     sparse_transition: TransitionAnalysis | None
 
 
@@ -268,7 +268,7 @@ def finalize_step_memories(
                     name
                     for name, source in memory.fields
                     if name in dict(memory.sparse_dims)
-                    and (str(source.resource), source.view.field) in analysis.gpu_sparse_fields
+                    and (str(source.resource), source.view.field) in analysis.verified_sparse_fields
                 )
                 memory = replace(memory, sparse_program=lower_sparse_step(analysis.sparse_transition, names))
             finalized.append(replace(rewrite, memory=memory))
@@ -308,15 +308,14 @@ def _bind_analyzed_memory(binding: TensorDeclaration, analysis: StepMemoryAnalys
     ) -> tuple[tuple[LayoutFieldId, ...], ...]:
         return tuple(written for _ in selected)
 
-    # The CUDA program gathers every carry from its source and stores complete dense outputs
+    # The sparse program gathers every carry from its source and stores complete dense outputs
     # and sparse map deltas. A dense sibling therefore needs no eager page copy either.
-    native_sparse = (
-        memory.sparse_program is not None and binding.probe is not None and binding.probe.device_kind.value == "cuda"
-    )
     binding.operations[symbol] = replace(
         binding.operations[symbol],
         write_contract=physical,
-        copy_policy=DeferCopies() if native_sparse else step_memory_copy_policy(physical, binding.layout_decisions),
+        copy_policy=DeferCopies()
+        if memory.sparse_program is not None
+        else step_memory_copy_policy(physical, binding.layout_decisions),
         in_place_fields=(),
         select_fields=select_fields,
     )

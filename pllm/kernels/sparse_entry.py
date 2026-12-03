@@ -113,63 +113,57 @@ def _sparse_entry_update_map(
 
 
 def _check_storage(entries: torch.Tensor, entry_map: torch.Tensor) -> None:
-    if entries.ndim < 1 or entry_map.ndim != 2 or entry_map.dtype != torch.int64:
-        raise ValueError("expected entries [capacity, ...] and int64 entry_map [slots, entries]")
-    contiguous_entries = all(
-        size <= 1 or entries.stride(axis) == prod(entries.shape[axis + 1 :])
-        for axis, size in enumerate(entries.shape)
-        if axis > 0
-    )
-    if not entry_map.is_contiguous() or not contiguous_entries:
-        raise ValueError("entry payloads and entry_map must be contiguous")
-    if entry_map.device != entries.device:
-        raise ValueError("entry storage and entry_map must share a device")
+    assert entries.ndim >= 1 and (entries.ndim == 1 or entries[:1].is_contiguous())
+    assert entry_map.ndim == 2 and entry_map.dtype == torch.int64 and entry_map.is_contiguous()
+    assert entry_map.device == entries.device
 
 
 def _check_indices(entries: torch.Tensor, *indices: torch.Tensor) -> None:
-    if any(index.dtype != torch.int64 or index.device != entries.device for index in indices):
-        raise ValueError("indices must be int64 tensors on the entries device")
+    assert all(index.dtype == torch.int64 and index.device == entries.device for index in indices)
+
+
+def _cpu_gather(entries: torch.Tensor, entry_map: torch.Tensor, slots: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    output = entries.new_zeros((*ids.shape, *entries.shape[1:]))
+    valid = ((slots >= 0) & (slots < len(entry_map)))[:, None] & (ids >= 0) & (ids < entry_map.shape[1])
+    lanes, columns = valid.nonzero(as_tuple=True)
+    eids = entry_map[slots[lanes], ids[lanes, columns]]
+    mapped = (eids >= 0) & (eids < len(entries))
+    output[lanes[mapped], columns[mapped]] = entries[eids[mapped]]
+    return output
+
+
+def _read(
+    entries: torch.Tensor, entry_map: torch.Tensor, slots: torch.Tensor, ids: torch.Tensor | None
+) -> torch.Tensor:
+    _check_storage(entries, entry_map)
+    _check_indices(entries, slots)
+    assert slots.ndim == 1
+    count = entry_map.shape[1]
+    k = count if ids is None else ids.shape[1]
+    if not entries.is_cuda:
+        if ids is None:
+            ids = torch.arange(count).expand(len(slots), count)
+        return _cpu_gather(entries, entry_map, slots, ids)
+    output = entries.new_empty((len(slots), k, *entries.shape[1:]))
+    if output.numel():
+        width = prod(entries.shape[1:])
+        grid = (len(slots) * k, min(triton.cdiv(width, 256), 65535))
+        indices = slots if ids is None else ids.contiguous()
+        shape = (len(entry_map), len(entries), count, k)
+        _sparse_entry_read[grid](
+            entries, entry_map, slots.contiguous(), indices, output, *shape, width, entries.stride(0), ids is None, 256
+        )
+    return output
 
 
 @torch.library.custom_op("pllm::sparse_entry_gather", mutates_args=())
 def sparse_entry_gather(
     entries: torch.Tensor, entry_map: torch.Tensor, slots: torch.Tensor, ids: torch.Tensor
 ) -> torch.Tensor:
-    """Read selected entries, writing exact zero for negative slots, IDs or mappings."""
-    _check_storage(entries, entry_map)
-    _check_indices(entries, slots, ids)
-    if slots.ndim != 1 or ids.ndim != 2 or ids.shape[0] != len(slots):
-        raise ValueError("expected slots [lanes] and ids [lanes, k_max]")
-    output = entries.new_zeros((*ids.shape, *entries.shape[1:]))
-    num_slots, count = entry_map.shape
-    entry_capacity = entries.shape[0]
-    if not entries.is_cuda:
-        for lane in range(len(slots)):
-            for k in range(ids.shape[1]):
-                slot, index = int(slots[lane]), int(ids[lane, k])
-                if 0 <= slot < num_slots and 0 <= index < count:
-                    eid = int(entry_map[slot, index])
-                    if 0 <= eid < entry_capacity:
-                        output[lane, k].copy_(entries[eid])
-    elif output.numel():
-        width = prod(entries.shape[1:])
-        grid_y = min(triton.cdiv(width, 256), 65535)
-        _sparse_entry_read[(ids.numel(), grid_y)](
-            entries,
-            entry_map,
-            slots.contiguous(),
-            ids.contiguous(),
-            output,
-            num_slots,
-            entry_capacity,
-            count,
-            ids.shape[1],
-            width,
-            entries.stride(0),
-            False,
-            256,
-        )
-    return output
+    """Read selected entries, writing exact zero for missing slots, IDs or mappings."""
+    _check_indices(entries, ids)
+    assert ids.ndim == 2 and ids.shape[0] == len(slots)
+    return _read(entries, entry_map, slots, ids)
 
 
 @torch.library.custom_op("pllm::sparse_entry_scatter", mutates_args={"entries", "entry_map", "out_replaced"})
@@ -190,125 +184,53 @@ def sparse_entry_scatter(
     """
     _check_storage(entries, entry_map)
     _check_indices(entries, src_slots, dst_slots, ids, new_eids, out_replaced)
-    if (
-        src_slots.ndim != 1
-        or dst_slots.shape != src_slots.shape
-        or ids.ndim != 2
-        or ids.shape[0] != len(src_slots)
-        or new_eids.shape != ids.shape
-        or out_replaced.shape != ids.shape
-        or values.shape != (*ids.shape, *entries.shape[1:])
-        or values.device != entries.device
-        or values.dtype != entries.dtype
-        or not out_replaced.is_contiguous()
-    ):
-        raise ValueError("incompatible sparse scatter shapes, values or output layout")
+    assert src_slots.ndim == 1 and dst_slots.shape == src_slots.shape
+    assert ids.ndim == 2 and len(ids) == len(src_slots) and ids.shape == new_eids.shape == out_replaced.shape
+    assert values.shape == (*ids.shape, *entries.shape[1:]) and out_replaced.is_contiguous()
+    assert values.dtype == entries.dtype and values.device == entries.device
     num_slots, count = entry_map.shape
     entry_capacity = entries.shape[0]
     if not entries.is_cuda:
-        for lane in range(len(dst_slots)):
-            dst = int(dst_slots[lane])
-            if not (0 <= dst < num_slots):
-                continue
-            for k in range(ids.shape[1]):
-                index, eid = int(ids[lane, k]), int(new_eids[lane, k])
-                if 0 <= index < count and 0 <= eid < entry_capacity:
-                    entries[eid].copy_(values[lane, k])
+        active = (dst_slots >= 0) & (dst_slots < num_slots)
+        valid = active[:, None] & (ids >= 0) & (ids < count) & (new_eids >= 0) & (new_eids < entry_capacity)
+        entries[new_eids[valid]] = values[valid]
+        inherit = active & (src_slots >= 0) & (src_slots < num_slots) & (src_slots != dst_slots)
+        entry_map[dst_slots[inherit]] = entry_map[src_slots[inherit]]
         out_replaced.fill_(-1)
-        for lane in range(len(dst_slots)):
-            src, dst = int(src_slots[lane]), int(dst_slots[lane])
-            if not (0 <= dst < num_slots):
-                continue
-            if 0 <= src < num_slots and src != dst:
-                entry_map[dst].copy_(entry_map[src])
-            for k in range(ids.shape[1]):
-                index, eid = int(ids[lane, k]), int(new_eids[lane, k])
-                if 0 <= index < count and 0 <= eid < entry_capacity:
-                    out_replaced[lane, k] = entry_map[dst, index]
-                    entry_map[dst, index] = eid
+        # Distinct lanes can exchange entries together. Each column sees prior duplicate writes.
+        for k, lanes in enumerate(valid.unbind(1)):
+            dst, index = dst_slots[lanes], ids[lanes, k]
+            out_replaced[lanes, k] = entry_map[dst, index]
+            entry_map[dst, index] = new_eids[lanes, k]
         return
     width = prod(entries.shape[1:])
     src_slots, dst_slots = src_slots.contiguous(), dst_slots.contiguous()
     ids, new_eids = ids.contiguous(), new_eids.contiguous()
+    shape = (num_slots, entry_capacity, count, ids.shape[1])
     if ids.numel() and width:
-        grid_y = min(triton.cdiv(width, 256), 65535)
-        _sparse_entry_write_payload[(ids.numel(), grid_y)](
-            entries,
+        grid = (ids.numel(), min(triton.cdiv(width, 256), 65535))
+        _sparse_entry_write_payload[grid](
+            entries, dst_slots, ids, values.contiguous(), new_eids, *shape, width, entries.stride(0), 256
+        )
+    if len(dst_slots) and count:
+        grid = (len(dst_slots), min(triton.cdiv(count, 256), 65535))
+        _sparse_entry_copy_map[grid](entry_map, src_slots, dst_slots, num_slots, count, 256)
+    if ids.numel():
+        _sparse_entry_update_map[(len(dst_slots),)](
+            entry_map,
             dst_slots,
             ids,
-            values.contiguous(),
             new_eids,
-            num_slots,
-            entry_capacity,
-            count,
-            ids.shape[1],
-            width,
-            entries.stride(0),
-            256,
+            out_replaced,
+            *shape,
+            num_warps=1,  # pyright: ignore[reportCallIssue]
         )
-    if len(dst_slots):
-        if count:
-            grid_y = min(triton.cdiv(count, 256), 65535)
-            _sparse_entry_copy_map[(len(dst_slots), grid_y)](
-                entry_map,
-                src_slots,
-                dst_slots,
-                num_slots,
-                count,
-                256,
-            )
-        if ids.shape[1]:
-            _sparse_entry_update_map[(len(dst_slots),)](
-                entry_map,
-                dst_slots,
-                ids,
-                new_eids,
-                out_replaced,
-                num_slots,
-                entry_capacity,
-                count,
-                ids.shape[1],
-                num_warps=1,  # pyright: ignore[reportCallIssue]
-            )
 
 
 @torch.library.custom_op("pllm::sparse_entry_materialize", mutates_args=())
 def sparse_entry_materialize(entries: torch.Tensor, entry_map: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
     """Read complete logical maps with zero-filled inactive lanes and missing entries."""
-    _check_storage(entries, entry_map)
-    _check_indices(entries, slots)
-    if slots.ndim != 1:
-        raise ValueError("slots must have shape [lanes]")
-    num_slots, count = entry_map.shape
-    entry_capacity = entries.shape[0]
-    width = prod(entries.shape[1:])
-    output = entries.new_zeros((len(slots), count, *entries.shape[1:]))
-    if not entries.is_cuda:
-        for lane in range(len(slots)):
-            slot = int(slots[lane])
-            if 0 <= slot < num_slots:
-                for index in range(count):
-                    eid = int(entry_map[slot, index])
-                    if 0 <= eid < entry_capacity:
-                        output[lane, index].copy_(entries[eid])
-    elif output.numel():
-        grid_y = min(triton.cdiv(width, 256), 65535)
-        _sparse_entry_read[(len(slots) * count, grid_y)](
-            entries,
-            entry_map,
-            slots.contiguous(),
-            slots,
-            output,
-            num_slots,
-            entry_capacity,
-            count,
-            count,
-            width,
-            entries.stride(0),
-            True,
-            256,
-        )
-    return output
+    return _read(entries, entry_map, slots, None)
 
 
 @sparse_entry_gather.register_fake  # pyright: ignore[reportUnknownMemberType]
@@ -319,16 +241,7 @@ def sparse_entry_gather_meta(
 
 
 @sparse_entry_scatter.register_fake  # pyright: ignore[reportUnknownMemberType]
-def no_allocation(
-    entries: torch.Tensor,
-    entry_map: torch.Tensor,
-    src_slots: torch.Tensor,
-    dst_slots: torch.Tensor,
-    ids: torch.Tensor,
-    values: torch.Tensor,
-    new_eids: torch.Tensor,
-    out_replaced: torch.Tensor,
-) -> None:
+def no_allocation(*args: torch.Tensor, **kwargs: torch.Tensor) -> None:
     return None
 
 

@@ -66,19 +66,6 @@ def _sparse_advice(binding: TensorDeclaration) -> tuple[ExplainAdvice, ...]:
                     "Eligible fields preserve unchanged entries without full-field copies.",
                 )
             )
-        elif decision.origin == "explicit" and decision.reason.startswith("Dense fallback:"):
-            dim = decision.resolved_sparse_dim
-            assert dim is not None
-            count = binding.logical_states[decision.resource].field(decision.field_id).shape[dim]
-            result.append(
-                ExplainAdvice(
-                    target,
-                    f"A dense operation bypassed sparse_dim={dim}; the field has {count} entries.",
-                    decision.reason,
-                    f"Keep reads and writes indexed along dim={dim}, using index_select, index_copy or index_put.",
-                    "Indexed operations preserve unchanged entries in CPU and CUDA graph sparse pools.",
-                )
-            )
     return tuple(result)
 
 

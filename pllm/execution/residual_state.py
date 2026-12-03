@@ -1,7 +1,7 @@
 """Execute immediate multi-field residual recurrences and verify chunk equivalence.
 
 See residual_state_binding for compile-time validation and residual_state_schedule
-for request scheduling; sparse_field owns entry-granular field versions."""
+for request scheduling."""
 
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ from pllm.execution.model_sites import (
 )
 from pllm.execution.module_graph import ModuleCall
 from pllm.execution.overlay_task import join_tail, save_tail
-from pllm.execution.sparse_field import SparseFieldPool, sparse_tensor, sparse_version
 from pllm.execution.sparse_step import SparseStepProgram
 
 StepUpdates = torch.Tensor | dict[str, torch.Tensor]
@@ -98,10 +97,6 @@ class StepMemory:
         assert function is not None
         output, updates = function(x, y, **kwargs)
         merged = merge_state(state, updates)
-        for name, _ in self.sparse_dims:
-            version = sparse_version(state[name])
-            if version is not None and sparse_version(merged[name]) is None:
-                merged[name] = sparse_tensor(version.pool.write_dense(version, merged[name]))
         if writes is not None:
             writes.update(updates if isinstance(updates, dict) else state)
         return output, merged
@@ -120,12 +115,6 @@ class StepMemory:
         """Run one contiguous request span; immediate mode never retains an unfinished chunk."""
         if self.buffered:
             return self.run_buffered(rewrite, place, state, x, y, x.new_tensor(len(x), dtype=torch.long), extras or {})
-        state = dict(state)
-        for name, dim in self.sparse_dims:
-            value = state[name]
-            if sparse_version(value) is None and value.device.type == "cpu":
-                pool = SparseFieldPool(value, dim, capacity=max(3 * value.shape[dim], 1))
-                state[name] = sparse_tensor(pool.initial_version())
         outputs: list[torch.Tensor] = []
         start = 0
         while start < len(x):

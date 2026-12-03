@@ -124,23 +124,9 @@ def sparse_entry_bytes(field: TensorFieldSpec, slot_capacity: int, step_entries:
     return payload_bytes + map_bytes
 
 
-def sparse_cpu_bytes(field: TensorFieldSpec, pages: int) -> int:
-    """CPU entry slab and one immutable int64 map per page plus the shared seed."""
-    assert field.sparse_dim is not None
-    count = field.shape[field.sparse_dim]
-    entry_size = prod(field.shape[: field.sparse_dim] + field.shape[field.sparse_dim + 1 :]) * field.dtype.itemsize
-    return max((pages + 4) * count, 1) * entry_size + (pages + 1) * count * 8
-
-
-def field_reservation(
-    field: TensorFieldSpec, pages: int, device: StateDeviceKind, host: bool, step_entries: int
-) -> int:
+def field_reservation(field: TensorFieldSpec, pages: int, host: bool, step_entries: int) -> int:
     if field.sparse_dim is not None and not host:
-        return (
-            sparse_entry_bytes(field, pages, step_entries)
-            if device is StateDeviceKind.CUDA
-            else sparse_cpu_bytes(field, pages)
-        )
+        return sparse_entry_bytes(field, pages, step_entries)
     return pages * page_stride_bytes(field) + max(field.alignment_bytes - field.dtype.itemsize, 0)
 
 
@@ -223,7 +209,6 @@ class PageBundleProviderFacts:
             field_reservation(
                 field,
                 pages,
-                self.device_kind,
                 state.placement == "host",
                 step_entries.get(field.field_id, DEFAULT_STEP_ENTRIES),
             )

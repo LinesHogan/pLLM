@@ -106,7 +106,7 @@ def synthesize_physical_layouts(
     logical_states: Mapping[str, LogicalStateSchema],
     access_summaries: Mapping[tuple[str, int], FieldAccessSummary],
     *,
-    cuda_sparse_fields: frozenset[tuple[str, int]] | None = None,
+    verified_sparse_fields: frozenset[tuple[str, int]] = frozenset(),
 ) -> tuple[TensorLayoutRequest, dict[tuple[str, int], FieldStorageDecision]]:
     decisions: dict[tuple[str, int], FieldStorageDecision] = {}
     layouts: list[StateTensorLayout] = []
@@ -140,16 +140,6 @@ def synthesize_physical_layouts(
                     )
                 resolved = explicit
                 origin = "explicit"
-                incompatible = len(sparse) != len(summary.write_modes) or any(
-                    writer.dim % len(field.shape) != explicit for writer in sparse
-                )
-                reason = (
-                    "Dense fallback: a writer does not preserve complete sparse entries."
-                    if incompatible
-                    else "Dense fallback: a dense reader materializes the field."
-                    if summary.dense_read
-                    else "Explicit sparse entry axis."
-                )
             elif field.storage_hint == "dense":
                 origin, reason = "dense_forced", "Dense storage was explicitly requested."
             elif mode is not None and not reason:
@@ -162,17 +152,17 @@ def synthesize_physical_layouts(
                 origin = "blocked_fallback"
             else:
                 origin = "dense_default"
-            if cuda_sparse_fields is not None and resolved is not None:
+            if resolved is not None:
                 if summary.dense_read:
-                    reason = "A dense reader requires full-tensor materialization on CUDA."
-                elif (resource, field.field_id) not in cuda_sparse_fields or mode is None or resolved != mode.dim:
-                    reason = "CUDA execution requires a verified indexed sparse step plan for every writer."
+                    reason = "A dense reader requires full-tensor materialization."
+                elif (resource, field.field_id) not in verified_sparse_fields or mode is None or resolved != mode.dim:
+                    reason = "Execution requires a verified indexed sparse step plan for every writer."
                 else:
                     reason = ""
                 if reason:
                     resolved, origin = None, "blocked_fallback"
                 else:
-                    reason = "A verified CUDA sparse step plan reads and updates complete entries."
+                    reason = "A verified sparse step plan reads and updates complete entries."
             decisions[resource, field.field_id] = FieldStorageDecision(
                 resource, field.field_id, field.name, explicit, resolved, origin, reason, mode
             )
@@ -327,7 +317,7 @@ def analyze_field_accesses(
     return summaries, task_contracts
 
 
-def verified_cuda_fields(
+def verified_sparse_fields(
     analyses: tuple[StepMemoryAnalysis, ...], summaries: Mapping[tuple[str, int], FieldAccessSummary]
 ) -> frozenset[tuple[str, int]]:
     """A physical entry pool can serve one scheduled writer per forward."""
@@ -339,7 +329,7 @@ def verified_cuda_fields(
     covered: set[tuple[str, int]] = set()
     for analysis in analyses:
         writers = {name for name, _ in analysis.write_contracts}
-        for field in analysis.gpu_sparse_fields:
+        for field in analysis.verified_sparse_fields:
             if schedules[field] == 1 and writers.issuperset(summaries[field].writers):
                 covered.add(field)
     return frozenset(covered)
