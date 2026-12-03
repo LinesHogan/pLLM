@@ -98,8 +98,7 @@ def _samples() -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
 
 def test_multifield_partial_dictionary_and_sequential_prefill() -> None:
     rewrite, memory = _memory(CoupledState())
-    assert memory.recurrence is not None
-    assert dict(memory.recurrence.write_contract.fields) == {"a": OVERWRITE, "b": OVERWRITE}
+    assert memory.written_fields == {"a": OVERWRITE, "b": OVERWRITE}
     x, y, state = _samples()
     untouched = state["c"]
     actual, final = memory.run(rewrite, rewrite.places[0], state, x, y)
@@ -199,24 +198,8 @@ class EarlyRouter(CoupledFields):
         return x + y + updated, {"a": updated}
 
 
-def test_prograde_edges_and_explanation() -> None:
+def test_lookahead_explanation() -> None:
     binding = _binding(EarlyRouter())
-    edges = [
-        edge
-        for rewrite in binding.sites.rewrites
-        if isinstance(rewrite.memory, StepMemory) and rewrite.memory.recurrence is not None
-        for edge in rewrite.memory.recurrence.edges
-        if edge.delta_step == 0
-    ]
-    assert [(edge.field, edge.source_layer, edge.target_layer, edge.delta_layer) for edge in edges] == [
-        ("route", 2, 4, 2),
-        ("route", 6, 8, 2),
-    ]
-    assert all(
-        rewrite.memory.recurrence.lookahead_slacks == (2,)
-        for rewrite in binding.sites.rewrites
-        if isinstance(rewrite.memory, StepMemory) and rewrite.memory.recurrence is not None
-    )
     assert all("2 layers of scheduling slack" in line for line in _lookahead(binding))
     assert all("route" in line for line in _lookahead(binding))
     assert len(binding.graph.tasks) == 4  # Two independent carried states; no pre-forward route task.
@@ -256,8 +239,7 @@ def test_omitted_in_place_field_is_written() -> None:
             return x + y, {}
 
     _, memory = _memory(Mutating())
-    assert memory.recurrence is not None
-    assert dict(memory.recurrence.write_contract.fields) == dict.fromkeys(("a", "b", "c"), IN_PLACE)
+    assert memory.written_fields == dict.fromkeys(("a", "b", "c"), IN_PLACE)
 
 
 def test_counted_schedule_matches_unpadded_recurrence() -> None:
@@ -702,7 +684,6 @@ def test_explain_handles_gated_residual_and_auxiliary_module() -> None:
 
 
 def test_step_memory_cuda_dispatch_path_accepts_structured_on_layer_results() -> None:
-    from pllm.execution.site_memory import SiteMemorySchedule
 
     class DictRouter(pllm.Workload):
         memory = pllm.RequestState({"carry": (3,)})
@@ -737,8 +718,8 @@ def test_step_memory_cuda_dispatch_path_accepts_structured_on_layer_results() ->
     x = torch.arange(6, dtype=torch.float32).reshape(2, 3)
     y = torch.ones_like(x)
     aux = {"scale": x.sigmoid(), "bias": x * 0.1}
-    # Invoke the shared SiteMemorySchedule.__call__ dispatch path used on CUDA.
-    actual = SiteMemorySchedule.__call__(schedule, x, y, (aux,))
+    schedule._counts = None  # Exercise the bucket dispatch used during capture.
+    actual = schedule(x, y, (aux,))
     expected, final = memory.run(rewrite, rewrite.places[0], {"carry": torch.zeros(3)}, x, y, {rewrite.results[0]: aux})
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(schedule.pools[0][1], final["carry"])

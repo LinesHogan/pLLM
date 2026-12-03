@@ -9,30 +9,16 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
-from torch.fx import Graph, GraphModule, Node
-from torch.fx.node import Argument, map_arg
+from torch.fx import GraphModule, Node
+from torch.fx.node import Argument
 from torch.utils._pytree import tree_leaves
 
 from pllm.contracts.write_contract import IndexedSparseWrite
 from pllm.execution.cross_step import TransitionAnalysis, transition_outputs
-from pllm.execution.indexed_sparse_access import IndexedSparseOp, indexed_sparse_access
+from pllm.execution.indexed_sparse_access import IndexedSparseOp, cut_graph, indexed_sparse_access
 
 if TYPE_CHECKING:
     from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool
-
-
-def _cut(source: GraphModule, result: Argument, gathered: list[Node]) -> GraphModule:
-    graph = Graph()
-    inputs = [node for node in source.graph.nodes if node.op == "placeholder"]
-    mapping = {node: graph.placeholder(node.name) for node in (*inputs, *gathered)}
-
-    def copy(node: Node) -> Node:
-        if node not in mapping:
-            mapping[node] = graph.node_copy(node, copy)
-        return mapping[node]
-
-    graph.output(map_arg(result, copy))
-    return GraphModule(source, graph)
 
 
 @dataclass(frozen=True)
@@ -120,7 +106,7 @@ def lower_sparse_step(analysis: TransitionAnalysis, names: tuple[str, ...]) -> S
         if any(v is updated for k, v in states.items() if k != name):
             return None
         ndim = incoming.meta["val"].ndim
-        write = indexed_sparse_access(updated, incoming, mode.dim, ndim)
+        write = indexed_sparse_access(updated, incoming, ndim, mode.dim)
         if write is None or write.kind != "write":
             return None
         if write.advanced:
@@ -128,7 +114,7 @@ def lower_sparse_step(analysis: TransitionAnalysis, names: tuple[str, ...]) -> S
         for user in incoming.users:
             if user is updated:
                 continue
-            read = indexed_sparse_access(user, incoming, mode.dim, ndim)
+            read = indexed_sparse_access(user, incoming, ndim, mode.dim)
             if read is None or read.kind != "read":
                 return None
             reads[user] = name, read
@@ -140,11 +126,11 @@ def lower_sparse_step(analysis: TransitionAnalysis, names: tuple[str, ...]) -> S
     for node in source.graph.nodes:
         if node in reads:
             name, read = reads[node]
-            cuts.append(_Read(name, _cut(source, read.ids, gathered), read.advanced))
+            cuts.append(_Read(name, cut_graph(source, read.ids, gathered), read.advanced))
             gathered.append(node)
     dense = {name: value for name, value in states.items() if name not in updates}
     program = SparseStepProgram(
-        tuple(cuts), _cut(source, (output, dense, updates), gathered), writes, frozenset(advanced)
+        tuple(cuts), cut_graph(source, (output, dense, updates), gathered), writes, frozenset(advanced)
     )
     return program if _can_batch(program, source, gathered) else None
 

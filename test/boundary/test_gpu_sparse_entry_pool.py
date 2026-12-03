@@ -234,7 +234,7 @@ def _rewrite() -> tuple[ResidualRewrite, StepMemory]:
     lower_workload(read_workload(_GatedResidual()), binding)
     (rewrite,) = binding.sites.rewrites
     assert isinstance(rewrite.memory, StepMemory)
-    assert rewrite.memory.recurrence is not None and rewrite.memory.recurrence.gated is not None
+    assert rewrite.memory.gated is not None
     return rewrite, rewrite.memory
 
 
@@ -250,8 +250,7 @@ def _schedule(device: torch.device, single_slot: bool) -> tuple[StepMemorySchedu
     schedule.pools[0][:3].copy_(initial)
     schedule.pools[0][3:].fill_(-99)
     rows = [[0, 1, 2], [1, 1, 1], [0, 1, 2]]
-    if not single_slot:
-        rows.append([3, 4, 5])
+    rows.append([0, 1, 2] if single_slot else [3, 4, 5])
     schedule.table = torch.tensor(rows, device=device)
     schedule.rows = torch.tensor([2, 0, 1], device=device)
     schedule._counts = (1, 1, 1)
@@ -263,8 +262,8 @@ def _schedule(device: torch.device, single_slot: bool) -> tuple[StepMemorySchedu
 def test_schedule_gates_exact_outputs(gates: tuple[bool, ...], single_slot: bool) -> None:
     schedule, initial = _schedule(torch.device("cpu"), single_slot)
     memory = schedule.memory
-    assert isinstance(memory, StepMemory) and memory.recurrence is not None
-    gated = memory.recurrence.gated
+    assert isinstance(memory, StepMemory) and memory.write_contract is not None
+    gated = memory.gated
     assert gated is not None
     x = torch.tensor([[1.0 if gate else -1.0] * 3 for gate in gates])
     y = torch.arange(9, dtype=torch.float32).reshape(3, 3)
@@ -279,7 +278,7 @@ def test_schedule_gates_exact_outputs(gates: tuple[bool, ...], single_slot: bool
         calls.append(1)
         return gated.heavy(*args)
 
-    schedule.memory = replace(memory, recurrence=replace(memory.recurrence, gated=replace(gated, heavy=heavy)))
+    schedule.memory = replace(memory, gated=replace(gated, heavy=heavy))
     actual = schedule(x, y, ())
     assert len(calls) == sum(gates)
     assert torch.equal(actual, expected)

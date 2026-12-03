@@ -35,8 +35,7 @@ class SparseStepExecution:
         self.fields = tuple(name for name, _ in memory.fields)
         self.pools = tuple(zip(self.fields, pools, strict=True))
         self.dense = {name: pool for name, pool in self.pools if name not in entries}
-        assert memory.recurrence is not None
-        self.changed = dict(memory.recurrence.write_contract.fields)
+        self.changed = memory.written_fields
         self.sources = memory.bucket_sources(rewrite)
         self.buffers = {
             name: pool.step_buffers(len(rows), int(program.writes[name].max_writes or 0))

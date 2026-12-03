@@ -14,6 +14,7 @@ import torch
 from torch import Tensor
 
 from pllm.backends.vllm.model_sites import ModelSites, SublayerBoundary, ValueProjection
+from pllm.contracts.parameter_overlay import FieldView
 from pllm.execution.compile_facts import BackendCompileFacts
 from pllm.execution.model_sites import (
     PatchInput,
@@ -42,36 +43,40 @@ class _PortNorm:
         return x if residual is None else (x, residual)
 
 
+def _example_pools(
+    binding: TensorDeclaration, memory: SiteMemory | StepMemory, views: tuple[FieldView, ...], rows: int
+) -> tuple[Tensor, ...]:
+    layout = next(item.layout for item in binding.layouts.layouts if item.resource == memory.carry.resource)
+    return tuple(
+        view.read(torch.empty((rows, *field.shape), dtype=field.dtype.torch, device="meta"), pooled=True)
+        for view in views
+        for field in (layout.fields[view.field],)
+    )
+
+
 class _MemoryExample(SiteMemorySchedule):
     def __init__(self, rewrite: ResidualRewrite, binding: TensorDeclaration, rows: int) -> None:
         memory = rewrite.memory
-        assert memory is not None
+        assert isinstance(memory, SiteMemory)
         self.memory = memory
-        self.rewrite = rewrite
-        if isinstance(memory, SiteMemory):
-            self.update = memory.update(rewrite, rewrite.places[0])
-        self.views = (
-            (memory.carry.view, *memory.pending)
-            if isinstance(memory, SiteMemory)
-            else tuple(s.view for s in memory.carries)
-        )
-        layout = next(item.layout for item in binding.layouts.layouts if item.resource == memory.carry.resource)
-        self.pools = tuple(
-            view.read(torch.empty((rows, *field.shape), dtype=field.dtype.torch, device="meta"), pooled=True)
-            for view in self.views
-            for field in (layout.fields[view.field],)
-        )
+        self.update = memory.update(rewrite, rewrite.places[0])
+        self.views = (memory.carry.view, *memory.pending)
+        self.pools = _example_pools(binding, memory, self.views, rows)
         self.table = torch.empty((2 + len(self.views), rows), dtype=torch.long, device="meta")
         self.rows = torch.empty(rows, dtype=torch.long, device="meta")
-        # Each decode request contributes exactly one row; wider conditional
-        # buckets do not execute, even though warmup/capture visits their bodies.
         self._counts = (1,) * rows
-        self._buckets = {}
 
 
-class _StepExample(StepMemorySchedule, _MemoryExample):
+class _StepExample(StepMemorySchedule):
     def __init__(self, rewrite: ResidualRewrite, binding: TensorDeclaration, rows: int) -> None:
-        _MemoryExample.__init__(self, rewrite, binding, rows)
+        memory = rewrite.memory
+        assert isinstance(memory, StepMemory)
+        self.memory, self.rewrite = memory, rewrite
+        self.views = tuple(source.view for source in memory.carries)
+        self.pools = _example_pools(binding, memory, self.views, rows)
+        self.table = torch.empty((2 + 2 * len(self.views), rows), dtype=torch.long, device="meta")
+        self.rows = torch.empty(rows, dtype=torch.long, device="meta")
+        self._counts = (1,) * rows
         self.storage = None
 
 

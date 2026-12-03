@@ -293,14 +293,13 @@ class ModelSites:
         for memory in self._memories.values():
             reads.extend((memory.table, memory.rows))
             if isinstance(memory, StepMemorySchedule):
-                assert isinstance(memory.memory, StepMemory) and memory.memory.recurrence is not None
                 reads.extend(memory.sparse_reads)
                 writes.extend(memory.sparse_writes)
-                changed = dict(memory.memory.recurrence.write_contract.fields)
+                changed = memory.memory.written_fields
                 for (name, source), pool in zip(memory.memory.fields, memory.pools, strict=True):
                     if memory.storage is None or source.view.field not in memory.storage.sparse_entries:
                         (writes if name in changed else reads).append(pool)
-            elif not isinstance(memory.memory, StepMemory) and memory.memory.carry_written:
+            elif memory.memory.carry_written:
                 writes.extend(memory.pools)
             else:
                 reads.append(memory.pools[0])

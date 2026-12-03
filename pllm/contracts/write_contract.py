@@ -1,6 +1,6 @@
 """Declare expert write promises and per-field preservation obligations.
 
-See execution.op_contract for binding promises to fields and contracts.cross_step
+See execution.op_contract for binding promises to fields and execution.cross_step
 for the recurrence boundaries that consume these contracts."""
 
 from __future__ import annotations

@@ -12,8 +12,8 @@ from typing import Any
 import torch
 from torch.utils._pytree import tree_map
 
-from pllm.contracts.cross_step import RecurrenceGraph
-from pllm.execution.cuda_graph import device_branch
+from pllm.contracts.write_contract import IN_PLACE, FieldKey, FieldWriteMode, WriteContract
+from pllm.execution.gated_transition import GatedTransition
 from pllm.execution.model_sites import (
     DepthInput,
     Place,
@@ -32,7 +32,7 @@ StepResult = tuple[torch.Tensor, StepUpdates]
 SiteArgument = TensorTree | int | ModuleCall
 
 
-def _slice_result(value: TensorTree, start: int, end: int) -> TensorTree:
+def slice_result(value: TensorTree, start: int, end: int) -> TensorTree:
     """Slice token tensors while preserving non-tensor leaves in auxiliary results."""
 
     def slice_leaf(item: TensorTree) -> TensorTree:
@@ -48,10 +48,17 @@ class StepMemory:
     fields: tuple[tuple[str, StateInput], ...]
     chunk: int = 1
     rule: Callable[..., StepResult] | None = None
-    recurrence: RecurrenceGraph | None = None
+    write_contract: WriteContract | None = None
+    gated: GatedTransition | None = None
     buffered: bool = False
     sparse_dims: tuple[tuple[str, int], ...] = ()
     sparse_program: SparseStepProgram | None = None
+
+    @property
+    def written_fields(self) -> dict[FieldKey, FieldWriteMode]:
+        if self.write_contract is None:
+            return {name: IN_PLACE for name, _ in self.fields}
+        return dict(self.write_contract.fields)
 
     @property
     def carry(self) -> StateInput:
@@ -114,14 +121,14 @@ class StepMemory:
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Run one contiguous request span; immediate mode never retains an unfinished chunk."""
         if self.buffered:
-            return self.run_buffered(rewrite, place, state, x, y, x.new_tensor(len(x), dtype=torch.long), extras or {})
+            return self.run_buffered(rewrite, place, state, x, y, extras or {})
         outputs: list[torch.Tensor] = []
         start = 0
         while start < len(x):
             chunk = use_chunks and self.rule is not None and len(x) - start >= self.chunk and len(x) > 1
             width = self.chunk if chunk else 1
             inputs = {
-                source: _slice_result(value, start, start + width) if isinstance(source, ResultInput) else value
+                source: slice_result(value, start, start + width) if isinstance(source, ResultInput) else value
                 for source, value in (extras or {}).items()
             }
             output, updated = self.invoke(
@@ -139,42 +146,35 @@ class StepMemory:
         state: dict[str, torch.Tensor],
         x: torch.Tensor,
         y: torch.Tensor,
-        count: torch.Tensor,
         extras: Mapping[SiteInput, TensorTree],
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Legacy chunk= semantics with separate dtype-preserving carry tensors."""
         length = state["_pending_length"]
         tails = (state["_pending_rows_x"], state["_pending_rows_y"])
-        joined, _ = join_tail(tails, (x, y), length, self.chunk)
-        valid = length + count
+        joined, valid = join_tail(tails, (x, y), length, self.chunk)
         trained = torch.div(valid, self.chunk, rounding_mode="floor") * self.chunk
         positions = torch.arange(len(x), device=x.device) + length
         outputs: list[torch.Tensor] = []
-        written = (
-            tuple(str(key) for key, _ in self.recurrence.write_contract.fields) if self.recurrence else tuple(state)
-        )
-        capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
+        written = tuple(map(str, self.written_fields))
         current = {k: v.clone() if k in written else v for k, v in state.items()}
         for start in range(0, len(joined[0]), self.chunk):
             rows = joined[0][start : start + self.chunk]
             readout = torch.zeros_like(rows)
             outputs.append(readout)
-            active = (count > 0) & (valid > start)
-            if not capturing and not x.is_meta and not bool(active):
+            if not len(x) or (not x.is_meta and not bool(valid > start)):
                 continue
-            with device_branch(active, share_stream=True):
-                output, updated = self.invoke(
-                    rewrite,
-                    place,
-                    {k: v.clone() if k in written else v for k, v in current.items()},
-                    rows,
-                    joined[1][start : start + self.chunk],
-                    extras,
-                )
-                readout.copy_(output)
-                for key in written:
-                    value = current[key]
-                    value.copy_(torch.where(trained >= start + self.chunk, updated[key], value))
+            output, updated = self.invoke(
+                rewrite,
+                place,
+                {k: v.clone() if k in written else v for k, v in current.items()},
+                rows,
+                joined[1][start : start + self.chunk],
+                extras,
+            )
+            readout.copy_(output)
+            for key in written:
+                value = current[key]
+                value.copy_(torch.where(trained >= start + self.chunk, updated[key], value))
         current = {
             **current,
             **{k: state[k].clone() for k in ("_pending_rows_x", "_pending_rows_y", "_pending_length")},

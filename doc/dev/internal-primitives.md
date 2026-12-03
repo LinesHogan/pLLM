@@ -156,12 +156,12 @@ Boundary rule: tensors, CUDA streams/events, and IPC stay in Python; Rust owns n
 
 ---
 
-## 6. Contracts Layer Map (`pllm/contracts/` — 24 modules)
+## 6. Contracts Layer Map (`pllm/contracts/` — 23 modules)
 
 Import firewall (`tools/check_import_layers.py`): `contracts` depends ONLY on `contracts` and `_core` (never `vllm`, `transformers`, `torch._inductor`, `execution`, or `kernels`).
 
 - **Core Planner & Wire IR**: `codec.py` (closed `cattrs` + SHA-256 `boundary_digest`), `semantic_graph.py`, `tensor_layout.py`, `state_representation.py`, `compilation.py`, `state_ref.py`, `visibility.py`, `tensor_policy.py`.
-- **Write & Cross-Step Analysis IR**: `write_contract.py` (`OpContract`, `@op_contract`, `FieldWriteMode`, `WriteContract`), `cross_step.py` (`StateEdge`, `RecurrenceGraph`, `GatedTransition`).
+- **Write & Cross-Step Analysis IR**: `write_contract.py` (`OpContract`, `@op_contract`, `FieldWriteMode`, `WriteContract`), `pllm/execution/cross_step.py` (`analyze_pure_transition`), `pllm/execution/gated_transition.py` (`GatedTransition`).
 - **Execution & Attachment Contracts**: `packed_rows.py`, `packed_hidden.py`, `hidden_locator.py`, `parameter_overlay.py`, `sampler.py`, `backend_attachment.py`, `request_identity.py`, `request_state.py`, `state_feed.py`, `kv_layout.py`, `tensor_borrow.py`, `host_batch.py`, `feedback.py`, `member.py`.
 
 ---
@@ -190,4 +190,4 @@ Check this table **before** designing any new storage, copy, or CUDA Graph optim
 
 Use the same ordered CUDA stream for preparation, scatter/replay and commit. When moving consumers between streams, call `pool.order(stream)` outside capture and order any external reader completion before release. The schedule reuses fixed device addresses for slot IDs, entry leases, written indices and displaced entries. Each replay commits its own leases through fenced pinned host buffers. Never replay already committed entry leases. Pressure waits and slot-release waits are explicit host-side exceptions to nonblocking polling, never captured operations.
 
-`RecurrenceGraph.gated` contains a complete single-gate overwrite transition only when every written field belongs to that transition. Binding retains per-rewrite token graphs and passes tensor invariants/results as runtime inputs. Partial gates, multiple gates, opaque non-tensor extras, buffered updates and wider token buckets use the existing execution path. Width-one gated execution gathers all source snapshots before stores, computes readout independently, and masks inactive output rows with `copy_pages`. CUDA warmup executes heavy bodies speculatively; captured replay uses device IF nodes. CPU does not call `heavy` for false gates.
+`StepMemory.gated` contains a complete single-gate overwrite transition only when every written field belongs to that transition. Binding retains per-rewrite token graphs and passes tensor invariants/results as runtime inputs. Partial gates, multiple gates, opaque non-tensor extras, buffered updates and wider token buckets use the existing execution path. Width-one gated execution gathers all source snapshots before stores, computes readout independently, and masks inactive output rows with `copy_pages`. CUDA warmup executes heavy bodies speculatively; captured replay uses device IF nodes. CPU does not call `heavy` for false gates.

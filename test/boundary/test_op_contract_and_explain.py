@@ -267,7 +267,9 @@ def test_overlay_split_slots_preserve_skipped_fields() -> None:
     def field_slots(i: int) -> tuple[torch.Tensor, tuple[int, ...]]:
         return pools[i], (1,)
 
-    batch = cast(TensorBatch, SimpleNamespace(field_slots=field_slots, deferred=deferred))
+    batch = cast(
+        TensorBatch, SimpleNamespace(roots=(), field_slots=field_slots, read_field_slots=field_slots, deferred=deferred)
+    )
     skipped = overlay.private_values(0, (0,), batch, writing=False)[0]
     assert torch.equal(skipped["weight"], pools[0][0])
     written = overlay.private_values(1, (0,), batch, writing=True)[0]

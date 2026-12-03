@@ -11,7 +11,7 @@ from pllm.execution.model_sites import DepthInput, ResultInput, SiteInput, State
 from pllm.execution.module_graph import ModuleCall
 from pllm.execution.ptts.page_bundle_planning import sparse_entry_capacity
 from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool
-from pllm.execution.residual_state import StepMemory
+from pllm.execution.residual_state import StepMemory, slice_result
 from pllm.execution.residual_state_schedule import StepMemorySchedule
 from pllm.execution.sparse_step_execution import SparseStepExecution
 from pllm.execution.task_memory import seeded_site_state
@@ -23,11 +23,8 @@ def _fresh(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
 
 
 def _rows(extras: dict[SiteInput, TensorTree], count: int, start: int = 0) -> dict[SiteInput, TensorTree]:
-    def prefix(t: torch.Tensor) -> torch.Tensor:
-        return t[start : start + count]
-
     return {
-        source: tree_map(prefix, value) if isinstance(source, ResultInput) else value
+        source: slice_result(value, start, start + count) if isinstance(source, ResultInput) else value
         for source, value in extras.items()
     }
 
@@ -80,8 +77,7 @@ def _check_bucket(
     count = torch.tensor(lengths)
     src = torch.arange(lanes)
     dst = (src + lanes).masked_fill(count == 0, -1)
-    assert memory.recurrence is not None
-    writes = dict(memory.recurrence.write_contract.fields)
+    writes = memory.written_fields
     destinations = [dst if name in writes else torch.full_like(dst, -1) for name in state]
     table = torch.stack([src * width, count, *([src] * len(state)), *destinations])
     schedule.pools = tuple(torch.stack([value] * lanes + [torch.ones_like(value)] * lanes) for value in state.values())
@@ -105,7 +101,7 @@ def _check_bucket(
         sparse.prepare(table.numpy(), lengths)
         bucket = sparse.bucket
     actual = torch.zeros_like(x)
-    sources = (*memory.invariants(schedule.rewrite), *schedule.rewrite.results)
+    sources = memory.bucket_sources(schedule.rewrite)
     bucket(
         table,
         count > 0,
@@ -151,13 +147,13 @@ def _check_warmup(
     y: torch.Tensor,
     extras: dict[SiteInput, TensorTree],
 ) -> None:
-    assert memory.recurrence is not None and memory.recurrence.gated is not None
-    gated = memory.recurrence.gated
+    assert memory.gated is not None
+    gated = memory.gated
     pools: dict[FieldKey, torch.Tensor] = {key: state[str(key)][None].clone() for key in gated.state_fields}
     slots = torch.zeros((len(pools), 1), dtype=torch.long)
     args = [x[:1, :1], y[:1, :1]]
     first = _rows(extras, 1)
-    for source in (*memory.invariants(schedule.rewrite), *schedule.rewrite.results):
+    for source in memory.bucket_sources(schedule.rewrite):
         value = first[source]
         assert isinstance(value, torch.Tensor)
         args.append(value.unsqueeze(0))
@@ -173,7 +169,6 @@ def _check_warmup(
 def check_step_schedule(schedule: StepMemorySchedule, declaration: TensorDeclaration, seed: int) -> list[str]:
     """Compare mixed live lengths, inactive lanes and extracted branch warmup with CPU references."""
     memory = schedule.memory
-    assert isinstance(memory, StepMemory)
     rewrite = schedule.rewrite
     width = max(4, memory.chunk)
     lengths = (max(3, memory.chunk), 1, 0)
@@ -210,7 +205,7 @@ def check_step_schedule(schedule: StepMemorySchedule, declaration: TensorDeclara
 
     _check_bucket(schedule, memory, state, x, y, extras, lengths)
     checked.append(f"{rewrite.name} padded counted schedule")
-    if memory.recurrence is not None and memory.recurrence.gated is not None:
+    if memory.gated is not None:
         _check_warmup(memory, schedule, state, x, y, extras)
         checked.append(f"{rewrite.name} gated warmup")
     return checked

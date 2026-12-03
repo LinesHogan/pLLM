@@ -1,21 +1,28 @@
-"""Execute gated transitions against PTTS split-slot pools.
-
-See contracts.cross_step for transition inputs and execution.cross_step for
-compile-time extraction; this module only gathers, branches and stores at runtime.
-"""
+"""Execute gated transitions against PTTS split-slot pools."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
+from dataclasses import dataclass
 from typing import Any
 
 import torch
 
-from pllm.contracts.cross_step import GatedTransition
-from pllm.contracts.write_contract import OVERWRITE, FieldKey
+from pllm.contracts.write_contract import FieldKey
 from pllm.execution.cuda_graph import device_branch
 from pllm.kernels.page_copy import copy_pages
+
+
+@dataclass(frozen=True, slots=True)
+class GatedTransition:
+    """Single-lane graphs taking state fields followed by inputs. Heavy returns the written fields."""
+
+    gate: Callable[..., torch.Tensor]
+    readout: Callable[..., Any]
+    heavy: Callable[..., Mapping[FieldKey, torch.Tensor]]
+    state_fields: tuple[FieldKey, ...]
+    heavy_fields: tuple[FieldKey, ...]
 
 
 def execute_gated_transition(
@@ -26,10 +33,12 @@ def execute_gated_transition(
     inputs: tuple[torch.Tensor, ...] = (),
     *,
     speculative: bool = False,
+    active: torch.Tensor | None = None,
 ) -> tuple[Any, ...]:
     """Execute one transition on PTTS-issued split slots; return readouts by lane.
 
     Slot tables have shape [state_fields, lanes]; inputs have a leading lane axis.
+    Callers can pass the precomputed active mask, (dst >= 0).any(dim=0).
     Destinations are private, distinct across lanes, or -1 for an unissued write.
     The caller claims issued destinations from DeferredCopies before calling: this
     executor completes each claim with either an overwrite or complementary carry.
@@ -41,14 +50,11 @@ def execute_gated_transition(
     requires. Black boxes must be safe for warmup and must not mutate pooled state.
     """
     fields = transition.state_fields
-    if src.ndim != 2 or src.shape != dst.shape or src.shape[0] != len(fields):
-        raise ValueError("src and dst must have shape [state_fields, lanes]")
+    assert src.ndim == 2 and src.shape == dst.shape and src.shape[0] == len(fields)
     lanes = src.shape[1]
-    if any(t.ndim == 0 or t.shape[0] != lanes for t in inputs):
-        raise ValueError("inputs must have a leading lane axis")
-    if any(mode != OVERWRITE for _, mode in transition.contract.fields):
-        raise ValueError("gated execution requires whole-field overwrite contracts")
-    active = (dst >= 0).any(dim=0)
+    assert all(t.ndim and t.shape[0] == lanes for t in inputs)
+    if active is None:
+        active = (dst >= 0).any(dim=0)
     capturing = dst.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
     issued = None if capturing or dst.is_meta else active.cpu()
     sources = src.masked_fill(~active, 0)
@@ -63,24 +69,17 @@ def execute_gated_transition(
         with device_branch(active[lane], share_stream=True) if capturing else nullcontext():
             outputs.append(transition.readout(*args))
             gate = transition.gate(*args)
-            if (
-                not isinstance(gate, torch.Tensor)  # pyright: ignore[reportUnnecessaryIsInstance]
-                or gate.dtype != torch.bool
-                or gate.numel() != 1
-            ):
-                raise ValueError("each lane gate must be a scalar boolean tensor")
+            assert gate.dtype == torch.bool and gate.numel() == 1
         gate = gate & active[lane]
         if speculative or gate.is_cuda or gate.is_meta or bool(gate):
             with device_branch(gate, share_stream=True):
-                values = _heavy_values(transition.heavy(*args))
-                if set(values) != set(transition.written_fields):
-                    raise ValueError("heavy must return exactly the written fields")
-                for key in transition.written_fields:
+                values = transition.heavy(*args)
+                for key in transition.heavy_fields:
                     index = positions[key]
                     destination = dst[index, lane : lane + 1].masked_fill(~gate.reshape(1), -1)
                     value = values[key].unsqueeze(0).contiguous()
                     copy_pages(value, pools[key], torch.zeros_like(destination), destination)
-        for key in transition.written_fields:
+        for key in transition.heavy_fields:
             index = positions[key]
             source, destination = src[index, lane : lane + 1], dst[index, lane : lane + 1]
             inherit = ~gate.reshape(1) & (destination >= 0) & (source != destination)
@@ -95,15 +94,3 @@ def execute_gated_transition(
                         destination.masked_fill(~inherit, -1),
                     )
     return tuple(outputs)
-
-
-def _heavy_values(value: Mapping[FieldKey, torch.Tensor]) -> dict[FieldKey, torch.Tensor]:
-    """Validate opaque heavy results at the runtime boundary."""
-    if not isinstance(value, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise ValueError("heavy must return a mapping of fields to tensors")
-    result: dict[FieldKey, torch.Tensor] = {}
-    for key, tensor in value.items():
-        if not isinstance(key, (str, int)) or not isinstance(tensor, torch.Tensor):  # pyright: ignore[reportUnnecessaryIsInstance]
-            raise ValueError("heavy must return a mapping of fields to tensors")
-        result[key] = tensor
-    return result

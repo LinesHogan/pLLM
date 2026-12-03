@@ -19,7 +19,7 @@ from pllm.execution.cross_step import analyze_pure_transition
 from pllm.execution.declaration import Dimensions
 from pllm.execution.model_sites import ResultInput, StateInput
 from pllm.execution.ptts.slot_pools import SlotPools
-from pllm.execution.residual_state import StepMemory, _slice_result
+from pllm.execution.residual_state import StepMemory, slice_result
 from pllm.execution.tensor_declaration import TensorDeclaration
 from pllm.execution.workload_lowering import lower_workload
 from pllm.explanation import _advice
@@ -61,20 +61,34 @@ def test_ordinary_pytorch_ops_and_fx(put: bool) -> None:
         updated = value.index_put((dirty,), updates) if put else value.index_copy(0, dirty, updates)
         return value[dirty], {"bank": updated}
 
-    analysis = analyze_pure_transition(step, (initial, ids, values), state_fields=("bank",), sparse_dims={"bank": 0})
-    assert analysis.source is not None and analysis.dense_fallbacks == ()
+    analysis = analyze_pure_transition(step, (initial, ids, values), state_fields=("bank",))
+    assert analysis.source is not None
     assert analysis.write_contract.mode("bank") == INDEXED_SPARSE(0, 2)
 
 
-def test_dense_fx_reason_and_tensor_math() -> None:
+def test_index_put_accumulate_requires_dense_source() -> None:
+    from pllm.execution.storage_policy import has_dense_read
+
+    def step(bank: torch.Tensor, ids: torch.Tensor, updates: torch.Tensor):
+        return updates, (bank.index_put((ids,), updates, accumulate=True),)
+
+    analysis = analyze_pure_transition(
+        step, (torch.zeros(4, 2), torch.tensor([1, 1]), torch.ones(2, 2)), state_fields=("bank",)
+    )
+    assert analysis.write_contract.mode("bank") == OVERWRITE
+    assert analysis.source is not None
+    incoming = next(node for node in analysis.source.graph.nodes if node.op == "placeholder")
+    assert has_dense_read(analysis.source, incoming, 0)
+
+
+def test_dense_fx_overwrite() -> None:
     initial = torch.randn(128, 4)
 
     def dense(value: torch.Tensor) -> Any:
         return value[:1], {"bank": 0.99 * value}
 
-    analysis = analyze_pure_transition(dense, (initial,), state_fields=("bank",), sparse_dims={"bank": 0})
+    analysis = analyze_pure_transition(dense, (initial,), state_fields=("bank",))
     assert analysis.write_contract.mode("bank") == OVERWRITE
-    assert analysis.dense_fallbacks and analysis.dense_fallbacks[0][0] == "bank"
 
 
 class IndexedMemory(pllm.Workload):
@@ -117,8 +131,8 @@ def test_bound_indexed_contract_step_memory_and_hints() -> None:
     binding = _binding(IndexedMemory())
     rewrite = binding.sites.rewrites[0]
     memory = rewrite.memory
-    assert isinstance(memory, StepMemory) and memory.recurrence is not None
-    assert memory.recurrence.write_contract.mode("bank") == INDEXED_SPARSE(0, 2)
+    assert isinstance(memory, StepMemory) and memory.write_contract is not None
+    assert memory.write_contract.mode("bank") == INDEXED_SPARSE(0, 2)
     assert memory.sparse_dims == (("bank", 0),)
     x = torch.arange(15, dtype=torch.float32).reshape(5, 3)
     initial = torch.zeros(128, 4, 16, 16)
@@ -174,7 +188,7 @@ def test_structured_on_layer_results_chunks_and_remainder(structured: bool) -> N
     torch.testing.assert_close(output, 2.5 * x)
     torch.testing.assert_close(state["bank"], (0.5 * x).sum(0))
     if structured:
-        sliced = cast(dict[str, Any], _slice_result(result, 8, 10))
+        sliced = cast(dict[str, Any], slice_result(result, 8, 10))
         assert isinstance(sliced["rows"][0], RoutedRows) and sliced["tag"] == "rows"
 
 
@@ -392,7 +406,7 @@ def test_simultaneous_swap_and_dense_fallback_capacity_in_sparse_schedule() -> N
     pools.sparse_view(1, 1).copy_(torch.full((4, 3), 4.0))
     schedule = StepMemorySchedule(rewrite, make_arena(pools), requests=1, rows=3)
     schedule._counts = (1,)
-    schedule.table = torch.tensor([[0], [1], [0], [0]], dtype=torch.long)
+    schedule.table = torch.tensor([[0], [1], [0], [0], [0], [0]], dtype=torch.long)
     schedule.rows = torch.tensor([0, 1, 2], dtype=torch.long)
     x = torch.zeros(3, 3)
     schedule(x, x, ())
@@ -409,7 +423,7 @@ def test_simultaneous_swap_and_dense_fallback_capacity_in_sparse_schedule() -> N
     dense_pools.sparse_view(0, 1).copy_(torch.full((128, 4, 16, 16), 2.0))
     dense_schedule = StepMemorySchedule(dense_rewrite, make_arena(dense_pools), requests=1, rows=3)
     dense_schedule._counts = (3,)
-    dense_schedule.table = torch.tensor([[0], [3], [0]], dtype=torch.long)
+    dense_schedule.table = torch.tensor([[0], [3], [0], [0]], dtype=torch.long)
     dense_schedule.rows = torch.tensor([0, 1, 2], dtype=torch.long)
     dense_schedule(torch.zeros(3, 3), torch.zeros(3, 3), ())
     torch.testing.assert_close(dense_pools.sparse_view(0, 0)[torch.tensor([0])], torch.full((1, 4, 16, 16), 0.99**3))

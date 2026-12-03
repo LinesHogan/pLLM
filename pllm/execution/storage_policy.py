@@ -65,7 +65,7 @@ def has_dense_read(graph: GraphModule, placeholder: Node, dim: int, *, identity_
         # field straight through its own output does not materialize its rows.
         if user.op == "output" and identity_return and sum(v is placeholder for v in tree_leaves(user.args)) == 1:
             continue
-        if sample is None or indexed_sparse_access(user, placeholder, dim, sample.ndim) is None:
+        if sample is None or indexed_sparse_access(user, placeholder, sample.ndim, dim) is None:
             return True
     return False
 
@@ -216,7 +216,7 @@ def analyze_field_accesses(
     covered: set[str] = {f"{name}.memory" for name in analyzed_names}
     for analysis in analyses:
         memory = analysis.rewrites[0].memory
-        assert isinstance(memory, StepMemory) and memory.recurrence is not None
+        assert isinstance(memory, StepMemory)
         carry_fields = dict(memory.fields)
         for writer, contract in analysis.write_contracts:
             add(writer, contract.remap(lambda name: carry_fields[str(name)].view.field))

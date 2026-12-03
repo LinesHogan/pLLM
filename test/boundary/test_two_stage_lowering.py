@@ -288,10 +288,10 @@ def test_identity_return_preserves_gate_and_device_specific_math() -> None:
     with torch.inference_mode(), patch("pllm.execution.storage_policy.has_dense_read", wraps=has_dense_read) as reads:
         declaration = binding(IdentityFields())
     memory = declaration.sites.rewrites[0].memory
-    assert isinstance(memory, StepMemory) and memory.recurrence is not None
-    gate = memory.recurrence.gated
+    assert isinstance(memory, StepMemory) and memory.write_contract is not None
+    gate = memory.gated
     assert gate is not None
-    assert memory.recurrence.write_contract.fields == (("a", OverwriteWrite()),)
+    assert memory.write_contract.fields == (("a", OverwriteWrite()),)
     assert isinstance(next(iter(declaration.operations.values())).copy_policy, DeferCopies)
     graph, field, dim = reads.call_args_list[1].args
     assert has_dense_read(graph, field, dim, identity_return=True)
@@ -314,8 +314,8 @@ def test_opaque_device_branch_preserves_every_carried_field() -> None:
             return x + y, {"b": b + 1} if x.is_cuda else {"a": a + 1}
 
     memory = binding(Opaque()).sites.rewrites[0].memory
-    assert isinstance(memory, StepMemory) and memory.recurrence is not None
-    assert dict(memory.recurrence.write_contract.fields) == dict.fromkeys(("a", "b"), InPlaceWrite())
+    assert isinstance(memory, StepMemory) and memory.write_contract is not None
+    assert memory.written_fields == dict.fromkeys(("a", "b"), InPlaceWrite())
 
 
 def test_gated_schedule_declines_ad_operands() -> None:
@@ -347,8 +347,8 @@ def test_data_dependent_python_binding_is_conservative() -> None:
             return x + y, {"a": a + 1} if x.sum().item() else {"b": b + 2}
 
     memory = binding(Opaque()).sites.rewrites[0].memory
-    assert isinstance(memory, StepMemory) and memory.recurrence is not None
-    assert dict(memory.recurrence.write_contract.fields) == dict.fromkeys(("a", "b"), InPlaceWrite())
+    assert isinstance(memory, StepMemory) and memory.write_contract is not None
+    assert memory.written_fields == dict.fromkeys(("a", "b"), InPlaceWrite())
 
 
 @pytest.mark.parametrize("dense", [False, True])

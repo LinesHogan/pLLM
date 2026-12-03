@@ -317,8 +317,8 @@ def test_binding_merges_token_and_chunk_sparse_limits() -> None:
         SparseTokenChunk(), testing.backend_facts(3, layer_count=1, max_rows=8)
     ) as execution:
         memory = execution.math.model_sites[0].memory
-        assert isinstance(memory, StepMemory) and memory.recurrence is not None
-        assert memory.recurrence.write_contract.mode("bank") == INDEXED_SPARSE(0, 2)
+        assert isinstance(memory, StepMemory) and memory.write_contract is not None
+        assert memory.write_contract.mode("bank") == INDEXED_SPARSE(0, 2)
 
 
 class DenseCarry(pllm.Workload):
@@ -338,12 +338,10 @@ def test_step_memory_reads_source_and_writes_destination_without_precopy(mode: F
         execution.admit((IDENTITY,))
         (rewrite,) = execution.math.model_sites
         memory = rewrite.memory
-        assert isinstance(memory, StepMemory) and memory.recurrence is not None
+        assert isinstance(memory, StepMemory) and memory.write_contract is not None
         # Both modes use the same full-result schedule; test its split-slot transport independently.
-        contract = replace(memory.recurrence.write_contract, fields=(("value", mode),))
-        rewrite = replace(
-            rewrite, memory=replace(memory, recurrence=replace(memory.recurrence, write_contract=contract))
-        )
+        contract = replace(memory.write_contract, fields=(("value", mode),))
+        rewrite = replace(rewrite, memory=replace(memory, write_contract=contract))
         schedule = StepMemorySchedule(rewrite, execution.arena, 1, 8)
         rows = label_rows((IDENTITY,), [1], [1], [0], 0)
         pool = execution.arena.pools[memory.carry.resource]

@@ -9,7 +9,6 @@ import torch
 from torch._subclasses.fake_tensor import DataDependentOutputException, DynamicOutputShapeException, FakeTensorMode
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
-from pllm.contracts.cross_step import GatedTransition, RecurrenceGraph, StateEdge
 from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.write_contract import (
     IN_PLACE,
@@ -22,6 +21,7 @@ from pllm.contracts.write_contract import (
     WriteContract,
 )
 from pllm.execution.cross_step import TransitionAnalysis, analyze_pure_transition
+from pllm.execution.gated_transition import GatedTransition
 from pllm.execution.model_sites import ResidualRewrite, ResultInput, SiteInput, StateInput, TensorTree
 from pllm.execution.module_graph import ModuleCall
 from pllm.execution.op_contract import authored_write_contract
@@ -111,7 +111,7 @@ def _analyze_call(
     samples = _probe_step(binding, rewrite, memory, chunk)
     state, x, extras = samples.state, samples.x, samples.extras
     names = tuple(state)
-    extra_sources = (*memory.invariants(rewrite), *rewrite.results)
+    extra_sources = memory.bucket_sources(rewrite)
     extra_values = tuple(extras[source] for source in extra_sources)
     extra_samples, structure = tree_flatten(extra_values)
 
@@ -131,7 +131,7 @@ def _analyze_call(
         (*state.values(), x, x.clone(), *extra_samples),
         state_fields=names,
     )
-    gate = analysis.recurrence.gated if all(isinstance(value, torch.Tensor) for value in extra_values) else None
+    gate = analysis.gated if all(isinstance(value, torch.Tensor) for value in extra_values) else None
     aliases = {
         argument: name for argument, source in rewrite.inputs for name, carry in memory.fields if source == carry
     }
@@ -168,7 +168,6 @@ def analyze_step_memory(operation: Operation, rewrites: list[ResidualRewrite]) -
     dense_reads: set[tuple[str, int]] = set()
     write_contracts: list[tuple[str, WriteContract]] = []
     modes: dict[str, FieldWriteMode] = {}
-    edges: list[StateEdge] = []
     gated: list[GatedTransition | None] = []
     sparse_fields: set[tuple[str, int]] = set()
     sparse_transition: TransitionAnalysis | None = None
@@ -196,31 +195,20 @@ def analyze_step_memory(operation: Operation, rewrites: list[ResidualRewrite]) -
             writer_name = f"{operation.name}@{rewrite.places[0]}:{'chunk' if chunk else 'token'}"
             write_contracts.append((writer_name, WriteContract(tuple(local_modes.items()), str(memory.carry.resource))))
         gated.append(token_gate)
-        edges.extend(
-            StateEdge.cross_layer(str(source.task), source.producer.source_layer, source.producer.target_layer)
-            for source in rewrite.results
-            if source.producer is not None
-        )
     if memory.buffered:
         modes.update({name: OVERWRITE for name in ("_pending_rows_x", "_pending_rows_y", "_pending_length")})
     contract = WriteContract(tuple(modes.items()), resource=str(memory.carry.resource))
-    recurrence = RecurrenceGraph(
-        (*tuple(StateEdge(name, kill=modes.get(name) == OVERWRITE) for name, _ in memory.fields), *edges), contract
-    )
-    memory = replace(memory, recurrence=recurrence)
     analyzed = tuple(
         replace(
             rewrite,
             memory=replace(
                 memory,
-                recurrence=replace(
-                    recurrence,
-                    gated=gate
-                    if gate is not None
-                    and set(gate.written_fields) == set(modes)
-                    and all(mode == OVERWRITE for mode in modes.values())
-                    else None,
-                ),
+                write_contract=contract,
+                gated=gate
+                if gate is not None
+                and set(gate.heavy_fields) == set(modes)
+                and all(mode == OVERWRITE for mode in modes.values())
+                else None,
             ),
         )
         for rewrite, gate in zip(rewrites, gated, strict=True)
@@ -253,7 +241,7 @@ def finalize_step_memories(
         finalized: list[ResidualRewrite] = []
         for rewrite in analysis.rewrites:
             memory = rewrite.memory
-            assert isinstance(memory, StepMemory) and memory.recurrence is not None
+            assert isinstance(memory, StepMemory)
             memory = replace(
                 memory,
                 sparse_dims=tuple(
@@ -295,8 +283,8 @@ def _bind_analyzed_memory(binding: TensorDeclaration, analysis: StepMemoryAnalys
     from pllm.execution.storage_policy import step_memory_copy_policy
 
     memory = rewrite.memory
-    assert isinstance(memory, StepMemory) and memory.recurrence is not None
-    contract = memory.recurrence.write_contract
+    assert isinstance(memory, StepMemory) and memory.write_contract is not None
+    contract = memory.write_contract
     symbol = next(symbol for symbol in binding.operations if symbol == f"{analysis.name}.memory")
     physical = contract.remap(lambda name: next(source.view.field for key, source in memory.fields if key == name))
     written = tuple(LayoutFieldId(int(key)) for key, _ in physical.fields)
