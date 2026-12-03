@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from math import prod
 from typing import Literal
 
 import torch
@@ -29,6 +30,7 @@ from pllm.contracts.semantic_graph import (
 )
 from pllm.contracts.state_ref import StateRef
 from pllm.contracts.tensor_layout import LayoutFieldId
+from pllm.contracts.write_contract import IN_PLACE, OVERWRITE, WriteContract
 from pllm.execution.cuda_stream import upload
 from pllm.execution.declaration import Call, State
 from pllm.execution.module_graph import ModuleCall
@@ -98,6 +100,17 @@ class FieldWriter:
             rows.identity_indices,
         )
         return tuple(indices.tolist())
+
+
+def field_writer_contract(writer: FieldWriter, shapes: tuple[tuple[int, ...], ...]) -> WriteContract:
+    """A partial view must preserve the rest of its physical field."""
+    partial_fields = {
+        view.field for view in writer.fields if view.offset or prod(view.shape) != prod(shapes[view.field])
+    }
+    fields = dict.fromkeys(view.field for view in writer.fields)
+    return WriteContract(
+        tuple((field, IN_PLACE if field in partial_fields else OVERWRITE) for field in fields), writer.resource
+    )
 
 
 @dataclass(frozen=True, slots=True)

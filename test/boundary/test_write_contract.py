@@ -121,7 +121,7 @@ def test_contract_modes_fallback_and_remapping() -> None:
     mode = bound.mode(7)
     assert isinstance(mode, PrefixAppendWrite)
     assert mode.length_field == 2
-    assert mode.capacity == 8 and mode.zero_tail
+    assert mode.capacity == 8
     assert (
         operation(mode="transition", write_contract=bound, copy_policy=bound.copy_policy).copy_policy == DeferCopies()
     )

@@ -248,12 +248,10 @@ class StateTaskContext:
         self._obligations.append(_WriteAbort(token))
         return token
 
-    def owned_write_slots(self, sources: StateRefs, *, copy_fields: tuple[LayoutFieldId, ...] | None) -> Slots:
+    def owned_write_slots(self, sources: StateRefs, *, copy_fields: CopyPolicy = CopyAll()) -> Slots:
         """Prepare a private transition of `sources` and return its destination slots: a row per source, a column
         per field."""
-        write = self.prepare_owned_write(
-            sources, copy_fields=CopyAll() if copy_fields is None else CopyOnly(copy_fields)
-        )
+        write = self.prepare_owned_write(sources, copy_fields=copy_fields)
         return self.arena.slot_matrix(write, write.after_refs)[1]
 
     def publish_owned_write(self, token: PageWrite) -> PagePublication:

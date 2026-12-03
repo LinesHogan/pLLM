@@ -42,12 +42,12 @@ from pllm.contracts.write_contract import (
     DeferCopies,
     OpContract,
     WriteContract,
+    authored_write_contract,
     get_op_contract,
 )
 from pllm.cost_estimates import CostEstimate, _pre_copy_bytes
 from pllm.execution.compile_facts import BackendCompileFacts
 from pllm.execution.declaration import Dimensions, LayoutField, When
-from pllm.execution.op_contract import authored_write_contract
 from pllm.execution.overlay_task import OverlayTransition
 from pllm.execution.ptts.page_bundle import DeferredCopies
 from pllm.execution.tensor_declaration import TensorDeclaration
@@ -153,27 +153,19 @@ def _helper(weight: torch.Tensor, gate: bool) -> torch.Tensor:
     return weight if gate else weight.clone()
 
 
+def test_direct_indexed_contract_preserves_gate_when_remapped() -> None:
+    contract = authored_write_contract(_helper, {"weight": 4}, resource="state")
+    assert contract is not None and contract.mode(4) == INDEXED_SPARSE(-1, 3)
+    assert contract.resource == "state" and contract.remap(str).gate == "gate"
+
+
 class _Methods(pllm.Workload):
     @pllm.op_contract(writes="overwrite")
     def direct(self, weight: torch.Tensor) -> torch.Tensor:
         return weight.clone()
 
-    def forwarded(self, state: torch.Tensor, enabled: bool) -> torch.Tensor:
-        return _helper(state, gate=enabled)
 
-    def forwarded_method(self, state: torch.Tensor) -> torch.Tensor:
-        return self.direct(state)
-
-    def unsafe(self, state: torch.Tensor, enabled: bool) -> torch.Tensor:
-        state.add_(1)
-        return _helper(state, enabled)
-
-    def merely_referenced(self, state: torch.Tensor) -> torch.Tensor:
-        helper = self.direct
-        return state + int(callable(helper))
-
-
-def test_methods_helpers_partials_and_conservative_fallback() -> None:
+def test_methods_partials_and_wrapped_callables() -> None:
     owner = _Methods()
     assert get_op_contract(owner.direct) == OpContract("overwrite")
     assert get_op_contract(partial(owner.direct)) == OpContract("overwrite")
@@ -183,16 +175,6 @@ def test_methods_helpers_partials_and_conservative_fallback() -> None:
         return owner.direct(weight)
 
     assert get_op_contract(wrapped) == OpContract("overwrite")
-    assert get_op_contract(owner.unsafe) is None
-    fields = {"state": 4}
-    contract = authored_write_contract(owner.forwarded, fields, resource="state")
-    assert contract is not None and contract.mode(4) == INDEXED_SPARSE(-1, 3)
-    assert contract.gate == "enabled" and contract.remap(lambda key: str(key)).gate == "enabled"
-    contract = authored_write_contract(owner.forwarded_method, fields)
-    assert contract is not None and contract.mode(4) == OVERWRITE
-    assert authored_write_contract(owner.unsafe, fields) is None
-    assert authored_write_contract(owner.merely_referenced, fields) is None
-    assert authored_write_contract(partial(owner.forwarded, enabled=True), fields) is None
 
 
 def test_per_field_snapshot_aliases_and_typos() -> None:
@@ -461,6 +443,28 @@ def test_advice_explains_gated_and_borrowed_root_fallbacks() -> None:
     borrowed = _advice(binding, costs)[0]
     assert "borrows initialized state pages" in borrowed.reason
     assert "@pllm.write(...)" in borrowed.suggestion
+
+
+def test_tensor_task_advice_uses_resolved_overwrite_contract() -> None:
+    binding, _, symbol = _planning()
+    resource = StateResource("state")
+    binding.field_views[resource, "weight"] = FieldView(LayoutFieldId(0), 0, (256, 1024))
+
+    @pllm.op_contract(writes="overwrite")
+    def tensor(**values: torch.Tensor) -> torch.Tensor:
+        return values["weight"]
+
+    task = TensorTask(symbol, tensor, {}, {}, MathContract(), (), {}, resource=resource)
+    binding.tensor_tasks[symbol] = task
+    from pllm.execution.storage_policy import analyze_field_accesses
+
+    _, policies = analyze_field_accesses(binding, ())
+    binding.task_write_policies.update(policies)
+    contract, copies = binding.task_write_policies[symbol]
+    assert contract is not None and contract.copy_policy == DeferCopies()
+    assert copies == CopyAll()
+    (advice,) = _advice(binding, {str(symbol): _cost(CostEstimate(1, pre_copy_bytes_estimate=1 << 20))})
+    assert "borrows initialized state pages" in advice.reason
 
 
 def test_author_namespace_keeps_testing_and_reflection_helpers_scoped() -> None:

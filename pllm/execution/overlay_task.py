@@ -30,8 +30,7 @@ from pllm.contracts.sampler import PackedSamplerRowBatch
 from pllm.contracts.semantic_graph import StateResource, TaskId, TaskSymbol
 from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.visibility import VisibilitySource
-from pllm.contracts.write_contract import IN_PLACE, OVERWRITE, PREFIX_APPEND, WriteContract
-from pllm.execution.op_contract import authored_write_contract
+from pllm.contracts.write_contract import IN_PLACE, OVERWRITE, PREFIX_APPEND, WriteContract, authored_write_contract
 from pllm.execution.parameter_projection import parameter_correction
 from pllm.execution.ptts.page_bundle import LazyRoots
 from pllm.execution.ptts.request_state import RequestStateSelection

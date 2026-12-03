@@ -961,20 +961,19 @@ def lower_workload(context: WorkloadContext, b: TensorDeclaration, capabilities:
     from pllm.execution.residual_state_binding import analyze_step_memories, finalize_step_memories
     from pllm.execution.storage_policy import (
         analyze_field_accesses,
-        install_task_copy_policies,
         synthesize_physical_layouts,
         verified_sparse_fields,
     )
 
-    analyses = analyze_step_memories(context, b)
-    accesses, task_contracts = analyze_field_accesses(context, b, analyses)
+    analyses = analyze_step_memories(b)
+    accesses, task_contracts = analyze_field_accesses(b, analyses)
     # Stage 3: pure physical synthesis, then execution binding and composition signing.
     layouts, decisions = synthesize_physical_layouts(
         b.logical_states, accesses, verified_sparse_fields=verified_sparse_fields(analyses, accesses)
     )
     b.finalize_layouts(layouts, decisions)
-    install_task_copy_policies(b, task_contracts)
-    finalize_step_memories(context, b, analyses)
+    b.task_write_policies.update(task_contracts)
+    finalize_step_memories(b, analyses)
     context.validate_pretrained()
     context.sign_composition()
     b.finalize_composition()

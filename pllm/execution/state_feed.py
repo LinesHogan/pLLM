@@ -26,6 +26,7 @@ from pllm.contracts.compilation import PlanBundle
 from pllm.contracts.packed_rows import PackedSamplerRowBatch
 from pllm.contracts.state_feed import FEED_SLOTS, FeedBinding, FeedOrder
 from pllm.contracts.state_ref import StateRef
+from pllm.contracts.write_contract import CopyOnly
 from pllm.execution.ptts.page_borrow import BorrowedPage, BorrowedStateRoot, receive_field
 from pllm.execution.ptts.page_bundle import PageBundleArena, PageRelease
 from pllm.execution.ptts.state_refs import StateRefs
@@ -303,7 +304,7 @@ class Feed(_FeedWriter):
             assert self.current_ref is not None
             slot = self.current_ref.version_id % len(self._channels)
             self._release(slot)
-            write = arena.prepare_transition(StateRefs.of((self.current_ref,)), stream, copy_fields=())
+            write = arena.prepare_transition(StateRefs.of((self.current_ref,)), stream, copy_fields=CopyOnly(()))
             for name, field in self._fields.items():
                 arena.write_field(write, 0, field.field_id).copy_(fields[name])
             publication = arena.publish(write)

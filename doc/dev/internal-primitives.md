@@ -62,15 +62,14 @@ select dense storage before reservation, including for an explicit sparse axis.
 `contracts/write_contract.py` defines two closed frozen dataclass unions:
 
 - `FieldWriteMode`: `InPlaceWrite`, `OverwriteWrite`,
-  `PrefixAppendWrite(length_field, capacity, zero_tail)` and
+  `PrefixAppendWrite(length_field, capacity)` and
   `IndexedSparseWrite(dim, max_writes)`. Only the variants that need a payload
   contain that payload. `IN_PLACE`, `OVERWRITE`, `PREFIX_APPEND` and
   `INDEXED_SPARSE` keep call sites concise.
 - `CopyPolicy`: `CopyAll`, `CopyOnly(fields)` and `DeferCopies`.
   `WriteContract.copy_policy` derives preservation requirements;
   `TensorOperation.copy_policy` holds the resolved policy without inheritance
-  through `None`. The arena compatibility bridge alone translates to legacy
-  tuples, `"defer"` or `None` (where `None` means copy all).
+  through `None`. The arena consumes the resolved policy directly.
 
 The contracts layer does not import execution or kernels. Logical declarations
 contain no physical pool decisions; policy synthesis constructs no runtime pools.
@@ -118,7 +117,7 @@ contain no physical pool decisions; policy synthesis constructs no runtime pools
 | `SlotPools` & `PageEvents` | `pllm/execution/ptts/slot_pools.py`, `page_events.py` | Aligned `[capacity, *shape]` storage for dense fields, UVA storage for mapped fields, and entry pools for sparse fields; backed by Rust `SlotLedger` + non-blocking `cuda.Event` fences | Storage: **Native**; ledger: **CPU-Only** | PTTS and hidden taps share these pools. Dense access to an entry-backed field requires explicit materialization |
 | `SparseEntryPool` & `SparseWritePlan` | `pllm/execution/ptts/sparse_entry_pool.py` | Rust `SlotLedger([entry_capacity])` plus `PageEvents`; one shared zero payload, N holds per admitted slot; FIFO pinned D2H deltas retire duplicates and unused allocations; nonblocking completion polling | Kernels: **Native**; prepare/commit/abort/release: **Eager-Only**, outside capture | CPU and CUDA reserve `slot_capacity * num_entries + 1 + step_entries` payloads. Dense initialization leases fresh payloads for every logical entry. Capacity pressure may wait for the oldest pending delta |
 | `PageBundleArena` & `LazyRoots` | `pllm/execution/ptts/page_bundle.py:36-851` | Single-thread-owned logical `StateRef` COW arena backed by Rust `PageLedger`; admission headroom check; `writer_fields` excluded from `pin_exact`; `record_stream` on every new stream; poisons on event failure | Pools: **Native**; Arena API: **CPU-Only** | Sole owner of state versions & reclamation. **Anti-pattern**: never call `numeric_health()` or `snapshot()` on hot paths (full GPU sync + FP64 clone!) |
-| `DeferredCopies` | `pllm/execution/ptts/page_bundle.py:51-90` | Enabled by `copy_fields="defer"`; skips eager `fill_versions`; hands split `(src, dst)` via `.slots(..., writing)` and lazily copies any unvisited pairs in `materialize()` at publish | Bookkeeping: **CPU-Only**; Split slots in table: **Native** | Use for split-slot `OVERWRITE` / `PREFIX_APPEND` executors; **hazard**: claiming `writing=True` disables `materialize()` safety net for that slot |
+| `DeferredCopies` | `pllm/execution/ptts/page_bundle.py:51-90` | Enabled by `copy_fields=DeferCopies()`; skips eager `fill_versions`; hands split `(src, dst)` via `.slots(..., writing)` and lazily copies any unvisited pairs in `materialize()` at publish | Bookkeeping: **CPU-Only**; Split slots in table: **Native** | Use for split-slot `OVERWRITE` / `PREFIX_APPEND` executors; **hazard**: claiming `writing=True` disables `materialize()` safety net for that slot |
 | `PageBundleProviderFacts` / `compile_page_bundle_plan` | `pllm/execution/ptts/page_bundle_planning.py:32-199` | Two-pass Rust schedule compilation: pass 1 finds `history = max(read_distance)`, pass 2 computes `(1 + history + written) * lineages` (and `2 * lineages` for `writer_fields`) | **CPU-Only** | Compile-time PTTS sizing. **Portability trap**: `host_bytes > 0` reads Linux `/proc/meminfo` (`L83`) |
 | `PageFieldTransfer` / `BorrowedPage` | `pllm/execution/ptts/page_borrow.py:30-172` | Cross-process read-only CUDA IPC borrowing (`CudaIpcStorage`), ACK-gated producer pin release | **Eager-Only** | Cross-process `Feed` ingestion; calls `stream.synchronize()` in `close()`/`discard()` per step; CUDA-only |
 | `StateRefs` & `RequestStateDirectory` | `pllm/execution/ptts/state_refs.py`, `request_state.py` | Immutable SoA `int64` arrays + Rust `ResourceProjection` (`REQUEST_ID \| PROMPT_INDEX \| SAMPLE_INDEX \| ROUTE`), admission-pin tracking, lag history rewind | **CPU-Only** | Hot-path ref batching; avoid materializing Python `StateRef` / `row_states` tuples in inner loops |
@@ -175,7 +174,7 @@ Check this table **before** designing any new storage, copy, or CUDA Graph optim
 | 2 | **`writer_fields` infrastructure is complete but only wired for AdamW** | `page_bundle.py:311`, `page_bundle_planning.py:169`, `page_ledger.rs:531`, `tensor_declaration.py:822` | Automatically drops page budget from `(1+H+1)*N` to `2*N` and prevents `PostSampleOverlap._history` from pinning slots (enabling `holders == 1` even when `publish_lag > 0`). Not yet wired for `ChunkUpdate._pending_rows_*`, `GradientUpdate._pending_grad_*`, or write-only scratch. |
 | 7 | **`additive_scan.launch_prefix` & `MatrixPrefixBuffers` reuse** | `pllm/kernels/additive_scan.py:153`, `scan_execution.py:147` | Zero-alloc `launch_prefix` has 0 callers; `PreparedScan.prefix` reallocates 7 `MatrixPrefixBuffers` per window iteration. |
 | 8 | **`paged_dense_mv` CUDA `float64` graph trap** | `pllm/kernels/paged_projection.py:67-68, 91-92` | `float64` CUDA falls back to `_eager_paged_dense_mv`, calling `.item()` in a Python loop (fatal inside CUDA Graph capture). |
-| 9 | **`TensorExecutor` training writes allocate all fields** | `pllm/execution/tensor_executor.py:488` | Passes `fields=None, copy_fields=()` instead of sharing unwritten fields in `PageLedger`. |
+| 9 | **`TensorExecutor` training writes allocate all fields** | `pllm/execution/tensor_executor.py:488` | Passes `fields=None, copy_fields=CopyOnly(())` instead of sharing unwritten fields in `PageLedger`. |
 | 10 | **`StepMemorySchedule.bucket` uncompiled on CUDA** | `pllm/execution/residual_state_schedule.py:127, 176` | Outside eligible width-one gated decode, runs raw `torch.vmap(self.counted)` and clones written fields per step (unlike `SiteMemorySchedule.compute` which uses `make_fx` + `compile_math`). |
 | 11 | **`ScanTemplate.latency` bare graph capture** | `pllm/execution/scan.py:241-243` | Captures `CUDAGraph` without `gc.disable()` or `conditional_graph_pool(...)`. |
 | 12 | **Hidden hot-path syncs & Linux-only assumptions** | `page_bundle.py:740`, `page_borrow.py:64`, `state_feed.py:82,317`, `page_bundle_planning.py:83` | `diagnostics()` calls `numeric_health()` (full GPU sync); `Feed._publish`/`BorrowedPage.close` sync per step; `/proc/meminfo` & syscall `434` assume x86-64 Linux. |

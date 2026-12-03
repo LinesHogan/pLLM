@@ -279,6 +279,8 @@ class CustomResidual(Effect):
                 raise ValueError("chunk_rule chunk must be a positive integer")
             memory = replace(memory, chunk=size, rule=context.method(context.qualify(rule_name)))
         rewrites: list[ResidualRewrite] = []
+        if self.streams < 1 or (self.read and self.site in ("value", "final")):
+            raise ValueError("@pllm.custom_residual takes streams >= 1, and read= only at attention/MLP sites")
         for place in places:
             inputs = _site_inputs(operation.function, SITE_TENSORS[self.site], context, operation.name, layer=place[1])
             if isinstance(memory, StepMemory) and memory.rule is not None:
@@ -298,8 +300,6 @@ class CustomResidual(Effect):
                 self.streams,
                 memory,
             )
-            if rewrite.streams < 1 or (self.read and self.site in ("value", "final")):
-                raise ValueError("@pllm.custom_residual takes streams >= 1, and read= only at attention/MLP sites")
             _validate_stateful_rewrite(rewrite, memory)
             rewrites.append(rewrite)
         if memory is None and all(rewrite.inputs == rewrites[0].inputs for rewrite in rewrites):
@@ -327,69 +327,6 @@ class CustomResidual(Effect):
         context, b = operation.context, operation.context.binding
         definition = context.state_definition(self.state, "@pllm.custom_residual(state=...) needs a declared state")
         if (
-            self.chunk is None
-            or len(definition.fields) > 1
-            or any(isinstance(value, Field) for value in definition.fields.values())
-        ):
-            if (
-                definition.scope is not StateScope.REQUEST
-                or definition.optimizer is not None
-                or not definition.fields
-                or len(places) != 1
-                or places[0][0] not in ("attention", "mlp")
-            ):
-                raise ValueError(
-                    "stateful custom residual needs one attention or MLP site of one layer and a nonempty RequestState without optimizer"
-                )
-            if self.state in context.states:
-                raise ValueError("each carried RequestState needs one custom residual owner")
-            fields = tuple(
-                layout_field(
-                    name,
-                    shape,
-                    lambda d: (d.hidden_size, d.hidden_size),
-                    context.field_dtype(self.state, name, shape.dtype),
-                )
-                if isinstance(shape, Field)
-                else LayoutField(
-                    name, shape, context.field_dtype(self.state, name, definition.dtype), definition.alignment
-                )
-                for name, shape in definition.fields.items()
-            )
-            initialize = definition.init.initializer(b, self.state, tuple(definition.fields))
-            if self.chunk is not None:
-                if self.chunk < 1 or len(places) != 1:
-                    raise ValueError("legacy chunk= needs a positive size and one residual site")
-                size = self.chunk
-                rows: Shape = lambda d: (max(1, size - 1), d.hidden_size)
-                fields += (
-                    LayoutField("_pending_rows_x", rows, lambda d: d.dtype),
-                    LayoutField("_pending_rows_y", rows, lambda d: d.dtype),
-                    LayoutField("_pending_length", (), TensorDType.INT64),
-                )
-                if initialize is not None:
-                    initialize = partial(initialize_author_fields, initialize, tuple(definition.fields))
-            state, ports = declare_parameters(
-                b,
-                self.state,
-                fields,
-                optimizer=None,
-                initialize=initialize,
-                scope=StateScope.REQUEST,
-                keys=definition.request_keys,
-            )
-            context.states[self.state] = state
-            context.parameters.update({(self.state, key): port for key, port in ports.items()})
-            declare_site_memory(b, operation.name, state)
-            return StepMemory(
-                tuple(
-                    (item.name, StateInput(state.declaration.resource, b.field_views[self.state, item.name], True))
-                    for item in fields
-                ),
-                chunk=self.chunk or 1,
-                buffered=self.chunk is not None,
-            )
-        if (
             definition.scope is not StateScope.REQUEST
             or definition.optimizer is not None
             or not definition.fields
@@ -397,44 +334,52 @@ class CustomResidual(Effect):
             or places[0][0] not in ("attention", "mlp")
         ):
             raise ValueError(
-                f"@pllm.custom_residual(state={self.state!r}) needs one attention or MLP site of one layer, chunk=, "
-                "and a nonempty pllm.RequestState without an optimizer"
+                "stateful custom residual needs one attention or MLP site of one layer and a nonempty RequestState without optimizer"
             )
-        chunk = self.chunk
-        if chunk < 1:
-            raise ValueError("@pllm.custom_residual(chunk=) must be positive")
-        ((name, shape),) = definition.fields.items()
-        if isinstance(shape, Field):
-            raise TypeError(f"{name}: give the carry a fixed shape or a function of the model dimensions")
-        rows: Shape = lambda dimensions: (max(1, chunk - 1), dimensions.hidden_size)  # noqa: E731
-        initialize = definition.init.initializer(context.binding, self.state, (name,))
-        if initialize is not None:
-            initialize = partial(initialize_author_fields, initialize, (name,))
+        if self.state in context.states:
+            raise ValueError("each carried RequestState needs one custom residual owner")
+        fields = tuple(
+            layout_field(
+                name,
+                shape,
+                lambda d: (d.hidden_size, d.hidden_size),
+                context.field_dtype(self.state, name, shape.dtype),
+            )
+            if isinstance(shape, Field)
+            else LayoutField(name, shape, context.field_dtype(self.state, name, definition.dtype), definition.alignment)
+            for name, shape in definition.fields.items()
+        )
+        initialize = definition.init.initializer(b, self.state, tuple(definition.fields))
+        if self.chunk is not None:
+            if self.chunk < 1:
+                raise ValueError("@pllm.custom_residual(chunk=) must be positive")
+            size = self.chunk
+            rows: Shape = lambda d: (max(1, size - 1), d.hidden_size)
+            fields += (
+                LayoutField("_pending_rows_x", rows, lambda d: d.dtype),
+                LayoutField("_pending_rows_y", rows, lambda d: d.dtype),
+                LayoutField("_pending_length", (), TensorDType.INT64),
+            )
+            if initialize is not None:
+                initialize = partial(initialize_author_fields, initialize, tuple(definition.fields))
         state, ports = declare_parameters(
             b,
             self.state,
-            (
-                LayoutField(name, shape, context.field_dtype(self.state, name, definition.dtype), definition.alignment),
-                LayoutField("_pending_rows_x", rows, lambda dimensions: dimensions.dtype),
-                LayoutField("_pending_rows_y", rows, lambda dimensions: dimensions.dtype),
-                LayoutField("_pending_length", (), TensorDType.INT64),
-            ),
+            fields,
             optimizer=None,
             initialize=initialize,
-            scope=StateScope.REQUEST,
+            scope=definition.scope,
             keys=definition.request_keys,
         )
         context.states[self.state] = state
-        context.parameters.update({(self.state, field): port for field, port in ports.items()})
+        context.parameters.update({(self.state, key): port for key, port in ports.items()})
         declare_site_memory(b, operation.name, state)
-        views = b.field_views
-        return SiteMemory(
-            StateInput(state.declaration.resource, views[self.state, name], True),
-            (
-                views[self.state, "_pending_rows_x"],
-                views[self.state, "_pending_rows_y"],
-                views[self.state, "_pending_length"],
-            ),
-            chunk,
-            name,
-        )
+        views = {item.name: b.field_views[self.state, item.name] for item in fields}
+        resource = state.declaration.resource
+        if self.chunk is not None and len(definition.fields) == 1:
+            ((name, shape),) = definition.fields.items()
+            if not isinstance(shape, Field):
+                pending = views["_pending_rows_x"], views["_pending_rows_y"], views["_pending_length"]
+                return SiteMemory(StateInput(resource, views[name], True), pending, self.chunk, name)
+        carries = tuple((name, StateInput(resource, view, True)) for name, view in views.items())
+        return StepMemory(carries, chunk=self.chunk or 1, buffered=self.chunk is not None)

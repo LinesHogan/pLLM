@@ -20,7 +20,7 @@ from pllm import _core
 from pllm.contracts.packed_rows import PackedRows
 from pllm.contracts.semantic_graph import StateResource, StateSelectionInputSource, TaskSymbol
 from pllm.contracts.tensor_layout import LayoutFieldId
-from pllm.contracts.write_contract import IN_PLACE, OVERWRITE, CopyOnly, WriteContract
+from pllm.contracts.write_contract import CopyOnly, WriteContract
 from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.state_execution import StateTaskContext
 from pllm.execution.step_capture import StepCapture
@@ -36,7 +36,7 @@ from pllm.execution.tensor_frame import (
     training_observations,
 )
 from pllm.execution.tensor_program import ADAM, PageUpdate, TaskOutput, TensorBatch
-from pllm.execution.tensor_task import FieldWriter, TensorTask
+from pllm.execution.tensor_task import FieldWriter, TensorTask, field_writer_contract
 from pllm.execution.torch_private import MemoryTrace, compiling_method, disable_current_modes, measure
 from pllm.kernels.page_copy import copy_pages, gather_rows
 
@@ -493,7 +493,7 @@ class TensorExecutor:
         plan = row_plan(data, batch)
         self.updated = () if self.optimizer is None else tuple(plan.updated.tolist())
         if self.optimizer is not None:
-            slots = context.owned_write_slots(batch.selection.refs.take(self.updated), copy_fields=())
+            slots = context.owned_write_slots(batch.selection.refs.take(self.updated), copy_fields=CopyOnly(()))
             plan = replace(plan, writes=(self.updated, slots))
         self._prepare(plan, data, batch)
         return capture_key
@@ -652,23 +652,7 @@ class FieldWriteExecutor:
     write_contract: WriteContract | None = None
 
     def contract_for(self, shapes: tuple[tuple[int, ...], ...]) -> WriteContract:
-        """Only a full physical field is an overwrite; logical slices preserve the rest of their page."""
-        return WriteContract(
-            tuple(
-                (
-                    field,
-                    OVERWRITE
-                    if all(
-                        view.offset == 0 and math.prod(view.shape) == math.prod(shapes[field])
-                        for view in self.writer.fields
-                        if view.field == field
-                    )
-                    else IN_PLACE,
-                )
-                for field in dict.fromkeys(view.field for view in self.writer.fields)
-            ),
-            resource=self.writer.resource,
-        )
+        return field_writer_contract(self.writer, shapes)
 
     def resident(self, capture_bytes: int) -> int:
         """Reserve graph residency; import stores need only their table and staged values."""

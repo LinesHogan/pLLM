@@ -1,15 +1,12 @@
-"""Declare expert write promises and per-field preservation obligations.
-
-See execution.op_contract for binding promises to fields and execution.cross_step
-for the recurrence boundaries that consume these contracts."""
+"""Declare expert write promises and per-field preservation obligations."""
 
 from __future__ import annotations
 
 import inspect
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from functools import partial, wraps
-from typing import Any, Literal, ParamSpec, TypeVar
+from typing import Any, ClassVar, Literal, ParamSpec, TypeVar
 
 from pllm.contracts.tensor_layout import LayoutFieldId
 
@@ -19,6 +16,10 @@ FieldKey = str | int
 WriteKind = Literal["in_place", "overwrite", "indexed"]
 P = ParamSpec("P")
 R = TypeVar("R")
+
+
+def _is_identifier(name: str) -> bool:
+    return isinstance(name, str) and name.isidentifier()  # pyright: ignore[reportUnnecessaryIsInstance]
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,25 +45,22 @@ class OpContract:
             object.__setattr__(self, "writes", writes)
         if isinstance(writes, str):
             modes = (writes,)
-        elif isinstance(writes, tuple) and writes:  # pyright: ignore[reportUnnecessaryIsInstance]
+        else:
+            if not isinstance(writes, tuple) or not writes:  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ValueError("op_contract writes must be a mode or a non-empty mapping of field names to modes")
             if any(
                 not isinstance(entry, tuple)  # pyright: ignore[reportUnnecessaryIsInstance]
                 or len(entry) != 2
-                or not isinstance(entry[0], str)  # pyright: ignore[reportUnnecessaryIsInstance]
-                or not entry[0].isidentifier()
+                or not _is_identifier(entry[0])
                 for entry in writes
             ):
                 raise ValueError("op_contract writes mapping keys must be Python field names")
             if len({key for key, _ in writes}) != len(writes):
                 raise ValueError("op_contract writes mapping keys must be unique")
             modes = tuple(mode for _, mode in writes)
-        else:
-            raise ValueError("op_contract writes must be a mode or a non-empty mapping of field names to modes")
         if any(mode not in ("in_place", "overwrite", "indexed") for mode in modes):
             raise ValueError("op_contract writes modes must be 'in_place', 'overwrite', or 'indexed'")
-        if self.when is not None and (
-            not isinstance(self.when, str) or not self.when.isidentifier()  # pyright: ignore[reportUnnecessaryIsInstance]
-        ):
+        if self.when is not None and not _is_identifier(self.when):
             raise ValueError("op_contract when must be a boolean argument or predicate name, or None")
         if type(self.dim) is not int:
             raise ValueError("op_contract dim must be an integer axis")
@@ -77,24 +75,16 @@ class OpContract:
         unknown = modes.keys() - fields.keys()
         if unknown:
             raise ValueError(f"op_contract writes names unknown fields: {', '.join(sorted(unknown))}")
-        resolved: dict[FieldKey, FieldWriteMode] = {}
-        explicit: set[FieldKey] = set()
-        for name, key in fields.items():
-            mode = modes.get(name, "in_place")
-            value = (
-                OVERWRITE
-                if mode == "overwrite"
-                else INDEXED_SPARSE(self.dim, self.max_writes)
-                if mode == "indexed"
-                else IN_PLACE
-            )
-            # Aliases can name one physical field; an explicit declaration wins over an omitted alias.
-            if key not in resolved or name in modes:
-                if key in explicit and name in modes and resolved[key] != value:
-                    raise ValueError(f"op_contract gives conflicting writes for field {name!r}")
-                resolved[key] = value
-                if name in modes:
-                    explicit.add(key)
+        resolved: dict[FieldKey, FieldWriteMode] = dict.fromkeys(fields.values(), IN_PLACE)
+        explicit: dict[FieldKey, FieldWriteMode] = {}
+        for name, mode in modes.items():
+            key = fields[name]
+            value = OVERWRITE if mode == "overwrite" else IN_PLACE
+            if mode == "indexed":
+                value = IndexedSparseWrite(self.dim, self.max_writes)
+            if explicit.setdefault(key, value) != value:
+                raise ValueError(f"op_contract gives conflicting writes for field {name!r}")
+        resolved.update(explicit)
         return WriteContract(tuple(resolved.items()), resource=resource, gate=self.when)
 
 
@@ -155,25 +145,28 @@ def get_op_contract(fn: Callable[..., Any] | None) -> OpContract | None:
     return None
 
 
+def authored_write_contract(
+    fn: Callable[..., Any] | None, fields: Mapping[str, FieldKey], *, resource: str = ""
+) -> WriteContract | None:
+    contract = get_op_contract(fn)
+    return None if contract is None else contract.bind(fields, resource=resource)
+
+
 @dataclass(frozen=True, slots=True)
 class InPlaceWrite:
-    kind: Literal["in_place"] = field(default="in_place", init=False)
-    requires_pre_copy: Literal[True] = field(default=True, init=False)
+    requires_pre_copy: ClassVar[bool] = True
 
 
 @dataclass(frozen=True, slots=True)
 class OverwriteWrite:
-    kind: Literal["overwrite"] = field(default="overwrite", init=False)
-    requires_pre_copy: Literal[False] = field(default=False, init=False)
+    requires_pre_copy: ClassVar[bool] = False
 
 
 @dataclass(frozen=True, slots=True)
 class PrefixAppendWrite:
     length_field: FieldKey
     capacity: int
-    zero_tail: bool = True
-    kind: Literal["prefix_append"] = field(default="prefix_append", init=False)
-    requires_pre_copy: Literal[False] = field(default=False, init=False)
+    requires_pre_copy: ClassVar[bool] = False
 
     def __post_init__(self) -> None:
         if self.capacity < 1:
@@ -184,8 +177,7 @@ class PrefixAppendWrite:
 class IndexedSparseWrite:
     dim: int = 0
     max_writes: int | None = None
-    kind: Literal["indexed_sparse"] = field(default="indexed_sparse", init=False)
-    requires_pre_copy: Literal[True] = field(default=True, init=False)
+    requires_pre_copy: ClassVar[bool] = True
 
     def __post_init__(self) -> None:
         if type(self.dim) is not int:
@@ -199,8 +191,6 @@ IN_PLACE = InPlaceWrite()
 OVERWRITE = OverwriteWrite()
 PREFIX_APPEND = PrefixAppendWrite
 INDEXED_SPARSE = IndexedSparseWrite
-prefix_append = PrefixAppendWrite
-indexed_sparse = IndexedSparseWrite
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,23 +241,14 @@ class WriteContract:
 
     @property
     def prefix_appends(self) -> tuple[tuple[FieldKey, PrefixAppendWrite], ...]:
-        prefixes: list[tuple[FieldKey, PrefixAppendWrite]] = []
-        for key, mode in self.fields:
-            match mode:
-                case PrefixAppendWrite():
-                    prefixes.append((key, mode))
-                case _:
-                    continue
-        return tuple(prefixes)
+        return tuple((key, mode) for key, mode in self.fields if isinstance(mode, PrefixAppendWrite))
 
     def remap(self, field: Callable[[FieldKey], FieldKey]) -> WriteContract:
-        fields: list[tuple[FieldKey, FieldWriteMode]] = []
-        for key, mode in self.fields:
-            mapped_key = field(key)
-            match mode:
-                case PrefixAppendWrite(length_field=length):
-                    mode = replace(mode, length_field=field(length))
-                case _:
-                    pass
-            fields.append((mapped_key, mode))
-        return WriteContract(tuple(fields), resource=self.resource, gate=self.gate)
+        fields = tuple(
+            (
+                field(key),
+                replace(mode, length_field=field(mode.length_field)) if isinstance(mode, PrefixAppendWrite) else mode,
+            )
+            for key, mode in self.fields
+        )
+        return replace(self, fields=fields)

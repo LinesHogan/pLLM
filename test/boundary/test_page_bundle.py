@@ -14,6 +14,7 @@ from pllm.config import ExecutionOptions
 from pllm.contracts.hidden_locator import HiddenPhase
 from pllm.contracts.parameter_overlay import Projection, ProjectionOperands
 from pllm.contracts.tensor_layout import LayoutFieldId
+from pllm.contracts.write_contract import CopyAll, CopyOnly, DeferCopies
 from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.overlay_batch import DecodeOverlay, OverlayBatch, OverlayTile
 from pllm.execution.ptts.page_bundle import PageBundleArena
@@ -66,7 +67,7 @@ class _TailUpdates:
         self.selection = RequestStateSelection(rows, (group,))
 
     def transition(self):
-        return self.arena.prepare_transition(self.refs, self.stream, copy_fields="defer")
+        return self.arena.prepare_transition(self.refs, self.stream, copy_fields=DeferCopies())
 
     def append_first_row(self, write, value, *, known_generation=True):
         roots = self.arena.lazy_roots((write,), self.indices, write.after_refs)
@@ -253,7 +254,7 @@ def test_partial_write_cannot_expose_unowned_fields() -> None:
     refs = _admit(arena, 1)
     pin = arena.pin_exact(refs)
     before = arena.snapshot(pin, refs[0])
-    write = arena.prepare_transition(refs, fields=((F0,),), copy_fields="defer")
+    write = arena.prepare_transition(refs, fields=((F0,),), copy_fields=DeferCopies())
     with pytest.raises(ValueError, match="every field"):
         arena.writable_roots(write)
     with pytest.raises(ValueError, match="requested field"):
@@ -265,7 +266,7 @@ def test_partial_write_cannot_expose_unowned_fields() -> None:
     arena.retire(refs)
 
 
-@pytest.mark.parametrize("policy", [None, (), "defer"])
+@pytest.mark.parametrize("policy", [CopyAll(), CopyOnly(()), DeferCopies()])
 def test_reused_raw_write_rejected_even_when_all_fields_owned(policy) -> None:
     arena = page_arena()
     refs = _admit(arena, 2)
@@ -379,7 +380,7 @@ def test_versions_stack_until_pool_exhaustion_and_pins_keep_their_version() -> N
         borrowed = arena.borrow_field(held, current, F0)
         torch.testing.assert_close(borrowed, torch.full_like(borrowed, float(value)))
         if value < 4:
-            update = arena.prepare_transition(StateRefs.of((current,)), fields=((F0,),), copy_fields=())
+            update = arena.prepare_transition(StateRefs.of((current,)), fields=((F0,),), copy_fields=CopyOnly(()))
             arena.write_field(update, 0, F0).fill_(value + 1)
             published = arena.publish(update)
             (current,) = published.after_refs
@@ -453,7 +454,7 @@ def test_multi_resource_update_is_atomic_and_write_handles_are_single_use() -> N
 @pytest.mark.parametrize("lazy", (False, True))
 def test_deferred_field_slots_preserve_raw_read_and_write(lazy):
     arena = page_arena()
-    write = arena.prepare_transition(_admit(arena, 2), copy_fields="defer")
+    write = arena.prepare_transition(_admit(arena, 2), copy_fields=DeferCopies())
     if lazy:
         roots = arena.lazy_roots((write,), np.zeros(2, dtype=np.int64), write.after_refs)
         pool, slots = roots.field_slots(F0)
@@ -477,7 +478,7 @@ def test_deferred_overwrite_preserves_pins_abort_and_unvisited_fields() -> None:
     original = arena.snapshot(pin, refs[0])
     resource, before = arena.slot_matrix(pin, refs)
     for abort in (True, False):
-        write = arena.prepare_transition(refs, copy_fields="defer")
+        write = arena.prepare_transition(refs, copy_fields=DeferCopies())
         _, after = arena.slot_matrix(write, write.after_refs)
         deferred = write.deferred
         assert deferred is not None

@@ -6,7 +6,7 @@ Layout synthesis is deterministic and consumes immutable logical facts only.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from math import prod
 from typing import TYPE_CHECKING
@@ -15,6 +15,7 @@ from torch.fx import GraphModule, Node
 from torch.utils._pytree import tree_leaves
 
 from pllm.contracts.semantic_graph import (
+    SemanticInputSource,
     SemanticTask,
     StateEffectKind,
     StateResource,
@@ -30,25 +31,27 @@ from pllm.contracts.tensor_layout import (
 )
 from pllm.contracts.write_contract import (
     IN_PLACE,
-    OVERWRITE,
     CopyAll,
     CopyOnly,
     CopyPolicy,
     DeferCopies,
     IndexedSparseWrite,
     WriteContract,
+    authored_write_contract,
 )
 from pllm.execution.indexed_sparse_access import indexed_sparse_access
 from pllm.execution.logical_state import FieldAccessSummary, FieldStorageDecision, LogicalFieldSpec, LogicalStateSchema
-from pllm.execution.op_contract import authored_write_contract
+from pllm.execution.model_sites import StateInput
 from pllm.execution.residual_state import StepMemory
+from pllm.execution.tensor_task import field_writer_contract
 from pllm.execution.torch_private import tensor_node_metadata
 
 if TYPE_CHECKING:
+    from pllm.execution.attention_methods import AttentionFact
+    from pllm.execution.model_sites import SiteInput
     from pllm.execution.residual_state_binding import StepMemoryAnalysis
     from pllm.execution.tensor_declaration import TensorDeclaration
     from pllm.execution.tensor_task import TensorTask
-    from pllm.execution.workload_lowering import WorkloadContext
 
 AUTO_SPARSE_MIN_BYTES = 64 * 1024
 AUTO_SPARSE_MIN_ENTRIES = 8
@@ -117,13 +120,7 @@ def synthesize_physical_layouts(
                 (resource, field.field_id),
                 FieldAccessSummary(resource, field.field_id, field.name, (), (), False, field.shard or (), False),
             )
-            sparse: list[IndexedSparseWrite] = []
-            for writer in summary.write_modes:
-                match writer:
-                    case IndexedSparseWrite():
-                        sparse.append(writer)
-                    case _:
-                        continue
+            sparse = [mode for mode in summary.write_modes if isinstance(mode, IndexedSparseWrite)]
             mode, reason = _blocked(field, summary, sparse)
             explicit = field.storage_hint if isinstance(field.storage_hint, int) else None
             resolved: int | None = None
@@ -175,24 +172,14 @@ _TaskContracts = dict[TaskSymbol, tuple[WriteContract | None, CopyPolicy]]
 
 
 def analyze_field_accesses(
-    ctx: WorkloadContext, binding: TensorDeclaration, analyses: tuple[StepMemoryAnalysis, ...] = ()
+    binding: TensorDeclaration, analyses: tuple[StepMemoryAnalysis, ...]
 ) -> tuple[dict[tuple[str, int], FieldAccessSummary], _TaskContracts]:
     """Combine residual, overlay and authored task contracts before storage selection."""
-    if not analyses:
-        from pllm.execution.residual_state_binding import analyze_step_memories
-
-        analyses = analyze_step_memories(ctx, binding)
     task_contracts: _TaskContracts = {}
+    packed = {state.resource for state in binding.graph.states if state.writer_fields}
     summaries: dict[tuple[str, int], FieldAccessSummary] = {
         (resource, field.field_id): FieldAccessSummary(
-            resource,
-            field.field_id,
-            field.name,
-            (),
-            (),
-            False,
-            field.shard or (),
-            bool(next(state for state in binding.graph.states if state.resource == resource).writer_fields),
+            resource, field.field_id, field.name, (), (), False, field.shard or (), resource in packed
         )
         for resource, schema in binding.logical_states.items()
         for field in schema.fields
@@ -207,15 +194,31 @@ def analyze_field_accesses(
                 previous, writers=(*previous.writers, writer), write_modes=(*previous.write_modes, mode)
             )
 
+    def add_conservative_writes(task: SemanticTask) -> None:
+        for effect in task.effects:
+            schema = binding.logical_states.get(effect.resource)
+            if schema is not None and effect.kind not in (StateEffectKind.READ, StateEffectKind.PUBLISH):
+                fields = tuple((field.field_id, IN_PLACE) for field in schema.fields)
+                add(task.symbol, WriteContract(fields, effect.resource))
+
     def dense(resource: str, field_id: int) -> None:
         key = resource, field_id
         if key in summaries:
             summaries[key] = replace(summaries[key], dense_read=True)
 
-    analyzed_names = {analysis.name for analysis in analyses}
+    def mark_port(source: SemanticInputSource, field: int | None = None) -> None:
+        if isinstance(source, StateSelectionInputSource) and source.resource in binding.logical_states:
+            if field is not None:
+                dense(source.resource, field)
+            else:
+                for item in binding.logical_states[source.resource].fields:
+                    dense(source.resource, item.field_id)
+
+    declarations = {task.symbol: task for task in binding.graph.tasks}
+    analyzed_names = {analysis.rewrite.name for analysis in analyses}
     covered: set[str] = {f"{name}.memory" for name in analyzed_names}
     for analysis in analyses:
-        memory = analysis.rewrites[0].memory
+        memory = analysis.rewrite.memory
         assert isinstance(memory, StepMemory)
         carry_fields = dict(memory.fields)
         for writer, contract in analysis.write_contracts:
@@ -232,71 +235,41 @@ def analyze_field_accesses(
             add(str(symbol), contract)
             covered.add(str(symbol))
         # Native and overlay callables borrow complete roots; opaque reads cannot prove entry access.
-        for port in next(task for task in binding.graph.tasks if task.symbol == symbol).inputs:
-            if isinstance(port.source, StateSelectionInputSource):
-                for field in binding.logical_states.get(
-                    port.source.resource, LogicalStateSchema(port.source.resource, ())
-                ).fields:
-                    dense(str(port.source.resource), field.field_id)
+        for port in declarations[symbol].inputs:
+            mark_port(port.source)
     for symbol, task in binding.tensor_tasks.items():
         resource = task.writer.resource if task.writer is not None else task.resource
-        declaration = next(item for item in binding.graph.tasks if item.symbol == symbol)
+        declaration = declarations[symbol]
         contract, policy = resolve_task_write_policy(binding, task, declaration, resource)
         task_contracts[symbol] = contract, policy
         covered.add(str(symbol))
-        if contract is not None:
+        if contract is None:
+            add_conservative_writes(declaration)
+        else:
             add(str(symbol), contract)
-        elif any(effect.kind not in (StateEffectKind.READ, StateEffectKind.PUBLISH) for effect in declaration.effects):
-            for effect in declaration.effects:
-                schema = binding.logical_states.get(str(effect.resource))
-                if schema is not None and effect.kind not in (StateEffectKind.READ, StateEffectKind.PUBLISH):
-                    add(
-                        str(symbol),
-                        WriteContract(
-                            tuple((field.field_id, IN_PLACE) for field in schema.fields), str(effect.resource)
-                        ),
-                    )
         for port in task.ports.values():
-            if isinstance(port.source, StateSelectionInputSource):
-                if port.field is not None:
-                    dense(str(port.source.resource), port.field)
-                else:
-                    for field in binding.logical_states[port.source.resource].fields:
-                        dense(str(port.source.resource), field.field_id)
+            mark_port(port.source, port.field)
     for task in binding.graph.tasks:
-        if str(task.symbol) in covered:
-            continue
-        for effect in task.effects:
-            if effect.kind in (StateEffectKind.READ, StateEffectKind.PUBLISH):
-                continue
-            schema = binding.logical_states.get(str(effect.resource))
-            if schema is not None:
-                add(
-                    str(task.symbol),
-                    WriteContract(tuple((field.field_id, IN_PLACE) for field in schema.fields), str(effect.resource)),
-                )
+        if str(task.symbol) not in covered:
+            add_conservative_writes(task)
+
     # Other model consumers read full fields unless their functional residual analysis proved otherwise.
-    from pllm.execution.model_sites import StateInput
+    def _mark_dense_readers(
+        inputs: Iterable[tuple[str, SiteInput | AttentionFact]], carries: tuple[StateInput, ...] = ()
+    ) -> None:
+        for _, source in inputs:
+            if isinstance(source, StateInput) and source not in carries:
+                dense(str(source.resource), source.view.field)
 
     for rewrite in binding.sites.rewrites:
-        for _, source in rewrite.read_inputs:
-            if isinstance(source, StateInput):
-                dense(str(source.resource), source.view.field)
-        for _, source in rewrite.inputs:
-            if isinstance(source, StateInput):
-                if (
-                    rewrite.name in analyzed_names
-                    and isinstance(rewrite.memory, StepMemory)
-                    and source in rewrite.memory.carries
-                ):
-                    continue
-                dense(str(source.resource), source.view.field)
+        _mark_dense_readers(rewrite.read_inputs)
+        carries = (
+            rewrite.memory.carries if rewrite.name in analyzed_names and isinstance(rewrite.memory, StepMemory) else ()
+        )
+        _mark_dense_readers(rewrite.inputs, carries)
         for result in rewrite.results:
-            if result.producer is None:
-                continue
-            for _, source in result.producer.inputs:
-                if isinstance(source, StateInput):
-                    dense(str(source.resource), source.view.field)
+            if result.producer is not None:
+                _mark_dense_readers(result.producer.inputs)
     for overlay in binding.effects.overlay_bindings:
         for view in overlay.fields:
             dense(overlay.resource, view.field)
@@ -308,12 +281,9 @@ def analyze_field_accesses(
         if patch.route_resource is not None and patch.route_field is not None:
             dense(str(patch.route_resource), patch.route_field.field)
     for method in binding.attention.methods.values():
-        for _, source in method.inputs:
-            if isinstance(source, StateInput):
-                dense(str(source.resource), source.view.field)
+        _mark_dense_readers(method.inputs)
     for program in (binding.custom_forward_programs or {}).values():
-        for _, source in program.parameters:
-            dense(str(source.resource), source.view.field)
+        _mark_dense_readers(program.parameters)
     return summaries, task_contracts
 
 
@@ -323,9 +293,9 @@ def verified_sparse_fields(
     """A physical entry pool can serve one scheduled writer per forward."""
     schedules: Counter[tuple[str, int]] = Counter()
     for analysis in analyses:
-        for rewrite in analysis.rewrites:
-            assert isinstance(rewrite.memory, StepMemory)
-            schedules.update((str(source.resource), source.view.field) for source in rewrite.memory.carries)
+        memory = analysis.rewrite.memory
+        assert isinstance(memory, StepMemory)
+        schedules.update((str(source.resource), source.view.field) for source in memory.carries)
     covered: set[tuple[str, int]] = set()
     for analysis in analyses:
         writers = {name for name, _ in analysis.write_contracts}
@@ -335,66 +305,31 @@ def verified_sparse_fields(
     return frozenset(covered)
 
 
-def install_task_copy_policies(binding: TensorDeclaration, task_contracts: _TaskContracts) -> None:
-    """Install the contracts and copy policies resolved during logical analysis."""
-    binding.task_write_policies.update(task_contracts)
-
-
 def resolve_task_write_policy(
     binding: TensorDeclaration, task: TensorTask, declaration: SemanticTask, resource: StateResource
 ) -> tuple[WriteContract | None, CopyPolicy]:
     """Resolve authored promises and partial views once, without constructing an executor."""
-    base: WriteContract | None = None
-    if task.writer is not None:
-        shapes = binding.logical_states[task.writer.resource].shapes
-        base = WriteContract(
-            tuple(
-                (
-                    field_id,
-                    OVERWRITE
-                    if all(
-                        view.offset == 0 and prod(view.shape) == prod(shapes[field_id])
-                        for view in task.writer.fields
-                        if view.field == field_id
-                    )
-                    else IN_PLACE,
-                )
-                for field_id in dict.fromkeys(view.field for view in task.writer.fields)
-            ),
-            task.writer.resource,
-        )
+    writer = task.writer
+    base = field_writer_contract(writer, binding.logical_states[writer.resource].shapes) if writer is not None else None
     fields: dict[str, str | int] = {
         name: int(view.field) for (owner, name), view in binding.field_views.items() if owner == resource
     }
     fields.update(
-        {
-            name: int(port.field)
-            for name, port in task.ports.items()
-            if port.field is not None
-            and isinstance(port.source, StateSelectionInputSource)
-            and port.source.resource == resource
-        }
+        (name, int(port.field))
+        for name, port in task.ports.items()
+        if port.field is not None
+        and isinstance(port.source, StateSelectionInputSource)
+        and port.source.resource == resource
     )
     writes = any(effect.kind not in (StateEffectKind.READ, StateEffectKind.PUBLISH) for effect in declaration.effects)
     authored = authored_write_contract(task.function, fields, resource=resource) if fields and writes else None
-    contract = base
-    if authored is not None:
-        contract = (
-            authored
-            if base is None
-            else replace(
-                authored,
-                fields=tuple(
-                    (field_id, IN_PLACE if base.mode(field_id).requires_pre_copy else mode)
-                    for field_id, mode in authored.fields
-                ),
-            )
-        )
-    if base is not None:
-        return contract, CopyOnly(tuple(LayoutFieldId(int(key)) for key, mode in base.fields if mode.requires_pre_copy))
-    if contract is not None:
-        return contract, CopyOnly(tuple(field.field_id for field in binding.logical_states[resource].fields))
-    return None, CopyAll()
+    if base is None:
+        return authored, CopyAll()
+    copies = CopyOnly(tuple(LayoutFieldId(int(key)) for key, mode in base.fields if mode.requires_pre_copy))
+    if authored is None:
+        return base, copies
+    modes = tuple((key, IN_PLACE if base.mode(key).requires_pre_copy else mode) for key, mode in authored.fields)
+    return replace(authored, fields=modes), copies
 
 
 def step_memory_copy_policy(
@@ -402,14 +337,9 @@ def step_memory_copy_policy(
 ) -> CopyPolicy:
     """Split-slot recurrences read their source before claiming complete destinations."""
     for key, mode in contract.fields:
-        match mode:
-            case IndexedSparseWrite(dim=dim):
-                if not isinstance(key, int):
-                    return CopyAll()
-                decision = decisions[contract.resource, key]
-                if decision.resolved_sparse_dim != dim:
-                    return CopyAll()
-            case _:
-                if mode.requires_pre_copy:
-                    return CopyAll()
+        if isinstance(mode, IndexedSparseWrite):
+            if not isinstance(key, int) or decisions[contract.resource, key].resolved_sparse_dim != mode.dim:
+                return CopyAll()
+        elif mode.requires_pre_copy:
+            return CopyAll()
     return DeferCopies() if contract.fields else CopyAll()

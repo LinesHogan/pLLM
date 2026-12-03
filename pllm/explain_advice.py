@@ -1,6 +1,6 @@
 """Format actionable advice from planned copies and residual dependencies.
 
-Read explanation for the enclosing report; execution.op_contract and
+Read explanation for the enclosing report; contracts.write_contract and
 execution.residual_state describe the write guarantees behind these suggestions.
 """
 
@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 from pllm.contracts.semantic_graph import TaskSymbol
-from pllm.contracts.write_contract import DeferCopies, WriteContract, get_op_contract
+from pllm.contracts.write_contract import DeferCopies
 from pllm.cost_estimates import CostEstimate
 
 if TYPE_CHECKING:
@@ -83,9 +83,8 @@ def advice(binding: TensorDeclaration, costs: Mapping[str, EstimatedTask]) -> tu
         contract = None if operation is None else operation.write_contract
         if binding.overlay_math is not None and binding.overlay_math.task == task_symbol:
             contract = binding.overlay_math.write_contract
-        tensor_task = binding.tensor_tasks.get(task_symbol)
-        expert = None if tensor_task is None else get_op_contract(tensor_task.function)
-        gate = contract.gate if contract is not None else expert.when if expert is not None else None
+        if (resolved := binding.task_write_policies.get(task_symbol)) is not None:
+            contract = resolved[0]
         reason = (
             "pLLM cannot prove that an opaque callable or partial in-place update replaces every element, "
             "so it preserves old field values."
@@ -94,25 +93,20 @@ def advice(binding: TensorDeclaration, costs: Mapping[str, EstimatedTask]) -> tu
             'If every element is replaced without reading its old value, declare @pllm.op_contract(writes="overwrite"). '
             "For an accumulating update, set chunk= to the number of rows per complete update."
         )
-        match gate, contract:
-            case _ if gate is not None:
-                reason = (
-                    f"The update can be skipped by {gate!r}; this write path preserves old values for skipped calls."
-                )
-                suggestion = (
-                    "Move unconditional full-field replacements into a separate update method; "
-                    f"keep when={gate!r} on the conditional method."
-                )
-            case None, WriteContract(copy_policy=DeferCopies()):
-                reason = (
-                    "The write contract permits replacement, but this write path still borrows initialized state pages."
-                )
-                suggestion = (
-                    "Return complete replacement tensors with @pllm.write(...), or use chunk= on an accumulating update "
-                    "to give the writer separate output pages."
-                )
-            case _:
-                pass
+        if contract is not None and (gate := contract.gate) is not None:
+            reason = f"The update can be skipped by {gate!r}; this write path preserves old values for skipped calls."
+            suggestion = (
+                "Move unconditional full-field replacements into a separate update method; "
+                f"keep when={gate!r} on the conditional method."
+            )
+        elif contract is not None and isinstance(contract.copy_policy, DeferCopies):
+            reason = (
+                "The write contract permits replacement, but this write path still borrows initialized state pages."
+            )
+            suggestion = (
+                "Return complete replacement tensors with @pllm.write(...), or use chunk= on an accumulating update "
+                "to give the writer separate output pages."
+            )
         result.append(
             ExplainAdvice(
                 target,

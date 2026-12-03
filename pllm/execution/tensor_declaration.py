@@ -74,7 +74,7 @@ from pllm.contracts.tensor_layout import (
     TensorLayoutRequest,
     normalize_sparse_dim,
 )
-from pllm.contracts.write_contract import CopyAll, CopyOnly, CopyPolicy, WriteContract
+from pllm.contracts.write_contract import CopyAll, CopyOnly, CopyPolicy, WriteContract, authored_write_contract
 from pllm.execution.attention_methods import AttentionProgram
 from pllm.execution.causal_batch import CausalBinder
 from pllm.execution.custom_forward import CustomForwardTask
@@ -92,7 +92,6 @@ from pllm.execution.declaration import (
 from pllm.execution.logical_state import FieldStorageDecision, LogicalFieldSpec, LogicalStateSchema
 from pllm.execution.model_sites import SiteOwners
 from pllm.execution.module_state import copy_initial
-from pllm.execution.op_contract import authored_write_contract
 from pllm.execution.overlay_batch import OverlayBatch
 from pllm.execution.overlay_task import OverlayTransition
 from pllm.execution.ptts.page_bundle import PagePublication
@@ -541,19 +540,6 @@ class TensorDeclaration:
             select_fields=math.written_fields,
         )
 
-    def _resolve_task_write_policy(
-        self,
-        task: TensorTask,
-        declaration: SemanticTask,
-        resource: StateResource,
-    ) -> tuple[WriteContract | None, CopyPolicy]:
-        """Read the policy resolved during whole-program analysis."""
-        from pllm.execution.storage_policy import resolve_task_write_policy
-
-        if task.symbol in self.task_write_policies:
-            return self.task_write_policies[task.symbol]
-        return resolve_task_write_policy(self, task, declaration, resource)
-
     def _tensor_operation(
         self,
         task: TensorTask,
@@ -565,6 +551,8 @@ class TensorDeclaration:
         map_host: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> TensorOperation:
         """A tensor task's executor: a field writer or a body over masked tables, captured when `limits` funds it."""
+        from pllm.execution.storage_policy import resolve_task_write_policy
+
         declaration = next(item for item in self.graph.tasks if item.symbol == task.symbol)
         state = task.training
         optimizer = None if state is None else state.page_update()
@@ -593,11 +581,14 @@ class TensorDeclaration:
         else:
             executor = FieldWriteExecutor(task.writer, step_capture)
             layout = self.logical_states[task.writer.resource]
-            executor.write_contract = executor.contract_for(tuple(field.shape for field in layout.fields))
+            executor.write_contract = executor.contract_for(layout.shapes)
         resource = task.writer.resource if task.writer is not None else task.resource
         if not resource and state is not None:
             resource = state.declaration.resource
-        contract, copies = self._resolve_task_write_policy(task, declaration, resource)
+        resolved = self.task_write_policies.get(task.symbol)
+        contract, copies = (
+            resolved if resolved is not None else resolve_task_write_policy(self, task, declaration, resource)
+        )
         return TensorOperation(
             declaration.implementations[0].implementation_id,
             executor,

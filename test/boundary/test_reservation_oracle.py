@@ -31,6 +31,7 @@ from pllm.contracts.request_identity import RequestIdentity
 from pllm.contracts.semantic_graph import AnchorId, HostServiceInputSource, ImplementationId, StateEffectKind
 from pllm.contracts.state_representation import StateDeviceKind
 from pllm.contracts.tensor_layout import StateTensorLayout, TensorLayoutRequest
+from pllm.contracts.write_contract import CopyAll
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.request_state import RequestStateDirectory
 from pllm.execution.state_execution import StateExecution, StateTaskContext
@@ -98,7 +99,7 @@ class PeakArena(PageBundleArena):
         return token
 
     def prepare_transition(
-        self, sources, stream=None, *, fields=None, copy_fields=None, in_place_fields=(), owner_pin=None
+        self, sources, stream=None, *, fields=None, copy_fields=CopyAll(), in_place_fields=(), owner_pin=None
     ):
         token = super().prepare_transition(
             sources,

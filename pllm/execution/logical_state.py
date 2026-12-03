@@ -6,7 +6,6 @@ These immutable records contain declarations and analysis evidence, never runtim
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import prod
 from typing import Literal
 
 from pllm.contracts.semantic_graph import StateResource
@@ -33,20 +32,9 @@ class LogicalStateSchema:
     def field(self, field_id: LayoutFieldId) -> LogicalFieldSpec:
         return next(field for field in self.fields if field.field_id == field_id)
 
-    def by_name(self, name: str) -> LogicalFieldSpec:
-        return next(field for field in self.fields if field.name == name)
-
     @property
     def shapes(self) -> tuple[tuple[int, ...], ...]:
         return tuple(field.shape for field in self.fields)
-
-    @property
-    def dtypes(self) -> tuple[TensorDType, ...]:
-        return tuple(field.dtype for field in self.fields)
-
-    def field_bytes(self, field_id: LayoutFieldId) -> int:
-        field = self.field(field_id)
-        return prod(field.shape) * field.dtype.itemsize
 
 
 @dataclass(frozen=True, slots=True)

@@ -31,19 +31,6 @@ from pllm.execution.ptts.slot_pools import PageEvents, PageSlot, SlotPools, Slot
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.shared_tensor import CudaIpcStorage, RemoteCompletion
 
-# Legacy arena callers can still pass raw fields; None has only one meaning here: copy all.
-CopyFields = tuple[LayoutFieldId, ...] | Literal["defer"] | None
-
-
-def to_legacy_copy_fields(policy: CopyPolicy) -> CopyFields:
-    match policy:
-        case CopyAll():
-            return None
-        case CopyOnly(fields):
-            return fields
-        case DeferCopies():
-            return "defer"
-
 
 @dataclass(frozen=True, slots=True, eq=False)
 class PageBundle:
@@ -603,14 +590,12 @@ class PageBundleArena:
         stream: torch.cuda.Stream | None = None,
         *,
         fields: tuple[tuple[LayoutFieldId, ...], ...] | None = None,
-        copy_fields: CopyPolicy | CopyFields = CopyAll(),
+        copy_fields: CopyPolicy = CopyAll(),
         in_place_fields: tuple[LayoutFieldId, ...] = (),
         owner_pin: PagePin | None = None,
     ) -> PageWrite:
         """Unwritten fields share the source. Deferred writers claim each destination before overwriting it."""
         self._require_stream(stream)
-        if isinstance(copy_fields, (CopyAll, CopyOnly, DeferCopies)):
-            copy_fields = to_legacy_copy_fields(copy_fields)
         field_columns = None
         if fields is not None:
             offsets = np.cumsum([0, *(len(value) for value in fields)], dtype=np.int64)
@@ -622,7 +607,9 @@ class PageBundleArena:
         args = (
             _ref_columns(sources),
             field_columns,
-            None if in_place_fields or not isinstance(copy_fields, tuple) else np.asarray(copy_fields, dtype=np.int64),
+            None
+            if in_place_fields or not isinstance(copy_fields, CopyOnly)
+            else np.asarray(copy_fields.fields, dtype=np.int64),
             self._events.completed(),
             np.asarray(in_place_fields, dtype=np.int64),
             None if owner_pin is None else owner_pin.pin_id,
@@ -645,7 +632,7 @@ class PageBundleArena:
         prepared: _core.PagePrepared,
         sources: StateRefs,
         stream: torch.cuda.Stream | None,
-        copy_fields: CopyFields = None,
+        copy_fields: CopyPolicy = CopyAll(),
         track_reuse: bool = False,
     ) -> PageWrite:
         operation, columns, copies, waits, retained = prepared
@@ -653,16 +640,16 @@ class PageBundleArena:
         try:
             self._events.order(waits, stream)
             self._events.retain(retained)
-            if copy_fields == "defer" or track_reuse:
+            if isinstance(copy_fields, DeferCopies) or track_reuse:
                 deferred = DeferredCopies.of(copies, self.resource_names)
-                if copy_fields == "defer":
+                if isinstance(copy_fields, DeferCopies):
                     return replace(token, deferred=deferred)
                 if any(deferred.reused_slots.values()):
                     token = replace(token, deferred=deferred)
                     for pages in deferred.fields.values():
                         pages.update((slot, slot) for slot in pages)
-                if isinstance(copy_fields, tuple):
-                    copies = [copy for copy in copies if copy[1] in copy_fields]
+                if isinstance(copy_fields, CopyOnly):
+                    copies = [copy for copy in copies if copy[1] in copy_fields.fields]
             with self._scope(stream), torch.no_grad():
                 self.fill_versions(copies)
         except Exception:
