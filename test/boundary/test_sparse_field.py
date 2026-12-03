@@ -209,16 +209,23 @@ def test_ptts_schedule_publication_and_reused_slots() -> None:
         storage = execution.arena.pools[rewrite.memory.carry.resource]
         pool = storage.sparse_entries[0]
         snapshots: list[torch.Tensor] = []
-        for step_id in range(20):
-            rows = label_rows((identity,), [1], [1], [step_id], step_id)
+        for step_id in range(-1, 20):
+            rows = label_rows((identity,), [1], [1], [max(0, step_id)], max(0, step_id))
             context = execution.start_step(StepInput(rows.row_batch, rows))
             execution.advance_to(context, "model.execute")
             free = pool.free_entries
             schedule.prepare(rows.row_batch, context)
             assert pool.free_entries == free - 2
-            x = torch.full((1, 3), float(step_id + 1))
+            x = torch.full((1, 3), float(abs(step_id) + 1))
             torch.testing.assert_close(schedule(x, x, ()), 2 * x)
             schedule.finish_step()
+            if step_id < 0:
+                execution.cancel_step(context)
+                assert pool.free_entries == free
+                (ref,) = execution.latest((identity,))
+                (unchanged,) = execution.snapshot(ref)
+                assert not unchanged.any()
+                continue
             execution.advance_to(context, "next.prepare")
             execution.finish_step(context)
             (ref,) = execution.latest((identity,))
@@ -235,20 +242,6 @@ def test_explicit_indexed_hint_and_layout_identity() -> None:
     from pllm.contracts.tensor_layout import StateTensorLayout, TensorLayoutRequest
     from pllm.execution.scheduler import intern_tensor_layouts
 
-    class ContractMemory(PageMemory):
-        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
-        @pllm.op_contract(writes="indexed", dim=-4, max_writes=2)
-        def step(
-            self: IndexedMemory,
-            x: torch.Tensor,
-            y: torch.Tensor,
-            bank: torch.Tensor = pllm.parameter("memory", "bank"),
-        ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-            return IndexedMemory.step(self, x, y, bank)
-
-    automatic = _binding(ContractMemory())
-    assert automatic.layout_decisions["memory", 0].origin == "inferred"
-    assert _advice(automatic, {}) == ()
     dense = TensorLayoutSpec("bank", (TensorFieldSpec(LayoutFieldId(0), (128, 4), TensorDType.FLOAT32, 16),))
     sparse = replace(dense, fields=(replace(dense.fields[0], sparse_dim=0),))
     request = TensorLayoutRequest((StateTensorLayout("dense", dense), StateTensorLayout("sparse", sparse)))

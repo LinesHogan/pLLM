@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, Never, Protocol
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.optim.sgd import sgd
@@ -92,13 +93,23 @@ class TensorBatch:
         return self.field_slots(field)
 
     def overlay_field_slots(
-        self, field: int, indices: tuple[int, ...], roots: LazyRoots | None, *, writable: bool, tracked: bool
+        self,
+        field: int,
+        indices: tuple[int, ...],
+        roots: LazyRoots | None,
+        *,
+        writable: npt.NDArray[np.bool_],
+        tracked: bool,
     ) -> tuple[torch.Tensor, tuple[int, ...]]:
         """Borrow a field under the access tokens for just the states participating in this projection."""
         access = self if roots is None else roots
-        if self.deferred is not None or (writable and tracked):
+        if roots is not None and writable.any() and not writable.all():
+            return roots.mixed_field_slots(field, writable, materialize=self.deferred is None)
+        if self.deferred is not None or (writable.all() and tracked):
             pool, slots = access.unclaimed_field_slots(field)
-        elif writable:
+        elif roots is not None:
+            return roots.mixed_field_slots(field, writable)
+        elif writable.any():
             pool, slots = access.field_slots(field)
         else:
             pool, slots = access.read_field_slots(field)
@@ -546,7 +557,7 @@ class TensorOperation:
     body: Callable[[TensorFrame, TensorBatch, StateTaskContext], TaskOutput]
     # The same body for planning: run on meta or example inputs without page writes, so memory is traceable.
     trace_body: Callable[[TensorFrame, TensorBatch], TaskOutput]
-    mode: Literal["read", "transition", "update", "gradient"] = "read"
+    mode: Literal["read", "write", "transition", "update", "gradient"] = "read"
     select: Callable[[TensorFrame, RequestStateSelection], tuple[int, ...]] | None = None
     optimizer: PageUpdate | None = None
     publish: bool = False
@@ -599,7 +610,7 @@ class TensorOperation:
 
     def scoped(self, batch: TensorBatch) -> TensorBatch:
         """The roots the body writes, or every readable state for a read-only operation."""
-        return batch.for_resource(self.resource) if self.resource else batch
+        return batch.for_resource(self.resource) if self.resource and self.mode != "write" else batch
 
     def batch(self, context: StateTaskContext, version: Literal["input", "private", "published"]) -> TensorBatch:
         return self.scoped(

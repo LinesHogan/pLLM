@@ -31,7 +31,7 @@ from pllm.contracts.request_identity import RequestIdentity
 from pllm.contracts.semantic_graph import StateResource, StateScope
 from pllm.execution.cuda_stream import CudaStreamReadiness, PinnedStaging
 from pllm.execution.layer_route import RouteSlotGather, gate_owners_by_layer, gated_dense_add, gated_low_rank_add
-from pllm.execution.overlay_batch import DecodeOverlay
+from pllm.execution.overlay_batch import DecodeOverlay, decode_step_slots
 from pllm.execution.overlay_task import OverlayTransition, ProgramOverlay, ProjectionTask
 from pllm.execution.parameter_projection import (
     ROWS_PER_BLOCK,
@@ -961,11 +961,12 @@ class ParameterOverlay:
         identities = tuple(dict.fromkeys(rows.identities))
         self.sources = rows.inspect(np.arange(len(identities), dtype=np.int64))
         updated = int((batch.selection.refs.versions[list(batch.selection.state_indices)] > 0).sum())
+        step_slots = decode_step_slots(batch, identities)
         for reader in self.readers:
             assert reader.decode is not None
             reader.apply_count += rows.total_rows
             reader.updated_apply_count += updated
-            reader.decode.prepare(batch, identities, generations)
+            reader.decode.prepare(batch, identities, generations, prepared=step_slots)
 
     def prepare_reads(
         self, rows: PackedPhaseRowBatch, context: StateTaskContext, directory: RequestStateDirectory

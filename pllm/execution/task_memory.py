@@ -39,7 +39,7 @@ from pllm.contracts.state_ref import LayoutId, LineageId, StateRef, VersionId
 from pllm.execution.compile_facts import BackendCompileFacts
 from pllm.execution.declaration import Call
 from pllm.execution.host_runtime import HostConfig, measured_timeline
-from pllm.execution.model_sites import EarlierInput, PatchInput, ResultInput, SiteInput, StateInput, TensorTree
+from pllm.execution.model_sites import EarlierInput, PatchInput, Place, ResultInput, SiteInput, StateInput, TensorTree
 from pllm.execution.module_graph import ModuleCall
 from pllm.execution.ptts.request_state import RequestStateSelection, ResourceSelection
 from pllm.execution.ptts.slot_pools import Slots
@@ -531,7 +531,9 @@ def _site_value(source: StateInput, root: tuple[torch.Tensor, ...], rows: int | 
     return value if source.module is None else ModuleCall(source.module, value, source.request)
 
 
-def meta_site_arguments(binding: TensorDeclaration, facts: BackendCompileFacts) -> dict[str, dict[str, SiteArgument]]:
+def meta_site_arguments(
+    binding: TensorDeclaration, facts: BackendCompileFacts
+) -> dict[tuple[Place, str], dict[str, SiteArgument]]:
     """Residual method examples on meta storage, for cost estimates."""
     rows = facts.max_admitted_lineages
     return _site_arguments(
@@ -548,7 +550,7 @@ def seeded_site_arguments(
     facts: BackendCompileFacts,
     seed: int,
     results: Mapping[tuple[TaskSymbol, str], torch.Tensor],
-) -> dict[str, dict[str, SiteArgument]]:
+) -> dict[tuple[Place, str], dict[str, SiteArgument]]:
     """Residual method examples with seeded CPU states and the step's task results, for numerical checks."""
     return _site_arguments(
         binding,
@@ -565,8 +567,8 @@ def _site_arguments(
     state: Callable[[StateInput, int | None], torch.Tensor | ModuleCall],
     result: Callable[[ResultInput], TensorTree],
     device: torch.device,
-) -> dict[str, dict[str, SiteArgument]]:
-    arguments: dict[str, dict[str, SiteArgument]] = {}
+) -> dict[tuple[Place, str], dict[str, SiteArgument]]:
+    arguments: dict[tuple[Place, str], dict[str, SiteArgument]] = {}
     for rewrite in binding.sites.rewrites:
         for name, sources in ((rewrite.name, rewrite.inputs), (rewrite.name + ".read", rewrite.read_inputs)):
             kwargs: dict[str, SiteArgument] = {}
@@ -594,5 +596,5 @@ def _site_arguments(
                     kwargs[key] = _identity
                 else:
                     kwargs[key] = rewrite.depth(rewrite.places[0])
-            arguments[name] = kwargs
+            arguments[rewrite.places[0], name] = kwargs
     return arguments

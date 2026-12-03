@@ -26,9 +26,6 @@ from pllm.contracts.request_identity import RequestKeyField, ordered_key_fields
 from pllm.contracts.sampler import SamplerStage
 from pllm.contracts.semantic_graph import StateScope
 from pllm.contracts.visibility import VisibilityKind
-from pllm.contracts.write_contract import (
-    op_contract as op_contract,
-)
 from pllm.execution.attention_methods import Fact
 from pllm.execution.binding_base import SGD as SGD, Field as Field
 from pllm.execution.declaration import Shape, When
@@ -1132,7 +1129,6 @@ def _mark(
 
 
 __all__ = [
-    "op_contract",
     "custom_forward",
     "cfg",
     "Phase",

@@ -307,9 +307,9 @@ class VllmSession:
         if self.hidden_taps is not None and self._hidden_resources:
             value = self.hidden_taps.publish(value, self._hidden_resources)
             holds = self.hidden_taps.holds()
+        self.driver.after_forward(value, torch.cuda.current_stream(self.deployment.execution.device), holds)
         if self.model_sites is not None:
             self.model_sites.finish_step()
-        self.driver.after_forward(value, torch.cuda.current_stream(self.deployment.execution.device), holds)
         self._finish_effects()
 
     def _finish_effects(self) -> None:

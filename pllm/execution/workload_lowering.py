@@ -968,12 +968,36 @@ def lower_workload(context: WorkloadContext, b: TensorDeclaration, capabilities:
     analyses = analyze_step_memories(b)
     accesses, task_contracts = analyze_field_accesses(b, analyses)
     # Stage 3: pure physical synthesis, then execution binding and composition signing.
-    layouts, decisions = synthesize_physical_layouts(
-        b.logical_states, accesses, verified_sparse_fields=verified_sparse_fields(analyses, accesses)
-    )
+    from pllm.execution.residual_state import StepMemory
+    from pllm.execution.sparse_step import SparseStepProgram, lower_sparse_step
+
+    verified = verified_sparse_fields(b, analyses, accesses)
+    layouts, decisions = synthesize_physical_layouts(b.logical_states, accesses, verified_sparse_fields=verified)
+    rejected: set[tuple[str, int]] = set()
+    programs: list[SparseStepProgram | None] = []
+    for analysis in analyses:
+        memory = analysis.rewrite.memory
+        assert isinstance(memory, StepMemory)
+        selected = {
+            name: (str(source.resource), source.view.field)
+            for name, source in memory.fields
+            if decisions[source.resource, source.view.field].resolved_sparse_dim is not None
+        }
+        program = (
+            lower_sparse_step(analysis.sparse_transition, tuple(selected))
+            if selected and analysis.sparse_transition is not None
+            else None
+        )
+        if program is None:
+            rejected.update(selected.values())
+        programs.append(program)
+    if rejected:
+        layouts, decisions = synthesize_physical_layouts(
+            b.logical_states, accesses, verified_sparse_fields=verified - rejected
+        )
     b.finalize_layouts(layouts, decisions)
     b.task_write_policies.update(task_contracts)
-    finalize_step_memories(b, analyses)
+    finalize_step_memories(b, analyses, tuple(programs))
     context.validate_pretrained()
     context.sign_composition()
     b.finalize_composition()

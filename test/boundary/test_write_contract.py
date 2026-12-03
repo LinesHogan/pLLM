@@ -14,7 +14,6 @@ import pytest
 import torch
 
 from pllm import _core
-from pllm.config import ExecutionOptions
 from pllm.contracts.hidden_locator import HiddenPhase
 from pllm.contracts.packed_rows import PackedRows, label_rows
 from pllm.contracts.parameter_overlay import (
@@ -26,9 +25,9 @@ from pllm.contracts.parameter_overlay import (
     ProjectionShape,
 )
 from pllm.contracts.request_identity import RequestIdentity
-from pllm.contracts.semantic_graph import ImplementationId, SemanticGraph, StateResource, TaskSymbol
+from pllm.contracts.semantic_graph import ImplementationId, StateResource, TaskSymbol
 from pllm.contracts.state_ref import LayoutId, LineageId, StateRef, VersionId
-from pllm.contracts.tensor_layout import LayoutFieldId
+from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType, TensorFieldSpec, TensorLayoutSpec
 from pllm.contracts.tensor_policy import TensorPolicy
 from pllm.contracts.visibility import VisibilitySource
 from pllm.contracts.write_contract import (
@@ -44,26 +43,23 @@ from pllm.contracts.write_contract import (
     WriteContract,
 )
 from pllm.cost_estimates import _copy_kernels
-from pllm.execution.compile_facts import BackendCompileFacts
 from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.overlay_batch import DecodeOverlay, OverlayBatch
 from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate, OverlayTransition, overlay_gradient
 from pllm.execution.ptts.page_bundle import DeferredCopies, PageWrite
 from pllm.execution.ptts.request_state import RequestStateSelection, ResourceSelection
-from pllm.execution.ptts.slot_pools import TailBounds
+from pllm.execution.ptts.slot_pools import SlotPools, TailBounds
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.state_execution import StateTaskContext
-from pllm.execution.tensor_declaration import TensorDeclaration
 from pllm.execution.tensor_executor import FieldWriteExecutor
 from pllm.execution.tensor_frame import TensorFrame
 from pllm.execution.tensor_program import PoolSGD, TaskOutput, TensorBatch, TensorOperation
 from pllm.execution.tensor_task import FieldWriter
-from pllm.workload import AttachmentGraphMode, _decode_tail_buffer_bytes
 
 
 def operation(
     *,
-    mode: Literal["read", "transition"],
+    mode: Literal["read", "write", "transition"],
     copy_policy: CopyPolicy = CopyAll(),
     write_contract: WriteContract | None = None,
 ) -> TensorOperation:
@@ -130,6 +126,7 @@ def test_contract_modes_fallback_and_remapping() -> None:
         WriteContract(((0, IN_PLACE), (0, OVERWRITE)))
 
 
+@patch("pllm.execution.overlay_batch.PinnedStaging", lambda **kwargs: PinnedStaging())
 def test_chunk_contract_and_decode_funding() -> None:
     chunk = ChunkUpdate(unused_step, 3, ("weight", "x", "y"))
     buffers = ("delta", "_pending_rows_x", "_pending_rows_y", "_pending_length", "frozen")
@@ -142,39 +139,54 @@ def test_chunk_contract_and_decode_funding() -> None:
     assert math.write_contract.copy_policy == DeferCopies()
     assert replace(math, chunk=None).write_contract.copy_policy == CopyAll()
     assert replace(math, custom_forward=True).write_contract.copy_policy == CopyAll()
-    # Funding consumes the contract, even for a different executor type with no ChunkUpdate.
-    overlay = SimpleNamespace(write_contract=math.write_contract, custom_forward=False, phases=math.phases)
-    probe = SimpleNamespace(graph_mode=AttachmentGraphMode.CUDA_GRAPH, causal_domain=None, max_packed_rows=7)
-    facts = SimpleNamespace(probe=probe, max_admitted_lineages=2, providers=(SimpleNamespace(minimum_pages=20),))
-    graph = SimpleNamespace(updates_in_forward=True)
-    declaration = SimpleNamespace(overlay_math=overlay)
-    assert _decode_tail_buffer_bytes(
-        cast(TensorDeclaration, declaration),
-        cast(BackendCompileFacts, facts),
-        cast(SemanticGraph, graph),
-        ExecutionOptions(),
-    ) == 4 * (16 * 20 + 24 * 7)
-    overlay.write_contract = WriteContract(((0, OVERWRITE),))
-    assert (
-        _decode_tail_buffer_bytes(
-            cast(TensorDeclaration, declaration),
-            cast(BackendCompileFacts, facts),
-            cast(SemanticGraph, graph),
-            ExecutionOptions(),
-        )
-        == 0
+    from pllm import ExecutionOptions, testing
+    from pllm.contracts.semantic_graph import AnchorSymbol, SemanticTask, TimingConstraint
+    from pllm.execution.declaration import Dimensions
+    from pllm.execution.tensor_declaration import TensorDeclaration
+    from pllm.workload import AttachmentGraphMode, _decode_tail_buffer_bytes
+
+    declaration = TensorDeclaration("pricing", Dimensions(3, 8))
+    task = SemanticTask(
+        math.task,
+        TimingConstraint(AnchorSymbol("model.execute"), AnchorSymbol("model.execute")),
+        (),
+        (),
+        (),
+        visibility=replace(math.visibility, policy="exact", scope="overlay"),
     )
-    overlay.write_contract = math.write_contract
-    overlay.custom_forward = True
-    assert (
-        _decode_tail_buffer_bytes(
-            cast(TensorDeclaration, declaration),
-            cast(BackendCompileFacts, facts),
-            cast(SemanticGraph, graph),
-            ExecutionOptions(),
+    graph = replace(declaration.graph, tasks=(task,))
+    facts = testing.backend_facts(3, pages=20, max_rows=7)
+    facts = replace(facts, probe=replace(facts.probe, graph_mode=AttachmentGraphMode.CUDA_GRAPH))
+    for overlay in (math, replace(math, chunk=None)):
+        declaration.overlay_math = overlay
+        readers = []
+        for target in range(len(overlay.targets)):
+            pools = tuple(torch.zeros(20, 3) for _ in overlay.buffers)
+            readers.append(
+                DecodeOverlay(
+                    overlay,
+                    target,
+                    pools,
+                    {},
+                    7,
+                    TensorPolicy(),
+                    (),
+                    track_tail=lambda field: TailBounds(pools[field % len(pools)]),
+                )
+            )
+        backing = sum(
+            t.untyped_storage().nbytes()
+            for reader in readers
+            for t in (
+                reader.table,
+                reader.sources,
+                reader.source,
+                reader.prompt_end,
+                *reader.last_tail_write.values(),
+                *(b.values for b in reader.tail_bounds.values()),
+            )
         )
-        == 0
-    )
+        assert _decode_tail_buffer_bytes(declaration, facts, graph, ExecutionOptions()) == backing
 
 
 @pytest.mark.parametrize(
@@ -199,7 +211,15 @@ def test_copy_kernel_estimates(copies: CopyPolicy, expected: int) -> None:
 def test_field_writer_preserves_slices_other_fields_and_unselected_rows(
     offset: int, size: int, expected_copies: tuple[LayoutFieldId, ...], mixed_resources: bool
 ) -> None:
-    pools = (torch.arange(16.0).view(4, 4), torch.arange(16.0, 32.0).view(4, 4))
+    layout = TensorLayoutSpec(
+        "state", tuple(TensorFieldSpec(LayoutFieldId(f), (4,), TensorDType.FLOAT32, 16) for f in range(2))
+    )
+    storage = SlotPools(layout, (4, 4), torch.device("cpu"))
+    bounds = storage.track_tail(0)
+    bounds.values.fill_(7)
+    pools = tuple(storage.dense_slabs.values())
+    for i, pool in enumerate(pools):
+        pool.copy_(torch.arange(16.0).view(4, 4) + i * 16)
     before = tuple(pool.clone() for pool in pools)
     selected_refs = refs(1, 2)
     selection = selection_for(selected_refs)
@@ -209,6 +229,7 @@ def test_field_writer_preserves_slices_other_fields_and_unselected_rows(
         selected_refs,
         None,
         field_slots=lambda f: (pools[f], (0, 1)),
+        tail_bounds=lambda: storage.tail_bounds,
     )
     selected = 0
     scoped = batch
@@ -244,11 +265,17 @@ def test_field_writer_preserves_slices_other_fields_and_unselected_rows(
         StateTaskContext,
         SimpleNamespace(
             prepare_owned_write=prepare,
-            arena=SimpleNamespace(slot_matrix=slot_matrix),
+            arena=SimpleNamespace(
+                slot_matrix=slot_matrix,
+                write_generations=lambda *args: np.ones((1, 2), dtype=np.int64),
+                pools={"state": storage},
+            ),
         ),
     )
     data = cast(TensorFrame, SimpleNamespace(replacements=((selected, (torch.full((size,), 99.0),)),)))
     output = executor(data, batch, context)
+    assert bounds.values[:, 0].tolist() == [7, 7, -2, 7]
+    assert bounds.generations(np.array([0, 2]), np.array([1, 1])).tolist() == [1, -1]
     assert output.changed == (selected,)
     assert issued == [(refs(1), ((0,),), expected_copies)]
     expected = before[0][0].clone()
@@ -259,12 +286,12 @@ def test_field_writer_preserves_slices_other_fields_and_unselected_rows(
     assert executor.write_contract is not None
     assert executor.write_contract.mode(0) == (IN_PLACE if expected_copies else OVERWRITE)
 
-    # The writer itself issues its transition, so its outer operation is a read-mode body.
+    # The writer owns the partial-page preservation copies.
     def meta_slots(field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
         return pools[field].to("meta"), (0, 1)
 
     assert _copy_kernels(
-        operation(mode="read", write_contract=executor.write_contract, copy_policy=CopyOnly(expected_copies)),
+        operation(mode="write", write_contract=executor.write_contract, copy_policy=CopyOnly(expected_copies)),
         replace(
             scoped,
             roots=tuple(tuple(t.to("meta") for t in row) for row in scoped.roots),

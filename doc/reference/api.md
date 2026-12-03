@@ -440,17 +440,6 @@ pllm.write(*, state: 'str', fields: 'tuple[str, ...]') -> 'Callable[[F], F]'
 
 Atomically publish a tuple of computed fields; request values have a leading request axis.
 
-### `pllm.op_contract`
-
-```text
-pllm.op_contract(*, writes: 'WriteKind | Mapping[str, WriteKind]', when: 'str | None' = None, dim: 'int' = 0, max_writes: 'int | None' = None) -> 'Callable[[Callable[P, R]], Callable[P, R]]'
-```
-
-Declare expert write obligations without tracing or changing execution.
-
-Only declare overwrite when every touched field is fully replaced. ``when`` is
-metadata, not a Python conditional; decorating a function does not skip its calls.
-
 ### `pllm.train`
 
 ```text

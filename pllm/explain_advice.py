@@ -90,16 +90,10 @@ def advice(binding: TensorDeclaration, costs: Mapping[str, EstimatedTask]) -> tu
             "so it preserves old field values."
         )
         suggestion = (
-            'If every element is replaced without reading its old value, declare @pllm.op_contract(writes="overwrite"). '
+            "Return complete replacements with @pllm.write(...) or a pure @pllm.custom_residual(state=...). "
             "For an accumulating update, set chunk= to the number of rows per complete update."
         )
-        if contract is not None and (gate := contract.gate) is not None:
-            reason = f"The update can be skipped by {gate!r}; this write path preserves old values for skipped calls."
-            suggestion = (
-                "Move unconditional full-field replacements into a separate update method; "
-                f"keep when={gate!r} on the conditional method."
-            )
-        elif contract is not None and isinstance(contract.copy_policy, DeferCopies):
+        if contract is not None and isinstance(contract.copy_policy, DeferCopies):
             reason = (
                 "The write contract permits replacement, but this write path still borrows initialized state pages."
             )

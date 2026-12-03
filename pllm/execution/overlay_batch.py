@@ -110,7 +110,7 @@ class OverlayBatch:
             writable = roots.writable_matrix()[:, field_ids].T
             assert writable[self.required_fields].all()
         fields = tuple(
-            batch.overlay_field_slots(field, indices, roots, writable=bool(owned.all()), tracked=bool(tail_bounds))
+            batch.overlay_field_slots(field, indices, roots, writable=owned, tracked=bool(tail_bounds))
             for field, owned in zip(field_ids, writable, strict=True)
         )
         pools = tuple(pool for pool, _ in fields)
@@ -423,6 +423,20 @@ class OverlayTile:
         )
 
 
+def decode_step_slots(
+    batch: TensorBatch, identities: tuple[RequestIdentity, ...]
+) -> tuple[Slots, Slots, npt.NDArray[np.bool_]]:
+    indices = {
+        row.identity: index for row, index in zip(batch.selection.rows, batch.selection.state_indices, strict=True)
+    }
+    states = np.asarray([indices[identity] for identity in identities], dtype=np.int64)
+    if isinstance(batch.roots, LazyRoots) and len(states):
+        roots = batch.roots.select(states)
+        return states, roots.slot_matrix()[1], roots.writable_matrix()
+    slots = batch.slot_matrix()[1][states]
+    return states, slots, np.ones(slots.shape, dtype=np.bool_)
+
+
 class DecodeOverlay:
     """Device-counted decode reads each incoming carry and scans only its completing lane."""
 
@@ -480,6 +494,12 @@ class DecodeOverlay:
             *(self.invariants[name] for name in self.mutable_invariants),
         ]
 
+    @staticmethod
+    def device_buffer_bytes(targets: int, width: int, tail_fields_per_target: int, pages: int, requests: int) -> int:
+        table = (2 * width + tail_fields_per_target + 2) * requests * 8
+        tails = tail_fields_per_target * (pages * 16 + (pages + 1) * 8)
+        return targets * (table + tails + 8 * (requests + 1) + 1)
+
     def reserve(self) -> None:
         """Acquire the staging slot before the invocation opens private pages."""
         self.host = self.staging.take(self.table.numel()).reshape(self.table.shape)
@@ -489,23 +509,15 @@ class DecodeOverlay:
         batch: TensorBatch,
         identities: tuple[RequestIdentity, ...],
         generations: Slots | None,
+        *,
+        prepared: tuple[Slots, Slots, npt.NDArray[np.bool_]] | None = None,
     ) -> None:
         """Upload read and writable slots; shared carries and padded lanes get -1 write destinations."""
         width = len(self.math.buffers)
         batch = batch.for_resource(self.math.resource)
-        indices = {
-            row.identity: int(index)
-            for row, index in zip(batch.selection.rows, batch.selection.state_indices, strict=True)
-        }
-        states = np.asarray([indices[identity] for identity in identities], dtype=np.int64)
+        states, slots, owned_rows = decode_step_slots(batch, identities) if prepared is None else prepared
         field_ids = range(self.target * width, (self.target + 1) * width)
-        if isinstance(batch.roots, LazyRoots) and len(states):
-            roots = batch.roots.select(states)
-            writable = roots.writable_matrix()[:, field_ids].T
-            _, slots = roots.slot_matrix()
-        else:
-            writable = np.ones((width, len(states)), dtype=np.bool_)
-            slots = batch.slot_matrix()[1][states]
+        writable = owned_rows[:, field_ids].T
         self.host[width : 2 * width] = -1
         self.write_sequence += 1
         self.host[-2] = self.write_sequence
@@ -550,23 +562,41 @@ class DecodeOverlay:
                 raise ValueError(
                     "a reused prefix-append lane requires ownership of a private _pending_length destination"
                 )
-            slots = tuple(slot for _, slot in lanes)
-            guard.abort_callbacks.append(partial(self._restore_tail, field, slots, sources, self.write_sequence))
+            staged = self.host[2 * len(self.pools) + self.tail_fields.index(field)]
+            clean = [(slot, src) for (lane, slot), src in zip(lanes, sources, strict=True) if staged[lane] >= 0]
+            if clean:
+                guard.abort_callbacks.append(
+                    partial(
+                        self._restore_tail,
+                        field,
+                        tuple(v[0] for v in clean),
+                        tuple(v[1] for v in clean),
+                        self.write_sequence,
+                    )
+                )
+            dirty = [slot for lane, slot in lanes if staged[lane] < 0]
+            if dirty:
+                pool = self.pools[field]
+                ids = torch.tensor(dirty, device=pool.device)
+                saved = pool.index_select(0, ids)
+                guard.abort_callbacks.append(partial(self._restore_snapshot, field, ids, saved))
+
+    def _restore_snapshot(self, field: int, ids: torch.Tensor, saved: torch.Tensor) -> None:
+        self.pools[field].index_copy_(0, ids, saved)
+        self.tail_bounds[field].values[ids, 0] = -2
 
     def _restore_tail(self, field: int, slots: tuple[int, ...], sources: tuple[int, ...], sequence: int) -> None:
         """Clear only executed appends, using the length from the committed version."""
         pool = self.pools[field]
         slot_ids = torch.tensor(slots, device=pool.device)
         touched = self.last_tail_write[field].index_select(0, slot_ids) == sequence
-        slot_ids = slot_ids[touched]
-        if not slot_ids.numel():
-            return
         lengths = self.pools[self.math.buffers.index("_pending_length")]
-        keep = lengths[torch.tensor(sources, device=pool.device)[touched]]
-        clear = torch.arange(pool.shape[1], device=pool.device) >= keep[:, None]
+        keep = lengths.index_select(0, torch.tensor(sources, device=pool.device))
+        clear = touched[:, None] & (torch.arange(pool.shape[1], device=pool.device) >= keep[:, None])
         clear = clear.reshape(*clear.shape, *((1,) * (pool.ndim - 2)))
-        pool[slot_ids] = pool[slot_ids].masked_fill(clear, 0)
-        self.tail_bounds[field].values[slot_ids, 0] = -2
+        pool.index_copy_(0, slot_ids, pool.index_select(0, slot_ids).masked_fill_(clear, 0))
+        bounds = self.tail_bounds[field].values[:, 0]
+        bounds.index_copy_(0, slot_ids, bounds.index_select(0, slot_ids).masked_fill_(touched, -2))
 
     def page(self, index: int, name: str) -> tuple[torch.Tensor, torch.Tensor]:
         """A request's readable page of one field: the field's pool and a one-element slot index."""

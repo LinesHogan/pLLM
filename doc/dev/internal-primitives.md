@@ -160,7 +160,7 @@ Boundary rule: tensors, CUDA streams/events, and IPC stay in Python; Rust owns n
 Import firewall (`tools/check_import_layers.py`): `contracts` depends ONLY on `contracts` and `_core` (never `vllm`, `transformers`, `torch._inductor`, `execution`, or `kernels`).
 
 - **Core Planner & Wire IR**: `codec.py` (closed `cattrs` + SHA-256 `boundary_digest`), `semantic_graph.py`, `tensor_layout.py`, `state_representation.py`, `compilation.py`, `state_ref.py`, `visibility.py`, `tensor_policy.py`.
-- **Write & Cross-Step Analysis IR**: `write_contract.py` (`OpContract`, `@op_contract`, `FieldWriteMode`, `WriteContract`), `pllm/execution/cross_step.py` (`analyze_pure_transition`), `pllm/execution/gated_transition.py` (`GatedTransition`).
+- **Write & Cross-Step Analysis IR**: `write_contract.py` (`FieldWriteMode`, `WriteContract`), `pllm/execution/cross_step.py` (`analyze_pure_transition`), `pllm/execution/gated_transition.py` (`GatedTransition`).
 - **Execution & Attachment Contracts**: `packed_rows.py`, `packed_hidden.py`, `hidden_locator.py`, `parameter_overlay.py`, `sampler.py`, `backend_attachment.py`, `request_identity.py`, `request_state.py`, `state_feed.py`, `kv_layout.py`, `tensor_borrow.py`, `host_batch.py`, `feedback.py`, `member.py`.
 
 ---

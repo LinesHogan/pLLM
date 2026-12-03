@@ -242,13 +242,14 @@ def _schedule(device: torch.device, single_slot: bool) -> tuple[StepMemorySchedu
     rewrite, memory = _rewrite()
     schedule = object.__new__(StepMemorySchedule)
     schedule.memory, schedule.rewrite = memory, rewrite
+    schedule._gated = memory.gated.for_device(device) if memory.gated is not None else None
     schedule.views = tuple(source.view for source in memory.carries)
     layout = TensorLayoutSpec("test", (TensorFieldSpec(LayoutFieldId(0), (3,), TensorDType.FLOAT32, 16),))
     schedule.storage = SlotPools(layout, (6,), device)
-    schedule.pools = {"state": schedule.storage.dense_pool(0)}
+    schedule.pools = (schedule.storage.dense_pool(0),)
     initial = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], device=device)
-    schedule.pools["state"][:3].copy_(initial)
-    schedule.pools["state"][3:].fill_(-99)
+    schedule.pools[0][:3].copy_(initial)
+    schedule.pools[0][3:].fill_(-99)
     rows = [[0, 1, 2], [1, 1, 1], [0, 1, 2]]
     rows.append([0, 1, 2] if single_slot else [3, 4, 5])
     schedule.table = torch.tensor(rows, device=device)
@@ -278,13 +279,13 @@ def test_schedule_gates_exact_outputs(gates: tuple[bool, ...], single_slot: bool
         calls.append(1)
         return gated.heavy(*args)
 
-    schedule.memory = replace(memory, gated=replace(gated, heavy=heavy))
+    schedule._gated = replace(gated, heavy=heavy)
     actual = schedule(x, y, ())
     assert len(calls) == sum(gates)
     assert torch.equal(actual, expected)
-    assert torch.equal(schedule.pools["state"][:3] if single_slot else schedule.pools["state"][3:], terminal)
+    assert torch.equal(schedule.pools[0][:3] if single_slot else schedule.pools[0][3:], terminal)
     if not single_slot:
-        assert torch.equal(schedule.pools["state"][:3], initial)
+        assert torch.equal(schedule.pools[0][:3], initial)
 
 
 def test_schedule_inactive_lane_masks_state_and_output() -> None:
@@ -292,7 +293,7 @@ def test_schedule_inactive_lane_masks_state_and_output() -> None:
     x, y = torch.ones((3, 3)), torch.ones((3, 3))
     written = torch.full_like(x, -77)
     schedule.bucket(schedule.table, torch.tensor([True, False, True]), 1, x, y, written, ())
-    assert torch.equal(schedule.pools["state"][4], torch.full((3,), -99.0))
+    assert torch.equal(schedule.pools[0][4], torch.full((3,), -99.0))
     assert torch.equal(written[0], torch.full((3,), -77.0))
 
 
@@ -305,7 +306,7 @@ def test_gated_bucket_skips_unissued_lane_with_stale_indices() -> None:
     written = torch.full_like(x, -77)
     schedule.bucket(schedule.table, torch.ones(3, dtype=torch.bool), 1, x, x, written, ())
     torch.testing.assert_close(written[0], torch.full((3,), -77.0))
-    torch.testing.assert_close(written[1:], x[1:] * 2 + schedule.pools["state"][[2, 0]])
+    torch.testing.assert_close(written[1:], x[1:] * 2 + schedule.pools[0][[2, 0]])
 
 
 @pytest.mark.gpu
@@ -372,7 +373,9 @@ def test_slot_pools_cuda_bounded_capacity_and_materialization() -> None:
 
 
 @pytest.mark.gpu
-def test_schedule_cuda_conditional_graph() -> None:
+def test_schedule_cuda_conditional_graph(monkeypatch) -> None:
+    from pllm.execution.gated_transition import execute_gated_transition
+
     device = _device("cuda:0")
     if not hasattr(torch.cuda.CUDAGraph, "begin_capture_to_if_node"):
         pytest.skip("Torch conditional CUDA Graph API is required")
@@ -388,6 +391,14 @@ def test_schedule_cuda_conditional_graph() -> None:
     torch.cuda.current_stream(device).wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     graph_pool = torch.cuda.graph_pool_handle()
+    captured = []
+
+    def retain_readouts(*args, **kwargs):
+        outputs = execute_gated_transition(*args, **kwargs)
+        captured.extend(outputs)
+        return outputs
+
+    monkeypatch.setattr("pllm.execution.residual_state_schedule.execute_gated_transition", retain_readouts)
     with conditional_graph_pool(graph_pool), torch.cuda.graph(graph, pool=graph_pool):
         schedule.bucket(schedule.table, active, 1, x, y, output, ())
     for gates in ((False, False, False), (True, False, True), (True, True, True)):
@@ -396,7 +407,15 @@ def test_schedule_cuda_conditional_graph() -> None:
         expected = x + y + initial.index_select(0, torch.argsort(schedule.rows))
         assert torch.equal(output, expected)
         ordered = torch.tensor(gates, device=device).index_select(0, schedule.rows)
-        assert torch.equal(schedule.pools["state"][3:], torch.where(ordered[:, None], initial.square() + 1, initial))
+        assert torch.equal(schedule.pools[0][3:], torch.where(ordered[:, None], initial.square() + 1, initial))
+
+    active[1] = False
+    output.fill_(-99)
+    schedule.pools[0][4].fill_(-99)
+    graph.replay()
+    torch.testing.assert_close(schedule.pools[0][4], torch.full_like(initial[1], -99))
+    torch.testing.assert_close(output[schedule.rows[1]], torch.full_like(initial[1], -99))
+    torch.testing.assert_close(captured[1], torch.zeros_like(captured[1]))
 
 
 def test_zero_cache_recycling_and_zero_write_inheritance(device_name: str) -> None:
@@ -550,8 +569,8 @@ def test_step_memory_dense_bucket_cuda_graph_capture() -> None:
     schedule.views = tuple(source.view for source in rewrite.memory.carries)
     layout = TensorLayoutSpec("test", (TensorFieldSpec(LayoutFieldId(0), (3,), TensorDType.FLOAT32, 16),))
     schedule.storage = SlotPools(layout, (4,), device)
-    schedule.pools = {"carry": schedule.storage.dense_pool(0)}
-    schedule.pools["carry"][:2].zero_()
+    schedule.pools = (schedule.storage.dense_pool(0),)
+    schedule.pools[0][:2].zero_()
     schedule.table = torch.tensor([[0, 1], [1, 1], [0, 1], [2, 3]], device=device)
     schedule.rows = torch.tensor([0, 1], device=device)
     schedule._counts = (1, 1)
@@ -572,17 +591,15 @@ def test_step_memory_dense_bucket_cuda_graph_capture() -> None:
 
     for step, counts in enumerate(((0, 1), (1, 1), (1, 0)), start=1):
         schedule.table[1].copy_(torch.tensor(counts, device=device))
-        schedule.pools["carry"][:2].fill_(2 * step)
-        schedule.pools["carry"][2:].fill_(-99)
+        schedule.pools[0][:2].fill_(2 * step)
+        schedule.pools[0][2:].fill_(-99)
         captured.fill_(-88)
         x.fill_(step)
         y.fill_(step + 1)
         graph.replay()
         for lane, active in enumerate(counts):
             carry = 2 * step + 1
-            torch.testing.assert_close(
-                schedule.pools["carry"][2 + lane], torch.full_like(y[lane], carry if active else -99)
-            )
+            torch.testing.assert_close(schedule.pools[0][2 + lane], torch.full_like(y[lane], carry if active else -99))
             torch.testing.assert_close(captured[lane], torch.full_like(x[lane], 4 * step + 2 if active else -88))
 
 
@@ -848,3 +865,22 @@ def test_sparse_arena_reserves_only_entry_slab_and_maps(device_name: str) -> Non
         torch.testing.assert_close(dense[0, 3], torch.full((3,), 7.0, device=device))
         assert dense[1].count_nonzero() == 0
         arena.retire(admission.after_refs)
+
+
+def test_uncaptured_cuda_residual_batch_uses_static_lane_count() -> None:
+    from pllm.execution.residual_state_schedule import _ResidualBatch
+
+    rewrite, memory = _rewrite()
+    from contextlib import nullcontext
+
+    x = torch.ones((3, 1, 3))
+    state = {"state": torch.ones(3, 3)}
+    with (
+        patch.object(torch.Tensor, "is_cuda", property(lambda _: True)),
+        patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        patch("pllm.execution.residual_state_schedule.device_branch", return_value=nullcontext()),
+        patch.object(torch.Tensor, "nonzero", side_effect=AssertionError("blocking lane compaction")),
+    ):
+        batch = _ResidualBatch(rewrite, memory, state, x, x, {})
+        batch.immediate(torch.tensor([1, 0, 1]))
+    torch.testing.assert_close(batch.output[:, 0, 0], torch.tensor([3.0, 0.0, 3.0]))

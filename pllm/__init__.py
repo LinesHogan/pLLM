@@ -17,9 +17,6 @@ from pllm.config import (
     KVOffload as KVOffload,
     ModelConfig as ModelConfig,
 )
-from pllm.contracts.write_contract import (
-    op_contract as op_contract,
-)
 from pllm.execution.declaration import Dimensions as Dimensions
 from pllm.execution.scan import scan as scan
 from pllm.explanation import explain as explain
@@ -112,7 +109,6 @@ def make_async_llm(config: ModelConfig, *, workload: Workload | None = None) -> 
 
 
 __all__ = [
-    "op_contract",
     "make_llm",
     "make_async_llm",
     "explain",

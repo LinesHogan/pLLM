@@ -74,7 +74,7 @@ from pllm.contracts.tensor_layout import (
     TensorLayoutRequest,
     normalize_sparse_dim,
 )
-from pllm.contracts.write_contract import CopyAll, CopyOnly, CopyPolicy, WriteContract, authored_write_contract
+from pllm.contracts.write_contract import CopyAll, CopyPolicy, WriteContract
 from pllm.execution.attention_methods import AttentionProgram
 from pllm.execution.causal_batch import CausalBinder
 from pllm.execution.custom_forward import CustomForwardTask
@@ -524,12 +524,7 @@ class TensorDeclaration:
             return replace(
                 operation,
                 write_contract=math.write_contract,
-                # Gates and custom-forward borrowed roots need preservation until their own lowering.
-                copy_policy=(
-                    CopyOnly(tuple(LayoutFieldId(int(field)) for field, _ in math.write_contract.fields))
-                    if math.write_contract.gate is not None or math.custom_forward
-                    else math.write_contract.copy_policy
-                ),
+                copy_policy=CopyAll() if math.custom_forward else math.write_contract.copy_policy,
             )
         overlay = OverlayBatch(math, limits.get(symbol) if capture else None)
         batched = replace(math, executor=overlay)
@@ -585,18 +580,22 @@ class TensorDeclaration:
             executor = FieldWriteExecutor(task.writer, step_capture)
             layout = self.logical_states[task.writer.resource]
             executor.write_contract = executor.contract_for(layout.shapes)
-        resource = task.writer.resource if task.writer is not None else task.resource
-        if not resource and state is not None:
-            resource = state.declaration.resource
-        resolved = self.task_write_policies.get(task.symbol)
-        contract, copies = (
-            resolved if resolved is not None else resolve_task_write_policy(self, task, declaration, resource)
+        resource = (
+            task.writer.resource
+            if task.writer is not None
+            else StateResource("")
+            if state is None
+            else state.declaration.resource
         )
+        resolved = self.task_write_policies.get(task.symbol)
+        contract, copies = resolved if resolved is not None else resolve_task_write_policy(self, task)
         return TensorOperation(
             declaration.implementations[0].implementation_id,
             executor,
             executor.trace,
-            operation_mode(
+            "write"
+            if task.writer is not None
+            else operation_mode(
                 state,
                 transition=any(
                     effect.kind in (StateEffectKind.TRANSITION, StateEffectKind.TRANSITION_MAYBE)
@@ -607,7 +606,7 @@ class TensorDeclaration:
             write_contract=contract,
             copy_policy=copies,
             capture_resident=executor.resident,
-            resource=StateResource("") if state is None else state.declaration.resource,
+            resource=resource,
         )
 
     def _step_capture(
@@ -898,15 +897,6 @@ class TensorDeclaration:
         self.graph = replace(self.graph, tasks=tuple(sorted((*self.graph.tasks, task), key=lambda item: item.symbol)))
         if function is not None:
             optimizer = None if changes is None or changes.optimizer is None else changes.page_update()
-            contract = (
-                None
-                if changes is None
-                else authored_write_contract(
-                    function,
-                    {field.name: i for i, field in enumerate(changes.fields)},
-                    resource=changes.declaration.resource,
-                )
-            )
             self.operations[task.symbol] = operation_type(
                 implementations[0].implementation_id,
                 partial(native_body, function),
@@ -918,11 +908,7 @@ class TensorDeclaration:
                 select=select,
                 optimizer=optimizer,
                 resource=StateResource("") if changes is None else changes.declaration.resource,
-                write_contract=contract,
-                # Native borrowed-root callables do not claim split-slot destinations.
-                copy_policy=CopyAll()
-                if contract is None or changes is None
-                else CopyOnly(tuple(LayoutFieldId(i) for i in range(len(changes.fields)))),
+                copy_policy=CopyAll(),
             )
         return Call(task.symbol, outputs)
 

@@ -139,7 +139,6 @@ API_GROUPS = (
             "add_logits",
             "guide_sampling",
             "write",
-            "op_contract",
             "train",
             "differentiate",
             "UpdateOutput",

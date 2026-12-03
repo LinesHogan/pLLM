@@ -469,7 +469,6 @@ when `max_model_len` is well above `window + max_num_batched_tokens`.
 | --- | --- |
 | `@pllm.custom_residual(*, site, layers=None, read="", streams=1, state="", chunk=None)` | Own the residual update at `site` of `layers` (default every layer). `site="attention"` / `"mlp"` / `"both"`: `f(x, y, ...) -> stream` replaces `x + y` (x: the stream before the sublayer, y: its branch output); `"value"`: maps a full-attention layer's value rows `[rows, kv_heads, head_dim]`; `"final"`: maps the stream entering the final norm. `streams=n` carries `[rows, n, hidden]` streams (hyper-connections) until a `"final"` method collapses them. With `state=` (a nonempty `RequestState` without an optimizer) at one site, return `(stream, next_state)` per token and optionally attach `@method.chunk_rule(chunk=K)` for full prefill chunks (or pass `chunk=` directly for a legacy one-field chunked carry). |
 | `@pllm.on_layer(*, layers, offset)` | Compute a pure auxiliary tensor or pytree after layer `target + offset` (`offset < 0`, source layer `>= 0`) for each `target` in `layers`, reading `pllm.residual()`, instance state and `pllm.depth()`. Consumed at `target` via `pllm.result(method_name)`. |
-| `@pllm.op_contract(*, writes, when=None, dim=0, max_writes=None)` | Declare expert write obligations (`"in_place"`, `"overwrite"`, or `"indexed"`, optionally per field and with a boolean `when` predicate) on a callable or opaque kernel without changing its Python execution. |
 | `pllm.depth()` | Inside a `custom_residual` or `on_layer` method: the layer it runs at, a Python int (`2 * layer`, plus 1 for the MLP, with `site="both"`). |
 | `pllm.value(layer)` | Inside a `custom_residual` method: the value rows layer `layer` computed for the same token in this forward. |
 
@@ -781,8 +780,6 @@ execution.retire(rows, wait=True)
 ### pllm
 
 ```text
-pllm.op_contract(*, writes: 'WriteKind | Mapping[str, WriteKind]', when: 'str | None' = None, dim: 'int' = 0, max_writes: 'int | None' = None) -> 'Callable[[Callable[P, R]], Callable[P, R]]'
-    Declare expert write obligations without tracing or changing execution.
 pllm.make_llm(config: 'ModelConfig', *, workload: 'Workload | None' = None) -> 'VllmLlm'
     A context-managed vLLM engine; execution options apply when a workload is installed.
 pllm.make_async_llm(config: 'ModelConfig', *, workload: 'Workload | None' = None) -> 'AsyncVllmLlm'

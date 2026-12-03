@@ -36,7 +36,6 @@ from pllm.execution.torch_private import (
     custom_op,
     tensor_node_metadata,
 )
-from pllm.kernels.page_copy import copy_pages
 
 
 @dataclass(frozen=True)
@@ -97,13 +96,13 @@ def _estimate_ops(
         ):
             if function is not None:
                 with CustomOpTrace() as trace:
-                    function(*args, **kwargs[name])
+                    function(*args, **kwargs[rewrite.places[0], name])
                 _append_calls(calls, trace, name, rows)
         memory = rewrite.memory
         if isinstance(memory, StepMemory) and memory.rule is not None:
             chunk = x.new_empty((memory.chunk, *x.shape[1:]))
             chunk_stream = chunk if rewrite.streams == 1 else chunk.unsqueeze(1).expand(-1, rewrite.streams, -1)
-            arguments = dict(kwargs[rewrite.name])
+            arguments = dict(kwargs[rewrite.places[0], rewrite.name])
             arguments.update(
                 {
                     name: source.allocate(memory.chunk, "meta")
@@ -221,7 +220,7 @@ def _pre_copy_bytes(
     task = binding.tensor_tasks.get(symbol)
     if task is not None and task.phase is HiddenPhase.PREFILL:
         return 0, 0
-    if operation.mode == "read" and operation.write_contract is None:
+    if operation.mode == "read":
         return 0, 0
     declaration = next(task for task in binding.graph.tasks if task.symbol == symbol)
     resources = {
@@ -242,7 +241,7 @@ def _pre_copy_bytes(
         roots = facts.max_admitted_lineages if scopes[item.resource] is StateScope.REQUEST else 1
         for field in item.layout.fields:
             if (
-                operation.mode == "read"
+                operation.mode == "write"
                 and operation.write_contract is not None
                 and not any(key == field.field_id for key, _ in operation.write_contract.fields)
             ):
@@ -293,19 +292,13 @@ def _traffic(binding: TensorDeclaration, facts: BackendCompileFacts, symbol: Tas
 def _copy_kernels(operation: TensorOperation, batch: TensorBatch) -> int:
     """Count eager COW pre-copies only; deferred inheritance is paid when an unclaimed page is read/published."""
     copies = operation.copy_policy
-    if (operation.mode == "read" and operation.write_contract is None) or copies in (CopyOnly(()), DeferCopies()):
+    if operation.mode == "read" or copies in (CopyOnly(()), DeferCopies()):
         return 0
     batch = operation.scoped(batch)
     if operation.write_contract is not None and operation.write_contract.resource:
         batch = batch.for_resource(StateResource(operation.write_contract.resource))
-    with KernelCountMode() as counter:
-        for field in range(len(batch.roots[0]) if batch.roots else 0):
-            if isinstance(copies, CopyOnly) and field not in copies.fields:
-                continue
-            pool, slots = batch.field_slots(field)
-            indices = torch.empty(len(slots), dtype=torch.long, device="meta")
-            copy_pages(pool, pool, indices, indices)
-    return counter.count
+    width = len(batch.roots[0]) if batch.roots else 0
+    return sum(0 <= field < width for field in set(copies.fields)) if isinstance(copies, CopyOnly) else width
 
 
 def _sampler_kernels(

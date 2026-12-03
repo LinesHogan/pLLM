@@ -121,6 +121,12 @@ def sparse_entry_capacity(slot_capacity: int, count: int, step_entries: int = DE
     return slot_capacity * count + 1 + step_entries
 
 
+def sparse_step_copy_bytes(shape: tuple[int, ...], itemsize: int, dim: int, max_writes: int) -> int:
+    """Copy one slot map and up to max_writes whole payload entries."""
+    dim %= len(shape)
+    return shape[dim] * 8 + max_writes * prod(shape[:dim] + shape[dim + 1 :]) * itemsize
+
+
 def sparse_entry_bytes(field: TensorFieldSpec, slot_capacity: int, step_entries: int = DEFAULT_STEP_ENTRIES) -> int:
     """Device bytes reserved by `SparseEntryPool` (entry payloads plus int64 entry map)."""
     if field.sparse_dim is None:

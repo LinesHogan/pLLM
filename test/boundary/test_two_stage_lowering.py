@@ -111,7 +111,9 @@ def test_safety_gates(summary: FieldAccessSummary, fragment: str) -> None:
     assert synthesize_physical_layouts(logical, accesses) == (layouts, decisions)
 
 
-@pytest.mark.parametrize("shape,fragment", [((128, 127), "64 KiB"), ((4, 8192), "entry count")])
+@pytest.mark.parametrize(
+    "shape,fragment", [((128, 127), "64 KiB"), ((4, 8192), "entry count"), ((16384, 1), "dense copy cost")]
+)
 def test_small_fields(shape: tuple[int, ...], fragment: str) -> None:
     logical = schema()
     logical = replace(logical, fields=(replace(logical.fields[0], shape=shape),))
@@ -324,7 +326,7 @@ def test_gated_schedule_declines_ad_operands() -> None:
     rewrite = binding(IdentityFields()).sites.rewrites[0]
     assert isinstance(rewrite.memory, StepMemory)
     schedule = object.__new__(StepMemorySchedule)
-    schedule.memory, schedule.storage, schedule.pools = rewrite.memory, None, {"a": torch.ones(1, 3)}
+    schedule.memory, schedule.storage, schedule.pools = rewrite.memory, None, (torch.ones(1, 3),)
     row = torch.ones(1, 3)
     assert schedule._can_run_gated(1, row, row, ())
     grad = row.clone().requires_grad_()
@@ -477,3 +479,80 @@ def test_sparse_schedule_defers_copies_for_mixed_carries(device: str) -> None:
     assert memory.sparse_program is not None
     (operation,) = declaration.operations.values()
     assert isinstance(operation.copy_policy, DeferCopies)
+
+
+@pytest.mark.parametrize("read", [False, True])
+def test_unproven_indices_require_explicit_sparse_storage_and_check_active_lanes(read: bool) -> None:
+    from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool
+    from pllm.execution.sparse_step_execution import SparseStepExecution
+
+    class Unknown(AutoMemory):
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(self, x: torch.Tensor, y: torch.Tensor, bank: torch.Tensor = pllm.parameter("memory", "bank")):
+            ids = x[0, :1].long()
+            entry = bank.index_select(0, ids) if read else x.new_ones((1, 128))
+            return x + entry.sum(), {"bank": bank.index_copy(0, ids, entry)}
+
+    class Explicit(Unknown):
+        memory = pllm.RequestState({"bank": pllm.Field((128, 128), torch.float32, sparse_dim=0)})
+
+    assert binding(Unknown()).layouts.layouts[0].layout.fields[0].sparse_dim is None
+    rewrite = binding(Explicit()).sites.rewrites[0]
+    memory = rewrite.memory
+    assert isinstance(memory, StepMemory) and memory.sparse_program is not None
+    pool = SparseEntryPool((128, 128), 0, 2, 256)
+    pool.init_zero_slots([0])
+    executor = SparseStepExecution(rewrite, memory, memory.sparse_program, {"bank": pool}, {}, torch.tensor([0]))
+    table = torch.tensor([[0], [1], [0], [1]])
+    executor.prepare(table.numpy(), (1,))
+    x = torch.full((1, 3), 128.0)
+    output = torch.zeros_like(x)
+    executor.bucket(table, torch.tensor([False]), 1, x, x, output, ())
+    with pytest.raises(IndexError, match="read" if read else "write"):
+        executor.bucket(table, torch.tensor([True]), 1, x, x, output, ())
+    executor.finish(abort=True)
+
+
+def test_joint_sparse_verification_precedes_layout_installation(monkeypatch) -> None:
+    from pllm.execution import sparse_step
+
+    class Pair(pllm.Workload):
+        memory = pllm.RequestState({name: pllm.Field((8, 3), sparse_dim=0) for name in ("a", "b")})
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(self, x, y, a=pllm.parameter("memory", "a"), b=pllm.parameter("memory", "b")):
+            ids = x[0, :1].long().remainder(8)
+            return x + y, {"a": a.index_copy(0, ids, y), "b": b.index_copy(0, ids, x)}
+
+    owner = Pair()
+    memory = binding(owner).sites.rewrites[0].memory
+    assert isinstance(memory, StepMemory) and set(dict(memory.sparse_dims)) == {"a", "b"}
+    lower = sparse_step.lower_sparse_step
+    monkeypatch.setattr(
+        sparse_step, "lower_sparse_step", lambda analysis, names: None if len(names) > 1 else lower(analysis, names)
+    )
+    declaration = binding(owner)
+    memory = declaration.sites.rewrites[0].memory
+    assert isinstance(memory, StepMemory) and memory.sparse_program is None
+    assert all(f.sparse_dim is None for f in declaration.layouts.layouts[0].layout.fields)
+
+
+@pytest.mark.parametrize("form", ["remainder", "clamp", "mask", "where"])
+def test_automatic_sparse_proves_bounded_input_expressions(form: str) -> None:
+    class Bounded(AutoMemory):
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(self, x, y, bank=pllm.parameter("memory", "bank")):
+            route = x[0, :1].long()
+            if form == "remainder":
+                ids = route.remainder(128)
+            elif form == "clamp":
+                ids = route.clamp(0, 127)
+            elif form == "mask":
+                ids = route.bitwise_and(127)
+            else:
+                ids = torch.where(route < 0, route.bitwise_and(63), route.clamp(32, 127))
+            return x + bank.index_select(0, ids).sum(), {"bank": bank.index_copy(0, ids, x.new_zeros((1, 128)))}
+
+    memory = binding(Bounded()).sites.rewrites[0].memory
+    assert isinstance(memory, StepMemory) and memory.sparse_program is not None
+    assert memory.sparse_program.bounds_proven == {"bank"}

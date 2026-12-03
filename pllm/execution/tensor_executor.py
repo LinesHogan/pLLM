@@ -646,6 +646,7 @@ class FieldWriteExecutor:
     capture: StepCapture | None = None
     buffers: tuple[torch.Tensor, ...] = ()
     targets: tuple[torch.Tensor, ...] = ()
+    bounds: tuple[torch.Tensor | None, ...] = ()
     table: torch.Tensor | None = None
     rows: torch.Tensor | None = None
     staging: PinnedStaging = dataclass_field(default_factory=PinnedStaging)
@@ -666,8 +667,10 @@ class FieldWriteExecutor:
 
     def _store(self) -> None:
         assert self.table is not None and self.rows is not None
-        for value, target, destinations in zip(self.buffers, self.targets, self.table, strict=True):
-            copy_pages(value, target, self.rows, destinations)
+        for value, target, destinations, bounds in zip(
+            self.buffers, self.targets, self.table, self.bounds, strict=True
+        ):
+            copy_pages(value, target, self.rows, destinations, bounds)
 
     def __call__(self, data: TensorFrame, batch: TensorBatch, context: StateTaskContext) -> TaskOutput:
         """Stage the selected states' values and destinations, then store them in one body or graph replay."""
@@ -691,13 +694,23 @@ class FieldWriteExecutor:
             batch.selection.refs.take(updated), fields=(fields,) * len(updated), copy_fields=CopyOnly(copies)
         )
         slots = context.arena.slot_matrix(write, write.after_refs)[1]
+        generations = context.arena.write_generations(write, writer.resource)
+        for field in fields:
+            context.arena.pools[writer.resource].invalidate_tail(field, slots[:, field], generations[:, field])
         with self.staging.fill(table) as destinations:
             destinations.fill(-1)
             destinations[:, : len(updated)] = slots[:, [view.field for view in writer.fields]].T
         if self.capture is None:
             self._store()
         else:
-            self.capture.run(self._store, table, table, (), lambda: self.staging.copy_to(table), self.buffers)
+            self.capture.run(
+                self._store,
+                table,
+                table,
+                tuple(b.data_ptr() for b in self.bounds if b is not None),
+                lambda: self.staging.copy_to(table),
+                self.buffers,
+            )
         return TaskOutput(changed=selected, update_count=len(selected))
 
     def trace(self, data: TensorFrame, batch: TensorBatch) -> TaskOutput:
@@ -727,6 +740,8 @@ class FieldWriteExecutor:
             self.rows = torch.arange(states, device=values[0].device)
         for buffer, value in zip(self.buffers, values, strict=True):
             buffer[: len(value)].copy_(value.detach())
+        tails = batch.tail_bounds()
+        self.bounds = tuple((b := tails.get(view.field)) and b.values for view in self.writer.fields)
         self.targets = tuple(
             view.read(batch.read_field_slots(view.field)[0], pooled=True) for view in self.writer.fields
         )

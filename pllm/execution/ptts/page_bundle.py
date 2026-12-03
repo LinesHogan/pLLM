@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field as dataclass_field, replace
+from functools import partial
 from itertools import chain
 from math import isfinite, prod
 from multiprocessing.connection import Connection
@@ -232,35 +233,44 @@ class LazyRoots(Sequence[tuple[torch.Tensor, ...]]):
         assert 0 <= field < slots.shape[1]
         return self._arena.pools[resource].dense_pool(field).detach(), tuple(slots[:, field].tolist())
 
+    def mixed_field_slots(
+        self, field: int, writable_rows: npt.NDArray[np.bool_], *, materialize: bool = True
+    ) -> tuple[torch.Tensor, tuple[int, ...]]:
+        return self._field_slots(field, mode="write", writable_rows=writable_rows, materialize=materialize)
+
     def _field_slots(
-        self, field: int, *, mode: Literal["read", "write", "inspect"]
+        self,
+        field: int,
+        *,
+        mode: Literal["read", "write", "inspect"],
+        writable_rows: npt.NDArray[np.bool_] | None = None,
+        materialize: bool = True,
     ) -> tuple[torch.Tensor, tuple[int, ...]]:
         resource, slots = self.slot_matrix()
         assert 0 <= field < slots.shape[1]
         column = slots[:, field]
-        writes: list[tuple[PageWrite, Slots, Slots | None]] = []
+        writes: list[tuple[PageWrite, Slots, Slots, Slots | None]] = []
         for index, token in enumerate(self._access):
             selected_rows = self._owner_rows(index)
             selected = column[selected_rows]
             if not len(selected):
                 continue
+            owned = selected_rows if writable_rows is None else np.flatnonzero(writable_rows & (self._owners == index))
             if isinstance(token, PagePin):
-                if mode == "write":
+                if mode == "write" and len(column[owned]):
                     raise ValueError("raw writable access requires ownership of the requested field")
                 continue
             generations = None
-            if mode != "read":
-                generations = self._arena.writable_field_generations(
-                    token, resource, self._refs.take(selected_rows), field
-                )
+            if mode != "read" and len(column[owned]):
+                generations = self._arena.writable_field_generations(token, resource, self._refs.take(owned), field)
                 if token.reuse is not None:
-                    token.reuse.check_raw_slots(resource, field, selected)
-            writes.append((token, selected, generations))
-        for token, selected, generations in writes:
-            if token.deferred is not None:
+                    token.reuse.check_raw_slots(resource, field, column[owned])
+            writes.append((token, selected, column[owned], generations))
+        for token, selected, owned_slots, generations in writes:
+            if materialize and token.deferred is not None:
                 self._arena.materialize(token, (resource, field, selected))
             if generations is not None:
-                self._arena.pools[resource].invalidate_tail(field, selected, generations)
+                self._arena.pools[resource].invalidate_tail(field, owned_slots, generations)
         return self._arena.pools[resource].dense_pool(field).detach(), tuple(column.tolist())
 
     def tail_bounds(self) -> Mapping[int, TailBounds]:
@@ -398,6 +408,7 @@ class PageBundleArena:
             for pools in self.pools.values()
         ]
         self._ledger = _core.PageLedger([pool.ledger for pool in self.pools.values()], specs, pinned)
+        self._write_hooks: dict[int, list[tuple[Callable[[], None], Callable[[], None]]]] = {}
         self._initializers: dict[int, dict[tuple[str, int, int], torch.Tensor]] = {}
         self.pin_revision = 0
         self._events = PageEvents()
@@ -635,11 +646,33 @@ class PageBundleArena:
                 }
                 return replace(token, deferred=DeferredCopies(self._resource_ids, fields))
             with stream_scope(stream), torch.no_grad():
-                self.fill_versions(copies)
+                self._fill_write_versions(token, copies)
         except Exception:
             self.abort(token)
             raise
         return token
+
+    def _fill_write_versions(self, write: PageWrite, copies: list[_core.PageCopy]) -> None:
+        # Copying a raw-written suffix also copies the obligation to preserve it on abort.
+        # Look up allocation generations only when a copied source has a recorded borrow.
+        live: dict[str, _Pages] = {}
+        targets: dict[str, _Pages] = {}
+        for resource_id, field, sources, destinations in copies:
+            resource = self.resource_names[resource_id]
+            pools = self.pools[resource]
+            if not len(sources) or not pools.may_have_borrowed_tail(field, sources):
+                continue
+            if not live:
+                live = {p.resource: p for p in self._inspect("live")}
+                targets = {p.resource: p for p in self._access_pages(write)}
+            before, after = live[resource], targets[resource]
+            dirty = before.slots[:, field][
+                pools.untrusted_tail_rows(field, before.slots[:, field], before.generations[:, field])
+            ]
+            copied = destinations[(sources != destinations) & np.isin(sources, dirty)]
+            rows = np.isin(after.slots[:, field], copied)
+            pools.invalidate_tail(field, after.slots[rows, field], after.generations[rows, field])
+        self.fill_versions(copies)
 
     def fill_versions(self, copies: list[_core.PageCopy]) -> None:
         """Copy the planned state fields into their destination version slots."""
@@ -739,9 +772,18 @@ class PageBundleArena:
         self._issued(token)
         if token.deferred is not None:
             with stream_scope(token.stream), torch.no_grad():
-                token.deferred.materialize(self.fill_versions, selected)
+                token.deferred.materialize(partial(self._fill_write_versions, token), selected)
+
+    def register_write_hooks(self, token: PageWrite, *, commit: Callable[[], None], abort: Callable[[], None]) -> None:
+        self._issued(token)
+        self._write_hooks.setdefault(token.operation_id, []).append((commit, abort))
 
     def publish(self, token: PageWrite) -> PagePublication:
+        if hooks := self._write_hooks.get(token.operation_id):
+            self._issued(token)
+            with stream_scope(token.stream):
+                for commit, _ in hooks:
+                    commit()
         self.materialize(token)
         with stream_scope(token.stream):
             for (resource, field, slot), value in self._initializers.get(token.operation_id, {}).items():
@@ -756,6 +798,10 @@ class PageBundleArena:
         self._issued(token)
         self._initializers.pop(token.operation_id, None)
         try:
+            if hooks := self._write_hooks.get(token.operation_id):
+                with stream_scope(token.stream):
+                    for _, abort in reversed(hooks):
+                        abort()
             if token.reuse is not None:
                 with stream_scope(token.stream), torch.no_grad():
                     for callback in reversed(token.reuse.abort_callbacks):
@@ -770,6 +816,7 @@ class PageBundleArena:
         self._release_events(retained, token.stream)
         if token.reuse is not None:
             token.reuse.abort_callbacks.clear()
+        self._write_hooks.pop(token.operation_id, None)
         return completion
 
     def pin_exact(self, refs: StateRefs, stream: torch.cuda.Stream | None = None) -> PagePin:
@@ -843,6 +890,16 @@ class PageBundleArena:
         """Read the homogeneous resource of an issued access without inspecting state records."""
         self._require_live()
         return self.resource_names[self._ledger.access_resource(self._access_id(access), _stream_id(access.stream))]
+
+    def pinned_pages(self, pin: PagePin, refs: StateRefs) -> tuple[Slots, Slots]:
+        if refs == pin.refs:
+            (pages,) = self._access_pages(pin)
+            positions = pages.refs.positions(refs)
+            return pages.slots[positions], pages.generations[positions]
+        # A filtered pin snapshot returns one exact row per requested ref.
+        rows = self._access_pages(pin, refs)
+        assert len(rows) == len(refs)
+        return np.concatenate([row.slots for row in rows]), np.concatenate([row.generations for row in rows])
 
     def slot_matrix(self, access: PagePin | PageWrite, refs: StateRefs) -> tuple[str, Slots]:
         """Resolve a homogeneous array selection under its issued pin or private write."""

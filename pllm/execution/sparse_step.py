@@ -2,20 +2,31 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from dataclasses import dataclass, replace
 from operator import getitem
 from typing import TYPE_CHECKING
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+from torch._subclasses.fake_tensor import (
+    DataDependentOutputException,
+    DynamicOutputShapeException,
+    FakeTensor,
+    FakeTensorMode,
+    UnsupportedFakeTensorException,
+)
 from torch.fx import GraphModule, Node
 from torch.fx.node import Argument
 from torch.utils._pytree import tree_leaves
 
 from pllm.contracts.write_contract import IndexedSparseWrite
 from pllm.execution.cross_step import TransitionAnalysis, transition_outputs
-from pllm.execution.indexed_sparse_access import IndexedSparseOp, cut_graph, indexed_sparse_access
+from pllm.execution.indexed_sparse_access import (
+    IndexedSparseOp,
+    cut_graph,
+    indexed_sparse_access,
+    proven_in_bounds,
+    rebind_graph_device,
+)
 
 if TYPE_CHECKING:
     from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool
@@ -36,6 +47,7 @@ class SparseStepProgram:
     transition: GraphModule
     writes: dict[str, IndexedSparseWrite]
     advanced_writes: frozenset[str]
+    bounds_proven: frozenset[str]
 
     @property
     def staging_bytes_per_row(self) -> int:
@@ -45,16 +57,10 @@ class SparseStepProgram:
     def for_device(self, device: torch.device) -> SparseStepProgram:
         """Bind constants and factory devices privately for this worker before capture."""
 
-        def bind(module: GraphModule) -> GraphModule:
-            bound = GraphModule(module, deepcopy(module.graph)).to(device)
-            for node in bound.graph.nodes:
-                if isinstance(node.kwargs.get("device"), torch.device):
-                    node.kwargs = {**node.kwargs, "device": device}
-            bound.recompile()
-            return bound
-
         return replace(
-            self, reads=tuple(replace(r, indices=bind(r.indices)) for r in self.reads), transition=bind(self.transition)
+            self,
+            reads=tuple(replace(r, indices=rebind_graph_device(r.indices, device)) for r in self.reads),
+            transition=rebind_graph_device(self.transition, device),
         )
 
     def run(
@@ -71,7 +77,7 @@ class SparseStepProgram:
             ids = ids.long()
             if read.advanced:
                 ids = torch.where(ids < 0, ids + pool.num_entries, ids)
-            gathered = pool.gather(slots[read.field], ids)
+            gathered = pool.gather(slots[read.field], ids, check_bounds=read.field not in self.bounds_proven)
             args.append(gathered.movedim(1, pool.dim + 1).contiguous())
         output, dense, updates = torch.vmap(self.transition)(*args)
         return output, dense, updates
@@ -96,6 +102,7 @@ def lower_sparse_step(analysis: TransitionAnalysis, names: tuple[str, ...]) -> S
     updates: dict[str, tuple[Node, Argument]] = {}
     writes: dict[str, IndexedSparseWrite] = {}
     advanced: set[str] = set()
+    proven: set[str] = set()
     for name in names:
         mode, updated, incoming = modes.get(name), states[name], fields[name]
         if not isinstance(mode, IndexedSparseWrite) or mode.max_writes is None or not isinstance(updated, Node):
@@ -118,6 +125,12 @@ def lower_sparse_step(analysis: TransitionAnalysis, names: tuple[str, ...]) -> S
             if read is None or read.kind != "read":
                 return None
             reads[user] = name, read
+        count = incoming.meta["val"].shape[write.dim]
+        if all(
+            proven_in_bounds(access.ids, source, count, advanced=access.advanced)
+            for access in (write, *(read for owner, read in reads.values() if owner == name))
+        ):
+            proven.add(name)
         updates[name] = write.ids, updated.args[2 if write.advanced else 3]
         writes[name] = mode
 
@@ -130,7 +143,11 @@ def lower_sparse_step(analysis: TransitionAnalysis, names: tuple[str, ...]) -> S
             gathered.append(node)
     dense = {name: value for name, value in states.items() if name not in updates}
     program = SparseStepProgram(
-        tuple(cuts), cut_graph(source, (output, dense, updates), gathered), writes, frozenset(advanced)
+        tuple(cuts),
+        cut_graph(source, (output, dense, updates), gathered),
+        writes,
+        frozenset(advanced),
+        frozenset(proven),
     )
     return program if _can_batch(program, source, gathered) else None
 
@@ -158,7 +175,14 @@ def _can_batch(program: SparseStepProgram, source: GraphModule, gathered: list[N
                 torch.vmap(read.indices)(*args)
                 args.append(batch(node))
             torch.vmap(program.transition)(*args)
-    except Exception:
+    except (
+        RuntimeError,
+        NotImplementedError,
+        ValueError,
+        DataDependentOutputException,
+        DynamicOutputShapeException,
+        UnsupportedFakeTensorException,
+    ):
         # Shape-only execution is optional; any unsupported batching rule selects dense storage.
         return False
     return True

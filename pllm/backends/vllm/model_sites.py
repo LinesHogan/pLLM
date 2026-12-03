@@ -42,6 +42,7 @@ from pllm.execution.model_sites import (
     Place,
     ResidualRewrite,
     ResultInput,
+    SiteMemory,
     StateInput,
     TensorTree,
     position,
@@ -181,7 +182,7 @@ class ModelSites:
         self.count = 1
         numerics = arena.plan.timeline.tensor_policy.allow_numerical_transforms and weight.is_cuda
         methods = {
-            (rewrite.name, read): compile_site_method(rewrite, read=read)
+            (rewrite.places[0], rewrite.name, read): compile_site_method(rewrite, read=read)
             for rewrite in rewrites
             if numerics and rewrite.memory is None
             for read in ((False, True) if rewrite.read is not None else (False,))
@@ -192,7 +193,7 @@ class ModelSites:
         if numerics:
             sample = weight.new_zeros((1, self.hidden))
             for rewrite in rewrites:
-                if rewrite.memory is not None:
+                if isinstance(rewrite.memory, SiteMemory):
                     self.remember(rewrite, sample, sample)
         if graphs:
             _SITES[self._requests_of.data_ptr()] = self
@@ -202,7 +203,7 @@ class ModelSites:
         decoder: Decoder,
         owners: dict[Place, ResidualRewrite],
         earlier: set[EarlierInput],
-        methods: dict[tuple[str, bool], Callable[..., None]],
+        methods: dict[tuple[Place, str, bool], Callable[..., None]],
         *,
         graphs: bool,
     ) -> None:
@@ -254,7 +255,7 @@ class ModelSites:
         value_rows: tuple[LinearBase, int, int, int],
         owners: dict[Place, ResidualRewrite],
         earlier: set[EarlierInput],
-        methods: dict[tuple[str, bool], Callable[..., None]],
+        methods: dict[tuple[Place, str, bool], Callable[..., None]],
         weight: Tensor,
         *,
         graphs: bool,
@@ -286,10 +287,27 @@ class ModelSites:
 
     def run_hook(self, hook: int, inputs: list[Tensor], outputs: list[Tensor]) -> None:
         """Keep orchestration opaque to Dynamo; declare only scratch and private pools writable."""
-        reads = [self._requests_of, self.wave_inverse, *self.state_values.values(), *tree_leaves(self.result_values)]
+        reads = [
+            self._requests_of,
+            self.wave_inverse,
+            *self.state_values.values(),
+            *(
+                t
+                for s in self._result_sources
+                if s.producer is None
+                for t in tree_leaves(self.result_values[s])
+                if isinstance(t, Tensor)
+            ),
+        ]
         writes = [
             *self.earlier_values.values(),
-            *tree_leaves([self.result_values[s] for s in self._result_sources if s.producer is not None]),
+            *(
+                t
+                for s in self._result_sources
+                if s.producer is not None
+                for t in tree_leaves(self.result_values[s])
+                if isinstance(t, Tensor)
+            ),
         ]
         if self._activation is not None:
             reads.extend(self._activation.read_buffers)
@@ -300,14 +318,20 @@ class ModelSites:
                 reads.extend(memory.sparse_reads)
                 writes.extend(memory.sparse_writes)
                 changed = memory.memory.written_fields
-                for name, pool in memory.pools.items():
+                sparse_dims = dict(memory.memory.sparse_dims)
+                for name, pool in zip(
+                    (n for n, _ in memory.memory.fields if n not in sparse_dims),
+                    memory.pools,
+                    strict=True,
+                ):
                     (writes if name in changed else reads).append(pool)
             elif memory.memory.carry_written:
                 writes.extend(memory.pools)
             else:
                 reads.append(memory.pools[0])
                 writes.extend(memory.pools[1:])
-        model_site(inputs, outputs, reads, writes, hook)
+        written_ids = {id(t) for t in writes}
+        model_site(inputs, outputs, [t for t in reads if id(t) not in written_ids], writes, hook)
 
     def _install(self, module: torch.nn.Module, hook: Forward) -> None:
         self._installed.append((module, module.forward))
@@ -349,8 +373,12 @@ class ModelSites:
             for index, (pin, ref) in enumerate(versions):
                 field = source.view.read(context.arena.borrow_field(pin, ref, source.view.field))
                 (self.state_values[source][index] if source.request else self.state_values[source]).copy_(field)
-        for memory in self._memories.values():
-            memory.prepare(rows, context)
+        try:
+            for memory in self._memories.values():
+                memory.prepare(rows, context)
+        except Exception:
+            self.finish_step(abort=True)
+            raise
 
     def finish_step(self, *, abort: bool = False) -> None:
         """Reconcile sparse entry leases before the driver publishes or discards its pages."""
@@ -461,7 +489,7 @@ class SublayerBoundary:
     read: SiteBody | None = None
     collapse: SiteBody | None = None
 
-    def bind(self, weight: Tensor, methods: dict[tuple[str, bool], Callable[..., None]]) -> None:
+    def bind(self, weight: Tensor, methods: dict[tuple[Place, str, bool], Callable[..., None]]) -> None:
         """Bind the same authored bodies for execution and shape-only cost tracing."""
         if self.owner is not None and self.owner.memory is None:
             assert self.before is not None
@@ -470,7 +498,11 @@ class SublayerBoundary:
             )
             branch = weight.new_empty((1, self.sites.hidden))
             self.write = SiteBody(
-                self.owner, self.before, self.sites, (sample, branch), compiled=methods.get((self.owner.name, False))
+                self.owner,
+                self.before,
+                self.sites,
+                (sample, branch),
+                compiled=methods.get((self.owner.places[0], self.owner.name, False)),
             )
             if self.write.identity:
                 self.owner = None
@@ -484,7 +516,7 @@ class SublayerBoundary:
                 self.after,
                 self.sites,
                 (sample,),
-                compiled=methods.get((self.reader.name, True)),
+                compiled=methods.get((self.reader.places[0], self.reader.name, True)),
                 read=True,
             )
         if self.final is not None:
@@ -493,7 +525,7 @@ class SublayerBoundary:
                 self.final.places[0],
                 self.sites,
                 (sample,),
-                compiled=methods.get((self.final.name, False)),
+                compiled=methods.get((self.final.places[0], self.final.name, False)),
             )
 
     def graph_forward(self, branch: Tensor, stream: Tensor | None = None) -> Tensor | tuple[Tensor, Tensor]:
@@ -656,7 +688,7 @@ class ValueProjection:
     index: int = 0
     write: SiteBody | None = None
 
-    def bind(self, weight: Tensor, methods: dict[tuple[str, bool], Callable[..., None]]) -> None:
+    def bind(self, weight: Tensor, methods: dict[tuple[Place, str, bool], Callable[..., None]]) -> None:
         """Bind a value rewrite, omitting shape-independent identity methods."""
         if self.owner is not None:
             sample = weight.new_empty((1, self.width // self.head_dim, self.head_dim))
@@ -665,7 +697,7 @@ class ValueProjection:
                 ("value", self.layer),
                 self.sites,
                 (sample,),
-                compiled=methods.get((self.owner.name, False)),
+                compiled=methods.get((self.owner.places[0], self.owner.name, False)),
             )
             if self.write.identity:
                 self.owner = None

@@ -459,8 +459,8 @@ class SparseEntryPool:
         self._release(self._host_map[destinations], event)
         self._host_map[destinations] = inherited
 
-    def gather(self, slots: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
-        return sparse_entry_gather(self.entries, self.entry_map, slots, ids)
+    def gather(self, slots: torch.Tensor, ids: torch.Tensor, *, check_bounds: bool = False) -> torch.Tensor:
+        return sparse_entry_gather(self.entries, self.entry_map, slots, ids, check_bounds)
 
     def materialize(self, slots: torch.Tensor) -> torch.Tensor:
         return sparse_entry_materialize(self.entries, self.entry_map, slots).movedim(1, self.dim + 1).contiguous()

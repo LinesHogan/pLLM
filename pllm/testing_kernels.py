@@ -126,7 +126,7 @@ def check_sites(
             ):
                 if function is None:
                     continue
-                arguments = dict(kwargs[name])
+                arguments = dict(kwargs[rewrite.places[0], name])
                 for key, source in sources:
                     if isinstance(source, DepthInput):
                         arguments[key] = rewrite.depth(place)

@@ -435,7 +435,6 @@ def _decode_tail_buffer_bytes(
     math, probe = declaration.overlay_math, facts.probe
     if (
         math is None
-        or not math.write_contract.prefix_appends
         or not graph.updates_in_forward
         or math.custom_forward
         or HiddenPhase.DECODE not in math.phases
@@ -447,7 +446,12 @@ def _decode_tail_buffer_bytes(
         max((provider.minimum_pages for provider in facts.providers), default=0),
     )
     requests = probe.max_packed_rows if probe.causal_domain is None else probe.causal_domain.requests
-    return len(math.write_contract.prefix_appends) * (16 * pages + 24 * requests)
+    from pllm.execution.overlay_batch import DecodeOverlay
+
+    targets = len(math.targets)
+    return DecodeOverlay.device_buffer_bytes(
+        targets, len(math.buffers), len(math.write_contract.prefix_appends) // targets, pages, requests
+    )
 
 
 def _fund_attachment(

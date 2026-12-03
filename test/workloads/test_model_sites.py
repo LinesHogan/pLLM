@@ -231,3 +231,87 @@ def test_later_stateless_consumer_reads_staged_carry_field():
             execution.advance_to(context, "next.prepare")
             execution.finish_step(context)
         sites.close()
+
+
+def test_layer_results_have_distinct_arguments_and_writable_hook_operands(monkeypatch):
+    from pllm.backends.vllm.architecture import sublayer_norms
+    from pllm.backends.vllm.model_sites import ModelSites
+    from pllm.backends.vllm.site_estimates import estimate_sites
+    from pllm.execution.task_memory import meta_site_arguments
+
+    class Routed(pllm.Workload):
+        @pllm.on_layer(layers=(1, 2), offset=-1)
+        def route(self, x=pllm.residual()):
+            return x + 1
+
+        @pllm.custom_residual(site="mlp", layers=(1, 2))
+        def consume(self, x, y, route=pllm.result("route"), depth=pllm.depth()):
+            return x + y + depth * route
+
+    facts = testing.backend_facts(WIDTH, dtype=torch.float64, layer_count=LAYERS, memory_bytes=1 << 20)
+    owner = Routed()
+    binding = owner.build(facts)
+    arguments = meta_site_arguments(binding, facts)
+    assert [arguments[("mlp", layer), "consume"]["depth"] for layer in (1, 2)] == [1, 2]
+    assert estimate_sites(binding, facts)["consume"][0] >= 0
+    body = Body()
+    model = SimpleNamespace(model=body)
+    decoder = SimpleNamespace(model=model, norms=tuple(norm.forward for norm in sublayer_norms(model)))
+    with testing.compile_execution(owner, facts) as execution:
+        sites = ModelSites(decoder, execution.math.model_sites, None, None, 4, 1, execution.arena)
+
+        def check(inputs, outputs, reads, writes, hook):
+            assert {id(t) for t in writes}.isdisjoint(id(t) for t in reads)
+            assert all(any(v is t for t in writes) for v in sites.result_values.values())
+
+        monkeypatch.setattr("pllm.backends.vllm.model_sites.model_site", check)
+        sites.run_hook(0, [], [])
+        sites.close()
+
+
+def test_sparse_memories_release_earlier_leases_when_later_prepare_fails(monkeypatch):
+    from pllm.backends.vllm.architecture import sublayer_norms
+    from pllm.backends.vllm.model_sites import ModelSites
+    from pllm.backends.vllm.site_estimates import estimate_sites
+
+    class Pair(pllm.Workload):
+        first = pllm.RequestState({"bank": pllm.Field((8, WIDTH), sparse_dim=0)}, dtype=torch.float64)
+        second = pllm.RequestState({"bank": pllm.Field((8, WIDTH), sparse_dim=0)}, dtype=torch.float64)
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="first")
+        def one(self, x, y, bank=pllm.parameter("first", "bank")):
+            return x + y, {"bank": bank.index_copy(0, x[0, :1].long().remainder(8), y)}
+
+        @pllm.custom_residual(site="mlp", layers=(1,), state="second")
+        def two(self, x, y, bank=pllm.parameter("second", "bank")):
+            return x + y, {"bank": bank.index_copy(0, x[0, :1].long().remainder(8), y)}
+
+    facts = testing.backend_facts(WIDTH, dtype=torch.float64, layer_count=LAYERS, memory_bytes=1 << 20)
+    owner = Pair()
+    assert set(estimate_sites(owner.build(facts), facts)) == {"one", "two"}
+    body = Body()
+    model = SimpleNamespace(model=body)
+    decoder = SimpleNamespace(model=model, norms=tuple(norm.forward for norm in sublayer_norms(model)))
+    with testing.compile_execution(owner, facts) as execution:
+        with monkeypatch.context() as warmup:
+            warmup.setattr(torch.nn.Parameter, "is_cuda", property(lambda _: True))
+            sites = ModelSites(decoder, execution.math.model_sites, None, None, 4, 1, execution.arena)
+        first, second = sites._memories.values()
+        pool = execution.arena.pools[first.memory.carry.resource].sparse_entries[0]
+        identity = testing.RequestIdentity("rollback", 0, 0)
+        execution.admit((identity,))
+        rows = label_rows((identity,), [1], [1], [0], 0)
+        context = execution.start_step(StepInput(rows.row_batch, rows))
+        execution.advance_to(context, "model.execute")
+        free = pool.free_entries
+
+        def fail(*args):
+            assert pool.free_entries < free
+            raise ValueError("later memory prepare failed")
+
+        monkeypatch.setattr(second, "prepare", fail)
+        with pytest.raises(ValueError, match="later memory"):
+            sites.prepare(rows.row_batch, context, execution.directory)
+        assert pool.free_entries == free
+        execution.cancel_step(context)
+        sites.close()

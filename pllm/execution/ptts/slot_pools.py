@@ -170,6 +170,21 @@ class SlotPools:
             self._borrow_cutoffs[field] = np.full(self.capacities[field], -1, dtype=np.int64)
         return self._borrow_cutoffs[field]
 
+    def may_have_borrowed_tail(self, field: int, slots: Slots) -> bool:
+        cutoffs = self._borrow_cutoffs.get(field)
+        return field not in self._raw_fields and cutoffs is not None and bool((cutoffs[slots] >= 0).any())
+
+    def untrusted_tail_rows(self, field: int, slots: Slots, generations: Slots) -> npt.NDArray[np.bool_]:
+        return generations <= self._cutoffs(field)[slots]
+
+    def is_tail_clean(self, field: int, slots: Slots, generations: Slots) -> bool:
+        bounds = self.tail_bounds.get(field)
+        return (
+            field not in self._raw_fields
+            and not (bounds and bounds.raw_alias)
+            and not self.untrusted_tail_rows(field, slots, generations).any()
+        )
+
     def invalidate_tail(self, field: int, slots: int | Slots, generations: int | Slots) -> None:
         """Record writable aliases even when the field has no decode reader yet."""
         # An alias can dirty its allocation after append. Its successor may still see that stale bound.

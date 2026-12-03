@@ -588,18 +588,21 @@ def test_raw_field_slots_rejects_unsafe_access(lazy, fields, reuse, requested, e
     arena.retire(refs)
 
 
-@pytest.mark.parametrize("masked_append", [False, True])
-def test_aborting_unexecuted_decode_preserves_raw_tail_suffix(masked_append: bool) -> None:
+@pytest.mark.parametrize("length", [None, -1, 1])
+@pytest.mark.parametrize("inherit", [False, True])
+def test_decode_abort_preserves_raw_tail_suffix(length: int | None, inherit: bool) -> None:
     arena, math = arena_and_math()
     admission = arena.prepare_admission((RESOURCE,))
     arena.write_field(admission, 0, TAIL).fill_(91)
     arena.write_field(admission, 0, LEN).fill_(1)
     refs = arena.publish(admission).after_refs
+    if inherit:
+        refs = arena.publish(arena.prepare_transition(refs, copy_fields=DeferCopies())).after_refs
     decode = cpu_decode(arena, math, 1)
     write = arena.prepare_transition(refs, copy_fields=DeferCopies(), in_place_fields=(TAIL,))
     prepare_decode(arena, decode, write)
-    if masked_append:
-        decode.append(TAIL, slice(0, 1), torch.ones(1, 3), torch.tensor([-1]))
+    if length is not None:
+        decode.append(TAIL, slice(0, 1), torch.ones(1, 3), torch.tensor([length]))
     arena.abort(write)
     pin = arena.pin_exact(refs)
     assert torch.equal(arena.snapshot(pin, refs[0])[TAIL], torch.full((4, 3), 91.0))
@@ -723,6 +726,10 @@ def test_overlay_carry_ownership_follows_each_selected_state(path: str, deferred
     run(batch)
     pool = arena.pools[RESOURCE].dense_pool(0)
     shared, private = batch.slot_matrix()[1][:, 0]
+    if path != "decode":
+        slots = np.array([shared, private])
+        generations = arena.write_generations(write, RESOURCE)[:, 0]
+        assert arena.pools[RESOURCE].track_tail(0).generations(slots, generations).tolist() == [generations[0], -1]
     torch.testing.assert_close(pool[shared], torch.zeros_like(pool[shared]))
     torch.testing.assert_close(pool[private], torch.ones_like(pool[private]))
     arena.abort(write)
@@ -784,45 +791,6 @@ def test_overlay_batch_rejects_reused_slots(defer: bool) -> None:
     arena.retire(refs)
 
 
-def test_deferred_decode_prepare_handles_unchunked_overwrite_overlay() -> None:
-    @pllm.op_contract(writes="overwrite")
-    def overwrite_update(weight: torch.Tensor, inputs: torch.Tensor) -> pllm.UpdateOutput:
-        weight.copy_(inputs.mean(0, keepdim=True).expand_as(weight))
-        return pllm.UpdateOutput.unchanged(inputs @ weight.T)
-
-    class UnchunkedOverwrite(pllm.Workload):
-        dense_fast_weights = pllm.RequestState({"value": pllm.Field(lambda i, o: (o, i))})
-
-        @pllm.train_in_forward(
-            state="dense_fast_weights", targets=(pllm.model.Projection("down_proj", 0),), tokens="all"
-        )
-        def update(
-            self,
-            value: torch.Tensor = pllm.parameter("dense_fast_weights", "value"),
-            inputs: torch.Tensor = pllm.operand("input"),
-        ) -> pllm.UpdateOutput:
-            return overwrite_update(value, inputs)
-
-    facts = testing.backend_facts(
-        3,
-        layer_count=1,
-        max_rows=4,
-        pages=4,
-        memory_bytes=1 << 20,
-        targets={pllm.model.Projection("down_proj", 0): (3, 2)},
-    )
-    with testing.compile_execution(UnchunkedOverwrite(), facts) as execution:
-        execution.admit((IDENTITY,))
-        math = execution.math.parameter_overlay
-        assert math is not None
-        decode = cpu_decode(execution.arena, math, 1)
-        refs = StateRefs.of(execution.latest((IDENTITY,)))
-        write = execution.arena.prepare_transition(refs, fields=((LayoutFieldId(0),),), copy_fields=DeferCopies())
-        prepare_decode(execution.arena, decode, write)
-        execution.arena.abort(write)
-        execution.retire((IDENTITY,))
-
-
 def test_partial_lane_direct_append_abort_preserves_untouched_lane() -> None:
     arena, math = arena_and_math()
     id0, id1 = IDENTITY, RequestIdentity("req-1", 1, 0)
@@ -872,4 +840,60 @@ def test_partial_lane_direct_append_abort_preserves_untouched_lane() -> None:
         torch.testing.assert_close(arena.snapshot(pin, refs[1])[TAIL], expected)
     finally:
         arena.wait_release(arena.release_pin(pin))
+    arena.retire(refs)
+
+
+@pytest.mark.parametrize("dirty", [None, TAIL, LEN])
+def test_projection_prepares_private_tails_for_untrusted_fields(dirty) -> None:
+    from unittest.mock import Mock
+
+    from pllm.execution.overlay_task import ProjectionTask
+    from pllm.execution.state_execution import StateTaskContext
+    from pllm.execution.trace import ExecutionTrace
+
+    arena, math = arena_and_math()
+    math = replace(math, visibility=replace(math.visibility, scope="overlay", policy="exact"))
+    admission = arena.prepare_admission((RESOURCE,))
+    if dirty is not None:
+        arena.write_field(admission, 0, dirty).fill_(1)
+    refs = arena.publish(admission).after_refs
+    selected = selection(refs)
+    context = StateTaskContext(selected, arena, arena.pin_exact(refs), ExecutionTrace(arena.plan.schedule), 0)
+    rows = label_rows((IDENTITY,), [1], [1], [1], 0)
+    original = arena.root(refs[0]).slots.copy()
+    batch, _ = ProjectionTask(Mock(), context, rows, 0, math.targets).prepare(math)
+    slots = batch.slot_matrix()[1][0]
+    assert (slots[TAIL] == original[TAIL]) == (dirty is None)
+    assert (slots[2] == original[2]) == (dirty != LEN)
+    context.finish_pages()
+    arena.retire(refs)
+
+
+def test_decode_readers_share_one_ownership_and_slot_snapshot() -> None:
+    from unittest.mock import Mock
+
+    from pllm.backends.vllm.parameter_overlay import ParameterOverlay
+
+    arena, math = arena_and_math()
+    refs = arena.publish(arena.prepare_admission((RESOURCE,))).after_refs
+    write = arena.prepare_transition(refs, copy_fields=CopyAll())
+    rows = label_rows((IDENTITY,), [1], [1], [1], 0)
+    batch = write_batch(arena, write, selection(write.after_refs))
+    task = Mock()
+    task.prepare.return_value = batch, arena.write_generations(write, RESOURCE)
+    overlay = object.__new__(ParameterOverlay)
+    overlay.math = math
+    decodes = [cpu_decode(arena, math, 1) for _ in range(3)]
+    overlay.readers = [Mock(decode=decode, apply_count=0, updated_apply_count=0) for decode in decodes]
+    for decode in decodes:
+        decode.reserve()
+    with (
+        patch.object(arena, "slots", wraps=arena.slots) as slots,
+        patch.object(arena, "written_fields", wraps=arena.written_fields) as writable,
+    ):
+        overlay.prepare_decode(rows.row_batch, task)
+        assert slots.call_count == writable.call_count == 1
+    for decode in decodes[1:]:
+        torch.testing.assert_close(decode.table, decodes[0].table)
+    arena.abort(write)
     arena.retire(refs)

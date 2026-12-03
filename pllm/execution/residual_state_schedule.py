@@ -36,11 +36,13 @@ class StepMemorySchedule:
         self.rewrite = rewrite
         self.views = tuple(source.view for source in memory.carries)
         self.storage: SlotPools | None = arena.pools[memory.carry.resource]
-        self.pools = {
+        dense = {
             name: source.view.read(self.storage.dense_pool(source.view.field), pooled=True)
             for name, source in memory.fields
             if source.view.field in self.storage.dense_slabs
         }
+        self.pools = tuple(dense.values())
+        self._gated = memory.gated.for_device(self.storage.device) if memory.gated is not None else None
         self.table = torch.zeros((2 + 2 * len(self.views), requests), dtype=torch.long, device=self.storage.device)
         self.rows = torch.zeros(rows, dtype=torch.long, device=self.storage.device)
         entries = {
@@ -52,7 +54,7 @@ class StepMemorySchedule:
             program = memory.sparse_program
             if program is None or set(program.writes) != set(entries):
                 raise ValueError("Sparse state requires a lowered indexed residual for every sparse carry")
-            self._sparse_step = SparseStepExecution(rewrite, memory, program, entries, self.pools, self.rows)
+            self._sparse_step = SparseStepExecution(rewrite, memory, program, entries, dense, self.rows)
         slots = 3 if entries and self.table.is_cuda else 0
         self.staging = PinnedStaging(capacity=self.table.numel(), slots=slots, wait_if_busy=True)
         self.row_staging = PinnedStaging(capacity=rows, slots=slots, wait_if_busy=True)
@@ -69,9 +71,9 @@ class StepMemorySchedule:
         return self._sparse_step.write_buffers if self._sparse_step is not None else ()
 
     def finish_step(self, *, abort: bool = False) -> None:
-        """Settle sparse entry ownership after forward completion or cancellation."""
-        if self._sparse_step is not None:
-            self._sparse_step.finish(abort=abort)
+        """Cancellation can precede token release. Successful deltas belong to arena publication."""
+        if abort and self._sparse_step is not None:
+            self._sparse_step.finish(abort=True)
 
     def prepare(self, rows: PackedPhaseRowBatch, context: StateTaskContext) -> None:
         """Stage separate source and destination slots, claiming deferred writes once."""
@@ -95,6 +97,11 @@ class StepMemorySchedule:
                     host[2 + width + field, index] = dst
         if self._sparse_step is not None:
             self._sparse_step.prepare(host, self._counts)
+            context.arena.register_write_hooks(
+                write,
+                commit=partial(self._sparse_step.finish, abort=False, plans=self._sparse_step.plans),
+                abort=partial(self._sparse_step.finish, abort=True, plans=self._sparse_step.plans),
+            )
 
     def __call__(self, stream: Tensor, branch: Tensor, invariants: tuple[TensorTree, ...]) -> Tensor:
         counts = self._counts
@@ -126,7 +133,7 @@ class StepMemorySchedule:
             and (self.storage is None or not self.storage.sparse_entries)
             and not any(
                 needs_serial_scan(t)
-                for t in (*self.pools.values(), stream, branch, *tree_leaves(invariants))
+                for t in (*self.pools, stream, branch, *tree_leaves(invariants))
                 if isinstance(t, Tensor)
             )
         )
@@ -161,7 +168,8 @@ class StepMemorySchedule:
         memory = self.memory
         src, dst = table[2:].chunk(2)
         fields = {
-            name: pool.index_select(0, slots) for (name, pool), slots in zip(self.pools.items(), src, strict=True)
+            name: pool.index_select(0, slots)
+            for (name, _), pool, slots in zip(memory.fields, self.pools, src, strict=True)
         }
         positions = table[0, :, None] + torch.arange(width, device=stream.device)
         count = torch.where(active, table[1], 0)
@@ -174,7 +182,7 @@ class StepMemorySchedule:
         fields, output = self.counted(fields, x, y, count, extras)
         changed = memory.written_fields
         lanes = torch.arange(len(active), device=stream.device)
-        scatter_dense_fields(fields, changed, self.pools.items(), dst, active, lanes)
+        scatter_dense_fields(fields, changed, zip(fields, self.pools, strict=True), dst, active, lanes)
         scatter_rows(
             output.flatten(0, 1), written, indices, valid.flatten(), torch.arange(indices.numel(), device=stream.device)
         )
@@ -190,7 +198,7 @@ class StepMemorySchedule:
     ) -> None:
         """Execute width-one lanes with masked state and output destinations."""
         memory = self.memory
-        gated = memory.gated
+        gated = self._gated
         assert gated is not None
         src, dst = table[2:].chunk(2)
         dst = dst.masked_fill(~active, -1)
@@ -200,11 +208,12 @@ class StepMemorySchedule:
         inputs = token_arguments(stream, branch, memory.bucket_sources(self.rewrite), invariants, indices)
         outputs = execute_gated_transition(
             gated,
-            dict(zip(gated.state_fields, self.pools.values(), strict=True)),
+            dict(zip(gated.state_fields, self.pools, strict=True)),
             src,
             dst,
             tuple(inputs),
             active=issued,
+            result_template=stream[:1],
         )
         tensors = [torch.zeros_like(stream[:1]) if output is None else output for output in outputs]
         if tensors:
@@ -242,7 +251,7 @@ class _ResidualBatch:
         self.rewrite, self.memory, self.state = rewrite, memory, state
         self.x, self.y, self.extras = x, y, extras
         self.output = torch.zeros_like(x)
-        self.static = x.is_meta or (x.is_cuda and torch.cuda.is_current_stream_capturing())
+        self.static = x.is_meta or x.is_cuda
         self.dims = {source: 0 if isinstance(source, ResultInput) else None for source in extras}
         self.written = tuple(map(str, memory.written_fields))
 

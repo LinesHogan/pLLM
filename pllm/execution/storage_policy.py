@@ -18,7 +18,6 @@ from pllm.contracts.semantic_graph import (
     SemanticInputSource,
     SemanticTask,
     StateEffectKind,
-    StateResource,
     StateSelectionInputSource,
     TaskSymbol,
 )
@@ -37,11 +36,11 @@ from pllm.contracts.write_contract import (
     DeferCopies,
     IndexedSparseWrite,
     WriteContract,
-    authored_write_contract,
 )
 from pllm.execution.indexed_sparse_access import indexed_sparse_access
 from pllm.execution.logical_state import FieldAccessSummary, FieldStorageDecision, LogicalFieldSpec, LogicalStateSchema
 from pllm.execution.model_sites import StateInput
+from pllm.execution.ptts.page_bundle_planning import sparse_step_copy_bytes
 from pllm.execution.residual_state import StepMemory
 from pllm.execution.tensor_task import field_writer_contract
 from pllm.execution.torch_private import tensor_node_metadata
@@ -98,6 +97,11 @@ def _blocked(
         return first, "Small tensor: storage is below 64 KiB."
     if limit / entries > AUTO_SPARSE_MAX_WRITE_RATIO:
         return first, "High write ratio: more than one quarter of entries may change."
+    if (
+        sparse_step_copy_bytes(field.shape, field.dtype.itemsize, dim, limit) * 2
+        > prod(field.shape) * field.dtype.itemsize
+    ):
+        return first, "Sparse map and entry copies exceed half the dense copy cost."
     if summary.packed_optimizer:
         return first, "Packed optimizer storage requires dense fields."
     if dim in summary.tp_sharded_axes:
@@ -238,9 +242,8 @@ def analyze_field_accesses(
         for port in declarations[symbol].inputs:
             mark_port(port.source)
     for symbol, task in binding.tensor_tasks.items():
-        resource = task.writer.resource if task.writer is not None else task.resource
         declaration = declarations[symbol]
-        contract, policy = resolve_task_write_policy(binding, task, declaration, resource)
+        contract, policy = resolve_task_write_policy(binding, task)
         task_contracts[symbol] = contract, policy
         covered.add(str(symbol))
         if contract is None:
@@ -288,7 +291,9 @@ def analyze_field_accesses(
 
 
 def verified_sparse_fields(
-    analyses: tuple[StepMemoryAnalysis, ...], summaries: Mapping[tuple[str, int], FieldAccessSummary]
+    binding: TensorDeclaration,
+    analyses: tuple[StepMemoryAnalysis, ...],
+    summaries: Mapping[tuple[str, int], FieldAccessSummary],
 ) -> frozenset[tuple[str, int]]:
     """A physical entry pool can serve one scheduled writer per forward."""
     schedules: Counter[tuple[str, int]] = Counter()
@@ -300,36 +305,20 @@ def verified_sparse_fields(
     for analysis in analyses:
         writers = {name for name, _ in analysis.write_contracts}
         for field in analysis.verified_sparse_fields:
+            if field not in analysis.proven_sparse_bounds and not isinstance(
+                binding.logical_states[field[0]].fields[field[1]].storage_hint, int
+            ):
+                continue
             if schedules[field] == 1 and writers.issuperset(summaries[field].writers):
                 covered.add(field)
     return frozenset(covered)
 
 
-def resolve_task_write_policy(
-    binding: TensorDeclaration, task: TensorTask, declaration: SemanticTask, resource: StateResource
-) -> tuple[WriteContract | None, CopyPolicy]:
-    """Resolve authored promises and partial views once, without constructing an executor."""
-    writer = task.writer
-    base = field_writer_contract(writer, binding.logical_states[writer.resource].shapes) if writer is not None else None
-    fields: dict[str, str | int] = {
-        name: int(view.field) for (owner, name), view in binding.field_views.items() if owner == resource
-    }
-    fields.update(
-        (name, int(port.field))
-        for name, port in task.ports.items()
-        if port.field is not None
-        and isinstance(port.source, StateSelectionInputSource)
-        and port.source.resource == resource
-    )
-    writes = any(effect.kind not in (StateEffectKind.READ, StateEffectKind.PUBLISH) for effect in declaration.effects)
-    authored = authored_write_contract(task.function, fields, resource=resource) if fields and writes else None
-    if base is None:
-        return authored, CopyAll()
-    copies = CopyOnly(tuple(LayoutFieldId(int(key)) for key, mode in base.fields if mode.requires_pre_copy))
-    if authored is None:
-        return base, copies
-    modes = tuple((key, IN_PLACE if base.mode(key).requires_pre_copy else mode) for key, mode in authored.fields)
-    return replace(authored, fields=modes), copies
+def resolve_task_write_policy(binding: TensorDeclaration, task: TensorTask) -> tuple[WriteContract | None, CopyPolicy]:
+    if task.writer is None:
+        return None, CopyAll()
+    contract = field_writer_contract(task.writer, binding.logical_states[task.writer.resource].shapes)
+    return contract, CopyOnly(tuple(LayoutFieldId(int(key)) for key, mode in contract.fields if mode.requires_pre_copy))
 
 
 def step_memory_copy_policy(

@@ -8,7 +8,12 @@ from operator import attrgetter
 from typing import Any
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import (
+    DataDependentOutputException,
+    DynamicOutputShapeException,
+    FakeTensor,
+    UnsupportedFakeTensorException,
+)
 from torch.fx import GraphModule, Node
 from torch.fx.node import Argument, map_arg
 from torch.utils._pytree import tree_leaves
@@ -184,5 +189,12 @@ def analyze_pure_transition(
         contract = WriteContract(tuple(writes), resource)
         gated = _extract_gate(source, output, state_fields, contract, groups)
         return TransitionAnalysis(source, contract, gated, state_fields)
-    except Exception:
+    except (
+        RuntimeError,
+        NotImplementedError,
+        ValueError,
+        DataDependentOutputException,
+        DynamicOutputShapeException,
+        UnsupportedFakeTensorException,
+    ):
         return TransitionAnalysis(None, fallback, None, state_fields)

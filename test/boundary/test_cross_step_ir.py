@@ -125,7 +125,7 @@ def test_per_lane_heavy_skip_inheritance_and_untouched_pools(negate: bool) -> No
     with patch("pllm.execution.gated_transition.device_branch", branch):
         outputs = execute_gated_transition(replace(transition, heavy=counted), pools, src, dst, (x, tau))
     assert len(calls) == 2  # Unissued destinations skip the heavy branch.
-    assert len(predicates) == 3 and all(predicates)  # Two heavy branches, one carry branch.
+    assert sum(predicates) == 3  # Two heavy branches, one carry branch.
     for lane, (output, states) in enumerate(expected):
         if dst[0, lane] < 0:
             assert outputs[lane] is None
@@ -160,7 +160,7 @@ def test_inactive_lane_skips_indexed_operands_even_during_speculation(indexed: s
         transition, {"i": pool}, torch.tensor([[0, 1]]), torch.tensor([[2, -1]]), (torch.ones(2, 1),), speculative=True
     )
     torch.testing.assert_close(outputs[0], torch.ones(1))
-    assert outputs[1] is None
+    torch.testing.assert_close(outputs[1], torch.ones(1))
     assert pool.tolist() == [[0], [99], [1]]
 
 
@@ -268,6 +268,7 @@ def test_cuda_warmup_masks_stores_without_host_predicate_reads() -> None:
     with (
         patch.object(torch.Tensor, "is_cuda", property(simulated_cuda)),
         patch.object(torch.Tensor, "__bool__", side_effect=AssertionError("host predicate read")),
+        patch.object(torch.Tensor, "cpu", side_effect=AssertionError("host transfer")),
         patch("pllm.execution.gated_transition.device_branch", warmup),
         patch("pllm.execution.gated_transition.copy_pages", cpu_copy),
     ):
@@ -277,6 +278,7 @@ def test_cuda_warmup_masks_stores_without_host_predicate_reads() -> None:
             torch.tensor([[0, 1]]),
             torch.tensor([[2, 3]]),
             (torch.tensor([True, False]),),
+            speculative=True,
         )
     assert len(calls) == 2  # Cold warmup runs both heavy bodies; replay uses device IFs.
     assert torch.equal(pool[2], before[0].sin())
@@ -366,3 +368,18 @@ def test_forward_ad_declines_extracted_transition() -> None:
             lambda s: (s, (torch.where(s.sum() > 0, s.sin(), s),)), (sample,), state_fields=("s",)
         )
         assert result.source is None
+
+
+def test_gated_graph_rebinds_positional_and_keyword_factory_devices() -> None:
+    from torch.fx import Graph
+
+    graph = Graph()
+    src = graph.placeholder("value")
+    copied = graph.call_function(torch.ops.aten.to.device, (src, torch.device("cpu"), torch.float32))
+    ones = graph.call_function(torch.ops.aten.ones_like.default, (copied,), {"device": torch.device("cpu")})
+    graph.output(graph.call_function(torch.ops.aten.add.Tensor, (copied, ones)))
+    module = GraphModule({}, graph)
+    transition = GatedTransition(module, module, module, ("x",), ("x",))
+    bound = transition.for_device(torch.device("meta"))
+    assert bound.readout(torch.ones(2)).is_meta
+    assert transition.readout(torch.ones(2)).device.type == "cpu"

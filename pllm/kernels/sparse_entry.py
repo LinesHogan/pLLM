@@ -25,6 +25,7 @@ def _sparse_entry_read(
     width: tl.constexpr,
     stride: tl.constexpr,
     materialize: tl.constexpr,
+    check_bounds: tl.constexpr,
     block: tl.constexpr,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
@@ -33,6 +34,8 @@ def _sparse_entry_read(
         index = row % k_max
     else:
         index = tl.load(ids + row)
+    if check_bounds:
+        tl.device_assert((slot < 0) | ((index >= 0) & (index < count)), "sparse read index out of bounds")
     valid_map = (slot >= 0) & (slot < num_slots) & (index >= 0) & (index < count)
     eid = tl.load(entry_map + slot * count + index, valid_map, -1)
     valid_eid = (eid >= 0) & (eid < entry_capacity)
@@ -92,6 +95,7 @@ def _sparse_entry_copy_map(
 @triton.jit
 def _sparse_entry_update_map(
     entry_map: torch.Tensor,
+    src_slots: torch.Tensor,
     dst_slots: torch.Tensor,
     ids: torch.Tensor,
     new_eids: torch.Tensor,
@@ -100,12 +104,17 @@ def _sparse_entry_update_map(
     entry_capacity: int,
     count: tl.constexpr,
     k_max: tl.constexpr,
+    check_bounds: tl.constexpr,
 ) -> None:
     lane = tl.program_id(0).to(tl.int64)
     dst = tl.load(dst_slots + lane)
     for k in range(k_max):
         offset = lane * k_max + k
         index, eid = tl.load(ids + offset), tl.load(new_eids + offset)
+        if check_bounds:
+            tl.device_assert(
+                (tl.load(src_slots + lane) < 0) | ((index >= 0) & (index < count)), "sparse write index out of bounds"
+            )
         old = tl.full((), -1, tl.int64)
         if (dst >= 0) & (dst < num_slots) & (index >= 0) & (index < count) & (eid >= 0) & (eid < entry_capacity):
             old = tl.atomic_xchg(entry_map + dst * count + index, eid)
@@ -133,7 +142,11 @@ def _cpu_gather(entries: torch.Tensor, entry_map: torch.Tensor, slots: torch.Ten
 
 
 def _read(
-    entries: torch.Tensor, entry_map: torch.Tensor, slots: torch.Tensor, ids: torch.Tensor | None
+    entries: torch.Tensor,
+    entry_map: torch.Tensor,
+    slots: torch.Tensor,
+    ids: torch.Tensor | None,
+    check_bounds: bool = False,
 ) -> torch.Tensor:
     _check_storage(entries, entry_map)
     _check_indices(entries, slots)
@@ -143,6 +156,8 @@ def _read(
     if not entries.is_cuda:
         if ids is None:
             ids = torch.arange(count).expand(len(slots), count)
+        if check_bounds and (((ids < 0) | (ids >= count)) & (slots >= 0)[:, None]).any():
+            raise IndexError("sparse read index out of bounds")
         return _cpu_gather(entries, entry_map, slots, ids)
     output = entries.new_empty((len(slots), k, *entries.shape[1:]))
     if output.numel():
@@ -151,19 +166,30 @@ def _read(
         indices = slots if ids is None else ids.contiguous()
         shape = (len(entry_map), len(entries), count, k)
         _sparse_entry_read[grid](
-            entries, entry_map, slots.contiguous(), indices, output, *shape, width, entries.stride(0), ids is None, 256
+            entries,
+            entry_map,
+            slots.contiguous(),
+            indices,
+            output,
+            *shape,
+            width,
+            entries.stride(0),
+            ids is None,
+            check_bounds,
+            256,
+            debug=check_bounds,  # pyright: ignore[reportCallIssue]
         )
     return output
 
 
 @torch.library.custom_op("pllm::sparse_entry_gather", mutates_args=())
 def sparse_entry_gather(
-    entries: torch.Tensor, entry_map: torch.Tensor, slots: torch.Tensor, ids: torch.Tensor
+    entries: torch.Tensor, entry_map: torch.Tensor, slots: torch.Tensor, ids: torch.Tensor, check_bounds: bool = False
 ) -> torch.Tensor:
     """Read selected entries, writing exact zero for missing slots, IDs or mappings."""
     _check_indices(entries, ids)
     assert ids.ndim == 2 and ids.shape[0] == len(slots)
-    return _read(entries, entry_map, slots, ids)
+    return _read(entries, entry_map, slots, ids, check_bounds)
 
 
 @torch.library.custom_op("pllm::sparse_entry_scatter", mutates_args={"entries", "entry_map", "out_replaced"})
@@ -176,6 +202,7 @@ def sparse_entry_scatter(
     values: torch.Tensor,
     new_eids: torch.Tensor,
     out_replaced: torch.Tensor,
+    check_bounds: bool = False,
 ) -> None:
     """Write private payloads, then inherit maps and replace IDs in lane-local order.
 
@@ -191,6 +218,8 @@ def sparse_entry_scatter(
     num_slots, count = entry_map.shape
     entry_capacity = entries.shape[0]
     if not entries.is_cuda:
+        if check_bounds and (((ids < 0) | (ids >= count)) & (src_slots >= 0)[:, None]).any():
+            raise IndexError("sparse write index out of bounds")
         active = (dst_slots >= 0) & (dst_slots < num_slots)
         valid = active[:, None] & (ids >= 0) & (ids < count) & (new_eids >= 0) & (new_eids < entry_capacity)
         entries[new_eids[valid]] = values[valid]
@@ -218,11 +247,14 @@ def sparse_entry_scatter(
     if ids.numel():
         _sparse_entry_update_map[(len(dst_slots),)](
             entry_map,
+            src_slots,
             dst_slots,
             ids,
             new_eids,
             out_replaced,
             *shape,
+            check_bounds,
+            debug=check_bounds,  # pyright: ignore[reportCallIssue]
             num_warps=1,  # pyright: ignore[reportCallIssue]
         )
 
@@ -235,7 +267,7 @@ def sparse_entry_materialize(entries: torch.Tensor, entry_map: torch.Tensor, slo
 
 @sparse_entry_gather.register_fake  # pyright: ignore[reportUnknownMemberType]
 def sparse_entry_gather_meta(
-    entries: torch.Tensor, entry_map: torch.Tensor, slots: torch.Tensor, ids: torch.Tensor
+    entries: torch.Tensor, entry_map: torch.Tensor, slots: torch.Tensor, ids: torch.Tensor, check_bounds: bool = False
 ) -> torch.Tensor:
     return entries.new_empty((*ids.shape, *entries.shape[1:]))
 

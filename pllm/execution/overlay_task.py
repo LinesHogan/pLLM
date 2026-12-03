@@ -10,7 +10,6 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import cached_property
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -31,7 +30,7 @@ from pllm.contracts.sampler import PackedSamplerRowBatch
 from pllm.contracts.semantic_graph import StateResource, TaskId, TaskSymbol
 from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.visibility import VisibilitySource
-from pllm.contracts.write_contract import IN_PLACE, OVERWRITE, PREFIX_APPEND, WriteContract, authored_write_contract
+from pllm.contracts.write_contract import IN_PLACE, OVERWRITE, PREFIX_APPEND, WriteContract
 from pllm.execution.parameter_projection import parameter_correction
 from pllm.execution.ptts.page_bundle import LazyRoots
 from pllm.execution.ptts.request_state import RequestStateSelection
@@ -515,11 +514,24 @@ class ProjectionTask:
         selection = self.context.selection.scoped(math.resource)
         plan = _analyze_chunk_rows(math, self.rows.row_batch, selection)
         written = plan.written_fields(math.resource, selection, tuple(range(len(selection.refs))))
+        reusable = plan.in_place_fields
+        if reusable:
+            arena = self.context.arena
+            slots, generations = arena.pinned_pages(self.context.pin_for(selection.refs), selection.refs)
+            pools = arena.pools[math.resource]
+            reusable = tuple(
+                LayoutFieldId(int(field))
+                for field, mode in math.write_contract.prefix_appends
+                if field in reusable
+                and all(
+                    pools.is_tail_clean(i, slots[:, i], generations[:, i]) for i in (int(field), int(mode.length_field))
+                )
+            )
         write = self.context.prepare_owned_write(
             selection.refs,
             fields=written,
             copy_fields=math.write_contract.copy_policy,
-            in_place_fields=plan.in_place_fields,
+            in_place_fields=reusable,
         )
         batch = read_batch(self.context, "private", math.resource, defer_copies=True)
         generations = self.context.arena.write_generations(write, math.resource) if write.deferred is not None else None
@@ -584,25 +596,10 @@ class OverlayTransition:
     keys: tuple[RequestKeyField, ...] = (RequestKeyField.REQUEST_ID,)
     custom_forward: bool = False
 
-    @cached_property
+    @property
     def write_contract(self) -> WriteContract:
         """Lower argument names to physical fields; custom forwards still borrow whole private roots."""
         if self.chunk is None or self.custom_forward:
-            names = {name: i for i, name in enumerate(self.buffers)}
-            names.update(
-                {name: self.buffers.index(field) for name, field in self.arguments.items() if field in self.buffers}
-            )
-            authored = authored_write_contract(self.function, names, resource=self.resource)
-            if authored is not None:
-                return WriteContract(
-                    tuple(
-                        (target * len(self.buffers) + int(field), mode)
-                        for target in range(len(self.targets))
-                        for field, mode in authored.fields
-                    ),
-                    resource=self.resource,
-                    gate=authored.gate,
-                )
             return WriteContract(
                 tuple((i, IN_PLACE) for i in range(len(self.targets) * len(self.buffers))), resource=self.resource
             )

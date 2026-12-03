@@ -59,6 +59,7 @@ class SparseStepExecution:
     def prepare(self, table: npt.NDArray[np.int64], counts: tuple[int, ...]) -> None:
         """Lease entries for actual token rows. Later tokens in each request read its private destination."""
         assert not self.plans
+        self.plans = {}
         try:
             for name, pool in self.entries.items():
                 field = self.fields.index(name)
@@ -77,8 +78,10 @@ class SparseStepExecution:
             self.finish(abort=True)
             raise
 
-    def finish(self, *, abort: bool) -> None:
+    def finish(self, *, abort: bool, plans: dict[str, SparseWritePlan] | None = None) -> None:
         """Publish deltas enqueued by replay, or discard the unpublished writes."""
+        if not self.plans or (plans is not None and plans is not self.plans):
+            return
         stream = torch.cuda.current_stream(self.rows.device) if self.rows.is_cuda else None
         for name in tuple(self.plans):
             plan = self.plans[name]
@@ -112,7 +115,10 @@ class SparseStepExecution:
                 if step:
                     src = torch.where(dst >= 0, dst, src)
                 args = self._arguments(src, exemplar, packed, indices, x, y, invariants)
-                slots = {name: buf.sources.index_select(0, packed) for name, buf in self.buffers.items()}
+                slots = {
+                    name: buf.sources.index_select(0, packed).masked_fill(~live, -1)
+                    for name, buf in self.buffers.items()
+                }
                 output, dense, updates = self.program.run(args, self.entries, slots)
                 for (name, pool), field in zip(self.dense.items(), self.dense_indices, strict=True):
                     if name in self.changed and name in dense:
@@ -161,6 +167,7 @@ class SparseStepExecution:
             values,
             buf.new_eids.index_select(0, packed),
             replaced,
+            check_bounds=name not in self.program.bounds_proven,
         )
         destinations = packed.masked_fill(~live, -1)
         copy_pages(ids.contiguous(), buf.written_ids, lanes, destinations)

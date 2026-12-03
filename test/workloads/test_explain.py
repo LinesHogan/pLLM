@@ -386,7 +386,12 @@ def test_storage_precision_follows_declared_role(dtype, model_dtype, model_confi
         ),
     ),
 )
-def test_guidance_head_selection(model_config, metadata, reason):
+def test_guidance_head_selection(model_config, metadata, reason, monkeypatch):
+    # Offline method selection models a Marlin-capable worker, including on CPU-only CI.
+    from vllm.platforms import current_platform
+    from vllm.platforms.interface import DeviceCapability
+
+    monkeypatch.setattr(current_platform, "get_device_capability", lambda *args: DeviceCapability(8, 0))
     path = Path(model_config.model) / "config.json"
     path.write_text(json.dumps(json.loads(path.read_text()) | metadata))
     report = pllm.explain(ESampWorkload(ESampConfig(rank=2, intervention_beta=0.5)), model_config)

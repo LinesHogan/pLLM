@@ -33,7 +33,7 @@ from pllm.execution.tensor_program import (
 )
 from pllm.kernels.adamw import AdamWConfig
 
-OperationMode = Literal["read", "transition", "update", "gradient"]
+OperationMode = Literal["read", "write", "transition", "update", "gradient"]
 
 
 @dataclass(frozen=True, slots=True)

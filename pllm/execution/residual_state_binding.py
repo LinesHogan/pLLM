@@ -21,7 +21,6 @@ from pllm.contracts.write_contract import (
     IndexedSparseWrite,
     InPlaceWrite,
     WriteContract,
-    authored_write_contract,
 )
 from pllm.execution.cross_step import TransitionAnalysis, analyze_pure_transition
 from pllm.execution.gated_transition import GatedTransition
@@ -29,7 +28,7 @@ from pllm.execution.model_sites import ResidualRewrite, ResultInput, SiteInput, 
 from pllm.execution.module_graph import ModuleCall
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.residual_state import StepMemory
-from pllm.execution.sparse_step import lower_sparse_step
+from pllm.execution.sparse_step import SparseStepProgram, lower_sparse_step
 from pllm.execution.task_memory import meta_site_state
 from pllm.execution.tensor_frame import TensorFrame
 
@@ -57,6 +56,7 @@ class StepMemoryAnalysis:
     write_contracts: tuple[tuple[str, WriteContract], ...]
     verified_sparse_fields: frozenset[tuple[str, int]]
     sparse_transition: TransitionAnalysis | None
+    proven_sparse_bounds: frozenset[tuple[str, int]]
 
 
 @dataclass(frozen=True)
@@ -64,14 +64,13 @@ class _StepSamples:
     state: dict[str, torch.Tensor]
     x: torch.Tensor
     extras: dict[SiteInput, TensorTree]
-    returned: set[str]
     mutated: set[str]
 
 
 def _probe_step(binding: TensorDeclaration, rewrite: ResidualRewrite, memory: StepMemory, chunk: bool) -> _StepSamples:
     device = torch.device(binding.probe.device_kind.value if binding.probe is not None else "cpu")
     if device == torch.device("cuda"):
-        # Shape-only probes must not ask CUDA for the current device.
+        # Config-only planning must not call CUDA APIs; StepMemorySchedule rebinds via .for_device().
         device = torch.device("cuda:0")
     with FakeTensorMode(allow_non_fake_inputs=True):
 
@@ -89,18 +88,15 @@ def _probe_step(binding: TensorDeclaration, rewrite: ResidualRewrite, memory: St
             elif isinstance(source, ResultInput):
                 extras[source] = source.allocate(width, device)
         x = torch.empty((width, binding.dimensions.hidden_size), device=device, dtype=binding.dimensions.dtype.torch)
-        returned: set[str] = set()
         try:
-            output, _ = memory.invoke(
-                rewrite, rewrite.places[0], state, x, x.clone(), extras, chunk=chunk, writes=returned
-            )
+            output, _ = memory.invoke(rewrite, rewrite.places[0], state, x, x.clone(), extras, chunk=chunk)
             if output.shape != x.shape:
                 raise ValueError("stateful residual must return one output row per input token")
         except (DataDependentOutputException, DynamicOutputShapeException):
             # A shape-only call cannot observe a Python data-dependent branch.
             pass
     mutated = {name for name, value in state.items() if value._version != versions[name]}
-    return _StepSamples(state, x, extras, returned, mutated)
+    return _StepSamples(state, x, extras, mutated)
 
 
 def _analyze_call(
@@ -132,24 +128,16 @@ def _analyze_call(
         state_fields=names,
     )
     gate = analysis.gated if all(isinstance(value, torch.Tensor) for value in extra_values) else None
-    aliases = {
-        argument: name for argument, source in rewrite.inputs for name, carry in memory.fields if source == carry
-    }
-    function = memory.rule if chunk else rewrite.write
-    expert = authored_write_contract(function, {**{name: name for name in state}, **aliases})
     local_modes: dict[str, FieldWriteMode] = {}
     dense_reads: set[tuple[str, int]] = set()
     graph = analysis.source
     graph_modes = dict(analysis.write_contract.fields)
-    inferred_modes = graph_modes if expert is None else dict(expert.fields)
     placeholders = tuple(n for n in graph.graph.nodes if n.op == "placeholder") if graph is not None else ()
     for index, (name, source) in enumerate(memory.fields):
-        inferred = inferred_modes.get(name)
-        if name in samples.mutated or (graph is None and expert is None):
+        inferred = graph_modes.get(name)
+        if name in samples.mutated or graph is None:
             inferred = IN_PLACE
-        elif expert is not None and name in samples.returned and inferred is None:
-            inferred = IN_PLACE
-        dim = inferred.dim % state[name].ndim if isinstance(inferred, IndexedSparseWrite) else 0
+        dim = inferred.dim % state[name].ndim if isinstance(inferred, IndexedSparseWrite) and state[name].ndim else 0
         if graph is None or has_dense_read(graph, placeholders[index], dim, identity_return=name not in graph_modes):
             dense_reads.add((str(source.resource), source.view.field))
         if inferred is not None:
@@ -167,6 +155,7 @@ def analyze_step_memory(binding: TensorDeclaration, rewrite: ResidualRewrite) ->
     dense_reads: set[tuple[str, int]] = set()
     write_contracts: list[tuple[str, WriteContract]] = []
     modes: dict[str, FieldWriteMode] = {}
+    proven: set[tuple[str, int]] = set()
     sparse_fields: set[tuple[str, int]] = set()
     sparse_transition: TransitionAnalysis | None = None
     token_gate: GatedTransition | None = None
@@ -180,7 +169,9 @@ def analyze_step_memory(binding: TensorDeclaration, rewrite: ResidualRewrite) ->
                     continue
                 inferred = dict(transition.write_contract.fields).get(name)
                 if isinstance(inferred, IndexedSparseWrite) and inferred == local_modes.get(name):
-                    if lower_sparse_step(transition, (name,)) is not None:
+                    if (program := lower_sparse_step(transition, (name,))) is not None:
+                        if name in program.bounds_proven:
+                            proven.add(key)
                         sparse_fields.add(key)
                         sparse_transition = transition
         if not chunk and not memory.buffered:
@@ -200,7 +191,12 @@ def analyze_step_memory(binding: TensorDeclaration, rewrite: ResidualRewrite) ->
         token_gate = None
     analyzed = replace(rewrite, memory=replace(memory, write_contract=contract, gated=token_gate))
     return StepMemoryAnalysis(
-        analyzed, frozenset(dense_reads), tuple(write_contracts), frozenset(sparse_fields), sparse_transition
+        analyzed,
+        frozenset(dense_reads),
+        tuple(write_contracts),
+        frozenset(sparse_fields),
+        sparse_transition,
+        frozenset(proven),
     )
 
 
@@ -212,13 +208,15 @@ def analyze_step_memories(binding: TensorDeclaration) -> tuple[StepMemoryAnalysi
     )
 
 
-def finalize_step_memories(binding: TensorDeclaration, analyses: tuple[StepMemoryAnalysis, ...]) -> None:
+def finalize_step_memories(
+    binding: TensorDeclaration, analyses: tuple[StepMemoryAnalysis, ...], programs: tuple[SparseStepProgram | None, ...]
+) -> None:
     """Attach the analyzed recurrence and resolved sparse storage once, after synthesis."""
     from pllm.execution.model_sites import SiteMemory
     from pllm.execution.storage_policy import step_memory_copy_policy
 
     replacements: dict[str, ResidualRewrite] = {}
-    for analysis in analyses:
+    for analysis, program in zip(analyses, programs, strict=True):
         rewrite = analysis.rewrite
         memory = rewrite.memory
         assert isinstance(memory, StepMemory)
@@ -227,14 +225,7 @@ def finalize_step_memories(binding: TensorDeclaration, analyses: tuple[StepMemor
             for name, source in memory.fields
             if (dim := binding.layout_decisions[source.resource, source.view.field].resolved_sparse_dim) is not None
         }
-        memory = replace(memory, sparse_dims=tuple(sparse_dims.items()))
-        if analysis.sparse_transition is not None:
-            names = tuple(
-                name
-                for name, source in memory.fields
-                if name in sparse_dims and (source.resource, source.view.field) in analysis.verified_sparse_fields
-            )
-            memory = replace(memory, sparse_program=lower_sparse_step(analysis.sparse_transition, names))
+        memory = replace(memory, sparse_dims=tuple(sparse_dims.items()), sparse_program=program)
         replacements[rewrite.name] = replace(rewrite, memory=memory)
         assert memory.write_contract is not None
         carries = dict(memory.fields)

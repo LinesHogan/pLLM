@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
+from torch.fx import GraphModule
 
 from pllm.contracts.write_contract import FieldKey
 from pllm.execution.cuda_graph import device_branch
+from pllm.execution.indexed_sparse_access import rebind_graph_device
 from pllm.kernels.page_copy import copy_pages
 
 
@@ -24,6 +25,16 @@ class GatedTransition:
     state_fields: tuple[FieldKey, ...]
     heavy_fields: tuple[FieldKey, ...]
 
+    def for_device(self, device: torch.device) -> GatedTransition:
+        return replace(
+            self,
+            gate=rebind_graph_device(self.gate, device) if isinstance(self.gate, GraphModule) else self.gate,
+            readout=rebind_graph_device(self.readout, device)
+            if isinstance(self.readout, GraphModule)
+            else self.readout,
+            heavy=rebind_graph_device(self.heavy, device) if isinstance(self.heavy, GraphModule) else self.heavy,
+        )
+
 
 def execute_gated_transition(
     transition: GatedTransition,
@@ -33,6 +44,7 @@ def execute_gated_transition(
     inputs: tuple[torch.Tensor, ...] = (),
     *,
     speculative: bool = False,
+    result_template: torch.Tensor | None = None,
     active: torch.Tensor | None = None,
 ) -> tuple[Any, ...]:
     """Execute one transition on PTTS-issued split slots; return readouts by lane.
@@ -45,9 +57,8 @@ def execute_gated_transition(
     It never stores untouched fields. Source gathers precede every destination write.
 
     Unissued lanes return None in eager execution and have no usable readout on replay.
-    CPU execution checks predicates explicitly. CUDA capture records IF nodes;
-    uncaptured CUDA warmup runs both bodies with masked stores, as device_branch
-    requires. Black boxes must be safe for warmup and must not mutate pooled state.
+    Eager execution selects branches from batched predicates. CUDA capture records IF nodes.
+    Speculative warmup runs both bodies with masked stores. Black boxes must be safe for warmup and must not mutate pooled state.
     """
     fields = transition.state_fields
     assert src.ndim == 2 and src.shape == dst.shape and src.shape[0] == len(fields)
@@ -56,41 +67,58 @@ def execute_gated_transition(
     if active is None:
         active = (dst >= 0).any(dim=0)
     capturing = dst.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
-    issued = None if capturing or dst.is_meta else active.cpu()
+    eager = not (capturing or dst.is_meta or speculative)
+    issued = active.cpu().numpy().tolist() if eager else None
     sources = src.masked_fill(~active, 0)
-    snapshots = tuple(pools[key].index_select(0, sources[i]) for i, key in enumerate(fields))
     positions = {key: i for i, key in enumerate(fields)}
-    outputs: list[Any] = []
+    outputs: list[Any] = [None] * lanes
+    pending: list[tuple[int, tuple[torch.Tensor, ...], torch.Tensor]] = []
     for lane in range(lanes):
-        if issued is not None and not issued[lane].item():
-            outputs.append(None)
+        if issued is not None and not issued[lane]:
             continue
-        args = tuple(t[lane] for t in (*snapshots, *inputs))
-        with device_branch(active[lane], share_stream=True) if capturing else nullcontext():
-            outputs.append(transition.readout(*args))
+        args = tuple(
+            pools[key].index_select(0, sources[i, lane : lane + 1])[0] for i, key in enumerate(fields)
+        ) + tuple(t[lane] for t in inputs)
+        if capturing:
+            gate = torch.zeros_like(active[lane])
+            output = None if result_template is None else torch.zeros_like(result_template)
+            with device_branch(active[lane], share_stream=True):
+                value = transition.readout(*args)
+                if output is not None:
+                    output.copy_(value)
+                gate.copy_(transition.gate(*args).reshape(()))
+            if output is None:
+                # Direct callers may provide a readout of arbitrary shape. Its metadata is static.
+                output = torch.zeros_like(value)
+                with device_branch(active[lane], share_stream=True):
+                    output.copy_(value)
+            outputs[lane] = output
+        else:
+            outputs[lane] = transition.readout(*args)
             gate = transition.gate(*args)
             assert gate.dtype == torch.bool and gate.numel() == 1
-        gate = gate & active[lane]
-        if speculative or gate.is_cuda or gate.is_meta or bool(gate):
+        pending.append((lane, args, gate.reshape(()) & active[lane]))
+    decisions = torch.stack([gate for _, _, gate in pending]).cpu().numpy().tolist() if eager and pending else None
+    for i, (lane, args, gate) in enumerate(pending):
+        if decisions is None or decisions[i]:
             with device_branch(gate, share_stream=True):
                 values = transition.heavy(*args)
                 for key in transition.heavy_fields:
                     index = positions[key]
                     destination = dst[index, lane : lane + 1].masked_fill(~gate.reshape(1), -1)
-                    value = values[key].unsqueeze(0).contiguous()
-                    copy_pages(value, pools[key], torch.zeros_like(destination), destination)
-        for key in transition.heavy_fields:
-            index = positions[key]
-            source, destination = src[index, lane : lane + 1], dst[index, lane : lane + 1]
-            inherit = ~gate.reshape(1) & (destination >= 0) & (source != destination)
-            if speculative or inherit.is_cuda or inherit.is_meta or bool(inherit):
-                with device_branch(inherit, share_stream=True):
-                    # Read from the snapshot, including when another lane writes
-                    # its own source in place. Never copy stale private destinations.
                     copy_pages(
-                        snapshots[index],
+                        values[key].unsqueeze(0).contiguous(), pools[key], torch.zeros_like(destination), destination
+                    )
+        if decisions is None or not decisions[i]:
+            for key in transition.heavy_fields:
+                index = positions[key]
+                source, destination = src[index, lane : lane + 1], dst[index, lane : lane + 1]
+                inherit = active[lane] & ~gate.reshape(1) & (destination >= 0) & (source != destination)
+                with device_branch(inherit, share_stream=True):
+                    copy_pages(
+                        args[index].unsqueeze(0),
                         pools[key],
-                        torch.full_like(destination, lane),
+                        torch.zeros_like(destination),
                         destination.masked_fill(~inherit, -1),
                     )
     return tuple(outputs)
