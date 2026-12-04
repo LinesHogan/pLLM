@@ -41,7 +41,6 @@ from pllm.execution.model_sites import (
     ResultInput,
     Site,
     SiteInput,
-    SiteMemory,
     StateInput,
 )
 from pllm.execution.residual_state import StepMemory
@@ -191,17 +190,17 @@ class OnLayer(Effect):
         )
 
 
-def _is_allowed_stateful_input(source: SiteInput, memory: SiteMemory | StepMemory) -> bool:
+def _is_allowed_stateful_input(source: SiteInput, memory: StepMemory) -> bool:
     if isinstance(source, (EarlierInput, PatchInput)):
         return False
     if isinstance(source, StateInput):
-        return not source.request or source in memory.carries
+        return not source.request or any(source == field for _, field in memory.author_fields)
     if isinstance(source, ResultInput):
-        return source.producer is not None and isinstance(memory, StepMemory) and not memory.buffered
+        return source.producer is not None and not memory.buffered
     return True
 
 
-def _validate_stateful_rewrite(rewrite: ResidualRewrite, memory: SiteMemory | StepMemory | None) -> None:
+def _validate_stateful_rewrite(rewrite: ResidualRewrite, memory: StepMemory | None) -> None:
     if memory is None:
         return
     if rewrite.read is not None or not all(_is_allowed_stateful_input(source, memory) for _, source in rewrite.inputs):
@@ -271,7 +270,7 @@ class CustomResidual(Effect):
         reader = context.method(self.read) if self.read else None
         rule_info = vars(operation.function).get("__pllm_chunk_rule__")
         if rule_info is not None:
-            if not isinstance(memory, StepMemory) or memory.buffered:
+            if memory is None or memory.buffered:
                 raise ValueError("chunk_rule requires state= without the legacy chunk= option")
             rule_name, setting = rule_info
             size = setting(context.owner)
@@ -283,7 +282,7 @@ class CustomResidual(Effect):
             raise ValueError("@pllm.custom_residual takes streams >= 1, and read= only at attention/MLP sites")
         for place in places:
             inputs = _site_inputs(operation.function, SITE_TENSORS[self.site], context, operation.name, layer=place[1])
-            if isinstance(memory, StepMemory) and memory.rule is not None:
+            if memory is not None and memory.rule is not None:
                 rule_inputs = _site_inputs(
                     memory.rule, SITE_TENSORS[self.site], context, operation.name, layer=place[1]
                 )
@@ -321,7 +320,7 @@ class CustomResidual(Effect):
                 )
             )
 
-    def memory(self, operation: Operation, places: tuple[Place, ...]) -> SiteMemory | StepMemory:
+    def memory(self, operation: Operation, places: tuple[Place, ...]) -> StepMemory:
         """Declare the request state the method carries chunk by chunk, with the framework's unfinished-chunk rows,
         and the transition that advances it inside the forward."""
         context, b = operation.context, operation.context.binding
@@ -373,13 +372,13 @@ class CustomResidual(Effect):
         )
         context.states[self.state] = state
         context.parameters.update({(self.state, key): port for key, port in ports.items()})
-        declare_site_memory(b, operation.name, state)
-        views = {item.name: b.field_views[self.state, item.name] for item in fields}
         resource = state.declaration.resource
-        if self.chunk is not None and len(definition.fields) == 1:
-            ((name, shape),) = definition.fields.items()
-            if not isinstance(shape, Field):
-                pending = views["_pending_rows_x"], views["_pending_rows_y"], views["_pending_length"]
-                return SiteMemory(StateInput(resource, views[name], True), pending, self.chunk, name)
-        carries = tuple((name, StateInput(resource, view, True)) for name, view in views.items())
-        return StepMemory(carries, chunk=self.chunk or 1, buffered=self.chunk is not None)
+        carries = tuple(
+            (item.name, StateInput(resource, b.field_views[self.state, item.name], True)) for item in fields
+        )
+        return StepMemory(
+            carries,
+            task=declare_site_memory(b, operation.name, state),
+            chunk=self.chunk or 1,
+            buffered=self.chunk is not None,
+        )

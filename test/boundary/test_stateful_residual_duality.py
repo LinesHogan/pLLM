@@ -452,9 +452,6 @@ def test_invalid_layer_auxiliary(kind: str) -> None:
 
 
 def test_legacy_single_field_dictionary_omission_is_read_only() -> None:
-    from pllm.contracts.semantic_graph import TaskSymbol
-    from pllm.execution.model_sites import SiteMemory
-
     class ReadOnlyCarry(pllm.Workload):
         memory = pllm.RequestState({"a": (3,)})
 
@@ -465,19 +462,21 @@ def test_legacy_single_field_dictionary_omission_is_read_only() -> None:
     binding = _binding(ReadOnlyCarry())
     (rewrite,) = binding.sites.rewrites
     memory = rewrite.memory
-    assert isinstance(memory, SiteMemory) and not memory.carry_written
-    contract = binding.operations[TaskSymbol("step.memory")].write_contract
+    assert memory is not None and memory.buffered
+    assert "a" not in memory.written_fields
+    contract = binding.operations[memory.task].write_contract
     assert contract is not None and memory.carry.view.field not in dict(contract.fields)
     carry = torch.ones(3)
     values = {
-        "carry": carry,
+        "a": carry,
         "_pending_rows_x": torch.zeros(3, 3),
         "_pending_rows_y": torch.zeros(3, 3),
         "_pending_length": torch.tensor(0),
     }
     x, y, _ = _samples()
-    output = memory.update(rewrite, rewrite.places[0])(**values, x=x[:5], y=y[:5])
-    torch.testing.assert_close(output.output, x[:5] + y[:5] + carry)
+    output, updated = memory.run(rewrite, rewrite.places[0], values, x[:5], y[:5])
+    assert updated["a"] is carry
+    torch.testing.assert_close(output, x[:5] + y[:5] + carry)
     torch.testing.assert_close(carry, torch.ones(3))
 
 
@@ -653,19 +652,18 @@ def test_sparse_schedule_replacement_cannot_mutate_omitted_dense_page() -> None:
             a.add_(1)
             return x + y, {"a": b}
 
-    binding = _binding(Alias())
-    layout = binding.layouts.layouts[0].layout
-    pools = SlotPools(layout, (2, 2, 2), torch.device("cpu"))
-    old_b = pools.sparse_view(1, 0)
-    arena: Any = SimpleNamespace(pools={"memory": pools})
-    schedule = StepMemorySchedule(binding.sites.rewrites[0], arena, 1, 2)
-    schedule._counts = (2,)
-    schedule.table[:, 0] = torch.tensor([0, 2, 0, 0, 0, 1, -1, -1])
-    schedule.rows.copy_(torch.arange(2))
-    x = torch.zeros(2, 3)
-    schedule(x, x, ())
-    torch.testing.assert_close(old_b, torch.zeros(3))
-    torch.testing.assert_close(pools.sparse_view(0, 0), torch.zeros(3))
+    with compile_execution(Alias(), backend_facts(3, layer_count=1)) as execution:
+        (rewrite,) = execution.math.model_sites
+        pools = execution.arena.pools["memory"]
+        old_b = pools.sparse_view(1, 0)
+        schedule = StepMemorySchedule(rewrite, execution.arena, 1, 2)
+        schedule._counts = (2,)
+        schedule.table[:, 0] = torch.tensor([0, 2, 0, 0, 0, 1, -1, -1])
+        schedule.rows.copy_(torch.arange(2))
+        x = torch.zeros(2, 3)
+        schedule(x, x, ())
+        torch.testing.assert_close(old_b, torch.zeros(3))
+        torch.testing.assert_close(pools.sparse_view(0, 0), torch.zeros(3))
 
 
 def test_inference_mode_on_layer_and_legacy_lowering() -> None:

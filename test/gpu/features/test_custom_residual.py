@@ -430,7 +430,7 @@ def test_memory_capture_replays_mixed_spans_and_private_slots(chunk: int, shared
     """One graph follows the serial chunk recurrence while PTTS recycles private write slots."""
     from pllm.contracts.packed_rows import label_rows
     from pllm.contracts.request_identity import RequestIdentity
-    from pllm.execution.site_memory import SiteMemorySchedule
+    from pllm.execution.residual_state_schedule import StepMemorySchedule
     from pllm.testing import backend_facts, compile_execution, step_input
 
     device = torch.device("cuda", 0)
@@ -451,8 +451,9 @@ def test_memory_capture_replays_mixed_spans_and_private_slots(chunk: int, shared
     identities = tuple(RequestIdentity(str(i), i // 2 if shared else i, 0) for i in range(3))
     execution.admit(identities, stream)
     (rewrite,) = execution.math.model_sites
-    schedule = SiteMemorySchedule(rewrite, execution.arena, 3, 16)
-    names = ("carry", "_pending_rows_x", "_pending_rows_y", "_pending_length")
+    assert rewrite.memory is not None
+    schedule = StepMemorySchedule(rewrite, execution.arena, 3, 16)
+    names = tuple(name for name, _ in rewrite.memory.fields)
     expected = [dict(zip(names, (pool[0].clone().zero_() for pool in schedule.pools), strict=True)) for _ in identities]
     if shared:
         expected[1] = expected[0]
@@ -485,9 +486,15 @@ def test_memory_capture_replays_mixed_spans_and_private_slots(chunk: int, shared
             start = 0
             for request, count in enumerate(counts):
                 if count:
-                    result[start : start + count] = schedule.update(
-                        **expected[request], x=x[start : start + count], y=y[start : start + count]
-                    ).output
+                    out, updated = rewrite.memory.run(
+                        rewrite,
+                        rewrite.places[0],
+                        expected[request],
+                        x[start : start + count],
+                        y[start : start + count],
+                    )
+                    expected[request].update(updated)
+                    result[start : start + count] = out
                     start += count
                 frontiers[request] += count
             torch.testing.assert_close(

@@ -41,7 +41,6 @@ from pllm.execution.indexed_sparse_access import indexed_sparse_access
 from pllm.execution.logical_state import FieldAccessSummary, FieldStorageDecision, LogicalFieldSpec, LogicalStateSchema
 from pllm.execution.model_sites import StateInput
 from pllm.execution.ptts.page_bundle_planning import sparse_step_copy_bytes
-from pllm.execution.residual_state import StepMemory
 from pllm.execution.tensor_task import field_writer_contract
 from pllm.execution.torch_private import tensor_node_metadata
 
@@ -219,25 +218,25 @@ def analyze_field_accesses(
                     dense(source.resource, item.field_id)
 
     declarations = {task.symbol: task for task in binding.graph.tasks}
-    analyzed_names = {analysis.rewrite.name for analysis in analyses}
-    covered: set[str] = {f"{name}.memory" for name in analyzed_names}
+    analyzed_tasks = {analysis.rewrite.memory.task for analysis in analyses if analysis.rewrite.memory is not None}
+    covered = analyzed_tasks.copy()
     for analysis in analyses:
         memory = analysis.rewrite.memory
-        assert isinstance(memory, StepMemory)
+        assert memory is not None
         carry_fields = dict(memory.fields)
         for writer, contract in analysis.write_contracts:
             add(writer, contract.remap(lambda name: carry_fields[str(name)].view.field))
         for resource, field_id in analysis.dense_reads:
             dense(resource, field_id)
     for symbol, operation in binding.operations.items():
-        if str(symbol).removesuffix(".memory") in analyzed_names:
+        if symbol in analyzed_tasks:
             continue
         contract = operation.write_contract
         if binding.overlay_math is not None and binding.overlay_math.task == symbol:
             contract = binding.overlay_math.write_contract
         if contract is not None:
             add(str(symbol), contract)
-            covered.add(str(symbol))
+            covered.add(symbol)
         # Native and overlay callables borrow complete roots; opaque reads cannot prove entry access.
         for port in declarations[symbol].inputs:
             mark_port(port.source)
@@ -245,7 +244,7 @@ def analyze_field_accesses(
         declaration = declarations[symbol]
         contract, policy = resolve_task_write_policy(binding, task)
         task_contracts[symbol] = contract, policy
-        covered.add(str(symbol))
+        covered.add(symbol)
         if contract is None:
             add_conservative_writes(declaration)
         else:
@@ -253,7 +252,7 @@ def analyze_field_accesses(
         for port in task.ports.values():
             mark_port(port.source, port.field)
     for task in binding.graph.tasks:
-        if str(task.symbol) not in covered:
+        if task.symbol not in covered:
             add_conservative_writes(task)
 
     # Other model consumers read full fields unless their functional residual analysis proved otherwise.
@@ -266,9 +265,7 @@ def analyze_field_accesses(
 
     for rewrite in binding.sites.rewrites:
         _mark_dense_readers(rewrite.read_inputs)
-        carries = (
-            rewrite.memory.carries if rewrite.name in analyzed_names and isinstance(rewrite.memory, StepMemory) else ()
-        )
+        carries = rewrite.memory.carries if rewrite.memory is not None and rewrite.memory.task in analyzed_tasks else ()
         _mark_dense_readers(rewrite.inputs, carries)
         for result in rewrite.results:
             if result.producer is not None:
@@ -299,7 +296,7 @@ def verified_sparse_fields(
     schedules: Counter[tuple[str, int]] = Counter()
     for analysis in analyses:
         memory = analysis.rewrite.memory
-        assert isinstance(memory, StepMemory)
+        assert memory is not None
         schedules.update((str(source.resource), source.view.field) for source in memory.carries)
     covered: set[tuple[str, int]] = set()
     for analysis in analyses:

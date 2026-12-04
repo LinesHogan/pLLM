@@ -71,7 +71,6 @@ from pllm.execution.model_effect_binding import declare_activation_patch, declar
 from pllm.execution.model_sites import StateInput
 from pllm.execution.parameter_projection import custom_operator_id
 from pllm.execution.position_state import PositionState
-from pllm.execution.residual_state import StepMemory
 from pllm.execution.row_task_binding import declare_logits, declare_parameters, declare_tensor, validate_gradients
 from pllm.execution.shared_tensor import SharedTensor
 from pllm.execution.state_execution import MathBinding, StateExecution
@@ -975,7 +974,6 @@ def lower_workload(context: WorkloadContext, b: TensorDeclaration, capabilities:
     analyses = analyze_step_memories(b)
     accesses, task_contracts = analyze_field_accesses(b, analyses)
     # Stage 3: pure physical synthesis, then execution binding and composition signing.
-    from pllm.execution.residual_state import StepMemory
     from pllm.execution.sparse_step import SparseStepProgram, lower_sparse_step
 
     verified = verified_sparse_fields(b, analyses, accesses)
@@ -984,7 +982,7 @@ def lower_workload(context: WorkloadContext, b: TensorDeclaration, capabilities:
     programs: list[SparseStepProgram | None] = []
     for analysis in analyses:
         memory = analysis.rewrite.memory
-        assert isinstance(memory, StepMemory)
+        assert memory is not None
         selected = {
             name: (str(source.resource), source.view.field)
             for name, source in memory.fields
@@ -1071,7 +1069,7 @@ def reserve_resources(
     resident += facts.probe.max_packed_rows * sum(
         rewrite.memory.sparse_program.staging_bytes_per_row
         for rewrite in declaration.sites.rewrites
-        if isinstance(rewrite.memory, StepMemory) and rewrite.memory.sparse_program is not None
+        if rewrite.memory is not None and rewrite.memory.sparse_program is not None
     )
     return replace(
         timeline,

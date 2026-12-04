@@ -12,6 +12,7 @@ from typing import Any
 import torch
 from torch.utils._pytree import tree_map
 
+from pllm.contracts.semantic_graph import TaskSymbol
 from pllm.contracts.write_contract import IN_PLACE, FieldKey, FieldWriteMode, WriteContract
 from pllm.execution.gated_transition import GatedTransition
 from pllm.execution.model_sites import (
@@ -26,6 +27,8 @@ from pllm.execution.model_sites import (
 from pllm.execution.module_graph import ModuleCall
 from pllm.execution.overlay_task import join_tail, save_tail
 from pllm.execution.sparse_step import SparseStepProgram
+
+PENDING_FIELDS: tuple[str, str, str] = ("_pending_rows_x", "_pending_rows_y", "_pending_length")
 
 StepUpdates = torch.Tensor | dict[str, torch.Tensor]
 StepResult = tuple[torch.Tensor, StepUpdates]
@@ -43,9 +46,10 @@ def slice_result(value: TensorTree, start: int, end: int) -> TensorTree:
 
 @dataclass(frozen=True)
 class StepMemory:
-    """Named carry fields with immediate token updates and an optional causal chunk rule."""
+    """Named request-state fields updated per token or on completion of a buffered chunk."""
 
     fields: tuple[tuple[str, StateInput], ...]
+    task: TaskSymbol
     chunk: int = 1
     rule: Callable[..., StepResult] | None = None
     write_contract: WriteContract | None = None
@@ -53,6 +57,10 @@ class StepMemory:
     buffered: bool = False
     sparse_dims: tuple[tuple[str, int], ...] = ()
     sparse_program: SparseStepProgram | None = None
+
+    @property
+    def author_fields(self) -> tuple[tuple[str, StateInput], ...]:
+        return tuple(pair for pair in self.fields if pair[0] not in PENDING_FIELDS) if self.buffered else self.fields
 
     @property
     def written_fields(self) -> dict[FieldKey, FieldWriteMode]:
@@ -87,7 +95,9 @@ class StepMemory:
         chunk: bool = False,
         writes: set[str] | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        values = {source: state[name] for name, source in self.fields}
+        fields = self.author_fields
+        author_state = {name: state[name] for name, _ in fields}
+        values = {source: author_state[name] for name, source in fields}
         kwargs: dict[str, SiteArgument] = {}
         for name, source in rewrite.inputs:
             if isinstance(source, DepthInput):
@@ -103,10 +113,10 @@ class StepMemory:
         function = self.rule if chunk else rewrite.write
         assert function is not None
         output, updates = function(x, y, **kwargs)
-        merged = merge_state(state, updates)
+        merged = merge_state(author_state, updates, buffered=self.buffered)
         if writes is not None:
-            writes.update(updates if isinstance(updates, dict) else state)
-        return output, merged
+            writes.update(updates if isinstance(updates, dict) else author_state)
+        return output, {**state, **merged} if self.buffered else merged
 
     def run(
         self,
@@ -147,47 +157,63 @@ class StepMemory:
         x: torch.Tensor,
         y: torch.Tensor,
         extras: Mapping[SiteInput, TensorTree],
+        *,
+        count: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Legacy chunk= semantics with separate dtype-preserving carry tensors."""
+        """Read each chunk from its starting carry and commit only complete chunks."""
+        if count is None and not len(x):
+            return x[:0], state
         length = state["_pending_length"]
         tails = (state["_pending_rows_x"], state["_pending_rows_y"])
-        joined, progress = join_tail(tails, (x, y), length, len(x), self.chunk)
-        positions = torch.arange(len(x), device=x.device) + length
+        joined, progress = join_tail(tails, (x, y), length, len(x) if count is None else count, self.chunk)
+        written = self.written_fields
+        current = {name: state[name] for name, _ in self.author_fields}
         outputs: list[torch.Tensor] = []
-        written = tuple(map(str, self.written_fields))
-        current = {k: v.clone() if k in written else v for k, v in state.items()}
         for start in range(0, len(joined[0]), self.chunk):
-            rows = joined[0][start : start + self.chunk]
-            readout = torch.zeros_like(rows)
-            outputs.append(readout)
-            if not len(x) or (not x.is_meta and not bool(progress.valid > start)):
-                continue
+            if count is None and not x.is_meta and not bool(progress.valid > start):
+                break
+            end = start + self.chunk
             output, updated = self.invoke(
                 rewrite,
                 place,
-                {k: v.clone() if k in written else v for k, v in current.items()},
-                rows,
-                joined[1][start : start + self.chunk],
+                {name: value.clone() if name in written else value for name, value in current.items()},
+                joined[0][start:end],
+                joined[1][start:end],
                 extras,
             )
-            readout.copy_(output)
-            for key in written:
-                value = current[key]
-                value.copy_(torch.where(progress.trained >= start + self.chunk, updated[key], value))
-        current = {
-            **current,
-            **{k: state[k].clone() for k in ("_pending_rows_x", "_pending_rows_y", "_pending_length")},
-        }
+            outputs.append(output)
+            current = {
+                name: torch.where(progress.trained >= end, updated[name], value) if name in written else value
+                for name, value in current.items()
+            }
+        current = cast_state_for_storage(current, state)
+        current.update((name, state[name].clone()) for name in PENDING_FIELDS)
         save_tail(
             (current["_pending_rows_x"], current["_pending_rows_y"]), joined, current["_pending_length"], progress
         )
-        return torch.cat(outputs).index_select(0, positions), current
+        positions = torch.arange(len(x), device=x.device) + length
+        rows = outputs[0] if len(outputs) == 1 else torch.stack(outputs).flatten(0, 1)
+        return rows[positions], current
 
 
-def merge_state(state: dict[str, torch.Tensor], updates: StepUpdates) -> dict[str, torch.Tensor]:
+def cast_state_for_storage(updated: dict[str, torch.Tensor], state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Publish buffered accumulators at page precision after the last chunk."""
+    return {
+        name: value.to(state[name].dtype) if value.dtype != state[name].dtype else value
+        for name, value in updated.items()
+    }
+
+
+def merge_state(
+    state: dict[str, torch.Tensor], updates: StepUpdates, *, buffered: bool = False
+) -> dict[str, torch.Tensor]:
     """Keep omitted tensors by identity, including in-place updates made by the author."""
     if isinstance(updates, torch.Tensor) and len(state) == 1:
-        updates = {next(iter(state)): updates}
+        name = next(iter(state))
+        # A buffered tensor return may accumulate at a different precision until the span is published.
+        if buffered and updates.shape == state[name].shape:
+            return {name: updates}
+        updates = {name: updates}
     if not isinstance(updates, dict) or not updates.keys() <= state.keys():
         raise ValueError(
             "stateful residual must return (output, dict of declared fields); one field also accepts a tensor"

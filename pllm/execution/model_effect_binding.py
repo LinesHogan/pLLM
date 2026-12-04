@@ -201,7 +201,7 @@ def declare_parameter_overlay(
     b.overlay(views, transition, phases=phases)
 
 
-def declare_site_memory(b: TensorDeclaration, name: str, state: State) -> None:
+def declare_site_memory(b: TensorDeclaration, name: str, state: State) -> TaskSymbol:
     """A stateful custom residual's transition: before the forward it copies each request's memory into a private
     write, which the method's hook advances chunk by chunk; the publication makes it visible after the forward."""
     transition = b.compute(
@@ -215,6 +215,7 @@ def declare_site_memory(b: TensorDeclaration, name: str, state: State) -> None:
         implementations=(native(f"site.memory:{name}@1", "transition/full_root@1"),),
     )
     b.publish(transition, state)
+    return transition.symbol
 
 
 def _open_memory(data: TensorFrame, batch: TensorBatch) -> TaskOutput:

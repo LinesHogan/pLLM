@@ -1648,13 +1648,19 @@ def test_program_overlay_applies_private_chunk_without_scalar_reads():
 
 @pytest.mark.parametrize("grad_enabled", (False, True))
 def test_site_memory_one_keeps_count_on_device(device_name, grad_enabled):
-    from pllm.execution.site_memory import SiteMemorySchedule
+    from pllm.execution.residual_state_schedule import StepMemorySchedule
+    from pllm.testing import compile_execution
 
     if device_name.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA required")
 
-    schedule = SiteMemorySchedule.__new__(SiteMemorySchedule)
-    schedule.update = ChunkUpdate(lambda w, x, y: (w + y.sum(), x + w), 2, ("carry", "x", "y"))
+    class BufferedCarry(pllm.Workload):
+        memory = pllm.RequestState({"carry": (1,)})
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory", chunk=2)
+        def step(self, x, y, carry=pllm.parameter("memory", "carry")):
+            return x + carry, carry + y.sum()
+
     x = torch.ones((2, 1, 1), device=device_name)
     count = torch.ones(2, dtype=torch.long, device=device_name)
     values = dict(
@@ -1663,10 +1669,14 @@ def test_site_memory_one_keeps_count_on_device(device_name, grad_enabled):
         _pending_rows_y=x.clone(),
         _pending_length=count.new_tensor([0, 1]),
     )
-    with torch.set_grad_enabled(grad_enabled), NoScalarRead():
-        mapped = torch.vmap(schedule.one, in_dims=(0, 0, 0, 0, None))
-        traced = make_fx(lambda *args: mapped(*args), tracing_mode="fake")(dict(values), x, x, count, ())
-        fields, output = traced(values, x, x, count, ())
+    with compile_execution(BufferedCarry(), backend_facts(1, layer_count=1)) as execution:
+        (rewrite,) = execution.math.model_sites
+        schedule = StepMemorySchedule(rewrite, execution.arena, 2, 2)
+        with torch.set_grad_enabled(grad_enabled), NoScalarRead():
+            mapped = torch.vmap(schedule._buffered_one, in_dims=(0, 0, 0, 0, None))
+            traced = make_fx(lambda *args: mapped(*args), tracing_mode="fake")(values, x, x, count, {})
+            fields, output = traced(values, x, x, count, {})
+    torch.testing.assert_close(values["_pending_length"], count.new_tensor([0, 1]))
     torch.testing.assert_close(fields["carry"], x.new_tensor([[1.0], [3.0]]), atol=0, rtol=0)
     torch.testing.assert_close(output, 2 * x, atol=0, rtol=0)
 

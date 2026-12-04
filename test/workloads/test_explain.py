@@ -353,6 +353,25 @@ def test_storage_precision_follows_declared_role(dtype, model_dtype, model_confi
     }
 
 
+def test_buffered_tensor_carry_rounds_at_publication():
+    declaration = PrecisionRoles(torch.float16).build(
+        testing.backend_facts(8, (testing.hidden_binding(0, 10),), dtype=torch.float16, layer_count=10)
+    )
+    (rewrite,) = declaration.sites.rewrites
+    memory = rewrite.memory
+    assert memory is not None
+    x = torch.full((12, 8), 0.125, dtype=torch.float16)
+    state = {
+        "carry": x.new_full((8,), 2048),
+        "_pending_rows_x": x.new_zeros((3, 8)),
+        "_pending_rows_y": x.new_zeros((3, 8)),
+        "_pending_length": torch.tensor(0),
+    }
+    _, updated = memory.run(rewrite, rewrite.places[0], state, x, x)
+    # Three half-unit increments survive in float32 until the single float16 page write.
+    torch.testing.assert_close(updated["carry"], x.new_full((8,), 2050), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "metadata,reason",
     (

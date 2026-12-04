@@ -18,7 +18,6 @@ from torch.utils._pytree import tree_leaves, tree_map
 from pllm.contracts.parameter_overlay import FieldView
 from pllm.contracts.semantic_graph import StateResource, TaskSymbol
 from pllm.execution.module_graph import ModuleCall
-from pllm.execution.overlay_task import ChunkUpdate
 
 if TYPE_CHECKING:
     from pllm.execution.attention_methods import AttentionProgram
@@ -189,7 +188,7 @@ class ResidualRewrite:
     read_inputs: tuple[tuple[str, SiteInput], ...] = ()
     streams: int = 1
     # A stateful method's per-request memory; its write then returns (stream, next carry) for one chunk.
-    memory: SiteMemory | StepMemory | None = None
+    memory: StepMemory | None = None
 
     def depth(self, place: Place) -> int:
         kind, layer = place
@@ -244,88 +243,6 @@ class ResidualRewrite:
                             f"({source.layer}), which the forward computes after its {place[0]} site of layer "
                             f"{place[1]}; read an earlier layer"
                         )
-
-
-@dataclass(frozen=True, slots=True)
-class SiteMemory:
-    """The per-request memory of a stateful custom residual (state= and chunk=): the carry field the method advances
-    chunk by chunk, and the rows of a chunk not yet complete, which the framework keeps.
-
-    Every row reads the carry its chunk started with; a chunk's update applies once its last row has run, so the
-    result does not depend on how vLLM splits prompts into steps. A transition before the forward copies each
-    request's version into a private write; the method's hook advances it; a publication after the forward makes it
-    visible.
-    """
-
-    carry: StateInput
-    # The fields of the unfinished chunk: its streams, branch outputs and length.
-    pending: tuple[FieldView, FieldView, FieldView]
-    chunk: int
-    field_name: str = "carry"
-    carry_written: bool = True
-
-    @property
-    def carries(self) -> tuple[StateInput, ...]:
-        return (self.carry,)
-
-    def invariants(self, rewrite: ResidualRewrite) -> tuple[StateInput, ...]:
-        """The instance state the method reads besides its carry, passed to every chunk unchanged."""
-        return tuple(source for _, source in rewrite.inputs if isinstance(source, StateInput) and source != self.carry)
-
-    def update(self, rewrite: ResidualRewrite, place: Place) -> ChunkUpdate:
-        """The chunk recurrence over one request's (stream, branch output) rows."""
-        invariants = self.invariants(rewrite)
-        return ChunkUpdate(
-            MemoryStep(rewrite, place, self, invariants),
-            self.chunk,
-            ("carry", "x", "y"),
-            tuple(f"__invariant_{index}" for index in range(len(invariants))),
-        )
-
-
-@dataclass(frozen=True)
-class MemoryStep:
-    """pllm.scan's step for one chunk: the method's (stream, next carry) as (next carry, stream rows)."""
-
-    rewrite: ResidualRewrite
-    place: Place
-    memory: SiteMemory
-    invariants: tuple[StateInput, ...]
-
-    def __call__(
-        self, carry: torch.Tensor, x: torch.Tensor, y: torch.Tensor, *invariants: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        values = _ChunkValues(self.memory.carry, carry, dict(zip(self.invariants, invariants, strict=True)))
-        stream, updated = self.rewrite.call_write(self.place, values, x, y)
-        if isinstance(updated, dict):
-            from pllm.execution.residual_state import merge_state
-
-            updated = merge_state({self.memory.field_name: carry}, updated)[self.memory.field_name]
-        return updated, stream
-
-
-@dataclass(frozen=True)
-class _ChunkValues:
-    """A chunk's inputs: the carry it started with and the instance state the method reads."""
-
-    source: StateInput
-    carry: torch.Tensor
-    invariants: dict[StateInput, torch.Tensor]
-
-    def state(self, source: StateInput) -> torch.Tensor:
-        return self.carry if source == self.source else self.invariants[source]
-
-    def earlier(self, source: EarlierInput) -> torch.Tensor:
-        raise AssertionError("stateful custom residuals read no earlier values")
-
-    def result(self, source: ResultInput) -> TensorTree:
-        raise AssertionError("stateful custom residuals read no method results")
-
-    def patch(self, source: PatchInput, layer: int) -> Callable[[torch.Tensor], torch.Tensor]:
-        raise AssertionError("stateful custom residuals apply no activation patch")
-
-    def patch_into(self, source: PatchInput, layer: int, target: torch.Tensor) -> None:
-        raise AssertionError("stateful custom residuals apply no activation patch")
 
 
 class SiteOwners:

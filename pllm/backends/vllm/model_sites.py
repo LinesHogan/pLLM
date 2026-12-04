@@ -45,7 +45,6 @@ from pllm.execution.model_sites import (
     Place,
     ResidualRewrite,
     ResultInput,
-    SiteMemory,
     StateInput,
     TensorTree,
     position,
@@ -53,9 +52,7 @@ from pllm.execution.model_sites import (
 )
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.request_state import RequestStateDirectory
-from pllm.execution.residual_state import StepMemory
 from pllm.execution.residual_state_schedule import StepMemorySchedule
-from pllm.execution.site_memory import SiteMemorySchedule
 from pllm.execution.state_execution import StateTaskContext
 from pllm.execution.tensor_declaration import TensorDeclaration
 
@@ -195,15 +192,14 @@ class ModelSites:
             if any(source.request for source in self.state_inputs)
             else None
         )
-        self._memories: dict[tuple[str, Place], StepMemorySchedule | SiteMemorySchedule] = {}
+        self._memories: dict[tuple[str, Place], StepMemorySchedule] = {}
         for rewrite in rewrites:
             memory = rewrite.memory
             if memory is not None:
-                schedule = StepMemorySchedule if isinstance(memory, StepMemory) else SiteMemorySchedule
                 self._memories[rewrite.name, rewrite.places[0]] = (
-                    schedule(rewrite, arena, requests, rows)
+                    StepMemorySchedule(rewrite, arena, requests, rows)
                     if arena is not None
-                    else schedule.for_meta(rewrite, layouts[memory.carry.resource], rows)
+                    else StepMemorySchedule.for_meta(rewrite, layouts[memory.carry.resource], rows)
                 )
         self._result_sources = tuple(dict.fromkeys(source for rewrite in rewrites for source in rewrite.results))
         self.result_values = {source: source.allocate(rows, weight.device) for source in self._result_sources}
@@ -262,7 +258,7 @@ class ModelSites:
         if numerics:
             sample = weight.new_zeros((1, self.hidden))
             for rewrite in rewrites:
-                if isinstance(rewrite.memory, SiteMemory):
+                if rewrite.memory is not None and rewrite.memory.buffered:
                     self.remember(rewrite, sample, sample)
 
     def _install_boundaries(
@@ -387,22 +383,16 @@ class ModelSites:
             writes.extend(self._activation.write_buffers)
         for memory in self._memories.values():
             reads.extend((memory.table, memory.rows))
-            if isinstance(memory, StepMemorySchedule):
-                reads.extend(memory.sparse_reads)
-                writes.extend(memory.sparse_writes)
-                changed = memory.memory.written_fields
-                sparse_dims = dict(memory.memory.sparse_dims)
-                for name, pool in zip(
-                    (n for n, _ in memory.memory.fields if n not in sparse_dims),
-                    memory.pools,
-                    strict=True,
-                ):
-                    (writes if name in changed else reads).append(pool)
-            elif memory.memory.carry_written:
-                writes.extend(memory.pools)
-            else:
-                reads.append(memory.pools[0])
-                writes.extend(memory.pools[1:])
+            reads.extend(memory.sparse_reads)
+            writes.extend(memory.sparse_writes)
+            changed = memory.memory.written_fields
+            sparse_dims = dict(memory.memory.sparse_dims)
+            for name, pool in zip(
+                (n for n, _ in memory.memory.fields if n not in sparse_dims),
+                memory.pools,
+                strict=True,
+            ):
+                (writes if name in changed else reads).append(pool)
         written_ids = {id(t) for t in writes}
         model_site(inputs, outputs, [t for t in reads if id(t) not in written_ids], writes, hook)
 
@@ -456,15 +446,15 @@ class ModelSites:
     def finish_step(self, *, abort: bool = False) -> None:
         """Reconcile sparse entry leases before the driver publishes or discards its pages."""
         for memory in self._memories.values():
-            if isinstance(memory, StepMemorySchedule):
-                memory.finish_step(abort=abort)
+            memory.finish_step(abort=abort)
 
     def remember(self, rewrite: ResidualRewrite, stream: Tensor, branch: Tensor) -> Tensor:
         """Advance private PTTS memory through device-counted request buckets."""
         memory = self._memories[rewrite.name, rewrite.places[0]]
-        invariants: tuple[TensorTree, ...] = tuple(self.state(source) for source in memory.memory.invariants(rewrite))
-        if isinstance(memory.memory, StepMemory):
-            invariants = (*invariants, *(self.result(source) for source in rewrite.results))
+        invariants: tuple[TensorTree, ...] = (
+            *(self.state(source) for source in memory.memory.invariants(rewrite)),
+            *(self.result(source) for source in rewrite.results),
+        )
         return memory(stream, branch, invariants)
 
     def current_rows(self, values: Tensor) -> Tensor:

@@ -10,10 +10,9 @@ from torch import Tensor
 from pllm.execution.cuda_graph import device_branch
 from pllm.execution.model_sites import ResidualRewrite, TensorTree
 from pllm.execution.ptts.sparse_entry_pool import SparseEntryPool, SparseWritePlan
-from pllm.execution.residual_bucket import scatter_rows, token_arguments
+from pllm.execution.residual_bucket import scatter_dense_fields, scatter_rows, token_arguments
 from pllm.execution.residual_state import StepMemory
 from pllm.execution.sparse_step import SparseStepProgram
-from pllm.kernels.page_copy import copy_pages
 from pllm.kernels.sparse_entry import sparse_entry_scatter
 
 
@@ -120,9 +119,9 @@ class SparseStepExecution:
                     for name, buf in self.buffers.items()
                 }
                 output, dense, updates = self.program.run(args, self.entries, slots)
-                for (name, pool), field in zip(self.dense.items(), self.dense_indices, strict=True):
-                    if name in self.changed and name in dense:
-                        scatter_rows(dense[name], pool, dst[field], live, lanes)
+                scatter_dense_fields(
+                    dense, self.changed, self.dense.items(), (dst[i] for i in self.dense_indices), live, lanes
+                )
                 for name, (ids, values) in updates.items():
                     self._scatter(name, packed, slots[name], ids.long(), values, lanes, live)
                 scatter_rows(output.squeeze(1), written, indices, live, lanes)
@@ -169,6 +168,5 @@ class SparseStepExecution:
             replaced,
             check_bounds=name not in self.program.bounds_proven,
         )
-        destinations = packed.masked_fill(~live, -1)
-        copy_pages(ids.contiguous(), buf.written_ids, lanes, destinations)
-        copy_pages(replaced, buf.out_replaced, lanes, destinations)
+        scatter_rows(ids, buf.written_ids, packed, live, lanes)
+        scatter_rows(replaced, buf.out_replaced, packed, live, lanes)

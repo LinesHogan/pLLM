@@ -14,7 +14,6 @@ from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.write_contract import (
     IN_PLACE,
     OVERWRITE,
-    CopyOnly,
     CopyPolicy,
     DeferCopies,
     FieldWriteMode,
@@ -25,11 +24,9 @@ from pllm.contracts.write_contract import (
 from pllm.execution.cross_step import TransitionAnalysis, analyze_pure_transition
 from pllm.execution.gated_transition import GatedTransition
 from pllm.execution.model_sites import ResidualRewrite, ResultInput, SiteInput, StateInput, TensorTree
-from pllm.execution.module_graph import ModuleCall
 from pllm.execution.ptts.request_state import RequestStateSelection
-from pllm.execution.residual_state import StepMemory
+from pllm.execution.residual_state import PENDING_FIELDS, StepMemory, cast_state_for_storage
 from pllm.execution.sparse_step import SparseStepProgram, lower_sparse_step
-from pllm.execution.task_memory import meta_site_state
 from pllm.execution.tensor_frame import TensorFrame
 
 if TYPE_CHECKING:
@@ -78,7 +75,7 @@ def _probe_step(binding: TensorDeclaration, rewrite: ResidualRewrite, memory: St
             spec = binding.logical_states[source.resource].fields[source.view.field]
             return torch.empty(source.view.shape, dtype=spec.dtype.torch, device=device)
 
-        state = {name: field(source) for name, source in memory.fields}
+        state = {name: field(source) for name, source in memory.author_fields}
         versions = {key: value._version for key, value in state.items()}
         width = memory.chunk if chunk or memory.buffered else 1
         extras: dict[SiteInput, TensorTree] = {}
@@ -112,15 +109,17 @@ def _analyze_call(
     extra_samples, structure = tree_flatten(extra_values)
 
     def transition(*args: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        return memory.invoke(
+        fields = dict(zip(names, args[: len(names)], strict=True))
+        output, updated = memory.invoke(
             rewrite,
             rewrite.places[0],
-            dict(zip(names, args[: len(names)], strict=True)),
+            fields,
             args[len(names)],
             args[len(names) + 1],
             dict(zip(extra_sources, tree_unflatten(list(args[len(names) + 2 :]), structure), strict=True)),
             chunk=chunk,
         )
+        return output, cast_state_for_storage(updated, fields) if memory.buffered else updated
 
     analysis = analyze_pure_transition(
         transition,
@@ -133,7 +132,7 @@ def _analyze_call(
     graph = analysis.source
     graph_modes = dict(analysis.write_contract.fields)
     placeholders = tuple(n for n in graph.graph.nodes if n.op == "placeholder") if graph is not None else ()
-    for index, (name, source) in enumerate(memory.fields):
+    for index, (name, source) in enumerate(memory.author_fields):
         inferred = graph_modes.get(name)
         if name in samples.mutated or graph is None:
             inferred = IN_PLACE
@@ -151,7 +150,7 @@ def _analyze_call(
 def analyze_step_memory(binding: TensorDeclaration, rewrite: ResidualRewrite) -> StepMemoryAnalysis:
     """Analyze logical carry tensors without installing physical execution policy."""
     memory = rewrite.memory
-    assert isinstance(memory, StepMemory)
+    assert memory is not None
     dense_reads: set[tuple[str, int]] = set()
     write_contracts: list[tuple[str, WriteContract]] = []
     modes: dict[str, FieldWriteMode] = {}
@@ -176,14 +175,17 @@ def analyze_step_memory(binding: TensorDeclaration, rewrite: ResidualRewrite) ->
                         sparse_transition = transition
         if not chunk and not memory.buffered:
             token_gate = gate
+        if memory.buffered:
+            for name, source in memory.fields:
+                if name in PENDING_FIELDS:
+                    local_modes[name] = OVERWRITE
+                    dense_reads.add((str(source.resource), source.view.field))
         dense_reads.update(reads)
         for name, inferred in local_modes.items():
             previous = modes.get(name)
             modes[name] = inferred if previous is None else merge_write_modes(previous, inferred)
         writer_name = f"{rewrite.name}@{rewrite.places[0]}:{'chunk' if chunk else 'token'}"
         write_contracts.append((writer_name, WriteContract(tuple(local_modes.items()), str(memory.carry.resource))))
-    if memory.buffered:
-        modes.update({name: OVERWRITE for name in ("_pending_rows_x", "_pending_rows_y", "_pending_length")})
     contract = WriteContract(tuple(modes.items()), resource=str(memory.carry.resource))
     if token_gate is not None and (
         set(token_gate.heavy_fields) != set(modes) or any(mode != OVERWRITE for mode in modes.values())
@@ -202,9 +204,7 @@ def analyze_step_memory(binding: TensorDeclaration, rewrite: ResidualRewrite) ->
 
 def analyze_step_memories(binding: TensorDeclaration) -> tuple[StepMemoryAnalysis, ...]:
     return tuple(
-        analyze_step_memory(binding, rewrite)
-        for rewrite in binding.sites.rewrites
-        if isinstance(rewrite.memory, StepMemory)
+        analyze_step_memory(binding, rewrite) for rewrite in binding.sites.rewrites if rewrite.memory is not None
     )
 
 
@@ -212,21 +212,20 @@ def finalize_step_memories(
     binding: TensorDeclaration, analyses: tuple[StepMemoryAnalysis, ...], programs: tuple[SparseStepProgram | None, ...]
 ) -> None:
     """Attach the analyzed recurrence and resolved sparse storage once, after synthesis."""
-    from pllm.execution.model_sites import SiteMemory
     from pllm.execution.storage_policy import step_memory_copy_policy
 
-    replacements: dict[str, ResidualRewrite] = {}
+    replacements: dict[TaskSymbol, ResidualRewrite] = {}
     for analysis, program in zip(analyses, programs, strict=True):
         rewrite = analysis.rewrite
         memory = rewrite.memory
-        assert isinstance(memory, StepMemory)
+        assert memory is not None
         sparse_dims = {
             name: dim
             for name, source in memory.fields
             if (dim := binding.layout_decisions[source.resource, source.view.field].resolved_sparse_dim) is not None
         }
         memory = replace(memory, sparse_dims=tuple(sparse_dims.items()), sparse_program=program)
-        replacements[rewrite.name] = replace(rewrite, memory=memory)
+        replacements[memory.task] = replace(rewrite, memory=memory)
         assert memory.write_contract is not None
         carries = dict(memory.fields)
         contract = memory.write_contract.remap(lambda name: carries[str(name)].view.field)
@@ -235,17 +234,14 @@ def finalize_step_memories(
             if memory.sparse_program is not None
             else step_memory_copy_policy(contract, binding.layout_decisions)
         )
-        _bind_memory(binding, rewrite.name, contract, policy)
+        _bind_memory(binding, memory.task, contract, policy)
     binding.sites.rewrites = [
-        bind_legacy_memory(binding, rewrite)
-        if isinstance(rewrite.memory, SiteMemory)
-        else replacements.get(rewrite.name, rewrite)
+        replacements[rewrite.memory.task] if rewrite.memory is not None else rewrite
         for rewrite in binding.sites.rewrites
     ]
 
 
-def _bind_memory(binding: TensorDeclaration, name: str, contract: WriteContract, policy: CopyPolicy) -> None:
-    symbol = TaskSymbol(f"{name}.memory")
+def _bind_memory(binding: TensorDeclaration, symbol: TaskSymbol, contract: WriteContract, policy: CopyPolicy) -> None:
     written = tuple(LayoutFieldId(int(key)) for key, _ in contract.fields)
 
     def select_fields(
@@ -256,39 +252,3 @@ def _bind_memory(binding: TensorDeclaration, name: str, contract: WriteContract,
     binding.operations[symbol] = replace(
         binding.operations[symbol], write_contract=contract, copy_policy=policy, select_fields=select_fields
     )
-
-
-@torch.inference_mode(False)
-def bind_legacy_memory(binding: TensorDeclaration, rewrite: ResidualRewrite) -> ResidualRewrite:
-    """Retain the optimized one-field scan, including read-only dictionary returns."""
-    from pllm.execution.model_sites import DepthInput, SiteMemory
-    from pllm.execution.residual_state import merge_state
-
-    memory = rewrite.memory
-    assert isinstance(memory, SiteMemory)
-    kwargs: dict[str, torch.Tensor | int | ModuleCall] = {}
-    carry = meta_site_state(binding, memory.carry, None)
-    assert isinstance(carry, torch.Tensor)
-    for name, source in rewrite.inputs:
-        if isinstance(source, DepthInput):
-            kwargs[name] = rewrite.depth(rewrite.places[0])
-        elif isinstance(source, StateInput):
-            kwargs[name] = carry if source == memory.carry else meta_site_state(binding, source, None)
-    x = torch.empty((memory.chunk, binding.dimensions.hidden_size), device="meta", dtype=binding.dimensions.dtype.torch)
-    version = carry._version
-    try:
-        _, update = rewrite.write(x, x.clone(), **kwargs)
-    except (RuntimeError, NotImplementedError):
-        # Preserve the existing opaque tensor-return path when meta execution is unavailable.
-        return rewrite
-    if isinstance(update, dict):
-        merge_state({memory.field_name: carry}, update)
-    mutated = carry._version != version
-    writes_carry = not isinstance(update, dict) or memory.field_name in update or mutated
-    fields: dict[LayoutFieldId, FieldWriteMode] = {}
-    if writes_carry:
-        fields[memory.carry.view.field] = IN_PLACE if mutated else OVERWRITE
-    fields.update((view.field, OVERWRITE) for view in memory.pending)
-    contract = WriteContract(tuple(fields.items()), resource=str(memory.carry.resource))
-    _bind_memory(binding, rewrite.name, contract, CopyOnly(tuple(fields)))
-    return replace(rewrite, memory=replace(memory, carry_written=writes_carry))

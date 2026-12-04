@@ -1082,11 +1082,10 @@ def check_contracts(workload: Workload, config: ModelConfig, *, device_equivalen
                 for name in missing
             ),
         )
-    from pllm.execution.residual_state import StepMemory
     from pllm.execution.residual_state_schedule import StepMemorySchedule
     from pllm.testing_residual import check_step_schedule
 
-    steps = [rewrite for rewrite in declaration.sites.rewrites if isinstance(rewrite.memory, StepMemory)]
+    steps = [rewrite for rewrite in declaration.sites.rewrites if rewrite.memory is not None]
     if steps:
         deployment = workload.bind_backend(
             facts, attachment, declaration, map_host=get_accelerator_view_from_cpu_tensor
