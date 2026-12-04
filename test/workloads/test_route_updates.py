@@ -76,8 +76,8 @@ class Updating(pllm.Workload):
 
 
 class UpdatingDecoder(Decoder):
-    def layer(self, row, ordinal, positions, hidden, residual, kv="commit"):
-        output, carry = super().layer(row, ordinal, positions, hidden, residual)
+    def layer(self, row, ordinal, positions, hidden, residual, kv="commit", overlay=None):
+        output, carry = super().layer(row, ordinal, positions, hidden, residual, kv, overlay)
         if ordinal == TARGET.layer:
             operand = ProjectionOperands(
                 row.identity,
@@ -89,7 +89,8 @@ class UpdatingDecoder(Decoder):
                 hidden.new_full((), False, dtype=torch.bool),
                 embedding=torch.empty((0, 0)),
             )
-            output = output + self.overlay.run((operand,))[row.identity, TARGET]
+            assert overlay is not None
+            output = output + overlay.run((operand,))[row.identity, TARGET]
         return output, carry
 
 

@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
-from typing import Protocol, cast
+from typing import TypeAlias, cast
 
 import torch
 from torch import Tensor, nn
@@ -15,8 +15,7 @@ __all__ = ["ResidualWrapper", "attach_residual", "collapse_streams", "expand_str
 _checkpoint = cast(Callable[..., Tensor], getattr(checkpoint_utils, "checkpoint"))
 
 
-class ResidualCombine(Protocol):
-    def __call__(self, x: Tensor, branch_out: Tensor, /) -> Tensor: ...
+ResidualCombine: TypeAlias = Callable[[Tensor, Tensor], Tensor]
 
 
 class ResidualWrapper(nn.Module):

@@ -11,8 +11,9 @@ from pllm.contracts.request_identity import RequestIdentity
 from pllm.contracts.semantic_graph import TokenProgramEffect
 from pllm.execution.custom_forward import SerialCustomForward
 from pllm.execution.model_sites import StateInput
+from pllm.execution.overlay_task import ProgramOverlay
 from pllm.execution.token_program import KV, Segment, TokenProgram
-from pllm.execution.token_program_executor import execute_segment, execute_token_program
+from pllm.execution.token_program_executor import Layer, execute_segment, execute_token_program
 
 
 class _Decoder(SerialCustomForward):
@@ -79,6 +80,7 @@ class _Decoder(SerialCustomForward):
         hidden: torch.Tensor,
         residual: torch.Tensor | None,
         kv: KV = "commit",
+        overlay: ProgramOverlay | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return self.batch_layer(ordinal, hidden, residual, kv)
 
@@ -86,10 +88,16 @@ class _Decoder(SerialCustomForward):
         self.cache[row.request_ordinal, ordinal, self.offset] = self.project(ordinal, hidden)[0]
 
     def masked_segment(
-        self, row: PackedPhaseRow, positions: torch.Tensor, step: Segment, hidden: torch.Tensor, active: torch.Tensor
+        self,
+        row: PackedPhaseRow,
+        positions: torch.Tensor,
+        layer: Layer,
+        step: Segment,
+        hidden: torch.Tensor,
+        active: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         self.decisions.append(active.clone())
-        return super().masked_segment(row, positions, step, hidden, active)
+        return super().masked_segment(row, positions, layer, step, hidden, active)
 
     def compact(self, step: Segment, hidden: torch.Tensor, active: torch.Tensor) -> tuple[torch.Tensor, ...]:
         self.decisions.append(active.clone())

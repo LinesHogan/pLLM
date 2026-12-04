@@ -74,8 +74,8 @@ class NativeSteps:
             VllmCustomForward.save_span,
         )
 
-        def staged(wave, rows):
-            stage(wave, rows)
+        def staged(wave, rows, overlay=None):
+            stage(wave, rows, overlay)
             seeds[wave] = torch.where(*wave.position.entry(()), wave.seed).clone()
 
         def captured(wave):

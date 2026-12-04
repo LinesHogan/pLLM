@@ -23,7 +23,7 @@ from pllm.contracts.hidden_locator import (
     resolve_route_layers,
     route_locator_tag,
 )
-from pllm.contracts.host_batch import StateImport, validate_host_batch
+from pllm.contracts.host_batch import HostBatchValidator, StateImport
 from pllm.contracts.member import MemberDeclaration
 from pllm.contracts.parameter_overlay import (
     OverlayRoute,
@@ -72,7 +72,6 @@ from pllm.execution.model_sites import StateInput
 from pllm.execution.parameter_projection import ProjectionOp
 from pllm.execution.position_state import PositionState
 from pllm.execution.row_task_binding import declare_logits, declare_parameters, declare_tensor, validate_gradients
-from pllm.execution.shared_tensor import SharedTensor
 from pllm.execution.state_execution import MathBinding, StateExecution
 from pllm.execution.state_init import Computed, Fed, Imported, Pretrained, Zeros
 from pllm.execution.step_input import StepInput
@@ -1096,27 +1095,27 @@ def bind_host_declaration(
     math = b.function_math(config.device, config.seed)
     prepare = math.prepare_data
 
+    validator = HostBatchValidator(
+        b.graph,
+        b.layouts,
+        timeline,
+        config.hidden_size,
+        target_shape=config.target_shape,
+        import_fields=b.effects.import_fields,
+    )
+
     def checked_prepare(value: StepInput, batch: TensorBatch) -> TensorFrame:
-        validate_host_batch(
-            value.batch,
-            b.graph,
-            b.layouts,
-            timeline,
-            SharedTensor.describe,
-            hidden_size=config.hidden_size,
-            vocab_size=0,
-            target_shape=config.target_shape,
-            prompt_count=len(set(value.import_rows.values())),
-            import_fields=b.effects.import_fields,
-        )
+        validator.validate(value.batch, prompt_count=len(set(value.import_rows.values())))
         return prepare(value, batch)
 
+    implementations, custom_forward = b.bind_all(operations=b.executables(None, ()))
     return bind_host(
         b.graph,
         b.layouts,
         MathBinding(
             replace(math, prepare_data=checked_prepare),
-            b.bind_all(operations=b.executables(None, ())),
+            implementations,
+            custom_forward=custom_forward,
             on_export=on_export,
         ),
         config,

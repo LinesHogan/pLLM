@@ -21,19 +21,17 @@ from pllm.execution.position_state import PositionBuffers
 from pllm.execution.tensor_frame import TensorFrame
 from pllm.execution.tensor_program import TaskOutput, TensorBatch, TensorOperation, read_batch
 from pllm.execution.token_program import KV, Segment, TokenProgram
-from pllm.execution.token_program_executor import execute_segment, execute_token_program, ordinary_pass
+from pllm.execution.token_program_executor import Layer, execute_segment, execute_token_program, ordinary_pass
 from pllm.execution.trace import TraceEventKind
 
 if TYPE_CHECKING:
-    from pllm.execution.state_execution import ProjectionResiduals, StateTaskContext, TaskGraphImplementation
+    from pllm.execution.state_execution import ProjectionResiduals, StateTaskContext
 
 CUSTOM_FORWARD_IMPLEMENTATION = ImplementationId("custom_forward@1")
 
 
 class CustomForwardPrimitive(ABC):
     """A backend's executor of a step's token programs over its packed rows."""
-
-    overlay: ProgramOverlay | None = None
 
     @property
     @abstractmethod
@@ -46,6 +44,7 @@ class CustomForwardPrimitive(ABC):
         effect: TokenProgramEffect,
         observe: Callable[[int, torch.Tensor], None],
         parameters: Mapping[StateInput, torch.Tensor],
+        overlay: ProgramOverlay | None = None,
     ) -> None: ...
 
 
@@ -66,6 +65,7 @@ class SerialCustomForward(CustomForwardPrimitive):
         hidden: torch.Tensor,
         residual: torch.Tensor | None,
         kv: KV = "commit",
+        overlay: ProgramOverlay | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
     def propagate(self, row: PackedPhaseRow, ordinal: int, positions: torch.Tensor, hidden: torch.Tensor) -> None:
@@ -73,15 +73,16 @@ class SerialCustomForward(CustomForwardPrimitive):
         raise NotImplementedError("the CPU decoder must implement skipped-layer KV propagation")
 
     def masked_segment(
-        self, row: PackedPhaseRow, positions: torch.Tensor, step: Segment, hidden: torch.Tensor, active: torch.Tensor
+        self,
+        row: PackedPhaseRow,
+        positions: torch.Tensor,
+        layer: Layer,
+        step: Segment,
+        hidden: torch.Tensor,
+        active: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         """Independent CPU oracle: branch on one row, never pack or reorder rows."""
         assert hidden.device.type == "cpu" and len(hidden) == 1
-
-        def layer(
-            ordinal: int, value: torch.Tensor, residual: torch.Tensor | None, kv: KV
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            return self.layer(row, ordinal, positions, value, residual, kv)
 
         if bool(active[0, 0]):
             return execute_segment(step, hidden, layer)
@@ -104,6 +105,7 @@ class SerialCustomForward(CustomForwardPrimitive):
         effect: TokenProgramEffect,
         observe: Callable[[int, torch.Tensor], None],
         parameters: Mapping[StateInput, torch.Tensor],
+        overlay: ProgramOverlay | None = None,
     ) -> None:
         """Run each token's role program, including generated tokens inside prefill replay."""
         assert all(item.over == "token" for item in program.values()), (
@@ -113,14 +115,14 @@ class SerialCustomForward(CustomForwardPrimitive):
         for index, row in enumerate(self.rows):
             positions, seed = self.begin(row)
             selected = effect.rows == "all" or row.role.value == effect.rows
-            if self.overlay is not None:
-                self.overlay.stage(index, selected)
-                self.overlay.reset()
+            if overlay is not None:
+                overlay.stage(index, selected)
+                overlay.reset()
 
             def layer(
                 ordinal: int, hidden: torch.Tensor, residual: torch.Tensor | None, kv: KV
             ) -> tuple[torch.Tensor, torch.Tensor]:
-                return self.layer(row, ordinal, positions, hidden, residual, kv)
+                return self.layer(row, ordinal, positions, hidden, residual, kv, overlay)
 
             if selected:
                 entries = () if self.position is None else self.position.entry(())[1:]
@@ -131,8 +133,8 @@ class SerialCustomForward(CustomForwardPrimitive):
                     torch.full((seed.shape[0], 1), row.role.value == "decode", device=seed.device),
                     entries,
                     layer,
-                    (lambda: None) if self.overlay is None else self.overlay.apply_updates,
-                    adaptive=partial(self.masked_segment, row, positions),
+                    (lambda: None) if overlay is None else overlay.apply_updates,
+                    adaptive=partial(self.masked_segment, row, positions, layer),
                     parameters=parameters,
                 )
                 if self.position is not None:
@@ -143,8 +145,8 @@ class SerialCustomForward(CustomForwardPrimitive):
                     self.position.exit(self.position.entry(())[1:])
             normal = self.normalize(row, hidden, torch.zeros_like(hidden))
             outputs.append(normal)
-            if self.overlay is not None:
-                self.overlay.collect(tuple(self.overlay.results), self.overlay.operands())
+            if overlay is not None:
+                overlay.collect(tuple(overlay.results), overlay.operands())
             self.commit(row, lambda: observe(index, hidden) if selected else None)
         self.finish(tuple(outputs))
 
@@ -161,12 +163,6 @@ class CustomForwardTask:
     overlay_math: OverlayTransition | None = None
     primitive: CustomForwardPrimitive | None = None
 
-    @classmethod
-    def from_implementation(cls, implementation: TaskGraphImplementation) -> CustomForwardTask:
-        if not isinstance(implementation, cls):
-            raise ValueError("a custom forward needs its native task binding")
-        return implementation
-
     def execute(self, context: StateTaskContext) -> ProjectionResiduals:
         if self.operation is not None:
             # The program overlay stages and restores whole roots, so every field takes a private page; sharing
@@ -179,16 +175,12 @@ class CustomForwardTask:
 
     def _overlay_body(self, data: TensorFrame, batch: TensorBatch, context: StateTaskContext) -> TaskOutput:
         assert isinstance(data, TensorFrame) and self.overlay_math is not None
-        primitive, operation = self.primitive, self.operation
-        assert primitive is not None and operation is not None
-        primitive.overlay = ProgramOverlay(self.overlay_math, batch, operation.batch(context, "input"), data)
-        try:
-            self.run(context)
-            return primitive.overlay.finish()
-        finally:
-            primitive.overlay = None
+        assert self.operation is not None
+        overlay = ProgramOverlay(self.overlay_math, batch, self.operation.batch(context, "input"), data)
+        self.run(context, overlay)
+        return overlay.finish()
 
-    def run(self, context: StateTaskContext) -> None:
+    def run(self, context: StateTaskContext, overlay: ProgramOverlay | None = None) -> None:
         primitive, effect = self.primitive, self.task.custom_forward
         assert primitive is not None and effect is not None
         task_id = TaskId(context.arena.plan.semantic_graph.tasks.index(self.task))
@@ -209,4 +201,4 @@ class CustomForwardTask:
                     source for program in self.program.values() for _, source in program.parameters
                 )
             }
-            primitive.run(self.program, effect, observe, parameters)
+            primitive.run(self.program, effect, observe, parameters, overlay)

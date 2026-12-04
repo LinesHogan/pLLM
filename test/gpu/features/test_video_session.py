@@ -218,8 +218,8 @@ def observe_replay(*, versions):
             torch.testing.assert_close(patched, hidden + field.expand_as(hidden).to(hidden.dtype), rtol=0, atol=0)
             calls.append((step.rows.step_id, int(ref.version_id)))
 
-    def run(self, *args):
-        result = original_run(self, *args)
+    def run(self, *args, **kwargs):
+        result = original_run(self, *args, **kwargs)
         if holder and self is holder["primitive"]:
             for view, saved in history.values():
                 torch.testing.assert_close(view, saved, rtol=0, atol=0)

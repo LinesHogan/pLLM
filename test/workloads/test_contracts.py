@@ -11,9 +11,8 @@ from safetensors.torch import save_file
 import pllm
 from pllm import testing
 from pllm.backends.vllm import compat
-from pllm.contracts.host_batch import validate_host_batch
+from pllm.contracts.host_batch import HostBatchValidator
 from pllm.execution.post_sample import PostSampleOverlap
-from pllm.execution.shared_tensor import SharedTensor
 from pllm.execution.tensor_declaration import TensorDeclaration
 from pllm.execution.trace import TraceEventKind, TraceSelection
 from pllm.workloads import (
@@ -534,17 +533,13 @@ def test_import_shape_boundary_and_first_export(per_request):
     ):
 
         def validate():
-            validate_host_batch(
-                pllm.io.StateImport((tensor,)),
+            HostBatchValidator(
                 declaration.graph,
                 declaration.layouts,
                 facts.timeline,
-                SharedTensor.describe,
                 hidden_size=8,
-                vocab_size=0,
-                prompt_count=2,
                 import_fields=declaration.effects.import_fields,
-            )
+            ).validate(pllm.io.StateImport((tensor,)), prompt_count=2)
 
         if error is None:
             validate()

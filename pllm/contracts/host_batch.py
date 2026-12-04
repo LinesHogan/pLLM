@@ -6,6 +6,8 @@ from typing import ClassVar, Generic, TypeVar
 
 import torch
 
+from pllm.contracts.backend_attachment import BackendAttachment
+from pllm.contracts.compilation import PlanBundle
 from pllm.contracts.parameter_overlay import FieldView
 from pllm.contracts.request_identity import RequestIdentity, RequestKeyField
 from pllm.contracts.request_state import RequestStateKey
@@ -16,7 +18,13 @@ from pllm.contracts.semantic_graph import (
     SemanticState,
     StateScope,
 )
-from pllm.contracts.tensor_layout import TensorDType, TensorFieldSpec, TensorLayoutRequest, TensorLayoutSpec
+from pllm.contracts.tensor_layout import (
+    LayoutFieldId,
+    TensorDType,
+    TensorFieldSpec,
+    TensorLayoutRequest,
+    TensorLayoutSpec,
+)
 
 T = TypeVar("T")
 U = TypeVar("U")
@@ -104,143 +112,170 @@ HOST_BATCH_SCHEMAS = frozenset(
 )
 
 
-def validate_host_batch(
-    value: HostBatch[T] | None,
-    graph: SemanticGraph,
-    layouts: TensorLayoutRequest,
-    timeline: SchedulerTimeline,
-    describe: Callable[[T], TensorFieldSpec],
-    *,
-    hidden_size: int,
-    vocab_size: int,
-    target_shape: tuple[int, ...] = (),
-    prompt_count: int = 0,
-    import_fields: tuple[tuple[str, FieldView], ...] = (),
-    route_bounds: tuple[tuple[str, str, FieldView, tuple[int, ...]], ...] = (),
-) -> None:
-    """Check a generate call's host batch once, before export, mapping or device copies; tasks trust it.
+def describe_host_tensor(tensor: torch.Tensor) -> TensorFieldSpec:
+    dtype = next((dtype for dtype in TensorDType if dtype.torch == tensor.dtype), None)
+    if dtype is None or tensor.layout != torch.strided or tensor.device.type not in ("cpu", "cuda"):
+        raise ValueError("host batch tensors must be strided CPU or CUDA tensors of a supported dtype")
+    return TensorFieldSpec(LayoutFieldId(0), tuple(tensor.shape), dtype, tensor.element_size())
 
-    `target_shape` is the shape of each WeightedRowBatch row's target (HostConfig.target_shape).
-    """
-    if value is None:
-        return
-    consumers = tuple(
-        task
-        for task in graph.tasks
+
+def _weighted_ce_vocab(plan: PlanBundle) -> int:
+    # The weighted batch preparation task funds [states, rows, vocab] base logits.
+    consumers = {
+        task.symbol
+        for task in plan.semantic_graph.tasks
         if any(
-            isinstance(port.source, HostServiceInputSource) and port.source.schema == value.schema
+            isinstance(port.source, HostServiceInputSource) and port.source.schema == WeightedCEBatch.schema
             for port in task.inputs
         )
-    )
-    if not consumers:
-        raise ValueError(
-            f"this workload reads no {type(value).__name__}; pass batch=None or add a method that reads it"
-            + (" or declare a state with init=pllm.Imported()" if isinstance(value, StateImport) else "")
+    }
+    return next((fact.input_shapes[1][-1] for fact in plan.timeline.task_resources if fact.task in consumers), 0)
+
+
+@dataclass(frozen=True, slots=True)
+class HostBatchValidator:
+    graph: SemanticGraph
+    layouts: TensorLayoutRequest
+    timeline: SchedulerTimeline
+    hidden_size: int
+    vocab_size: int = 0
+    target_shape: tuple[int, ...] = ()
+    import_fields: tuple[tuple[str, FieldView], ...] = ()
+    route_bounds: tuple[tuple[str, str, FieldView, tuple[int, ...]], ...] = ()
+
+    @classmethod
+    def for_attachment(cls, attachment: BackendAttachment, *, vocab_size: int = 0) -> "HostBatchValidator":
+        plan = attachment.plan
+        return cls(
+            plan.semantic_graph,
+            plan.tensor_layout_request,
+            plan.timeline,
+            attachment.probe.hidden_size,
+            vocab_size=vocab_size or _weighted_ce_vocab(plan),
+            import_fields=attachment.spec.import_fields,
+            route_bounds=attachment.spec.route_bounds,
         )
 
-    def shape(tensor: T) -> tuple[int, ...]:
-        return describe(tensor).shape
+    def validate(self, value: HostBatch[torch.Tensor] | None, *, prompt_count: int = 0) -> None:
+        """Check host tensors before export, mapping or device copies."""
+        if value is None:
+            return
+        consumers = tuple(
+            task
+            for task in self.graph.tasks
+            if any(
+                isinstance(port.source, HostServiceInputSource) and port.source.schema == value.schema
+                for port in task.inputs
+            )
+        )
+        if not consumers:
+            raise ValueError(
+                f"this workload reads no {type(value).__name__}; pass batch=None or add a method that reads it"
+                + (" or declare a state with init=pllm.Imported()" if isinstance(value, StateImport) else "")
+            )
 
-    match value:
-        case CausalTrainBatch(input_ids=ids, labels=labels, attention_mask=mask, weights=weights):
-            tokens = shape(ids)
-            if (
-                len(tokens) != 2
-                or tokens[0] < 1
-                or tokens[1] < 2
-                or shape(labels) != tokens
-                or mask is not None
-                and shape(mask) != tokens
-                or describe(ids).dtype is not TensorDType.INT64
-                or describe(labels).dtype is not TensorDType.INT64
-            ):
-                raise ValueError("causal batch must contain aligned token/label tensors")
-            if weights is not None and (
-                shape(weights) != tokens[:1] or not describe(weights).dtype.torch.is_floating_point
-            ):
-                raise ValueError(
-                    f"CausalTrainBatch weights need one floating value per sequence: shape {tokens[:1]}, "
-                    f"got {shape(weights)} ({describe(weights).dtype})"
-                )
-            for task in consumers:
-                if weights is None and any(
-                    isinstance(port.source, HostServiceInputSource) and port.source.port == "weights"
-                    for port in task.inputs
+        def shape(tensor: torch.Tensor) -> tuple[int, ...]:
+            return describe_host_tensor(tensor).shape
+
+        match value:
+            case CausalTrainBatch(input_ids=ids, labels=labels, attention_mask=mask, weights=weights):
+                tokens = shape(ids)
+                if (
+                    len(tokens) != 2
+                    or tokens[0] < 1
+                    or tokens[1] < 2
+                    or shape(labels) != tokens
+                    or mask is not None
+                    and shape(mask) != tokens
+                    or describe_host_tensor(ids).dtype is not TensorDType.INT64
+                    or describe_host_tensor(labels).dtype is not TensorDType.INT64
+                ):
+                    raise ValueError("causal batch must contain aligned token/label tensors")
+                if weights is not None and (
+                    shape(weights) != tokens[:1] or not describe_host_tensor(weights).dtype.torch.is_floating_point
                 ):
                     raise ValueError(
-                        f"{task.symbol} reads pllm.batch('weights'); pass CausalTrainBatch(..., weights=...)"
+                        f"CausalTrainBatch weights need one floating value per sequence: shape {tokens[:1]}, "
+                        f"got {shape(weights)} ({describe_host_tensor(weights).dtype})"
                     )
-            actual = (tokens,)
-        case WeightedCEBatch(hidden=hidden, base_logits=logits, labels=labels, weights=weights, keys=keys):
-            prefix = () if keys else (1,)
-            (layout,) = layouts.layouts
-            dtype = layout.layout.fields[0].dtype
-            hidden_shape, logits_shape = prefix + shape(hidden), prefix + shape(logits)
-            rows = hidden_shape[:2]
-            if (
-                len(hidden_shape) != 3
-                or min(hidden_shape) < 1
-                or hidden_shape[2] != hidden_size
-                or len(logits_shape) != 3
-                or logits_shape[:2] != rows
-                or logits_shape[2] != vocab_size
-                or prefix + shape(labels) != rows
-                or prefix + shape(weights) != rows
-                or hidden_shape[0] != (len(keys) if keys else 1)
-                or len(set(keys)) != len(keys)
-                or describe(labels).dtype is not TensorDType.INT64
-                or any(describe(tensor).dtype is not dtype for tensor in (hidden, logits, weights))
+                for task in consumers:
+                    if weights is None and any(
+                        isinstance(port.source, HostServiceInputSource) and port.source.port == "weights"
+                        for port in task.inputs
+                    ):
+                        raise ValueError(
+                            f"{task.symbol} reads pllm.batch('weights'); pass CausalTrainBatch(..., weights=...)"
+                        )
+                actual = (tokens,)
+            case WeightedCEBatch(hidden=hidden, base_logits=logits, labels=labels, weights=weights, keys=keys):
+                prefix = () if keys else (1,)
+                (layout,) = self.layouts.layouts
+                dtype = layout.layout.fields[0].dtype
+                hidden_shape, logits_shape = prefix + shape(hidden), prefix + shape(logits)
+                rows = hidden_shape[:2]
+                if (
+                    len(hidden_shape) != 3
+                    or min(hidden_shape) < 1
+                    or hidden_shape[2] != self.hidden_size
+                    or len(logits_shape) != 3
+                    or logits_shape[:2] != rows
+                    or logits_shape[2] != self.vocab_size
+                    or prefix + shape(labels) != rows
+                    or prefix + shape(weights) != rows
+                    or hidden_shape[0] != (len(keys) if keys else 1)
+                    or len(set(keys)) != len(keys)
+                    or describe_host_tensor(labels).dtype is not TensorDType.INT64
+                    or any(describe_host_tensor(tensor).dtype is not dtype for tensor in (hidden, logits, weights))
+                ):
+                    raise ValueError(
+                        f"WeightedCEBatch needs {dtype} hidden [..., tokens, {self.hidden_size}] and base_logits "
+                        f"[..., tokens, {self.vocab_size}], int64 labels and {dtype} weights [..., tokens], and one leading "
+                        "row per distinct key when keys are given"
+                    )
+                actual = (hidden_shape, logits_shape)
+            case WeightedRowBatch(hidden=hidden, targets=targets, weights=weights):
+                features = shape(hidden)
+                if (
+                    len(features) != 2
+                    or features[0] < 1
+                    or features[1] != self.hidden_size
+                    or shape(targets) != features[:1] + self.target_shape
+                    or shape(weights) != features[:1]
+                    or describe_host_tensor(targets).dtype is not describe_host_tensor(hidden).dtype
+                    or describe_host_tensor(weights).dtype is not describe_host_tensor(hidden).dtype
+                ):
+                    rows = ", ".join(("rows", *map(str, self.target_shape)))
+                    raise ValueError(
+                        f"weighted rows need hidden [rows, {self.hidden_size}], targets [{rows}] and weights [rows] of one "
+                        "dtype; set HostConfig(target_shape=...) to the shape of each row's target"
+                    )
+                actual = (features,)
+            case StateImport():
+                state = self.graph.host_state(StateImport.schema)
+                assert state is not None
+                layout = next(entry.layout for entry in self.layouts.layouts if entry.resource == state.resource)
+                _validate_state_import(value, state, layout, self.import_fields, prompt_count, self.route_bounds)
+                return
+        for task in consumers:
+            limit = next((fact for fact in self.timeline.task_resources if fact.task == task.symbol), None)
+            if limit is None:
+                continue  # No cost declaration: the original unbounded execution contract.
+            if len(limit.input_shapes) != len(actual) or any(
+                len(dims) != len(bounds) or any(size > bound for size, bound in zip(dims, bounds))
+                for dims, bounds in zip(actual, limit.input_shapes)
             ):
                 raise ValueError(
-                    f"WeightedCEBatch needs {dtype} hidden [..., tokens, {hidden_size}] and base_logits "
-                    f"[..., tokens, {vocab_size}], int64 labels and {dtype} weights [..., tokens], and one leading "
-                    "row per distinct key when keys are given"
+                    f"{task.symbol}: host batch shapes {list(actual)} exceed the planned {list(limit.input_shapes)}; "
+                    "raise ExecutionOptions(max_host_training_rows=N) for more training rows per state, or "
+                    "HostConfig(max_input_rows=N) for a host workload"
                 )
-            actual = (hidden_shape, logits_shape)
-        case WeightedRowBatch(hidden=hidden, targets=targets, weights=weights):
-            features = shape(hidden)
-            if (
-                len(features) != 2
-                or features[0] < 1
-                or features[1] != hidden_size
-                or shape(targets) != features[:1] + target_shape
-                or shape(weights) != features[:1]
-                or describe(targets).dtype is not describe(hidden).dtype
-                or describe(weights).dtype is not describe(hidden).dtype
-            ):
-                rows = ", ".join(("rows", *map(str, target_shape)))
-                raise ValueError(
-                    f"weighted rows need hidden [rows, {hidden_size}], targets [{rows}] and weights [rows] of one "
-                    "dtype; set HostConfig(target_shape=...) to the shape of each row's target"
-                )
-            actual = (features,)
-        case StateImport():
-            state = graph.host_state(StateImport.schema)
-            assert state is not None
-            layout = next(entry.layout for entry in layouts.layouts if entry.resource == state.resource)
-            _validate_state_import(value, state, layout, import_fields, describe, prompt_count, route_bounds)
-            return
-    for task in consumers:
-        limit = next((fact for fact in timeline.task_resources if fact.task == task.symbol), None)
-        if limit is None:
-            continue  # No cost declaration: the original unbounded execution contract.
-        if len(limit.input_shapes) != len(actual) or any(
-            len(dims) != len(bounds) or any(size > bound for size, bound in zip(dims, bounds))
-            for dims, bounds in zip(actual, limit.input_shapes)
-        ):
-            raise ValueError(
-                f"{task.symbol}: host batch shapes {list(actual)} exceed the planned {list(limit.input_shapes)}; "
-                "raise ExecutionOptions(max_host_training_rows=N) for more training rows per state, or "
-                "HostConfig(max_input_rows=N) for a host workload"
-            )
 
 
 def _validate_state_import(
-    value: StateImport[T],
+    value: StateImport[torch.Tensor],
     state: SemanticState,
     layout: TensorLayoutSpec,
     fields: tuple[tuple[str, FieldView], ...],
-    describe: Callable[[T], TensorFieldSpec],
     prompt_count: int,
     route_bounds: tuple[tuple[str, str, FieldView, tuple[int, ...]], ...] = (),
 ) -> None:
@@ -251,7 +286,7 @@ def _validate_state_import(
         raise ValueError(f"{label} needs {len(fields)} field tensors in declaration order, got {len(values)}")
     bounds = {field: over for resource, field, _, over in route_bounds if resource == state.resource}
     for tensor, (name, view) in zip(values, fields, strict=True):
-        spec = describe(tensor)
+        spec = describe_host_tensor(tensor)
         prefix = (prompt_count,) if state.scope is StateScope.REQUEST else ()
         if prefix and spec.shape[:1] != prefix:
             raise ValueError(
@@ -264,7 +299,7 @@ def _validate_state_import(
         dtype = layout.fields[view.field].dtype
         if spec.dtype != dtype and not (spec.dtype.torch.is_floating_point and dtype.torch.is_floating_point):
             raise ValueError(f"{label}: field {name!r} needs floating or matching {dtype} values")
-        if name in bounds and isinstance(tensor, torch.Tensor) and not tensor.is_meta:
+        if name in bounds and not tensor.is_meta:
             allowed = {*bounds[name], -1}
             flat = tensor.detach().cpu().reshape(-1)
             actual = [int(flat[index].item()) for index in range(flat.numel())]

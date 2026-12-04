@@ -2,18 +2,16 @@
 
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Protocol, TypeAlias, cast
+from typing import TypeAlias, cast
 
 import torch
 from torch import Tensor, nn
 
 from pllm_trainkit._attachment import attach_slots
 
-
-class OverlayFunction(Protocol):
-    def __call__(self, x: Tensor, weight: Tensor, bias: Tensor | None, state: Mapping[str, Tensor], /) -> Tensor: ...
+OverlayFunction: TypeAlias = Callable[[Tensor, Tensor, Tensor | None, Mapping[str, Tensor]], Tensor]
 
 
 @dataclass(frozen=True)
@@ -33,9 +31,13 @@ class CustomOverlay:
     """Return the complete projection through a callable or Function subclass."""
 
     fn: OverlayFunction
+    state: Mapping[str, Tensor]
     is_function_class: bool
 
-    def __init__(self, fn: OverlayFunction | type[torch.autograd.Function]) -> None:
+    def __init__(
+        self, fn: OverlayFunction | type[torch.autograd.Function], state: Mapping[str, Tensor] = MappingProxyType({})
+    ) -> None:
+        object.__setattr__(self, "state", MappingProxyType(dict(state)))
         if isinstance(fn, type) and issubclass(fn, torch.autograd.Function):
             object.__setattr__(self, "fn", fn.apply)  # pyright: ignore[reportUnknownMemberType]
             object.__setattr__(self, "is_function_class", True)
@@ -45,17 +47,6 @@ class CustomOverlay:
 
 
 OverlayMode: TypeAlias = DenseDelta | LowRankAdapter | CustomOverlay
-
-
-@dataclass(frozen=True)
-class OverlayContext:
-    """Bind fast tensors without registering, copying, or detaching their graph."""
-
-    mode: OverlayMode
-    state: Mapping[str, Tensor] = field(default_factory=dict[str, Tensor])
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "state", MappingProxyType(dict(self.state)))
 
 
 def _project(x: Tensor, matrix: Tensor) -> Tensor:
@@ -77,15 +68,14 @@ class ProjectionOverlay(nn.Module):
     or checkpoint this wrapper directly when replay must outlive attach_overlay.
     """
 
-    def __init__(self, base: nn.Linear, context: OverlayContext | OverlayMode) -> None:
+    def __init__(self, base: nn.Linear, overlay: OverlayMode) -> None:
         super().__init__()
         self.base = base
-        self.context = context if isinstance(context, OverlayContext) else OverlayContext(context)
-        mode = self.context.mode
-        self.custom_projection = mode.fn if isinstance(mode, CustomOverlay) else None
+        self.overlay = overlay
+        self.custom_projection = overlay.fn if isinstance(overlay, CustomOverlay) else None
 
     def forward(self, x: Tensor) -> Tensor:
-        match self.context.mode:
+        match self.overlay:
             case DenseDelta(delta):
                 if delta.ndim not in (2, 3):
                     raise ValueError("delta must have rank 2 (shared) or 3 (per-example)")
@@ -102,20 +92,20 @@ class ProjectionOverlay(nn.Module):
                 return cast(Tensor, self.base(x)) + scale * _project(
                     _project(x, a.transpose(-1, -2)), b.transpose(-1, -2)
                 )
-            case CustomOverlay(_, is_function_class):
-                if is_function_class and any(value.requires_grad for value in self.context.state.values()):
+            case CustomOverlay(state=state, is_function_class=is_function_class):
+                if is_function_class and any(value.requires_grad for value in state.values()):
                     raise ValueError(
                         "CustomOverlay(FunctionSubclass) cannot propagate gradients to tensors inside "
-                        "OverlayContext.state because autograd.Function.apply treats dicts as non-tensors; "
+                        "CustomOverlay.state because autograd.Function.apply treats dicts as non-tensors; "
                         "wrap it in a callable unpacking state tensors as positional .apply(...) arguments instead"
                     )
                 assert self.custom_projection is not None
-                return self.custom_projection(x, self.base.weight, self.base.bias, dict(self.context.state))
+                return self.custom_projection(x, self.base.weight, self.base.bias, dict(state))
 
 
 def attach_overlay(
     model: nn.Module,
-    context: OverlayContext | OverlayMode,
+    overlay: OverlayMode,
     *,
     names: tuple[str, ...] = (),
     predicate: Callable[[str, nn.Linear], bool] | None = None,
@@ -131,6 +121,6 @@ def attach_overlay(
         nn.Linear,
         names,
         predicate,
-        lambda base: ProjectionOverlay(base, context),
+        lambda base: ProjectionOverlay(base, overlay),
         "No linear projections matched",
     )

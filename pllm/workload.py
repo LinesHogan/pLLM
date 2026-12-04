@@ -196,9 +196,11 @@ class Workload:
         declaration.attention.bind(facts.device)
         operations = declaration.executables(facts, plan.timeline.task_resources, warmup=True, map_host=map_host)
         declaration.require_resident_side_tasks(plan, operations)
+        implementations, custom_forward = declaration.bind_all(plan, model_probe=facts.probe, operations=operations)
         return MathBinding(
             declaration.function_math(facts.device, facts.initialization_seed),
-            declaration.bind_all(plan, model_probe=facts.probe, operations=operations),
+            implementations,
+            custom_forward=custom_forward,
             feeds=declaration.feeds,
             on_export=self._export_handler(declaration, plan.semantic_graph),
         )

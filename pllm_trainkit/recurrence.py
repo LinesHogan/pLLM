@@ -3,7 +3,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Protocol, cast
+from typing import TypeAlias, cast
 
 import torch
 from torch import Tensor
@@ -14,8 +14,7 @@ from pllm_trainkit._gradients import projected_gradients
 __all__ = ["EquivalenceFailure", "EquivalencePass", "Rule", "run_chunked", "sequential", "verify_chunk_equivalence"]
 
 
-class Rule(Protocol):
-    def __call__(self, x: Tensor, state: Mapping[str, Tensor], /) -> tuple[Tensor, Mapping[str, Tensor]]: ...
+Rule: TypeAlias = Callable[[Tensor, Mapping[str, Tensor]], tuple[Tensor, Mapping[str, Tensor]]]
 
 
 def sequential(step: Rule, x: Tensor, state: Mapping[str, Tensor]) -> tuple[Tensor, dict[str, Tensor]]:

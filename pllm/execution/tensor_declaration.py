@@ -937,10 +937,11 @@ class TensorDeclaration:
         *,
         model_probe: ModelProbe | None = None,
         operations: Mapping[TaskSymbol, TensorOperation],
-    ) -> tuple[TaskGraphImplementation, ...]:
+    ) -> tuple[tuple[TaskGraphImplementation, ...], CustomForwardTask | None]:
         """Bind tensor operations, custom forwards and publications with conditional input guards."""
         functions: list[TaskGraphImplementation] = list(self.bind(plan, operations=operations))
         graph = self.graph if plan is None else plan.semantic_graph
+        custom_forward = None
         for task in graph.tasks:
             if task.symbol in operations and task.custom_forward is None:
                 continue
@@ -948,18 +949,17 @@ class TensorDeclaration:
             if task.custom_forward is not None:
                 assert model_probe is not None and model_probe.causal_domain is not None
                 assert self.custom_forward_programs is not None
-                functions.append(
-                    CustomForwardTask(
-                        task,
-                        self.custom_forward_programs,
-                        model_probe.causal_domain,
-                        identity,
-                        operation=None
-                        if task.symbol not in operations
-                        else replace(operations[task.symbol], implementation_id=identity),
-                        overlay_math=self.overlay_math,
-                    )
+                custom_forward = CustomForwardTask(
+                    task,
+                    self.custom_forward_programs,
+                    model_probe.causal_domain,
+                    identity,
+                    operation=None
+                    if task.symbol not in operations
+                    else replace(operations[task.symbol], implementation_id=identity),
+                    overlay_math=self.overlay_math,
                 )
+                functions.append(custom_forward)
             else:
                 functions.append(replace(self.publications[task.symbol], implementation_id=identity))
         guarded = {
@@ -967,10 +967,11 @@ class TensorDeclaration:
             for item in (() if plan is None else plan.schedule.tasks)
             if any(graph.tasks[item.task_id].symbol in group.tasks for group in graph.input_groups)
         }
-        return tuple(
+        implementations = tuple(
             ConditionalProducerTask(function) if function.implementation_id in guarded else function
             for function in functions
         )
+        return implementations, custom_forward
 
     def conditional_input(self, borrowed_resources: tuple[str, ...], publication: Call) -> None:
         """Declare one atomic input closure ending at `publication`, the write of the state an activation patch

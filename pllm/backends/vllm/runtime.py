@@ -56,7 +56,7 @@ from pllm.contracts.feedback import (
     FinishReason,
     RetryAction,
 )
-from pllm.contracts.host_batch import HostBatch, StateImport, map_host_batch, validate_host_batch
+from pllm.contracts.host_batch import HostBatch, HostBatchValidator, StateImport, map_host_batch
 from pllm.contracts.request_identity import RequestIdentity, RequestKeyField
 from pllm.contracts.semantic_graph import TaskId
 from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType, TensorFieldSpec
@@ -257,19 +257,14 @@ class VllmLlm:
 
     def worker_state(self) -> BackendWorkerState:
         """Read exact diagnostics and state snapshots from the engine workers."""
-        states = [decode_boundary(reply, BackendWorkerState) for reply in self.command(BackendCommand.DIAGNOSTICS)]
-        assert all(state.diagnostics.logical_counts() == states[0].diagnostics.logical_counts() for state in states), (
-            "TP worker logical counters diverged",
-            states,
-        )
-        return states[0]
+        return agreed_worker_state(self.command(BackendCommand.DIAGNOSTICS))
 
     def trace_snapshot(self) -> TraceSnapshot:
         return self.trace_snapshots()[0]
 
     def trace_snapshots(self) -> tuple[TraceSnapshot, ...]:
         """Return every worker's trace in rank order; trace_snapshot selects the output rank."""
-        return tuple(decode_boundary(reply, TraceSnapshot) for reply in self.command(BackendCommand.TRACE))
+        return decode_traces(self.command(BackendCommand.TRACE))
 
     def profile_tasks(self, tasks: tuple[TaskId, ...]) -> None:
         self.command(BackendCommand.PROFILE, encode_boundary(tasks))
@@ -550,17 +545,8 @@ class VllmLlm:
             raise ValueError('routes= needs a request state keyed by "route" and one value per prompt')
         if has_route and routes is None:
             raise ValueError("a route-keyed request state requires per-prompt routes")
-        validate_host_batch(
-            batch,
-            self.attachment.plan.semantic_graph,
-            self.attachment.plan.tensor_layout_request,
-            self.attachment.plan.timeline,
-            SharedTensor.describe,
-            hidden_size=self.hidden_size,
-            vocab_size=self.vocab_size,
-            prompt_count=len(texts),
-            import_fields=self.attachment.spec.import_fields,
-            route_bounds=self.attachment.spec.route_bounds,
+        HostBatchValidator.for_attachment(self.attachment, vocab_size=self.vocab_size).validate(
+            batch, prompt_count=len(texts)
         )
 
     def resolve_prompt_indices(self, texts: list[str], prompt_indices: tuple[int, ...] | None) -> tuple[int, ...]:
@@ -776,6 +762,19 @@ def install_from_probes(replies: Sequence[str], config: ModelConfig, definition:
         "TP workers disagree on model or planning facts"
     )
     return BackendInstall(facts, config.execution, definition, config.generated_kv)
+
+
+def agreed_worker_state(replies: Sequence[str]) -> BackendWorkerState:
+    states = [decode_boundary(reply, BackendWorkerState) for reply in replies]
+    assert all(state.diagnostics.logical_counts() == states[0].diagnostics.logical_counts() for state in states), (
+        "TP worker logical counters diverged",
+        states,
+    )
+    return states[0]
+
+
+def decode_traces(replies: Sequence[str]) -> tuple[TraceSnapshot, ...]:
+    return tuple(decode_boundary(reply, TraceSnapshot) for reply in replies)
 
 
 def agreed_install_result(replies: Sequence[str]) -> BackendInstalled:

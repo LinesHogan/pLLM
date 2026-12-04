@@ -178,14 +178,14 @@ class PerCallReference:
         write_cells(wave, live)
         self.checked += 1
 
-    def span(self, owner, rows, program=None):
+    def span(self, owner, rows, program=None, overlay=None):
         self.stage()
-        self.native_span(owner, rows, program)
+        self.native_span(owner, rows, program, overlay)
         actual = owner.output.clone()
         self.packed = torch.tensor([row.packed_row_index for row in rows], device=actual.device)
         # Replaying the same positions overwrites only those KV cells, and preserves their causal history.
         with patch.object(ProjectionReader, "emit", lambda reader, *args: self.emit(reader, *args)):
-            self.native_span(owner, rows, program)
+            self.native_span(owner, rows, program, overlay)
         torch.testing.assert_close(actual[self.packed], owner.output[self.packed], rtol=0, atol=0)
         owner.output.copy_(actual)
 
@@ -207,7 +207,7 @@ def test_adapter_applies_to_each_custom_forward_projection_call():
     try:
         with (
             patch.object(torch.cuda.CUDAGraph, "replay", lambda graph: audit.replay(graph)),
-            patch.object(VllmCustomForward, "span", lambda owner, *args: audit.span(owner, *args)),
+            patch.object(VllmCustomForward, "span", lambda owner, *args, **kwargs: audit.span(owner, *args, **kwargs)),
         ):
             handle.generate(
                 ["The capital of France is" + " very" * i for i in range(8)],

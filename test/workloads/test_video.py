@@ -120,9 +120,11 @@ def binding_case(*, alias=False, write_failure=False, runtime=False, missing=Non
         lambda value, batch: TensorFrame(value, value.rows.rows),
         lambda data, result: result.publication,
     )
+    implementations, custom_forward = b.bind_all(plan, operations=b.executables(None, ()))
     binding = MathBinding(
         math,
-        b.bind_all(plan, operations=b.executables(None, ())),
+        implementations,
+        custom_forward=custom_forward,
         feeds=(FeedBinding("features", FeedOrder.ORDERED, ("qp", "residual", "mv", "segmentation")),),
     )
     arena = PageBundleArena(plan, owned_resources=("inject",))

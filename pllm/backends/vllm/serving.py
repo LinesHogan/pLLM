@@ -41,12 +41,13 @@ from pllm.backends.vllm.control import (
     unwrap_feeds,
 )
 from pllm.backends.vllm.prefix_cache import CachePolicy, OnlineRequest, read_online
-from pllm.backends.vllm.runner import BackendWorkerState
 from pllm.backends.vllm.runtime import (
     WORKER_CLASS,
     BackendCommand,
     agreed_install_result,
+    agreed_worker_state,
     common_engine_kwargs,
+    decode_traces,
     engine_environment,
     free_cuda_garbage,
     install_from_probes,
@@ -54,7 +55,7 @@ from pllm.backends.vllm.runtime import (
 )
 from pllm.config import ModelConfig
 from pllm.contracts.backend_attachment import BackendAttachment
-from pllm.contracts.codec import decode_boundary, encode_boundary
+from pllm.contracts.codec import encode_boundary
 from pllm.contracts.feedback import Completion, CompletionBatch, FinishReason
 from pllm.contracts.host_batch import HostBatch, StateImport
 from pllm.contracts.request_identity import RequestIdentity, RequestKeyField
@@ -458,17 +459,12 @@ class AsyncVllmLlm:
 
     async def diagnostics(self) -> StateDiagnostics:
         """Read exact workload health and vLLM KV capacity from workers."""
-        replies = await self.command(BackendCommand.DIAGNOSTICS)
-        states = [decode_boundary(reply, BackendWorkerState) for reply in replies]
-        assert all(state.diagnostics.logical_counts() == states[0].diagnostics.logical_counts() for state in states), (
-            "TP worker logical counters diverged",
-            states,
-        )
-        return replace(states[0].diagnostics, eager_reason=self._eager_reason)
+        state = agreed_worker_state(await self.command(BackendCommand.DIAGNOSTICS))
+        return replace(state.diagnostics, eager_reason=self._eager_reason)
 
     async def trace_snapshots(self) -> tuple[TraceSnapshot, ...]:
         """Return every worker's trace in rank order."""
-        return tuple(decode_boundary(reply, TraceSnapshot) for reply in await self.command(BackendCommand.TRACE))
+        return decode_traces(await self.command(BackendCommand.TRACE))
 
     async def trace_snapshot(self) -> TraceSnapshot:
         return (await self.trace_snapshots())[0]

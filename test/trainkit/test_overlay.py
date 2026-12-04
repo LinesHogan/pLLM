@@ -15,7 +15,6 @@ from pllm_trainkit import (
     CustomOverlay,
     DenseDelta,
     LowRankAdapter,
-    OverlayContext,
     ProjectionOverlay,
     ResidualWrapper,
     attach_overlay,
@@ -75,7 +74,7 @@ def test_custom_binding_and_restore() -> None:
         y = x @ weight.T
         return custom_add(y if bias is None else y + bias, state["fast"])
 
-    context = OverlayContext(CustomOverlay(custom), {"fast": fast})
+    context = CustomOverlay(custom, {"fast": fast})
     x = torch.randn(2, 3)
     with pytest.raises(RuntimeError, match="deliberate"):
         with attach_overlay(model, context, predicate=lambda name, layer: name == "0"):
@@ -166,7 +165,7 @@ def test_module_overlay_owns_parameters_but_fast_state_is_external() -> None:
 
     projection = Projection()
     fast = nn.Parameter(torch.ones(1))
-    wrapper = ProjectionOverlay(nn.Linear(2, 1, bias=False), OverlayContext(CustomOverlay(projection), {"fast": fast}))
+    wrapper = ProjectionOverlay(nn.Linear(2, 1, bias=False), CustomOverlay(projection, {"fast": fast}))
     assert dict(wrapper.named_parameters())["custom_projection.scale"] is projection.scale
     assert set(wrapper.state_dict()) == {"base.weight", "custom_projection.scale"}
     wrapper.eval()
@@ -233,7 +232,7 @@ def test_custom_projection_forward_and_gradients(operator) -> None:
     base = nn.Linear(2, 2, bias=False)
     x = torch.tensor([[1.0, -3.0], [2.0, 4.0]], requires_grad=True)
     offset = torch.ones(1, 2)
-    wrapper = ProjectionOverlay(base, OverlayContext(CustomOverlay(operator), {"offset": offset}))
+    wrapper = ProjectionOverlay(base, CustomOverlay(operator, {"offset": offset}))
     y = wrapper(x)
     torch.testing.assert_close(y, 2 * F.linear(x, base.weight) + offset)
     gradient = torch.tensor([[1.0, 2.0], [-3.0, 4.0]])
@@ -243,5 +242,5 @@ def test_custom_projection_forward_and_gradients(operator) -> None:
 
     if operator is ScaledLinear:
         offset.requires_grad_()
-        with pytest.raises(ValueError, match="OverlayContext.state"):
+        with pytest.raises(ValueError, match="CustomOverlay.state"):
             wrapper(x)

@@ -119,8 +119,8 @@ The update is `scale * (x @ a.T) @ b.T`. Each matrix can independently take a
 leading batch dimension. In that case the same formula applies within each example.
 
 `CustomOverlay(fn)` accepts a callable, module, custom
-op, or autograd Function subclass. `OverlayContext(policy, state)` binds a copied
-mapping without copying or detaching its tensors. Fast weights remain
+op, or autograd Function subclass. `CustomOverlay(fn, state)` copies the state mapping
+and preserves its tensors and their gradients. Fast weights remain
 caller-owned. A module callback registers its parameters and buffers on the wrapper.
 `attach_overlay` selects linear paths and restores them on exit.
 Keep attachment active through backward when replay performs model lookups.

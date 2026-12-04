@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import TracebackType
 from typing import TYPE_CHECKING, ClassVar, Literal, NoReturn, Protocol, Self
 
@@ -61,6 +61,7 @@ from pllm.execution.torch_private import MemoryUsage
 from pllm.execution.trace import ExecutionTrace, TraceEvent, TraceEventKind
 
 if TYPE_CHECKING:
+    from pllm.execution.custom_forward import CustomForwardPrimitive, CustomForwardTask
     from pllm.execution.step_input import StepInput
     from pllm.execution.tensor_program import FunctionMath, TensorBatch
 
@@ -361,6 +362,7 @@ class MathBinding:
     tasks: tuple[TaskGraphImplementation, ...]
     feeds: tuple[FeedBinding, ...] = ()
     on_export: Callable[[TraceEvent], None] | None = None
+    custom_forward: CustomForwardTask | None = None
 
     def local_resources(self, plan: PlanBundle) -> tuple[str, ...]:
         """States this process owns; a fed resource is borrowed from its producer."""
@@ -380,6 +382,7 @@ class MathBinding:
             sampler_anchor_id,
             feeds=self.feeds,
             on_export=self.on_export,
+            custom_forward=self.custom_forward,
         )
         return execution
 
@@ -505,8 +508,10 @@ class StateExecution:
         *,
         feeds: tuple[FeedBinding, ...] = (),
         on_export: Callable[[TraceEvent], None] | None = None,
+        custom_forward: CustomForwardTask | None = None,
     ) -> None:
         self.arena, self.directory, self.math = arena, directory, math
+        self._custom_forward = custom_forward
         self.sampler_anchor_id = sampler_anchor_id
         self._anchors: dict[str, int] = {anchor.symbol: anchor.ordinal for anchor in arena.plan.timeline.anchors}
         self.trace = ExecutionTrace(arena.plan.schedule, on_export=on_export)
@@ -517,9 +522,9 @@ class StateExecution:
         assert len(bindings) == len(implementations)
         assert set(bindings) == {task.implementation_id for task in self.plan.tasks}
         # Rust numbers tasks densely, so position i holds the implementation of task i.
-        self._implementations = tuple(
+        self._implementations = [
             bindings[task.implementation_id] for task in sorted(self.plan.tasks, key=lambda task: task.task_id)
-        )
+        ]
         graph = arena.plan.semantic_graph
         self._batch_tasks: dict[str, tuple[PhysicalTask, ...]] = {}
         for schema in HOST_BATCH_SCHEMAS:
@@ -640,13 +645,21 @@ class StateExecution:
         for value in values:
             context.results.pop(self._values[value], None)
 
-    def implementation(self, identity: ImplementationId) -> TaskGraphImplementation:
-        return next(item for item in self._implementations if item.implementation_id == identity)
+    @property
+    def custom_forward(self) -> CustomForwardTask:
+        if self._custom_forward is None:
+            raise ValueError("a custom forward needs its native task binding")
+        return self._custom_forward
 
-    def rebind_implementation(self, implementation: TaskGraphImplementation) -> None:
-        """Install a locally verified lowering while no original invocation is active."""
-        original = self.implementation(implementation.implementation_id)
-        self._implementations = tuple(implementation if item is original else item for item in self._implementations)
+    def bind_custom_forward(self, primitive: CustomForwardPrimitive) -> CustomForwardTask:
+        binding = replace(self.custom_forward, primitive=primitive)
+        task_id = self.arena.plan.scheduled(binding.task.symbol).task_id
+        task = self._implementations[task_id]
+        self._implementations[task_id] = (
+            replace(task, original=binding) if isinstance(task, ConditionalProducerTask) else binding
+        )
+        self._custom_forward = binding
+        return binding
 
     @property
     def device(self) -> torch.device:

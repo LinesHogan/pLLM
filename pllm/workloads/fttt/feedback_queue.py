@@ -19,8 +19,8 @@ from pllm.host import (
 from pllm.workloads.fttt.judge import FTTTJudge
 from pllm.workloads.fttt.types import (
     FTTTConfig,
+    FTTTEntry,
     FTTTFeedbackRecord,
-    FTTTLifecycleTransition,
     FTTTQueuedFeedback,
     FTTTRequestLifecycle,
 )
@@ -72,12 +72,7 @@ class FTTTFeedbackQueue:
         return self._lifecycles.get((group_id, prompt_index), FTTTRequestLifecycle())
 
     def enqueue(self, batch: CompletionInput) -> bool:
-        outcomes: list[RewardOutcome] = []
-        retry_controls: list[RetryControl] = []
-        barriers: list[UpdateBarrier] = []
-        records: list[FTTTFeedbackRecord] = []
-        transitions: list[FTTTLifecycleTransition] = []
-        selected_rows: list[int] = []
+        entries: list[FTTTEntry] = []
         available = self._config.max_queue_size - self._queued_feedback
         projected_lifecycles = dict(self._projected_lifecycles)
         dropped_feedback = self._dropped_feedback
@@ -93,12 +88,12 @@ class FTTTFeedbackQueue:
                 judged.label,
                 judged.skip_reason or (ControlReason.CORRECT_OUTPUT.value if judged.is_correct else ""),
             )
-            outcomes.append(outcome)
             key = (completion.group_id, completion.identity.prompt_index)
             previous = projected_lifecycles.get(
                 key,
                 self._lifecycles.get(key, FTTTRequestLifecycle()),
             )
+            record = None
             if judged.is_correct:
                 decision = _LifecycleDecision(
                     False,
@@ -106,7 +101,6 @@ class FTTTFeedbackQueue:
                     RetryAction.ACCEPT,
                     ControlReason.CORRECT_OUTPUT,
                 )
-                trained = False
             else:
                 record = FTTTFeedbackRecord(
                     completion,
@@ -115,81 +109,54 @@ class FTTTFeedbackQueue:
                     judged.reward,
                 )
                 decision = self._decision(record, previous)
-                trained = decision.adaptable and len(records) < available
-                if trained:
-                    records.append(record)
-                    selected_rows.append(row)
-                elif decision.adaptable:
-                    dropped_feedback += 1
-                    decision = _LifecycleDecision(
-                        False,
-                        previous,
-                        RetryAction.STOP,
-                        ControlReason.FEEDBACK_QUEUE_FULL,
-                    )
-            transitions.append(
-                FTTTLifecycleTransition(
-                    key,
-                    decision.next_state,
-                    trained,
-                )
-            )
+                if decision.adaptable and available:
+                    available -= 1
+                else:
+                    record = None
+                    if decision.adaptable:
+                        dropped_feedback += 1
+                        decision = _LifecycleDecision(
+                            False, previous, RetryAction.STOP, ControlReason.FEEDBACK_QUEUE_FULL
+                        )
+            trained = record is not None
             projected_lifecycles[key] = decision.next_state
-            retry_controls.append(
-                RetryControl(
-                    completion,
-                    decision.action,
-                    decision.reason,
-                    trained and decision.action is RetryAction.RETRY,
-                )
+            control = RetryControl(
+                completion, decision.action, decision.reason, trained and decision.action is RetryAction.RETRY
             )
-            barriers.append(
-                UpdateBarrier(
-                    "fttt:"
-                    + completion.group_id
-                    + ":"
-                    + str(completion.identity.prompt_index)
-                    + ":"
-                    + str(completion.identity.sample_index),
-                    completion.group_id,
-                    BarrierState.READY if trained else BarrierState.BLOCKED,
-                    (completion.identity.request_id,),
-                    int(trained),
-                    decision.reason,
-                )
+            identity = completion.identity
+            barrier = UpdateBarrier(
+                f"fttt:{completion.group_id}:{identity.prompt_index}:{identity.sample_index}",
+                completion.group_id,
+                BarrierState.READY if trained else BarrierState.BLOCKED,
+                (identity.request_id,),
+                int(trained),
+                decision.reason,
             )
-        self._queue.append(
-            FTTTQueuedFeedback(
-                batch,
-                tuple(selected_rows),
-                tuple(outcomes),
-                tuple(retry_controls),
-                tuple(barriers),
-                tuple(records),
-                tuple(transitions),
-            )
-        )
+            entries.append(FTTTEntry(row, outcome, control, barrier, decision.next_state, record))
+        queued = FTTTQueuedFeedback(batch, tuple(entries))
+        self._queue.append(queued)
         self._projected_lifecycles = projected_lifecycles
         self._dropped_feedback = dropped_feedback
-        self._queued_feedback += len(records)
-        return bool(records)
+        count = len(queued.trained)
+        self._queued_feedback += count
+        return count > 0
 
     def begin(self) -> FTTTQueuedFeedback | None:
         """Take the oldest queued feedback for an edit step; None when the queue is empty."""
         if not self._queue:
             return None
         queued = self._queue.popleft()
-        self._queued_feedback -= len(queued.feedback_records)
+        self._queued_feedback -= len(queued.trained)
         return queued
 
     def commit(self, queued: FTTTQueuedFeedback, version: int) -> None:
         """Apply each completion's retry decision with the edit version its step published."""
         committed = dict(self._lifecycles)
-        for transition in queued.transitions:
-            current = committed.get(transition.key, FTTTRequestLifecycle())
-            committed[transition.key] = replace(
-                transition.next,
-                adapter_version=version if transition.trained else current.adapter_version,
+        for entry in queued.entries:
+            current = committed.get(entry.key, FTTTRequestLifecycle())
+            committed[entry.key] = replace(
+                entry.next_lifecycle,
+                adapter_version=version if entry.record is not None else current.adapter_version,
             )
         projected = self._projected_lifecycles if self._queue else dict(committed)
         self._lifecycles = committed
