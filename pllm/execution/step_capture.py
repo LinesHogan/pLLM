@@ -89,12 +89,10 @@ class StepCapture:
         if self.graph is None or self.key != key:
             # Release the old CUDA graph pool before recapture. Keep resident_bytes at zero until both
             # capture and refill succeed so the metadata describes a replayable graph.
-            self.graph = None
-            self.key = ()
-            self.resident_bytes = 0
-            graph, resident = self._capture(body, table, destinations, buffers)
+            self.graph, self.key, self.resident_bytes = None, (), 0
+            graph, resident_bytes = self._capture(body, table, destinations, buffers)
             refill()
-            self.graph, self.resident_bytes, self.key = graph, resident, key
+            self.graph, self.key, self.resident_bytes = graph, key, resident_bytes
         assert self.graph is not None
         self.graph.replay()
 
@@ -114,7 +112,11 @@ class StepCapture:
         # Inactive destinations make warmup and capture read-only with respect to the arena.
         destinations.fill_(-1)
         graph, _, pool = capture_graph(table.device, body)
-        # Maximum-shape tracing funds capture at build, so exceeding it is a framework bug.
-        resident = sum(value.untyped_storage().nbytes() for value in (table, *buffers)) + pool
-        assert resident <= self.budget.resident_bytes, (resident, self.budget.resident_bytes)
-        return graph, resident
+        resident_bytes = sum(value.untyped_storage().nbytes() for value in (table, *buffers)) + pool
+        if resident_bytes > self.budget.resident_bytes:
+            raise ValueError(
+                f"CUDA graph capture uses {resident_bytes} resident bytes, exceeding the budget of "
+                f"{self.budget.resident_bytes} bytes. Raise ExecutionOptions.cuda_graph_pool_budget_bytes "
+                "or check scratch allocations in opaque custom ops"
+            )
+        return graph, resident_bytes

@@ -13,7 +13,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from pllm.contracts.hidden_locator import HiddenPhase
 from pllm.contracts.parameter_overlay import ParameterOverlayFieldBinding, ParameterOverlayOperator
 from pllm.contracts.tensor_layout import TensorDType
-from pllm.execution.method_dependencies import callable_fingerprint, check_dependencies
+from pllm.execution.method_dependencies import check_dependencies, operator_structure
 from pllm.execution.torch_private import (
     CustomOpDef,
     CustomOpTrace,
@@ -47,13 +47,7 @@ def is_static_instance(
 
 def custom_operator_id(function: Callable[..., torch.Tensor]) -> str:
     """Stable identifier for a custom projection operator callable, folded into graph cache keys."""
-    if isinstance(function, CustomOpDef):
-        op = custom_op(function)
-        assert op is not None
-        payload = f"custom_op:{op.name}:{op.schema}"
-    else:
-        payload = callable_fingerprint(function)
-    return sha256(payload.encode("utf-8")).hexdigest()[:24]
+    return sha256(repr(operator_structure(function)).encode("utf-8")).hexdigest()[:24]
 
 
 def validate_custom_projection_operator(

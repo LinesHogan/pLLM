@@ -95,21 +95,20 @@ def test_overbudget_graph_requires_new_capture_on_retry(monkeypatch):
     monkeypatch.setattr(custom_forward, "capture_graph", capture)
     for _ in range(2):
         with pytest.raises(ValueError, match="11 bytes"):
-            owner._stage_wave((0,), (True, (), False))
+            owner._stage_wave((0,), (True, (), False, False), None)
         assert not owner.captures
     assert capture.call_count == 2
 
 
 def test_feed_workload_propagates_probe_failure(monkeypatch):
     import pllm.testing_gpu as checks
+    from pllm.workloads.video import VideoWorkload
 
     monkeypatch.setattr(checks, "explain", Mock())
     monkeypatch.setattr(pllm, "make_llm", lambda *args, **kwargs: nullcontext(None))
     monkeypatch.setattr(checks, "check_probe", Mock(side_effect=ContractError(("probe mismatch",))))
-    workload = Mock()
-    workload.backend_requirements.return_value = SimpleNamespace(sample_limit=None, feeds=True)
     with pytest.raises(ContractError, match="probe mismatch"):
-        checks._workload_checks(workload, pllm.ModelConfig("unused"))
+        checks._workload_checks(VideoWorkload(), pllm.ModelConfig("unused"))
 
 
 @pytest.mark.parametrize("fail", (True, False))

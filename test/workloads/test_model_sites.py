@@ -14,6 +14,7 @@ from pllm.backends.vllm.architecture import sublayer_norms
 from pllm.backends.vllm.model_sites import ModelSites
 from pllm.contracts.packed_rows import label_rows
 from pllm.execution.step_input import StepInput
+from pllm.execution.workload_lowering import reserve_resources
 
 pytest.importorskip("vllm")
 WIDTH, LAYERS = 8, 3
@@ -77,6 +78,38 @@ class FastWeightMemory(pllm.Workload):
         k = torch.nn.functional.normalize(x, dim=-1)
         read = k @ M.T
         return x + y + 0.5 * read, M - self.lr / len(x) * (read - y).T @ k
+
+
+class RetainedInputs(pllm.Workload):
+    bias = pllm.RequestState({"b": (WIDTH,)}, dtype=torch.float32)
+    scale = pllm.InstanceState({"s": ()}, dtype=torch.float64)
+
+    @pllm.custom_residual(site="mlp", layers=(1, 2))
+    def apply(self, x, y, earlier=pllm.residual(0), b=pllm.parameter("bias", "b"), s=pllm.parameter("scale", "s")):
+        return x + y + earlier * s + b
+
+
+@pytest.mark.parametrize("workload", [RetainedInputs(), FastWeightMemory()])
+def test_planned_site_buffers_match_runtime_storage(workload) -> None:
+    from pllm.backends.vllm.architecture import sublayer_norms
+    from pllm.backends.vllm.model_sites import ModelSites
+
+    requests, rows = 3, 11
+    facts = testing.backend_facts(WIDTH, layer_count=LAYERS, dtype=torch.float64, max_lineages=requests, max_rows=rows)
+    declaration = workload.build(facts)
+    timeline = reserve_resources(declaration, facts, pllm.ExecutionOptions())
+    execution = testing.compile_execution(workload, facts)
+    model = SimpleNamespace(model=Body())
+    decoder = SimpleNamespace(model=model, norms=tuple(norm.forward for norm in sublayer_norms(model)))
+    sites = ModelSites(decoder, execution.math.model_sites, None, None, rows, requests, execution.arena)
+    try:
+        buffers = (sites._requests_of, sites.wave_inverse, *sites.state_values.values(), *sites.earlier_values.values())
+        for schedule in sites._memories.values():
+            buffers += (schedule.table, schedule.rows)
+        resident = declaration.template_bytes + sum(value.nbytes for value in buffers)
+        assert timeline.reserved_bytes == (resident,) * len(timeline.anchors)
+    finally:
+        sites.close()
 
 
 def oracle(body: Body, workload: FastWeightMemory, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
