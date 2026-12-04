@@ -15,7 +15,7 @@ from pllm.backends.vllm.model_sites import ModelSites
 from pllm.backends.vllm.parameter_overlay import ProjectionHook
 from pllm.backends.vllm.session import VllmSession
 from pllm.contracts.hidden_locator import HiddenPhase
-from pllm.contracts.parameter_overlay import FieldView
+from pllm.contracts.parameter_overlay import FieldView, ParameterOverlayOperator, ProjectionDelta
 from pllm.contracts.semantic_graph import (
     MathContract,
     StateSelectionInputSource,
@@ -24,7 +24,8 @@ from pllm.contracts.semantic_graph import (
 )
 from pllm.contracts.tensor_layout import TensorDType
 from pllm.execution.declaration import Call, Dimensions, LayoutField, When
-from pllm.execution.method_inputs import Parameter
+from pllm.execution.method_effects import causal_training_port
+from pllm.execution.method_inputs import CausalModelInput, Parameter
 from pllm.execution.parameter_projection import custom_operator_id
 from pllm.execution.ptts.request_state import RequestStateSelection, ResourceSelection
 from pllm.execution.row_task_binding import declare_parameters
@@ -158,9 +159,10 @@ def test_training_reads_physical_field_and_preserves_packed_precision():
         optimizer=AdamWConfig(0.1),
         carry=(LayoutField("aux", (1,)),),
     )
-    assert (state.fields[0].dtype, state.fields[0].alignment) == (TensorDType.FLOAT64, 64)
+    assert state.fields is binding.logical_states["s"].fields
+    assert (state.fields[0].dtype, state.fields[0].alignment_bytes) == (TensorDType.FLOAT64, 64)
     context = SimpleNamespace(parameter=Mock(), binding=binding, states={"s": state})
-    aux = Parameter("s", "aux").training_port(context, "")
+    aux = causal_training_port(Parameter("s", "aux"), context, "")
     view = binding.field_views["s", "aux"]
     root = (
         torch.tensor([3.0, 4.0]),
@@ -176,6 +178,13 @@ def test_training_reads_physical_field_and_preserves_packed_precision():
     output = loss(None, SimpleNamespace(roots=(root,)))
     assert output.loss.item() == 63
     torch.testing.assert_close(output.gradients[0], torch.tensor([9.0, 9.0]))
+
+
+def test_causal_model_rejects_custom_projection_before_binding():
+    adapter = ProjectionDelta("s", (), operator=ParameterOverlayOperator.CUSTOM, custom_operator=torch.mul)
+    context = SimpleNamespace(adapters={"adapter": adapter})
+    with pytest.raises(ValueError, match=r"causal_model\('adapter'\).*custom projection operators"):
+        causal_training_port(CausalModelInput("adapter"), context, "")
 
 
 def test_shared_dag_edges_are_traversed_once():

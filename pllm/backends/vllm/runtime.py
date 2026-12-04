@@ -76,6 +76,7 @@ from pllm.execution.torch_private import (
 from pllm.execution.trace import TraceSelection, TraceSnapshot
 
 if TYPE_CHECKING:
+    from pllm.execution.workload_lowering import WorkloadContext
     from pllm.workload import Workload
 
 _logger = logging.getLogger(__name__)
@@ -808,8 +809,9 @@ def create_vllm_llm(
     config: ModelConfig,
     *,
     definition: str | None = None,
+    context: WorkloadContext,
+    requirements: BackendRequirements,
 ) -> VllmLlm:
-    requirements = workload.backend_requirements()
     eager_reason, engine_options, environment = workload_engine_setup(config, requirements)
     llm, hooks = vllm_engine(config, engine_options, environment, cuda_graphs=not eager_reason)
 
@@ -833,7 +835,7 @@ def create_vllm_llm(
             installed = agreed_install_result(replies)
         else:
             installed = runner.install_workload(
-                workload, probe_backend(requirements, runner), config.execution, config.generated_kv
+                workload, probe_backend(requirements, runner), config.execution, config.generated_kv, context=context
             )
         handle = VllmLlm(
             llm,

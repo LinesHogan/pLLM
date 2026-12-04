@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from math import prod
@@ -192,6 +192,17 @@ class ProjectionDelta:
             return replace(self, targets=targets, route=replace(self.route, over=over))
         return replace(self, targets=expand_targets(self.targets, layers))
 
+    def target_field_name(
+        self, key: str, index: int, *, layer_bank: bool, leaders: Mapping[tuple[str, int], int]
+    ) -> str:
+        target = self.targets[index]
+        if self.route is not None:
+            if not layer_bank:
+                return f"{key}_{self.target_names.index(target.name)}"
+            if len(self.target_names) == 1:
+                return f"{key}_{target.layer}"
+        return f"{key}_{leaders.get((key, index), index)}"
+
     def field_bindings(
         self,
         view: Callable[[str], FieldView],
@@ -203,43 +214,15 @@ class ProjectionDelta:
         operator_id: str = "",
     ) -> tuple[ParameterOverlayFieldBinding, ...]:
         """One binding per target; `view` finds each applied field's copy for target i, named `{field}_{i}`."""
-        if self.route is not None and not layer_bank:
-            names = self.target_names
-            return tuple(
-                ParameterOverlayFieldBinding(
-                    target,
-                    self.operator,
-                    tuple(view(f"{key}_{names.index(target.name)}") for key in self.applied_fields),
-                    self.state,
-                    self.scale,
-                    reads_weight,
-                    reads_embedding,
-                    route=route,
-                    operator_id=operator_id,
-                )
-                for target in self.targets
-            )
-        if self.route is not None and layer_bank and len(self.target_names) == 1:
-            return tuple(
-                ParameterOverlayFieldBinding(
-                    target,
-                    self.operator,
-                    tuple(view(f"{key}_{target.layer}") for key in self.applied_fields),
-                    self.state,
-                    self.scale,
-                    reads_weight,
-                    reads_embedding,
-                    route=route,
-                    operator_id=operator_id,
-                )
-                for target in self.targets
-            )
         leaders = self.shared_leader_index()
         return tuple(
             ParameterOverlayFieldBinding(
                 target,
                 self.operator,
-                tuple(view(f"{key}_{leaders.get((key, i), i)}") for key in self.applied_fields),
+                tuple(
+                    view(self.target_field_name(key, i, layer_bank=layer_bank, leaders=leaders))
+                    for key in self.applied_fields
+                ),
                 self.state,
                 self.scale,
                 reads_weight,

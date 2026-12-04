@@ -16,7 +16,7 @@ from pllm.contracts.parameter_overlay import (
 )
 from pllm.contracts.tensor_layout import TensorDType, normalize_sparse_dim
 from pllm.execution.declaration import Dimensions, FieldShard, LayoutField
-from pllm.execution.parameter_projection import validate_custom_projection_operator
+from pllm.execution.parameter_projection import ProjectionOp, WeightSpecs
 
 
 @dataclass(frozen=True)
@@ -71,17 +71,20 @@ class TargetRows(Field):
         return Field((*self.shape, projection.target_size), self.dtype, self.sparse_dim, self.dense)
 
 
-def layout_field(
-    name: str, field: Field, dimensions: Callable[[Dimensions], tuple[int, int]], dtype: TensorDType
-) -> LayoutField:
+def _storage_hint(field: Field, shape: tuple[int, ...]) -> Literal["auto", "dense"] | int:
+    hint = field.storage_hint
+    return hint % len(shape) if isinstance(hint, int) else hint
+
+
+def layout_field(name: str, field: Field, dimensions: Dimensions, dtype: TensorDType) -> LayoutField:
     """Resolve a projection-sized field with the storage dtype chosen by authoring."""
+    shape = field.size(dimensions.hidden_size, dimensions.hidden_size)
     return LayoutField(
         name,
-        lambda model: field.size(*dimensions(model)),
+        shape,
         dtype,
         8 if dtype is TensorDType.INT64 else 16,
-        sparse_dim=field.sparse_dim,
-        dense=field.dense,
+        storage_hint=_storage_hint(field, shape),
     )
 
 
@@ -90,17 +93,13 @@ def overlay_fields(
     effect: ProjectionDelta,
     dimensions: Dimensions,
     dtype: Callable[[str, Field], TensorDType],
+    *,
+    layer_bank: bool = False,
 ) -> tuple[LayoutField, ...]:
     """One copy of the fields per overlay target, laid out target by target and shaped by that target."""
     applied = effect.applied_fields
-    custom = effect.operator is ParameterOverlayOperator.CUSTOM
-    expected_arity = (
-        len(applied)
-        if custom and len(applied) >= 1
-        else 2
-        if effect.operator is ParameterOverlayOperator.LOW_RANK_ADD
-        else 1
-    )
+    op = ProjectionOp.resolve(effect.operator, effect.custom_operator)
+    expected_arity = op.arity(len(applied))
     if (
         not effect.targets
         or tuple(sorted(set(effect.targets))) != effect.targets
@@ -109,65 +108,46 @@ def overlay_fields(
         or len(set(applied)) != expected_arity
         or any(key not in fields for key in applied)
         or not isfinite(effect.scale)
-        or (custom and effect.custom_operator is None)
     ):
         raise ValueError("an adapter needs sorted unique targets, the fields its operator applies and a finite scale")
     projections = dimensions.projections(effect.targets)
     leaders = _validate_shared_fields(effect, fields, projections)
-    validated_custom: set[tuple[int, int, tuple[tuple[tuple[int, ...], TensorDType], ...]]] = set()
+    if dimensions.tensor_parallel_size > 1 and not op.supports_tp:
+        raise ValueError(
+            "per_head adapters need tensor_parallel_size=1; use dense or low_rank deltas under TP"
+            if op.kind is ParameterOverlayOperator.HEAD_ADD
+            else "custom projection operators need tensor_parallel_size=1; use dense or low_rank deltas under TP"
+        )
+    validated: set[tuple[int, int, WeightSpecs]] = set()
+    result: list[LayoutField] = []
     for index, projection in enumerate(projections):
-        target_dtypes = {
-            key: dtype(f"{key}_{leaders.get((key, index), index)}", value) for key, value in fields.items()
-        }
-        if custom:
-            assert effect.custom_operator is not None
-            inputs, outputs = projection.global_shape
-            weight_specs = tuple((fields[key].size(inputs, outputs), target_dtypes[key]) for key in applied)
-            sig = (inputs, outputs, weight_specs)
-            if sig not in validated_custom:
-                validate_custom_projection_operator(
-                    effect.custom_operator,
-                    inputs,
-                    outputs,
-                    dimensions.dtype,
-                    weight_specs,
-                    f"{projection.target.name} of layer {projection.target.layer}",
-                )
-                validated_custom.add(sig)
-        else:
-            _check_target_fields(
-                effect,
-                fields,
-                f"{projection.target.name} of layer {projection.target.layer}",
+        target_fields: dict[str, LayoutField] = {}
+        for key, field in fields.items():
+            name = effect.target_field_name(key, index, layer_bank=layer_bank, leaders=leaders)
+            resolved = overlay_field(name, field, projection, dimensions.tensor_parallel_size, dtype(name, field))
+            target_fields[key] = resolved
+            if (key, index) not in leaders:
+                result.append(resolved)
+        weights = tuple(target_fields[key] for key in applied)
+        global_specs = tuple((f.shape if f.shard is None else f.shard.shape, f.dtype) for f in weights)
+        signature = (*projection.global_shape, global_specs)
+        if signature not in validated:
+            op.validate_target(
                 *projection.global_shape,
                 dimensions.dtype,
-                target_dtypes,
+                global_specs,
+                f"{projection.target.name} of layer {projection.target.layer}",
             )
-    if dimensions.tensor_parallel_size > 1:
-        if effect.operator is ParameterOverlayOperator.HEAD_ADD:
-            raise ValueError("per_head adapters need tensor_parallel_size=1; use dense or low_rank deltas under TP")
-        if custom:
-            raise ValueError(
-                "custom projection operators need tensor_parallel_size=1; use dense or low_rank deltas under TP"
-            )
-        for projection in projections:
-            _check_target_fields(
-                effect,
-                fields,
-                "rank-local projection",
+            validated.add(signature)
+        if dimensions.tensor_parallel_size > 1:
+            op.validate_target(
                 projection.input_size,
                 projection.output_size,
                 dimensions.dtype,
-                {key: dtype(key, value) for key, value in fields.items()},
+                tuple((f.shape, f.dtype) for f in weights),
+                "rank-local projection",
             )
-    return tuple(
-        overlay_field(
-            f"{key}_{index}", field, projection, dimensions.tensor_parallel_size, dtype(f"{key}_{index}", field)
-        )
-        for index, projection in enumerate(projections)
-        for key, field in fields.items()
-        if (key, index) not in leaders
-    )
+    return tuple(result)
 
 
 def _validate_shared_fields(
@@ -180,42 +160,28 @@ def _validate_shared_fields(
         return {}
     if effect.route is not None:
         raise ValueError("Adapter(share=...) cannot be combined with LayerRoute.adapter")
-    target_index = {projection.target: i for i, projection in enumerate(projections)}
-    leaders: dict[tuple[str, int], int] = {}
+    by_target = {projection.target: projection for projection in projections}
     for field_name, groups in effect.share:
         if field_name not in fields:
             raise ValueError(f"Adapter(share=...): {field_name!r} is not a field of state {effect.state!r}")
         for group in groups:
             leader_layer = group[0]
             for follower_layer in group[1:]:
-                for i, projection in enumerate(projections):
+                for projection in projections:
                     if projection.target.layer != follower_layer:
                         continue
                     leader_target = replace(projection.target, layer=leader_layer)
-                    if leader_target not in target_index:
+                    if (leader_proj := by_target.get(leader_target)) is None:
                         raise ValueError(
                             f"Adapter(share[{field_name!r}]): follower target {projection.target} has no matching "
                             f"leader target {leader_target} in Adapter.targets"
                         )
-                    leader_idx = target_index[leader_target]
-                    leader_proj = projections[leader_idx]
-                    if (
-                        projection.input_size,
-                        projection.output_size,
-                        projection.input_partitions,
-                        projection.output_partitions,
-                    ) != (
-                        leader_proj.input_size,
-                        leader_proj.output_size,
-                        leader_proj.input_partitions,
-                        leader_proj.output_partitions,
-                    ):
+                    if replace(projection, target=leader_target) != leader_proj:
                         raise ValueError(
                             f"Adapter(share[{field_name!r}]): {projection.target} and {leader_target} have different "
                             "projection shapes and cannot share a field"
                         )
-                    leaders[field_name, i] = leader_idx
-    return leaders
+    return effect.shared_leader_index()
 
 
 def routed_overlay_fields(
@@ -243,24 +209,7 @@ def routed_overlay_fields(
                 f"LayerRoute.adapter: {name} does not have identical shapes across over={effect.route.over}"
             )
     if layer_bank:
-        if len(effect.target_names) == 1:
-
-            def bank_dtype(key_arg: str, value: Field) -> TensorDType:
-                if key_arg in fields:
-                    return dtype(f"{key_arg}_{projections[0].target.layer}", value)
-                head, _, tail = key_arg.rpartition("_")
-                return dtype(f"{head}_{projections[int(tail)].target.layer}", value)
-
-            validated = overlay_fields(fields, effect, dimensions, bank_dtype)
-            return tuple(
-                replace(item, name=f"{key}_{projection.target.layer}")
-                for item, (projection, key) in zip(
-                    validated,
-                    ((projection, key) for projection in projections for key in fields),
-                    strict=True,
-                )
-            )
-        return overlay_fields(fields, effect, dimensions, dtype)
+        return overlay_fields(fields, effect, dimensions, dtype, layer_bank=True)
     # Single-slot O(1) mode: allocate one set of parameter fields per target projection name (using the first layer).
     representatives = replace(effect, targets=tuple(by_name[name][0].target for name in effect.target_names))
     return overlay_fields(fields, representatives, dimensions, dtype)
@@ -270,50 +219,11 @@ def overlay_field(name: str, field: Field, projection: ProjectionShape, size: in
     """Partition the projection's feature axis; constant-sized fields remain replicated."""
     field = field.at_projection(projection)
     shape = field.size(*projection.global_shape)
-    local = field.size(projection.input_size, projection.output_size)
+    local = shape if projection.partitions == 1 else field.size(projection.input_size, projection.output_size)
     axes = tuple(i for i, (whole, part) in enumerate(zip(shape, local, strict=True)) if whole != part)
     shard = None
     if axes:
         if len(axes) != 1 or shape[axes[0]] != local[axes[0]] * projection.partitions:
             raise ValueError(f"{name}: TP fields must partition one feature axis evenly; use tensor_parallel_size=1")
         shard = FieldShard(shape, axes[0], size // projection.partitions)
-    return LayoutField(
-        name, local, dtype, 8 if dtype is TensorDType.INT64 else 16, shard, field.sparse_dim, field.dense
-    )
-
-
-def _check_target_fields(
-    effect: ProjectionDelta,
-    fields: Mapping[str, Field],
-    projection: str,
-    inputs: int,
-    outputs: int,
-    model: TensorDType,
-    dtypes: Mapping[str, TensorDType],
-) -> None:
-    """Reject the fields one target projection cannot read, naming the field to fix."""
-    keys = effect.applied_fields
-    shapes = tuple(fields[key].size(inputs, outputs) for key in keys)
-    match effect.operator:
-        case ParameterOverlayOperator.DENSE_ADD:
-            rule, valid = "(outputs, inputs)", shapes == ((outputs, inputs),)
-        case ParameterOverlayOperator.LOW_RANK_ADD:
-            rank = shapes[0][0] if shapes[0] else 0
-            rule, valid = "(rank, inputs) and (outputs, rank)", rank > 0 and shapes == ((rank, inputs), (outputs, rank))
-        case ParameterOverlayOperator.HEAD_ADD:
-            (shape,) = shapes
-            rule = "(heads, width, width) with heads * width == inputs == outputs"
-            valid = (
-                len(shape) == 3 and shape[0] > 0 and shape[1] == shape[2] and shape[0] * shape[1] == inputs == outputs
-            )
-        case ParameterOverlayOperator.CUSTOM:
-            return
-    if not valid:
-        raise ValueError(
-            f"fields {keys} must be shaped {rule} for the {projection} (in_features={inputs}, out_features={outputs}); "
-            f"got {shapes}"
-        )
-    allowed = (model, TensorDType.FLOAT32, TensorDType.FLOAT64)
-    for key in keys:
-        if dtypes[key] not in allowed:
-            raise ValueError(f"field {key!r} must hold one of {allowed} for {effect.operator}; set dtype=torch.float32")
+    return LayoutField(name, local, dtype, 8 if dtype is TensorDType.INT64 else 16, shard, _storage_hint(field, local))

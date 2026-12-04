@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
 from inspect import Parameter as SignatureParameter, signature
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
 import torch
 from torch.utils._pytree import tree_leaves
@@ -19,9 +19,8 @@ from pllm.contracts.semantic_graph import (
     StateScope,
 )
 from pllm.contracts.tensor_layout import TensorDType
-from pllm.execution.binding_base import Field, layout_field
 from pllm.execution.compile_facts import BackendRequirements
-from pllm.execution.declaration import LayoutField, Shape, When
+from pllm.execution.declaration import LayoutField, When
 from pllm.execution.effect_base import Effect, initialize_author_fields
 from pllm.execution.method_inputs import (
     CurrentResidual,
@@ -223,11 +222,20 @@ class CustomResidual(Effect):
     phase: ClassVar[When | None] = When.IN_FORWARD
     model_effect: ClassVar[bool] = True
 
+    def qualify(self, qualify: Callable[[str], str]) -> Self:
+        return replace(self, state=qualify(self.state), read=qualify(self.read))
+
+    @property
+    def in_forward_state(self) -> str:
+        return self.state
+
     def accumulates(self, operation: Operation, field: str) -> bool:
         return bool(self.state)
 
     def requirements(self) -> BackendRequirements:
-        return BackendRequirements(custom_residual=True, stateful_residual=bool(self.state))
+        return BackendRequirements(
+            custom_residual=True, stateful_residual=bool(self.state), custom_value_site=self.site == "value"
+        )
 
     @property
     def declared_first(self) -> bool:
@@ -337,26 +345,15 @@ class CustomResidual(Effect):
             )
         if self.state in context.states:
             raise ValueError("each carried RequestState needs one custom residual owner")
-        fields = tuple(
-            layout_field(
-                name,
-                shape,
-                lambda d: (d.hidden_size, d.hidden_size),
-                context.field_dtype(self.state, name, shape.dtype),
-            )
-            if isinstance(shape, Field)
-            else LayoutField(name, shape, context.field_dtype(self.state, name, definition.dtype), definition.alignment)
-            for name, shape in definition.fields.items()
-        )
+        fields = tuple(context.state_field(self.state, name, shape) for name, shape in definition.fields.items())
         initialize = definition.init.initializer(b, self.state, tuple(definition.fields))
         if self.chunk is not None:
             if self.chunk < 1:
                 raise ValueError("@pllm.custom_residual(chunk=) must be positive")
-            size = self.chunk
-            rows: Shape = lambda d: (max(1, size - 1), d.hidden_size)
+            rows = (max(1, self.chunk - 1), b.dimensions.hidden_size)
             fields += (
-                LayoutField("_pending_rows_x", rows, lambda d: d.dtype),
-                LayoutField("_pending_rows_y", rows, lambda d: d.dtype),
+                LayoutField("_pending_rows_x", rows, b.dimensions.dtype),
+                LayoutField("_pending_rows_y", rows, b.dimensions.dtype),
                 LayoutField("_pending_length", (), TensorDType.INT64),
             )
             if initialize is not None:

@@ -43,7 +43,6 @@ from pllm.execution.method_effects import (
     Gradient,
     OnLayer,
     TrainInForward,
-    Write,
 )
 from pllm.execution.method_inputs import (
     Attention,
@@ -53,7 +52,6 @@ from pllm.execution.method_inputs import (
     Result,
     StateIndex,
     StateVersion,
-    Value,
 )
 from pllm.execution.position_state import PositionState
 from pllm.execution.ptts.page_bundle import PageBundleArena
@@ -118,6 +116,7 @@ class Workload:
         options: ExecutionOptions,
         *,
         causal: CausalBinder | None = None,
+        context: WorkloadContext | None = None,
         prefix_caching: bool = False,
     ) -> tuple[BackendCompileFacts, TensorDeclaration]:
         """Build the declaration once and select captured tasks using the funded timeline."""
@@ -128,7 +127,7 @@ class Workload:
                     f"{path or type(component).__name__} requires publish_lag={required}; the engine uses publish_lag={options.publish_lag}; all components must use the engine-wide lag"
                 )
         facts = _apply_options(facts, options)
-        declaration = self.build(facts, causal=causal)
+        declaration = self.build(facts, causal=causal, context=context)
         if prefix_caching:
             BackendRequirements.from_model_reads(
                 declaration.graph,
@@ -172,74 +171,18 @@ class Workload:
         Tensor-parallel execution delivers exports only from the output rank (rank 0).
         """
 
-    def build(self, facts: BackendCompileFacts, *, causal: CausalBinder | None = None) -> TensorDeclaration:
+    def build(
+        self, facts: BackendCompileFacts, *, causal: CausalBinder | None = None, context: WorkloadContext | None = None
+    ) -> TensorDeclaration:
         """Build the graph and tensor tasks against the backend's model dimensions."""
         declaration = model_declaration(type(self).__qualname__, facts, causal)
-        lower_workload(read_workload(self), declaration, facts.timeline.capabilities)
+        lower_workload(read_workload(self) if context is None else context, declaration, facts.timeline.capabilities)
         finish_model_declaration(declaration, facts)
         return declaration
 
     def backend_requirements(self) -> BackendRequirements:
         """Read model dependencies from declarations and markers before dimensions or tensor readers exist."""
-        from pllm.execution.method_inputs import Batch
-
-        context = read_workload(self)
-        definitions = context.state_definitions
-        inputs: dict[str, tuple[InputMarker, ...]] = {}
-        trains_on_batch = False
-        for operation in context.operations:
-            if operation.effect.reads_taps:
-                with operation.context.declaring(operation.name):
-                    sources = operation.sources()
-                if any(isinstance(marker, Batch) for markers in sources.values() for marker in markers.values()):
-                    trains_on_batch = True
-                inputs.update((name, tuple(arguments.values())) for name, arguments in sources.items())
-        writers = {op.effect.state for op in context.operations if op.effect.training or isinstance(op.effect, Write)}
-        has_dynamic_parameter_targets = any(isinstance(op.effect, TrainInForward) for op in context.operations) or any(
-            delta.route is not None
-            or (state := definitions.get(delta.state)) is None
-            or state.scope.value != "instance"
-            or state.optimizer is not None
-            or isinstance(state.init, (Fed, Imported))
-            or delta.state in writers
-            for delta in context.adapters.values()
-        )
-        declared = BackendRequirements(
-            checkpoint_rename=tuple(
-                pair for shared in context.shared_layers.values() for pair in sorted(shared.checkpoint_rename.items())
-            ),
-            checkpoint_exclude=tuple(
-                name for shared in context.shared_layers.values() for name in shared.checkpoint_exclude
-            ),
-            shared_layer_groups=tuple(group for shared in context.shared_layers.values() for group in shared.groups),
-            has_dynamic_parameter_targets=has_dynamic_parameter_targets,
-            parameter_targets=tuple(
-                target for delta in context.adapters.values() if delta.route is None for target in delta.targets
-            ),
-            routed_targets=tuple(
-                (name, delta.route.over)
-                for delta in context.adapters.values()
-                if delta.route is not None
-                for name in delta.target_names
-            ),
-            activation_layers=tuple(
-                layer
-                for patch in context.activations.values()
-                for layer in (patch.route.over if patch.route is not None else patch.layers)
-            ),
-            position_states=context.position_states(),
-            custom_forward=bool(context.custom_forwards),
-            trains_on_batch=trains_on_batch,
-        )
-        return BackendRequirements.combine(
-            (
-                declared,
-                _model_site_requirements(context, inputs),
-                *(state.init.requirements(state) for state in definitions.values()),
-                *(operation.effect.requirements() for operation in context.operations),
-                *(source.requirements() for name in sorted(inputs) for source in inputs[name]),
-            )
-        )
+        return backend_requirements_of(read_workload(self))
 
     def bind_math(
         self,
@@ -321,14 +264,73 @@ class Workload:
         return bind_host_declaration(declaration, config, self._export_handler(declaration, declaration.graph))
 
 
+def backend_requirements_of(context: WorkloadContext) -> BackendRequirements:
+    """Collect backend dependencies from a reflected workload before lowering it."""
+    definitions = context.state_definitions
+    inputs: dict[str, tuple[InputMarker, ...]] = {}
+    for operation in context.operations:
+        if operation.effect.reads_taps:
+            with operation.context.declaring(operation.name):
+                sources = operation.sources()
+            inputs.update((name, tuple(arguments.values())) for name, arguments in sources.items())
+    writers = {state for op in context.operations if (state := op.effect.written_state)}
+    trains_in_forward = any(isinstance(op.effect, TrainInForward) for op in context.operations)
+    has_dynamic_parameter_targets = trains_in_forward or any(
+        delta.route is not None
+        or (state := definitions.get(delta.state)) is None
+        or state.scope.value != "instance"
+        or state.optimizer is not None
+        or isinstance(state.init, (Fed, Imported))
+        or delta.state in writers
+        for delta in context.adapters.values()
+    )
+    declared = BackendRequirements(
+        checkpoint_rename=tuple(
+            pair for shared in context.shared_layers.values() for pair in sorted(shared.checkpoint_rename.items())
+        ),
+        checkpoint_exclude=tuple(
+            name for shared in context.shared_layers.values() for name in shared.checkpoint_exclude
+        ),
+        shared_layer_groups=tuple(group for shared in context.shared_layers.values() for group in shared.groups),
+        has_dynamic_parameter_targets=has_dynamic_parameter_targets,
+        parameter_targets=tuple(
+            target for delta in context.adapters.values() if delta.route is None for target in delta.targets
+        ),
+        routed_targets=tuple(
+            (name, delta.route.over)
+            for delta in context.adapters.values()
+            if delta.route is not None
+            for name in delta.target_names
+        ),
+        activation_layers=tuple(
+            layer
+            for patch in context.activations.values()
+            for layer in (patch.route.over if patch.route is not None else patch.layers)
+        ),
+        position_states=context.position_states(),
+        custom_forward=bool(context.custom_forwards),
+    )
+    return BackendRequirements.combine(
+        (
+            declared,
+            _model_site_requirements(context, inputs, writers, trains_in_forward=trains_in_forward),
+            *(state.init.requirements(state) for state in definitions.values()),
+            *(operation.effect.requirements() for operation in context.operations),
+            *(source.requirements() for name in sorted(inputs) for source in inputs[name]),
+        )
+    )
+
+
 def _model_site_requirements(
-    context: WorkloadContext, inputs: Mapping[str, tuple[InputMarker, ...]]
+    context: WorkloadContext,
+    inputs: Mapping[str, tuple[InputMarker, ...]],
+    writers: set[str],
+    *,
+    trains_in_forward: bool,
 ) -> BackendRequirements:
     """Read the model-site signatures before layer counts and storage layouts are available."""
     reads = {item.state for item in (*context.adapters.values(), *context.activations.values())}
     methods = [name for name, _, _ in context.custom_forwards]
-    writers = {op.effect.state for op in context.operations if op.effect.training or isinstance(op.effect, Write)}
-    value_site = False
     custom_attention = False
     for op in context.operations:
         effect = op.effect
@@ -336,7 +338,6 @@ def _model_site_requirements(
             methods.append(op.name)
             if effect.read:
                 methods.append(effect.read)
-            value_site |= effect.site == "value"
             if effect.state:
                 reads.add(effect.state)
         elif isinstance(effect, OnLayer):
@@ -359,11 +360,11 @@ def _model_site_requirements(
             if name in reads
         ),
         custom_attention=custom_attention or attention_facts,
-        in_forward=any(isinstance(op.effect, TrainInForward) for op in context.operations),
+        in_forward=trains_in_forward,
         last_tokens=any(patch.last_tokens > 0 for patch in context.activations.values()),
     )
     return BackendRequirements(
-        custom_value_site=value_site or any(isinstance(marker, Value) for marker in markers),
+        custom_value_site=any(marker.requirements().custom_value_site for marker in markers),
         custom_attention_facts=attention_facts,
         prefix_cache_unsafe_reason=reason,
     )
@@ -587,10 +588,8 @@ def _read_operation(context: WorkloadContext, name: str, member: object) -> None
     if phase is None and marked is None:
         return
     effect = marked or Effect()
-    if (trained := _typed(effect, TrainInForward)) is not None:
-        context.in_forward_states.add(trained.state)
-    if (residual := _typed(effect, CustomResidual)) is not None and residual.state:
-        context.in_forward_states.add(residual.state)
+    if effect.in_forward_state:
+        context.in_forward_states.add(effect.in_forward_state)
     when = phase.value if phase is not None else effect.phase or When.AFTER_SAMPLE
     assert rows is not None
     context.operations.append(Operation(context, name, when, effect, gradient, rows, phase is not None))
@@ -680,21 +679,14 @@ def _namespace(context: WorkloadContext) -> None:
     context.custom_forwards = [(context.qualify(key), tokens, over) for key, tokens, over in context.custom_forwards]
     for operation in context.operations:
         operation.name = context.qualify(operation.name)
-        operation.rows = context.qualify(operation.rows) if operation.rows else ""
-        effect = operation.effect
-        if is_dataclass(effect):
-            references = {
-                item.name: context.qualify(value)
-                for item in fields(effect)
-                if item.name in ("state", "update_rows", "reset", "read") and (value := vars(effect)[item.name])
-            }
-            operation.effect = replace(effect, **references)
+        operation.rows = context.qualify(operation.rows)
+        operation.effect = operation.effect.qualify(context.qualify)
         if operation.gradient is not None:
             gradient = operation.gradient
             operation.gradient = replace(
                 gradient,
-                input_rows=context.qualify(gradient.input_rows) if gradient.input_rows else "",
-                parameter_rows=context.qualify(gradient.parameter_rows) if gradient.parameter_rows else "",
+                input_rows=context.qualify(gradient.input_rows),
+                parameter_rows=context.qualify(gradient.parameter_rows),
             )
 
 

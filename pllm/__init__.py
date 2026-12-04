@@ -87,13 +87,17 @@ def make_llm(config: ModelConfig, *, workload: Workload | None = None) -> VllmLl
         llm, hooks = vllm_engine(config, {"worker_cls": WORKER_CLASS}, {}, cuda_graphs=config.cuda_graphs is not False)
         return VllmLlm(llm, local_runner(llm, config), compile_hooks=hooks)
     from pllm.backends.vllm.runtime import create_vllm_llm
+    from pllm.workload import backend_requirements_of, read_workload
 
     definition = None
     if config.uses_multiprocessing():
         from pllm.workload_transport import encode_workload
 
         definition = encode_workload(workload)
-    return create_vllm_llm(workload, config, definition=definition)
+    context = read_workload(workload)
+    return create_vllm_llm(
+        workload, config, context=context, requirements=backend_requirements_of(context), definition=definition
+    )
 
 
 def make_async_llm(config: ModelConfig, *, workload: Workload | None = None) -> AsyncVllmLlm:

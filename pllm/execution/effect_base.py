@@ -6,7 +6,7 @@ See method_effects for general effects and residual_effects for model-site resid
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal, Self
 
 import torch
 
@@ -26,16 +26,12 @@ class Effect:
     """An operation effect owns its declaration and attachment policy."""
 
     kind: ClassVar[str] = "compute"
-    training: ClassVar[bool] = False
     # Whether the effect acts inside the model forward, so it owns request training unless a sampler pairs with it.
     model_effect: ClassVar[bool] = False
-    tuple_output: ClassVar[bool] = False
     # The phase the effect runs in when no `@pllm.on` names one; None means the author must name it.
     phase: ClassVar[When | None] = None
 
     state: str = ""
-    update_rows: str = ""
-    reduction: TrainReduction
 
     def description(self) -> MemberDeclaration:
         """The public effect name and its timing settings."""
@@ -62,9 +58,16 @@ class Effect:
     def declare(self, operation: Operation) -> None:
         operation.tensor()
 
+    def qualify(self, qualify: Callable[[str], str]) -> Self:
+        return self
+
     @property
-    def outputs(self) -> tuple[str, ...]:
-        return ("value",)
+    def written_state(self) -> str:
+        return ""
+
+    @property
+    def in_forward_state(self) -> str:
+        return ""
 
 
 def initialize_author_fields(

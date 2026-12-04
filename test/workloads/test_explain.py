@@ -199,6 +199,36 @@ def test_esamp_attribution_and_budget_fallback(model_config, budget):
     assert state_failed.budget_errors
 
 
+def test_explain_reflects_once_per_lowering_and_retries_with_fresh_state(model_config, monkeypatch):
+    import pllm.workload as reflection
+
+    workload = ESampWorkload(ESampConfig(rank=2, intervention_beta=0.5))
+    copies = []
+    lowered = []
+    read_component = reflection._read_component
+    lower = reflection.lower_workload
+
+    def record_read(owner, prefix):
+        context = read_component(owner, prefix)
+        copies.append(context)
+        return context
+
+    def record_lower(context, declaration, capabilities):
+        assert all(context is not previous for previous in lowered)
+        lowered.append(context)
+        return lower(context, declaration, capabilities)
+
+    monkeypatch.setattr(reflection, "_read_component", record_read)
+    monkeypatch.setattr(reflection, "lower_workload", record_lower)
+    assert not pllm.explain(workload, model_config).budget_errors
+    assert len(copies) == len(lowered) == 1 and copies[0] is lowered[0]
+
+    limited = replace(model_config, execution=pllm.ExecutionOptions(cuda_graph_pool_budget_bytes=1))
+    assert pllm.explain(workload, limited).budget_errors
+    assert len(copies) == len(lowered) == 3
+    assert all(context is used for context, used in zip(copies, lowered, strict=True))
+
+
 def test_declared_flop_estimates(model_config):
     report = pllm.explain(
         ESampWorkload(ESampConfig(rank=2, intervention_beta=0.5)),

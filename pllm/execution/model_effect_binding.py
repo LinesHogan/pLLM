@@ -48,6 +48,7 @@ from pllm.execution.custom_forward import CUSTOM_FORWARD_IMPLEMENTATION
 from pllm.execution.declaration import Call, State, When, native
 from pllm.execution.model_sites import PatchInput, ResidualRewrite, StateInput, activation_write
 from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate, OverlayTransition, overlay_apply
+from pllm.execution.parameter_projection import ProjectionOp
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.tensor_frame import (
     TensorFrame,
@@ -115,7 +116,7 @@ def declare_parameter_overlay(
 
         b.initializers[str(state.declaration.resource)] = init
 
-    apply = partial(overlay_apply, effect)
+    apply = partial(overlay_apply, ProjectionOp.resolve(effect.operator, effect.custom_operator), effect.applied_fields)
 
     def select(data: TensorFrame, selection: RequestStateSelection) -> tuple[int, ...]:
         active = (
@@ -191,7 +192,7 @@ def declare_parameter_overlay(
         ),
     )
     views = effect.field_bindings(
-        lambda name: state.view(name, b.dimensions),
+        state.view,
         reads_weight="weight" in arguments.values(),
         reads_embedding="embedding" in arguments.values(),
     )

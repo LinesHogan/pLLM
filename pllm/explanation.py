@@ -30,13 +30,14 @@ from pllm.execution.preemption import preemption_policy
 from pllm.execution.ptts.page_bundle_planning import page_stride_bytes
 from pllm.execution.trace import EVENT_CAPACITY, MAX_SNAPSHOT_BYTES
 from pllm.explain_advice import ExplainAdvice as ExplainAdvice, advice as _advice, lookahead as _lookahead
+from pllm.workload import Workload, backend_requirements_of, read_workload
 
 if TYPE_CHECKING:
     from pllm.backends.vllm.hidden_taps import HiddenTapLayout
     from pllm.backends.vllm.model_shape import ModelShape
-    from pllm.execution.compile_facts import BackendCompileFacts
+    from pllm.execution.compile_facts import BackendCompileFacts, BackendRequirements
     from pllm.execution.tensor_declaration import TensorDeclaration
-    from pllm.workload import Workload
+    from pllm.execution.workload_lowering import WorkloadContext
 
 
 @dataclass(frozen=True, slots=True)
@@ -689,11 +690,13 @@ def _plans(
 
 
 def _specialize(
-    workload: Workload, facts: BackendCompileFacts, config: ModelConfig
+    workload: Workload, facts: BackendCompileFacts, config: ModelConfig, context: WorkloadContext
 ) -> tuple[BackendCompileFacts, TensorDeclaration, tuple[str, ...]]:
     errors: tuple[str, ...] = ()
     try:
-        funded, binding = workload.specialize(facts, config.execution, prefix_caching=config.enable_prefix_caching)
+        funded, binding = workload.specialize(
+            facts, config.execution, prefix_caching=config.enable_prefix_caching, context=context
+        )
     except ValueError as error:
         if (
             config.execution.execution_peak_budget_bytes is None
@@ -710,6 +713,7 @@ def _specialize(
                 state_page_budget_bytes=0,
                 cuda_graph_pool_budget_bytes=None,
             ),
+            context=None,
             prefix_caching=config.enable_prefix_caching,
         )
         errors = (str(error),)
@@ -738,7 +742,8 @@ def explain(workload: Workload, config: ModelConfig) -> ExplainResult:
     from pllm.backends.vllm.hidden_taps import HiddenTapAnnouncement
     from pllm.backends.vllm.model_shape import ModelShape
 
-    requirements = workload.backend_requirements()
+    context = read_workload(workload)
+    requirements = backend_requirements_of(context)
     reason = admit_workload(config, requirements)
     shape = ModelShape.of_config(
         config,
@@ -760,7 +765,7 @@ def explain(workload: Workload, config: ModelConfig) -> ExplainResult:
         else AttachmentGraphMode.EAGER,
         memory_bytes=1 << 60,
     )
-    return explain_facts(workload, config, shape, facts, layouts)
+    return explain_facts(workload, config, shape, facts, layouts, requirements=requirements, context=context)
 
 
 def explain_facts(
@@ -769,6 +774,9 @@ def explain_facts(
     shape: ModelShape,
     facts: BackendCompileFacts,
     layouts: tuple[HiddenTapLayout, ...],
+    *,
+    requirements: BackendRequirements | None = None,
+    context: WorkloadContext | None = None,
 ) -> ExplainResult:
     """Render one pure planning computation for both config facts and the loaded GPU probe.
 
@@ -777,10 +785,13 @@ def explain_facts(
     from pllm.backends.vllm.admission import admit_workload, eager_reasons
     from pllm.backends.vllm.site_estimates import estimate_sites
 
-    requirements = workload.backend_requirements()
+    if context is None:
+        context = read_workload(workload)
+    if requirements is None:
+        requirements = backend_requirements_of(context)
     reason = admit_workload(config, requirements)
     facts = replace(facts, probe=replace(facts.probe, blas_workspace_bytes=0, device_index=0))
-    facts, binding, specialization_errors = _specialize(workload, facts, config)
+    facts, binding, specialization_errors = _specialize(workload, facts, config, context)
     attachment, threshold, inline_peak, errors = _plans(workload, facts, binding, config)
     plan = attachment.plan
     estimates, ops, model_kernels = estimate_tasks(
@@ -840,7 +851,7 @@ def explain_facts(
         ),
         ops,
         binding.attention.costs,
-        layout_capacity(shape, config, workload.backend_requirements().kv_layouts) if binding.attention.methods else (),
+        layout_capacity(shape, config, requirements.kv_layouts) if binding.attention.methods else (),
         _kernel_sum(tuple(costs.values()), tuple(sites.values())),
         _flops_per_token(shape.base_forward_flops_per_token_estimate, tuple(costs.values())),
         requirements.shared_layer_groups,

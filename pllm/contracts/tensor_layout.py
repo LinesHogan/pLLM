@@ -31,7 +31,7 @@ class TensorDType(StrEnum):
     @property
     def itemsize(self) -> int:
         """Bytes per element."""
-        return torch.empty(0, dtype=self.torch).element_size()
+        return _ITEMSIZE[self]
 
 
 _TORCH_DTYPES = {
@@ -44,6 +44,8 @@ _TORCH_DTYPES = {
     TensorDType.FLOAT32: torch.float32,
     TensorDType.FLOAT64: torch.float64,
 }
+
+_ITEMSIZE = {dtype: native.itemsize for dtype, native in _TORCH_DTYPES.items()}
 
 
 def normalize_sparse_dim(dim: int | None, ndim: int) -> int | None:

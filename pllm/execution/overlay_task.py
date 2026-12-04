@@ -21,7 +21,6 @@ from pllm.contracts.parameter_overlay import (
     FieldView,
     ParameterOverlayOperator,
     Projection,
-    ProjectionDelta,
     ProjectionOperands,
     ProjectionShape,
 )
@@ -31,7 +30,7 @@ from pllm.contracts.semantic_graph import StateResource, TaskId, TaskSymbol
 from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.visibility import VisibilitySource
 from pllm.contracts.write_contract import IN_PLACE, OVERWRITE, PREFIX_APPEND, WriteContract
-from pllm.execution.parameter_projection import parameter_correction
+from pllm.execution.parameter_projection import ProjectionOp
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.ptts.slot_pools import Slots
 from pllm.execution.scan import execute_scan, prepare_scan
@@ -307,14 +306,9 @@ class ChunkUpdate:
         return UpdateOutput(output, trained > 0, length.new_full((), updates), trained, {"tail_rows": remaining})
 
 
-def overlay_apply(effect: ProjectionDelta, hidden: torch.Tensor, values: Tensors) -> torch.Tensor:
-    """Read the declared overlay operator for ordinary and chunk-exclusive projections."""
-    return parameter_correction(
-        hidden,
-        tuple(values[name] for name in effect.applied_fields),
-        effect.operator,
-        custom_operator=effect.custom_operator,
-    )
+def overlay_apply(op: ProjectionOp, fields: tuple[str, ...], hidden: torch.Tensor, values: Tensors) -> torch.Tensor:
+    """Apply the projection to the named state fields in operand order."""
+    return op.apply(hidden, tuple(values[name] for name in fields))
 
 
 def count_updates(results: Sequence[UpdateOutput]) -> torch.Tensor:
@@ -358,7 +352,8 @@ class GradientUpdate:
     gradient: Gradient
     mapped_gradient: Gradient
     optimizer: PoolSGD
-    effect: ProjectionDelta
+    op: ProjectionOp
+    applied_fields: tuple[str, ...]
     chunk: int
     flush: bool
     bindings: Mapping[str, str]
@@ -366,7 +361,7 @@ class GradientUpdate:
     @property
     def write_contract(self) -> WriteContract:
         """Gathered parameters and accumulators are fully stored to separate destination slots."""
-        parameters = tuple(name for name, source in self.bindings.items() if source in self.effect.applied_fields)
+        parameters = tuple(name for name, source in self.bindings.items() if source in self.applied_fields)
         return WriteContract(
             tuple(
                 (name, OVERWRITE)
@@ -397,8 +392,8 @@ class GradientUpdate:
         indices = torch.arange(self.chunk, device=hidden.device) + start - offset
         valid = (indices >= 0) & (indices < count)
         rows = {name: value.index_select(0, indices.clamp(0, len(hidden) - 1)) for name, value in inputs.items()}
-        state = {source: values[name] for name, source in self.bindings.items() if source in self.effect.applied_fields}
-        return rows, valid, overlay_apply(self.effect, rows[self.input_name], state)
+        state = {source: values[name] for name, source in self.bindings.items() if source in self.applied_fields}
+        return rows, valid, overlay_apply(self.op, self.applied_fields, rows[self.input_name], state)
 
     def apply(self, values: Tensors, gradients: Tensors, valid: torch.Tensor, complete: torch.Tensor) -> None:
         """Accumulate each request's valid rows and apply its own completion mask."""
@@ -418,9 +413,7 @@ class GradientUpdate:
 
     def advance(self, values: Tensors, count: torch.Tensor, *, batched: bool) -> UpdateOutput:
         """Keep per-request accumulation and SGD eager around the compiled loss derivative."""
-        parameters = {
-            name: values[name] for name, source in self.bindings.items() if source in self.effect.applied_fields
-        }
+        parameters = {name: values[name] for name, source in self.bindings.items() if source in self.applied_fields}
         constants = {name: values[name] for name, source in self.bindings.items() if source == "weight"}
         fields = {name: value for name, value in values.items() if name not in constants}
         hidden = fields[self.input_name]

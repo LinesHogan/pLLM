@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
 
@@ -103,6 +104,107 @@ def validate_custom_projection_operator(
         )
 
 
+WeightSpecs = tuple[tuple[tuple[int, ...], TensorDType], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectionOp:
+    """Executable projection semantics, resolved locally from the portable binding."""
+
+    kind: ParameterOverlayOperator
+    custom: Callable[..., torch.Tensor] | None = None
+    operator_id: str = ""
+
+    @classmethod
+    def resolve(
+        cls, operator: ParameterOverlayOperator, custom: Callable[..., torch.Tensor] | None = None
+    ) -> ProjectionOp:
+        if (operator is ParameterOverlayOperator.CUSTOM) != (custom is not None):
+            raise ValueError("a custom projection operator requires its callable")
+        return cls(operator, custom, custom_operator_id(custom) if custom is not None else "")
+
+    @classmethod
+    def from_binding(
+        cls, binding: ParameterOverlayFieldBinding, operators: Mapping[str, Callable[..., torch.Tensor]]
+    ) -> ProjectionOp:
+        custom = operators[binding.operator_id] if binding.operator is ParameterOverlayOperator.CUSTOM else None
+        return cls(binding.operator, custom, binding.operator_id)
+
+    def arity(self, applied_count: int) -> int:
+        if self.kind is ParameterOverlayOperator.CUSTOM:
+            return max(1, applied_count)
+        return 2 if self.kind is ParameterOverlayOperator.LOW_RANK_ADD else 1
+
+    @property
+    def supports_tp(self) -> bool:
+        return self.kind in (ParameterOverlayOperator.DENSE_ADD, ParameterOverlayOperator.LOW_RANK_ADD)
+
+    def validate_target(
+        self, inputs: int, outputs: int, model_dtype: TensorDType, weight_specs: WeightSpecs, projection: str
+    ) -> None:
+        shapes = tuple(shape for shape, _ in weight_specs)
+        match self.kind:
+            case ParameterOverlayOperator.CUSTOM:
+                assert self.custom is not None
+                validate_custom_projection_operator(self.custom, inputs, outputs, model_dtype, weight_specs, projection)
+                return
+            case ParameterOverlayOperator.DENSE_ADD:
+                rule, valid = "(outputs, inputs)", shapes == ((outputs, inputs),)
+            case ParameterOverlayOperator.LOW_RANK_ADD:
+                rank = shapes[0][0] if shapes and shapes[0] else 0
+                rule, valid = (
+                    "(rank, inputs) and (outputs, rank)",
+                    rank > 0 and shapes == ((rank, inputs), (outputs, rank)),
+                )
+            case ParameterOverlayOperator.HEAD_ADD:
+                shape = shapes[0] if len(shapes) == 1 else ()
+                rule = "(heads, width, width) with heads * width == inputs == outputs"
+                valid = (
+                    len(shape) == 3
+                    and shape[0] > 0
+                    and shape[1] == shape[2]
+                    and shape[0] * shape[1] == inputs == outputs
+                )
+        if not valid:
+            raise ValueError(
+                f"fields must be shaped {rule} for the {projection} (in_features={inputs}, out_features={outputs}); got {shapes}"
+            )
+        allowed = (model_dtype, TensorDType.FLOAT32, TensorDType.FLOAT64)
+        if any(dtype not in allowed for _, dtype in weight_specs):
+            raise ValueError(
+                f"fields for {projection} must hold one of {allowed} for {self.kind}; set dtype=torch.float32"
+            )
+
+    def apply(self, hidden: torch.Tensor, weights: tuple[torch.Tensor, ...], *, batched: bool = False) -> torch.Tensor:
+        if self.kind is ParameterOverlayOperator.HEAD_ADD:
+            return head_correction(hidden, weights[0])
+        if self.kind is ParameterOverlayOperator.CUSTOM:
+            assert self.custom is not None
+            if batched:
+                return torch.vmap(self.custom)(hidden, *weights)
+            return self.custom(hidden, *weights)
+        multiply = torch.bmm if batched else torch.matmul
+        result = multiply(hidden, weights[0].to(hidden.dtype).transpose(-1, -2))
+        if self.kind is ParameterOverlayOperator.LOW_RANK_ADD:
+            result = multiply(result, weights[1].to(hidden.dtype).transpose(-1, -2))
+        return result
+
+    def add_into(
+        self, hidden: torch.Tensor, weights: tuple[torch.Tensor, ...], target: torch.Tensor, *, scale: float
+    ) -> None:
+        if (
+            self.kind in (ParameterOverlayOperator.DENSE_ADD, ParameterOverlayOperator.LOW_RANK_ADD)
+            and target.dtype == hidden.dtype
+        ):
+            if self.kind is ParameterOverlayOperator.LOW_RANK_ADD:
+                hidden = torch.matmul(hidden, weights[0].to(hidden.dtype).transpose(-1, -2))
+            target.addmm_(hidden, weights[-1].to(hidden.dtype).transpose(-1, -2), alpha=scale)
+        else:
+            result = self.apply(hidden, weights)
+            scaled = result if scale == 1.0 else result * scale
+            target.add_(scaled.to(target.dtype))
+
+
 def parameter_correction(
     hidden: torch.Tensor,
     weights: tuple[torch.Tensor, ...],
@@ -112,18 +214,7 @@ def parameter_correction(
     custom_operator: Callable[..., torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Apply one operator while retaining each caller's GEMM or block BMM geometry."""
-    if operator is ParameterOverlayOperator.HEAD_ADD:
-        return head_correction(hidden, weights[0])
-    if operator is ParameterOverlayOperator.CUSTOM:
-        assert custom_operator is not None
-        if batched:
-            return torch.vmap(custom_operator)(hidden, *weights)
-        return custom_operator(hidden, *weights)
-    multiply = torch.bmm if batched else torch.matmul
-    result = multiply(hidden, weights[0].to(hidden.dtype).transpose(-1, -2))
-    if operator is ParameterOverlayOperator.LOW_RANK_ADD:
-        result = multiply(result, weights[1].to(hidden.dtype).transpose(-1, -2))
-    return result
+    return ProjectionOp(operator, custom_operator).apply(hidden, weights, batched=batched)
 
 
 def uses_pinned_projection(*, in_forward: bool, graphs: bool) -> bool:
@@ -147,29 +238,25 @@ def projection_read(
     rows: torch.Tensor,
     owners: torch.Tensor,
     *pools: torch.Tensor,
-    operator: ParameterOverlayOperator,
-    custom_operator: Callable[..., torch.Tensor] | None = None,
+    op: ProjectionOp,
 ) -> tuple[torch.Tensor, ...]:
     """Gather bounded blocks; each block reads one pinned matrix or factor pair."""
     blocks, count = rows.shape
     inputs = hidden.index_select(0, rows.flatten()).view(blocks, count, hidden.shape[-1])
     weights = tuple(pool.index_select(0, slots[:, index]) for index, pool in enumerate(pools))
-    result = parameter_correction(inputs, weights, operator, batched=True, custom_operator=custom_operator).flatten(
-        0, 1
-    )
+    result = op.apply(inputs, weights, batched=True).flatten(0, 1)
     return (result.index_select(0, owners.clamp_min(0)).masked_fill((owners < 0)[:, None], 0),)
 
 
 def prepare_projection_read(
     examples: tuple[torch.Tensor, ...],
-    operator: ParameterOverlayOperator,
+    op: ProjectionOp,
     budget: int,
     *,
     blas_workspace_bytes: int,
-    custom_operator: Callable[..., torch.Tensor] | None = None,
 ) -> Callable[..., tuple[torch.Tensor, ...]]:
     """Fund direct ATen temporaries without charging borrowed field-pool storage."""
-    function = partial(projection_read, operator=operator, custom_operator=custom_operator)
+    function = partial(projection_read, op=op)
     with disable_current_modes(), torch.inference_mode(False), FakeTensorMode():
         samples = tuple(torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=t.device) for t in examples)
         usage = measure(lambda: function(*samples))
@@ -182,11 +269,10 @@ def prepare_projection_read(
 def prepare_static_projection_read(
     hidden: torch.Tensor,
     weights: tuple[torch.Tensor, ...],
-    operator: ParameterOverlayOperator,
+    op: ProjectionOp,
     budget: int,
     *,
     blas_workspace_bytes: int,
-    custom_operator: Callable[..., torch.Tensor] | None = None,
 ) -> int:
     """Verify FakeTensorMode workspace budget for a direct static-instance projection operator."""
     with disable_current_modes(), torch.inference_mode(False), FakeTensorMode():
@@ -194,11 +280,7 @@ def prepare_static_projection_read(
         sample_weights = tuple(
             torch.empty_strided(w.shape, w.stride(), dtype=w.dtype, device=w.device) for w in weights
         )
-        usage = measure(
-            lambda: parameter_correction(
-                sample_hidden, sample_weights, operator, batched=False, custom_operator=custom_operator
-            )
-        )
+        usage = measure(lambda: op.apply(sample_hidden, sample_weights))
     if usage.workspace + blas_workspace_bytes > budget:
         raise ValueError("increase the projection execution budget to fund its tensor and BLAS workspace")
     return usage.workspace

@@ -41,6 +41,7 @@ from pllm.contracts.state_representation import StateDeviceKind
 from pllm.execution.checkpoint import checkpoint_directory
 from pllm.execution.compile_facts import BackendCompileFacts, BackendRequirements
 from pllm.execution.model_sites import StateInput
+from pllm.execution.parameter_projection import ProjectionOp
 from pllm.execution.runtime_facts import model_timeline
 from pllm.execution.state_execution import StateExecution, StateTaskContext
 from pllm.execution.step_driver import StepDriver
@@ -54,7 +55,7 @@ from pllm.execution.trace import TraceEventKind
 from pllm.testing_forward import CheckAttention, CheckForward
 from pllm.testing_kernels import check_sites, compare_method, replay_cells
 from pllm.testing_timing import VersionChecks
-from pllm.workload import Workload, component_workloads
+from pllm.workload import Workload, backend_requirements_of, component_workloads, read_workload
 
 
 @dataclass(frozen=True, slots=True)
@@ -676,6 +677,7 @@ def _run(
     shape: ModelShape,
     order: tuple[int, ...],
     *,
+    sample_limit: int | None,
     mixed: bool = False,
     perturbed: int | None = None,
     preempted: Literal["none", "full", "chunked"] = "none",
@@ -716,7 +718,7 @@ def _run(
         None if forward_task is None else deployment.attachment.plan.scheduled(forward_task.symbol).anchor_id
     )
     execution.admit_instances()
-    limit = workload.backend_requirements().sample_limit or 3
+    limit = sample_limit or 3
     script = tuple(replace(identity, sample_index=identity.sample_index % limit) for identity in _IDS)
     identities = tuple(script[i] for i in order)
     driver.stage(identities, _imported_batch(declaration, identities, perturbed))
@@ -866,9 +868,12 @@ def _compare(
     return failures
 
 
-def contract_facts(workload: Workload, config: ModelConfig) -> tuple[ModelShape, BackendCompileFacts]:
+def contract_facts(
+    workload: Workload, config: ModelConfig, *, requirements: BackendRequirements | None = None
+) -> tuple[ModelShape, BackendCompileFacts]:
     """Build CPU contract-check facts and model dimensions without loading model weights."""
-    requirements = workload.backend_requirements()
+    if requirements is None:
+        requirements = workload.backend_requirements()
     shape = ModelShape.of_config(
         config,
         requirements.parameter_targets,
@@ -901,10 +906,13 @@ def _variants(
     exports: frozenset[str],
     skipped: list[CheckSkip],
     *,
+    sample_limit: int | None,
     device_equivalence: bool = False,
     attachment: BackendAttachment | None = None,
 ) -> list[str]:
-    _run_checked = partial(_run, device_equivalence=device_equivalence, attachment=attachment)
+    _run_checked = partial(
+        _run, sample_limit=sample_limit, device_equivalence=device_equivalence, attachment=attachment
+    )
     failures: list[str] = []
     shared = bool(_shared_resources(declaration))
     together = _run_checked(workload, facts, declaration, shape, (0, 1, 2))
@@ -952,15 +960,18 @@ def _variants(
 def _component_independence(workload: Workload, config: ModelConfig) -> list[str]:
     """Compare each field's state, methods and sampler stages with its standalone execution."""
     failures: list[str] = []
-    shape, facts = contract_facts(workload, config)
-    facts, declaration = workload.specialize(facts, config.execution)
-    composite = _run(workload, facts, declaration, shape, (0, 1, 2))
-    outputs = composite.outputs()
+
+    def outputs_for(owner: Workload) -> Values:
+        context = read_workload(owner)
+        requirements = backend_requirements_of(context)
+        shape, facts = contract_facts(owner, config, requirements=requirements)
+        facts, declaration = owner.specialize(facts, config.execution, context=context)
+        return _run(owner, facts, declaration, shape, (0, 1, 2), sample_limit=requirements.sample_limit).outputs()
+
+    outputs = outputs_for(workload)
     for path, component in component_workloads(workload)[1:]:
-        shape, facts = contract_facts(component, config)
-        facts, declaration = component.specialize(facts, config.execution)
-        alone = _run(component, facts, declaration, shape, (0, 1, 2))
-        for (request, token, output), expected in alone.outputs().items():
+        alone = outputs_for(component)
+        for (request, token, output), expected in alone.items():
             kind = next(
                 (
                     kind
@@ -984,7 +995,9 @@ def _component_independence(workload: Workload, config: ModelConfig) -> list[str
 def affects_model(workload: Workload, config: ModelConfig) -> bool:
     """Whether the workload changes anything; with every effect disabled (e.g. guidance with beta=0) it is the base
     model, which is exactly neutral."""
-    return workload.build(contract_facts(workload, config)[1]).affects_model
+    context = read_workload(workload)
+    _, facts = contract_facts(workload, config, requirements=backend_requirements_of(context))
+    return workload.build(facts, context=context).affects_model
 
 
 def _check_neutral(neutral: Workload, config: ModelConfig, failures: list[str]) -> CheckSkip | None:
@@ -992,14 +1005,15 @@ def _check_neutral(neutral: Workload, config: ModelConfig, failures: list[str]) 
 
     Returns a skip when it declares a model effect the CPU harness does not execute; check_on_gpu compares those
     with vanilla generation."""
-    if not affects_model(neutral, config):
+    context = read_workload(neutral)
+    requirements = backend_requirements_of(context)
+    neutral_shape, neutral_facts = contract_facts(neutral, config, requirements=requirements)
+    if not neutral.build(neutral_facts, context=context).affects_model:
         return None
-    neutral_shape, neutral_facts = contract_facts(neutral, config)
     neutral_facts, neutral_declaration = neutral.specialize(neutral_facts, config.execution)
     sampler = neutral.plan_backend(neutral_facts, neutral_declaration).spec.sampler
     if any(stage.stage is SamplerStage.PACKED_POST_FILTER_EXACT for stage in sampler):
         failures.append("[neutral] guide_sampling still declares a sampler stage; set its beta to zero.")
-    requirements = neutral.backend_requirements()
     unexecuted = {
         "a custom forward": requirements.custom_forward,
         "stateful or multi-stream residual methods": any(
@@ -1012,7 +1026,15 @@ def _check_neutral(neutral: Workload, config: ModelConfig, failures: list[str]) 
         if declared:
             return CheckSkip("neutral", f"the CPU harness does not execute {effect}; run check_on_gpu(neutral=)")
     try:
-        result = _run(neutral, neutral_facts, neutral_declaration, neutral_shape, (0, 1, 2), neutral=True)
+        result = _run(
+            neutral,
+            neutral_facts,
+            neutral_declaration,
+            neutral_shape,
+            (0, 1, 2),
+            neutral=True,
+            sample_limit=requirements.sample_limit,
+        )
     except AssertionError as error:
         failures.append(str(error))
         return None
@@ -1051,7 +1073,8 @@ def check_contracts(workload: Workload, config: ModelConfig, *, device_equivalen
     """
     passed: list[str] = []
     skipped: list[CheckSkip] = []
-    requirements = workload.backend_requirements()
+    context = read_workload(workload)
+    requirements = backend_requirements_of(context)
     admit_parallel(config, requirements)
     passed.append(f"tensor_parallel_size={config.tensor_parallel_size}: admission")
     if config.tensor_parallel_size > 1:
@@ -1060,8 +1083,8 @@ def check_contracts(workload: Workload, config: ModelConfig, *, device_equivalen
         reason = "requires a causal model" if requirements.causal_training else "requires a host feed"
         return CheckResult(tuple(passed), (*skipped, CheckSkip("CPU schedules", reason)))
     try:
-        shape, facts = contract_facts(workload, config)
-        facts, declaration = workload.specialize(facts, config.execution)
+        shape, facts = contract_facts(workload, config, requirements=requirements)
+        facts, declaration = workload.specialize(facts, config.execution, context=context)
         attachment = workload.plan_backend(facts, declaration)
     except (ValueError, RuntimeError, TypeError) as error:
         raise ContractError((f"[compile] {''.join(format_exception_only(error)).strip()}",)) from error
@@ -1115,7 +1138,14 @@ def check_contracts(workload: Workload, config: ModelConfig, *, device_equivalen
         and all(rewrite.memory is None for rewrite in declaration.sites.rewrites)
     ):
         failures = _variants(
-            workload, facts, declaration, shape, frozenset(), skipped, device_equivalence=device_equivalence
+            workload,
+            facts,
+            declaration,
+            shape,
+            frozenset(),
+            skipped,
+            sample_limit=requirements.sample_limit,
+            device_equivalence=device_equivalence,
         )
         if failures:
             raise ContractError(tuple(failures))
@@ -1163,6 +1193,7 @@ def check_contracts(workload: Workload, config: ModelConfig, *, device_equivalen
         shape,
         exports,
         skipped,
+        sample_limit=requirements.sample_limit,
         device_equivalence=device_equivalence,
         attachment=attachment,
     )
@@ -1188,7 +1219,7 @@ def _check_custom_projection_operators(
     for binding in declaration.effects.overlay_bindings:
         if binding.operator is not ParameterOverlayOperator.CUSTOM:
             continue
-        fn = declaration.overlay_operators[binding.operator_id]
+        op = ProjectionOp.from_binding(binding, declaration.overlay_operators)
         shape = target_shapes[binding.target]
         layout = layouts[binding.resource]
         weight_specs = tuple((view.shape, layout.fields[view.field].dtype.torch) for view in binding.fields)
@@ -1204,15 +1235,15 @@ def _check_custom_projection_operators(
             else torch.zeros(w_shape, dtype=w_dtype)
             for w_shape, w_dtype in weight_specs
         )
-        out = fn(hidden, *weights)
+        out = op.apply(hidden, weights)
         perm = torch.tensor([3, 0, 4, 1, 2])
-        out_perm = fn(hidden[perm], *weights)
+        out_perm = op.apply(hidden[perm], weights)
         tol = (2e-2, 2e-2) if dtype in (torch.bfloat16, torch.float16) else (1e-4, 1e-4)
         torch.testing.assert_close(out_perm, out[perm], rtol=tol[0], atol=tol[1])
         if device_equivalence:
             gpu_hidden = hidden.cuda()
             gpu_weights = tuple(w.cuda() for w in weights)
-            gpu_out = fn(gpu_hidden, *gpu_weights).cpu()
+            gpu_out = op.apply(gpu_hidden, gpu_weights).cpu()
             torch.testing.assert_close(gpu_out, out, rtol=tol[0], atol=tol[1])
 
 

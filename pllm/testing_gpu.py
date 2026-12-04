@@ -31,11 +31,12 @@ from pllm.contracts.hidden_locator import HiddenPhase
 from pllm.contracts.host_batch import CausalTrainBatch, map_host_batch
 from pllm.contracts.semantic_graph import StateEffectKind, StateScope
 from pllm.contracts.tensor_layout import TensorDType
+from pllm.execution.compile_facts import BackendRequirements
 from pllm.execution.step_input import StepInput
 from pllm.execution.trace import TraceEventKind, TraceSelection
 from pllm.explanation import explain, explain_facts
 from pllm.testing_contracts import CheckResult, CheckSkip, ContractError, affects_model, check_contracts
-from pllm.workload import Workload
+from pllm.workload import Workload, backend_requirements_of, read_workload
 from pllm.workload_transport import decode_workload, encode_workload
 
 _Allocation = ParamSpec("_Allocation")
@@ -44,11 +45,15 @@ _Allocation = ParamSpec("_Allocation")
 CHECK_PROMPTS = ["Continue the sequence: 1, 2, 3,", "Continue the alphabet: A, B, C,"]
 
 
-def check_probe(workload: Workload, config: ModelConfig, handle: VllmLlm) -> None:
+def check_probe(
+    workload: Workload, config: ModelConfig, handle: VllmLlm, *, requirements: BackendRequirements | None = None
+) -> None:
     """Compare config-only and loaded-model reports through the same pure computation."""
     expected = explain(workload, config)
     runner = handle.runner
-    requirements = workload.backend_requirements()
+    context = read_workload(workload)
+    if requirements is None:
+        requirements = backend_requirements_of(context)
     shape = ModelShape.of_model(
         runner.decoder, requirements.parameter_targets, runner.dtype, requirements.routed_targets
     )
@@ -56,7 +61,9 @@ def check_probe(workload: Workload, config: ModelConfig, handle: VllmLlm) -> Non
     # The installed state already consumed memory; replay planning against its load-time capacity.
     assert handle.compile_facts is not None
     facts = replace(facts, state_page_budget_bytes=handle.compile_facts.state_page_budget_bytes)
-    actual = explain_facts(workload, config, shape, facts, runner.hidden_layouts)
+    actual = explain_facts(
+        workload, config, shape, facts, runner.hidden_layouts, requirements=requirements, context=context
+    )
     failures: list[str] = []
     if expected != actual:
         failures.append("[explain/probe] config and loaded-model costs differ; report a pLLM planning bug")
@@ -341,7 +348,7 @@ def _workload_checks(workload: Workload, config: ModelConfig) -> CheckResult:
     batched = None
     with pllm.make_llm(config, workload=workload) as handle:
         try:
-            check_probe(workload, config, handle)
+            check_probe(workload, config, handle, requirements=requirements)
             passed.append("explain/probe")
         except ContractError as error:
             failures.extend(error.failures)

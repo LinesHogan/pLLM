@@ -29,9 +29,6 @@ class LogicalStateSchema:
     resource: StateResource
     fields: tuple[LogicalFieldSpec, ...]
 
-    def field(self, field_id: LayoutFieldId) -> LogicalFieldSpec:
-        return next(field for field in self.fields if field.field_id == field_id)
-
     @property
     def shapes(self) -> tuple[tuple[int, ...], ...]:
         return tuple(field.shape for field in self.fields)

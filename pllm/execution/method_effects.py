@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from inspect import Parameter as SignatureParameter, signature
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, get_args
 
 import torch
 
@@ -29,7 +29,7 @@ from pllm.contracts.semantic_graph import (
 from pllm.contracts.visibility import VisibilityKind
 from pllm.execution.attention_methods import AttentionFact, AttentionMethod
 from pllm.execution.binding_base import SGD, Field, TargetRows
-from pllm.execution.causal_batch import declare_batch_train
+from pllm.execution.causal_batch import CausalModel, CausalPort, TrainingBatch, declare_batch_train
 from pllm.execution.compile_facts import BackendRequirements
 from pllm.execution.declaration import Dimensions, When
 from pllm.execution.effect_base import (
@@ -58,6 +58,7 @@ from pllm.execution.model_sites import (
 )
 from pllm.execution.overlay_parallel import admit_update
 from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate, overlay_gradient
+from pllm.execution.parameter_projection import ProjectionOp
 from pllm.execution.residual_effects import (
     SITE_TENSORS as SITE_TENSORS,
     CustomResidual as CustomResidual,
@@ -72,7 +73,7 @@ from pllm.execution.token_program import Tokens
 from pllm.kernels.adamw import AdamWConfig
 
 if TYPE_CHECKING:
-    from pllm.execution.workload_lowering import Operation
+    from pllm.execution.workload_lowering import Operation, WorkloadContext
     from pllm.usage import InstanceState
 
 # The tokens whose projection operands train a @pllm.train_in_forward state.
@@ -87,12 +88,17 @@ TOKEN_PHASES: dict[str, tuple[HiddenPhase, ...]] = {
 class Write(Effect):
     kind: ClassVar[str] = "write"
 
-    tuple_output: ClassVar[bool] = True
-
     state: str
     fields: tuple[str, ...]
 
     phase: ClassVar[When | None] = When.AUTOMATIC
+
+    def qualify(self, qualify: Callable[[str], str]) -> Self:
+        return replace(self, state=qualify(self.state))
+
+    @property
+    def written_state(self) -> str:
+        return self.state
 
     def accumulates(self, operation: Operation, field: str) -> bool:
         return field in self.fields and operation.reads_field(self.state, field)
@@ -106,7 +112,7 @@ class Write(Effect):
             raise ValueError("@pllm.write needs distinct field names and no rows=; it writes every row")
         for key in self.fields:
             context.parameter(self.state, key)
-        call = operation.tensor()
+        call = operation.tensor(outputs=self.fields, tuple_output=True)
         state = context.states[self.state]
         update = write_result(context.binding, call, state, self.fields, operation.transition_window)
         context.writes[self.state] = (
@@ -115,10 +121,6 @@ class Write(Effect):
                 update, state, when=operation.transition_window.publication, name=f"{update.symbol}.publish"
             ),
         )
-
-    @property
-    def outputs(self) -> tuple[str, ...]:
-        return self.fields
 
 
 @dataclass(frozen=True)
@@ -168,6 +170,45 @@ def _training_schema(arguments: Mapping[str, InputMarker]) -> str:
     )
 
 
+def _batch_value(field: str, batch: TrainingBatch, fields: tuple[torch.Tensor, ...]) -> torch.Tensor | None:
+    """Hand training math floating inputs in at least FP32, retaining integer IDs and absent masks."""
+    value = batch.tensor(field)
+    if value is None or not value.is_floating_point():
+        return value
+    return value.to(torch.promote_types(value.dtype, torch.float32))
+
+
+def causal_training_port(source: InputMarker, context: WorkloadContext, schema: str) -> CausalPort:
+    if isinstance(source, Batch):
+        return CausalPort(context.binding.input("training", source.field, schema), partial(_batch_value, source.field))
+    if isinstance(source, Parameter):
+        context.parameter(source.state, source.field)
+        view = context.binding.field_views[source.state, source.field]
+        return CausalPort(context.states[source.state].read(), lambda batch, fields: view.read(fields[view.field]))
+    if isinstance(source, CausalModelInput):
+        adapter = context.adapters.get(source.name)
+        if adapter is None:
+            raise ValueError(f"pllm.causal_model({source.name!r}) must name a pllm.model.Adapter of the workload")
+        if adapter.route is not None:
+            raise ValueError(
+                f"pllm.causal_model({source.name!r}) does not support dynamically routed LayerRoute.adapter; "
+                "use a static pllm.model.Adapter for differentiable causal_model training"
+            )
+        if adapter.operator is ParameterOverlayOperator.CUSTOM:
+            raise ValueError(f"pllm.causal_model({source.name!r}) does not support custom projection operators")
+        state = context.states[adapter.state]
+        bindings = context.adapter_bindings(adapter)
+        forward = None if context.binding.causal is None else context.binding.causal(bindings)
+        return CausalPort(
+            state.read(),
+            lambda batch, fields: CausalModel(
+                forward, tuple(view.read(fields[view.field]) for binding in bindings for view in binding.fields)
+            ),
+        )
+
+    raise ValueError("causal training inputs must name Batch, Parameter or causal_model ports")
+
+
 def _training_mode(arguments: Mapping[str, InputMarker]) -> TrainingMode:
     """Batch fields choose the batch; without them or a causal model, train on request rows."""
     schema = _training_schema(arguments)
@@ -186,8 +227,19 @@ class Train(Effect):
     steps: int
     reset: str
 
-    training: ClassVar[bool] = True
     phase: ClassVar[When | None] = When.AUTOMATIC
+
+    def qualify(self, qualify: Callable[[str], str]) -> Self:
+        return replace(
+            self,
+            state=qualify(self.state),
+            update_rows=qualify(self.update_rows),
+            reset=qualify(self.reset),
+        )
+
+    @property
+    def written_state(self) -> str:
+        return self.state
 
     def declare(self, operation: Operation) -> None:
         """Train on what the method reads (see `_training_mode`); the state's optimizer must suit it."""
@@ -226,7 +278,7 @@ class Train(Effect):
                 context.binding,
                 operation.name,
                 context.states[self.state],
-                ports={key: source.training_port(context, schema) for key, source in arguments.items()},
+                ports={key: causal_training_port(source, context, schema) for key, source in arguments.items()},
                 function=operation.function,
                 identity=operation.identity,
                 when=operation.transition_window,
@@ -258,6 +310,7 @@ class Train(Effect):
             operation.tensor(
                 arguments,
                 carries,
+                update=context.states[self.state],
                 when=when,
                 update_kind=StateEffectKind.UPDATE if unconditional else StateEffectKind.UPDATE_MAYBE,
             ),
@@ -292,7 +345,15 @@ class Train(Effect):
                 "@pllm.differentiate and @pllm.on"
             )
         context = operation.context
-        sources = {key: source.batch(self.state, definition) for key, source in arguments.items()}
+        sources: dict[str, tuple[str, str]] = {}
+        for key, source in arguments.items():
+            match source:
+                case Batch(field):
+                    sources[key] = "batch", field
+                case Parameter(state, field, False) if state == self.state and field in definition.fields:
+                    sources[key] = "parameter", field
+                case _:
+                    raise ValueError("batch training inputs must name its batch tensors or own parameters")
         reset = context.method(self.reset)
         context.train(
             declare_weighted_train(
@@ -355,6 +416,7 @@ class Gradient:
 
     def contract(self, operation: Operation, arguments: dict[str, InputMarker]) -> MathContract:
         """Identify parameter resources and detachments."""
+        train = operation.effect if isinstance(operation.effect, Train) else None
         parameters = {key: source for key, source in arguments.items() if isinstance(source, Parameter)}
         math = (
             MathContract(
@@ -363,20 +425,20 @@ class Gradient:
                     dict.fromkeys(
                         operation.context.states[source.state].declaration.resource
                         for source in parameters.values()
-                        if not operation.effect.training or source.state == operation.effect.state
+                        if train is None or source.state == train.state
                     )
                 )
                 if self.parameters
                 else (),
                 detached_inputs=tuple(key for key in arguments if key not in parameters and key not in self.inputs),
             )
-            if operation.gradient is not None or operation.effect.training
+            if operation.gradient is not None or train is not None
             else MathContract()
         )
 
         return (
-            replace(math, update_rows=next(iter(parameters), "__update_state"), reduction=operation.effect.reduction)
-            if operation.effect.training
+            replace(math, update_rows=next(iter(parameters), "__update_state"), reduction=train.reduction)
+            if train is not None
             else math
         )
 
@@ -448,7 +510,8 @@ def _chunked_in_forward(
             overlay_gradient(function),
             overlay_gradient(function, batched=True),
             PoolSGD(optimizer.lr),
-            effect,
+            ProjectionOp.resolve(effect.operator, effect.custom_operator),
+            effect.applied_fields,
             chunk,
             flush == "prompt_end",
             dict(bindings),
@@ -480,6 +543,13 @@ class TrainInForward(Effect):
 
     phase: ClassVar[When | None] = When.IN_FORWARD
     model_effect: ClassVar[bool] = True
+
+    def qualify(self, qualify: Callable[[str], str]) -> Self:
+        return replace(self, state=qualify(self.state))
+
+    @property
+    def in_forward_state(self) -> str:
+        return self.state
 
     def accumulates(self, operation: Operation, field: str) -> bool:
         return (self.chunk is not None and field == self.weight) or operation.reads_field(self.state, field)
@@ -523,8 +593,12 @@ class TrainInForward(Effect):
                 bindings[key] = name
             elif isinstance(source, Operand):
                 bindings[key] = source.name
+            elif isinstance(source, Parameter) and source.field in fields:
+                bindings[key] = source.field
             else:
-                bindings[key] = source.in_forward_binding(self.state, fields)
+                raise TypeError(
+                    "@pllm.train_in_forward inputs are pllm.operand(...) or pllm.parameter fields of its own state"
+                )
         invariant_names = tuple(
             key
             for key, source in sources.items()

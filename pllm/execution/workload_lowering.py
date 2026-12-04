@@ -54,9 +54,9 @@ from pllm.contracts.tensor_layout import TensorDType
 from pllm.execution.binding_base import Field, layout_field, overlay_fields, routed_overlay_fields
 from pllm.execution.causal_batch import CausalBinder
 from pllm.execution.compile_facts import BackendCompileFacts
-from pllm.execution.declaration import Call, Dimensions, LayoutField, State, When
+from pllm.execution.declaration import Call, Dimensions, LayoutField, Shape, State, When
 from pllm.execution.host_runtime import HostConfig, bind_host
-from pllm.execution.method_effects import TRAINING_INPUTS, Effect, Gradient, Sampler
+from pllm.execution.method_effects import TRAINING_INPUTS, Effect, Gradient, Sampler, Train
 from pllm.execution.method_inputs import (
     Carried,
     Carry,
@@ -69,7 +69,7 @@ from pllm.execution.method_inputs import (
 )
 from pllm.execution.model_effect_binding import declare_activation_patch, declare_custom_forward
 from pllm.execution.model_sites import StateInput
-from pllm.execution.parameter_projection import custom_operator_id
+from pllm.execution.parameter_projection import ProjectionOp
 from pllm.execution.position_state import PositionState
 from pllm.execution.row_task_binding import declare_logits, declare_parameters, declare_tensor, validate_gradients
 from pllm.execution.shared_tensor import SharedTensor
@@ -100,6 +100,10 @@ class Operation:
     gradient: Gradient | None
     rows: str
     phase_override: bool = False
+
+    _arguments: tuple[dict[str, InputMarker], dict[str, Carry]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def plain(self) -> bool:
@@ -138,11 +142,14 @@ class Operation:
 
     def arguments(self) -> tuple[dict[str, InputMarker], dict[str, Carry]]:
         """Split carried inputs into their read source and the carried field the update writes."""
+        if self._arguments is not None:
+            return self._arguments
         sources, carries = self.context.arguments(self.function), dict[str, Carry]()
         for key, source in sources.items():
             if isinstance(source, Carried):
                 sources[key], carries[key] = source.source, source.carry
-        return sources, carries
+        self._arguments = sources, carries
+        return self._arguments
 
     def tensor(
         self,
@@ -150,6 +157,9 @@ class Operation:
         carries: dict[str, Carry] | None = None,
         *,
         when: When | None = None,
+        update: State | None = None,
+        outputs: tuple[str, ...] = ("value",),
+        tuple_output: bool = False,
         update_kind: StateEffectKind = StateEffectKind.UPDATE_MAYBE,
         output_kind: SemanticOutputKind = SemanticOutputKind.TEMPORARY,
         result_schema: str = "",
@@ -161,7 +171,7 @@ class Operation:
         """Declare tensor mathematics, derivative domains and memory publication."""
         if arguments is None:
             arguments, carries = self.arguments()
-        context, effect = self.context, self.effect
+        context = self.context
         inputs = {key: source.port(context) for key, source in arguments.items()}
         routed_sources = tuple(
             source for source in arguments.values() if isinstance(source, (RoutedHidden, RoutedLayerLogits))
@@ -178,10 +188,9 @@ class Operation:
                     first_source.resolve().site.value,
                 ),
             )
-        demand = self.gradient or Gradient((), effect.training)
+        demand = self.gradient or Gradient((), update is not None)
         math = demand.contract(self, arguments)
-        update = context.states[effect.state] if effect.training else None
-        writes = {key: carry.declare(effect.state, update) for key, carry in (carries or {}).items()}
+        writes = {key: carry.declare(self.effect.state, update) for key, carry in (carries or {}).items()}
         math = self.selectors(arguments, inputs, math)
         return declare_tensor(
             context.binding,
@@ -193,8 +202,8 @@ class Operation:
             update=update,
             math=math,
             carries=writes,
-            outputs=effect.outputs,
-            tuple_output=effect.tuple_output,
+            outputs=outputs,
+            tuple_output=tuple_output,
             effect=update_kind,
             output_kind=output_kind,
             result_schema=result_schema,
@@ -207,12 +216,12 @@ class Operation:
     @property
     def domains(self) -> dict[str, str]:
         """Selector methods whose inputs contribute to the operation's model requirements."""
-        demand = self.gradient or Gradient((), self.effect.training)
+        demand = self.gradient or Gradient((), isinstance(self.effect, Train))
         return {
             "forward_rows": self.rows,
             "input_gradient_rows": demand.input_rows,
             "parameter_gradient_rows": demand.parameter_rows,
-            "update_rows": self.effect.update_rows,
+            "update_rows": self.effect.update_rows if isinstance(self.effect, Train) else "",
         }
 
     def sources(self) -> dict[str, dict[str, InputMarker]]:
@@ -299,6 +308,16 @@ class WorkloadContext:
                 )
                 self.binding.initializers[resource](tensors, torch.Generator())
 
+    def state_field(self, state: str, name: str, value: Shape | Field) -> LayoutField:
+        """Resolve an authored field outside a projection against this model's dimensions."""
+        dimensions = self.binding.dimensions
+        if isinstance(value, Field):
+            return layout_field(name, value, dimensions, self.field_dtype(state, name, value.dtype))
+        definition = self.state_definitions[state]
+        return LayoutField(
+            name, dimensions.resolve_shape(value), self.field_dtype(state, name, definition.dtype), definition.alignment
+        )
+
     def field_dtype(self, state: str, field: str, dtype: torch.dtype | Literal["auto"]) -> TensorDType:
         """Choose storage once from the declared field role; explicit precision always wins."""
         if dtype != "auto":
@@ -334,20 +353,19 @@ class WorkloadContext:
     def adapter_bindings(self, delta: ProjectionDelta) -> tuple[ParameterOverlayFieldBinding, ...]:
         """The field views an adapter applies, shared by inference and differentiable model calls."""
         definition = self.state_definitions[delta.state]
-        operator_id = ""
-        if delta.custom_operator is not None:
-            operator_id = custom_operator_id(delta.custom_operator)
-            existing = self.binding.overlay_operators.setdefault(operator_id, delta.custom_operator)
-            if existing is not delta.custom_operator and not (
+        op = ProjectionOp.resolve(delta.operator, delta.custom_operator)
+        if op.custom is not None:
+            existing = self.binding.overlay_operators.setdefault(op.operator_id, op.custom)
+            if existing is not op.custom and not (
                 isinstance(existing, MethodType)
-                and isinstance(delta.custom_operator, MethodType)
-                and existing.__self__ is delta.custom_operator.__self__
-                and existing.__func__ is delta.custom_operator.__func__
+                and isinstance(op.custom, MethodType)
+                and existing.__self__ is op.custom.__self__
+                and existing.__func__ is op.custom.__func__
             ):
-                raise ValueError(f"distinct custom projection operators share operator ID {operator_id}")
+                raise ValueError(f"distinct custom projection operators share operator ID {op.operator_id}")
         if delta.route is None:
             return delta.field_bindings(
-                lambda name: self.binding.field_views[delta.state, name], operator_id=operator_id
+                lambda name: self.binding.field_views[delta.state, name], operator_id=op.operator_id
             )
         resolved = self.bind_layer_route(delta.route)
         if delta.refresh == "admission":
@@ -362,7 +380,7 @@ class WorkloadContext:
             lambda name: self.binding.field_views[delta.state, name],
             layer_bank=bool(definition.layers),
             route=OverlayRoute(resolved.resource, route_view, delta.refresh),
-            operator_id=operator_id,
+            operator_id=op.operator_id,
         )
 
     def bind_layer_route(self, route: LayerRouteSelector) -> LayerRouteSelector:
@@ -391,7 +409,7 @@ class WorkloadContext:
             raise ValueError(
                 f"{self.prefix or type(self.owner).__name__}: {name!r}: components are independent; to share state, put both methods in one workload"
             )
-        return self.emitted(name)
+        return self.emitted(name) if name else ""
 
     def emitted(self, name: str) -> str:
         """Prefix generated names and export labels, which may themselves contain dots."""
@@ -716,10 +734,7 @@ def declare_state(context: WorkloadContext, name: str, definition: InstanceState
         ),
         scope=definition.scope,
         keys=definition.request_keys,
-        carry=tuple(
-            LayoutField(key, shape, context.field_dtype(name, key, definition.dtype), definition.alignment)
-            for key, shape in definition.carry.items()
-        ),
+        carry=tuple(context.state_field(name, key, shape) for key, shape in definition.carry.items()),
     )
     context.parameters.update({(name, field): port for field, port in ports.items()})
     definition.init.declare(context, name, definition)
@@ -745,24 +760,12 @@ def _layout_fields(context: WorkloadContext, name: str, definition: InstanceStat
                 layer_bank=True,
             )
         return tuple(
-            layout_field(
-                f"{key}_{layer}",
-                value,
-                lambda m: (m.hidden_size, m.hidden_size),
-                context.field_dtype(name, f"{key}_{layer}", value.dtype),
-            )
+            context.state_field(name, f"{key}_{layer}", value)
             for layer in definition.layers
             for key, value in definition.field_specs().items()
         )
     if consumer is None:
-        return tuple(
-            layout_field(
-                key, value, lambda m: (m.hidden_size, m.hidden_size), context.field_dtype(name, key, value.dtype)
-            )
-            if isinstance(value, Field)
-            else LayoutField(key, value, context.field_dtype(name, key, definition.dtype), definition.alignment)
-            for key, value in definition.fields.items()
-        )
+        return tuple(context.state_field(name, key, value) for key, value in definition.fields.items())
     if (
         consumer.operator is ParameterOverlayOperator.LOW_RANK_ADD
         and definition.optimizer is not None

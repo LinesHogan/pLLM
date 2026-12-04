@@ -23,6 +23,7 @@ from pllm.contracts.semantic_graph import (
 from pllm.contracts.write_contract import CopyAll, CopyOnly, DeferCopies
 from pllm.execution.compile_facts import BackendCompileFacts
 from pllm.execution.model_sites import ResultInput
+from pllm.execution.parameter_projection import ProjectionOp
 from pllm.execution.task_memory import example, meta_site_arguments, producers_first, task_example
 from pllm.execution.tensor_declaration import TensorDeclaration
 from pllm.execution.tensor_program import TensorBatch, TensorOperation
@@ -158,7 +159,7 @@ def _estimate_ops(
         for overlay in binding.effects.overlay_bindings:
             if overlay.operator is not ParameterOverlayOperator.CUSTOM:
                 continue
-            fn = binding.overlay_operators[overlay.operator_id]
+            op = ProjectionOp.from_binding(overlay, binding.overlay_operators)
             shape = target_shapes[overlay.target]
             layout = layouts[overlay.resource]
             with FakeTensorMode(), CustomOpTrace() as trace, KernelCountMode() as kernels:
@@ -167,7 +168,7 @@ def _estimate_ops(
                     torch.empty(view.shape, dtype=layout.fields[view.field].dtype.torch, device="meta")
                     for view in overlay.fields
                 )
-                fn(hidden, *weights)
+                op.apply(hidden, weights)
             _append_calls(calls, trace, f"Adapter [{overlay.target.name}]", rows)
             adapter_member = next(
                 (name for name, decl in binding.members.items() if decl.effect == "Adapter"),

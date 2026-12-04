@@ -37,7 +37,7 @@ from pllm.contracts.semantic_graph import (
 from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType
 from pllm.contracts.write_contract import CopyOnly
 from pllm.execution.binding_base import SGD
-from pllm.execution.declaration import Call, Dimensions, LayoutField, Shape, State, When, native
+from pllm.execution.declaration import Call, Dimensions, LayoutField, State, When, native
 from pllm.execution.ptts.page_borrow import borrowed_root
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.tensor_frame import (
@@ -213,18 +213,15 @@ def declare_parameters(
             field.require_dense_parameter(name)
     shapes = {field.name: field.shape for field in fields}
     if isinstance(optimizer, AdamWConfig):
-        dtypes = [(field.dtype(b.dimensions) if callable(field.dtype) else field.dtype).torch for field in fields]
+        dtypes = [field.dtype.torch for field in fields]
         promoted = dtypes[0]
         for dtype in dtypes[1:]:
             promoted = torch.promote_types(promoted, dtype)
 
-        def size(model: Dimensions) -> tuple[int]:
-            return (sum(prod(shape(model) if callable(shape) else shape) for shape in shapes.values()),)
-
         fields = (
             LayoutField(
                 "parameters",
-                size,
+                (sum(prod(shape) for shape in shapes.values()),),
                 TensorDType(str(promoted).removeprefix("torch.")),
                 max(field.alignment for field in fields),
             ),
@@ -237,32 +234,25 @@ def declare_parameters(
         keys=keys if scope is StateScope.REQUEST else (),
         carry=carry,
     )
-    return state, parameter_ports(
-        b, state, shapes, initialize=initialize, carry={field.name: field.shape for field in carry}
-    )
+    return state, parameter_ports(b, state, shapes, initialize=initialize)
 
 
 def parameter_ports(
     b: TensorDeclaration,
     state: State,
-    shapes: Mapping[str, Shape],
+    shapes: Mapping[str, tuple[int, ...]],
     *,
     initialize: Callable[[Tensors, torch.Generator], None] | None = None,
-    carry: Mapping[str, Shape] = {},
 ) -> dict[str, TensorPort]:
     """Bind named views of an allocated state without creating another root."""
-    dimensions = b.dimensions
-    raw = state.optimizer is None
-    sizes = tuple(shape(dimensions) if callable(shape) else shape for shape in shapes.values())
     views: dict[str, FieldView] = {}
-    offset = 0
-    for index, (key, shape) in enumerate(zip(shapes, sizes, strict=True)):
-        views[key] = FieldView(LayoutFieldId(index if raw else 0), 0 if raw else offset, shape)
-        offset += prod(shape)
-    # Carried fields follow the parameter (or AdamW) fields.
-    base = len(state.fields) - len(carry)
-    for index, (key, shape) in enumerate(carry.items()):
-        views[key] = FieldView(LayoutFieldId(base + index), 0, shape(dimensions) if callable(shape) else shape)
+    if state.optimizer is not None:
+        offset = 0
+        for key, shape in shapes.items():
+            views[key] = FieldView(LayoutFieldId(0), offset, shape)
+            offset += prod(shape)
+    for field in state.carry_fields:
+        views[field.name] = FieldView(field.field_id, 0, field.shape)
     b.field_views.update({(str(state.declaration.resource), key): view for key, view in views.items()})
 
     if initialize is not None:

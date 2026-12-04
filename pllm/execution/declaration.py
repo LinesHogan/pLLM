@@ -27,6 +27,7 @@ from pllm.contracts.tensor_layout import (
     LayoutFieldId,
     TensorDType,
 )
+from pllm.execution.logical_state import LogicalFieldSpec
 from pllm.execution.tensor_program import (
     ADAM,
     PageUpdate,
@@ -52,6 +53,9 @@ class Dimensions:
     def target_shapes(self) -> tuple[tuple[int, int], ...]:
         """(in_features, out_features) of every targeted projection, before tensor-parallel partitioning."""
         return tuple(target.global_shape for target in self.targets)
+
+    def resolve_shape(self, shape: Shape) -> tuple[int, ...]:
+        return shape(self) if callable(shape) else shape
 
     def projections(self, targets: tuple[Projection, ...]) -> tuple[ProjectionShape, ...]:
         """The rank-local shapes of `targets`, one projection-delta declaration's subset of all targets."""
@@ -97,23 +101,22 @@ class FieldShard:
 @dataclass(frozen=True, slots=True)
 class LayoutField:
     name: str
-    shape: Shape
-    dtype: TensorDType | Callable[[Dimensions], TensorDType] = TensorDType.FLOAT32
+    shape: tuple[int, ...]
+    dtype: TensorDType = TensorDType.FLOAT32
     alignment: int = 16
     shard: FieldShard | None = None
-    sparse_dim: int | None = None
-    dense: bool = False
+    storage_hint: Literal["auto", "dense"] | int = "auto"
 
     def require_dense_parameter(self, resource: str) -> None:
         """Optimizer-managed fields have dense parameter and gradient storage."""
-        if self.sparse_dim is not None:
+        if isinstance(self.storage_hint, int):
             raise ValueError(f"{resource}.{self.name}: omit sparse_dim on optimizer-managed parameters")
 
 
 @dataclass(frozen=True, slots=True)
 class State:
     declaration: SemanticState
-    fields: tuple[LayoutField, ...]
+    fields: tuple[LogicalFieldSpec, ...]
     # With AdamW, the first ADAM fields are one flat parameter field and its optimizer fields.
     optimizer: AdamWConfig | None = None
 
@@ -121,17 +124,12 @@ class State:
         return StateSelectionInputSource(self.declaration.resource, phase)
 
     def field(self, name: str) -> LayoutFieldId:
-        return LayoutFieldId(next(i for i, field in enumerate(self.fields) if field.name == name))
+        return next(field.field_id for field in self.fields if field.name == name)
 
-    def view(self, name: str, dimensions: Dimensions | None) -> FieldView:
+    def view(self, name: str) -> FieldView:
         """Describe a whole allocated field in the model's resolved layout."""
         index = self.field(name)
-        shape = self.fields[index].shape
-        return FieldView(
-            index,
-            0,
-            shape(dimensions) if callable(shape) and dimensions is not None else () if callable(shape) else shape,
-        )
+        return FieldView(index, 0, self.fields[index].shape)
 
     def version(self, producer: Call | None = None) -> SemanticEffect:
         return SemanticEffect(
@@ -144,8 +142,8 @@ class State:
         return PageUpdate(self.optimizer)
 
     @property
-    def carry_fields(self) -> tuple[LayoutField, ...]:
-        """The plain carried fields that follow the AdamW fields."""
+    def carry_fields(self) -> tuple[LogicalFieldSpec, ...]:
+        """Directly addressable fields: every plain field, or the carries following the packed AdamW fields."""
         return self.fields[0 if self.optimizer is None else ADAM :]
 
     @property

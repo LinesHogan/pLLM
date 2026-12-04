@@ -52,6 +52,7 @@ from pllm.execution.ptts.slot_pools import SlotPools
 from pllm.execution.state_execution import StateDiagnostics
 
 if TYPE_CHECKING:
+    from pllm.execution.workload_lowering import WorkloadContext
     from pllm.workload import BackendDeployment, Workload
 
 
@@ -110,12 +111,15 @@ class WorkloadModelRunner(OverlayGraphRunner):
         options: ExecutionOptions,
         generated_kv: Literal["reuse", "isolate"],
         rank: int = 0,
+        *,
+        context: WorkloadContext | None = None,
     ) -> BackendInstalled:
         """Specialize, plan and bind the workload in this process and attach it: the one install path, in process
         or in each EngineCore worker."""
         facts, declaration = workload.specialize(
             facts,
             options,
+            context=context,
             causal=partial(CausalTraining, self.decoder),
             prefix_caching=self.vllm_config.cache_config.enable_prefix_caching is True,
         )

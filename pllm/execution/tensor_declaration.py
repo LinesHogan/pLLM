@@ -71,7 +71,6 @@ from pllm.contracts.tensor_layout import (
     TensorDType,
     TensorFieldSpec,
     TensorLayoutRequest,
-    normalize_sparse_dim,
 )
 from pllm.contracts.write_contract import CopyAll, CopyOnly, CopyPolicy, WriteContract
 from pllm.execution.attention_methods import AttentionProgram
@@ -790,43 +789,24 @@ class TensorDeclaration:
         self.graph = replace(
             self.graph, states=tuple(sorted((*self.graph.states, declaration), key=lambda state: state.resource))
         )
-        shapes: list[tuple[int, ...]] = []
-        for layout_field in fields:
-            if callable(layout_field.shape):
-                shapes.append(layout_field.shape(self.dimensions))
-            else:
-                shapes.append(layout_field.shape)
-
-        def dtype(field: LayoutField) -> TensorDType:
-            if callable(field.dtype):
-                return field.dtype(self.dimensions)
-            return field.dtype
-
-        def storage_hint(field: LayoutField, shape: tuple[int, ...]) -> Literal["auto", "dense"] | int:
-            if field.sparse_dim is None:
-                return "dense" if field.dense else "auto"
-            dim = normalize_sparse_dim(field.sparse_dim, len(shape))
-            assert dim is not None
-            return dim
-
         self.logical_states[name] = LogicalStateSchema(
             StateResource(name),
             tuple(
                 LogicalFieldSpec(
                     LayoutFieldId(i),
                     field.name,
-                    shape,
-                    dtype(field),
+                    field.shape,
+                    field.dtype,
                     field.alignment,
                     None if field.shard is None else (field.shard.axis,),
-                    storage_hint(field, shape),
+                    field.storage_hint,
                 )
-                for i, (field, shape) in enumerate(zip(fields, shapes, strict=True))
+                for i, field in enumerate(fields)
             ),
         )
         if optimizer is not None and scope is StateScope.INSTANCE:
             self.zero_start_fields[name] = frozenset(range(1, ADAM))  # every AdamW field after the parameters
-        return State(declaration, fields, optimizer)
+        return State(declaration, self.logical_states[name].fields, optimizer)
 
     @staticmethod
     def input(service: str, port: str, schema: str) -> HostServiceInputSource:

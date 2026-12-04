@@ -17,7 +17,12 @@ from pllm.backends.vllm import compat
 from pllm.backends.vllm.checkpoint import _is_follower_linear, _tie_linear, load_options, tie_shared_layers
 from pllm.backends.vllm.model_shape import ModelShape, _head_partitions
 from pllm.contracts.parameter_overlay import ParameterOverlayOperator
-from pllm.execution.parameter_projection import parameter_correction, prepare_static_projection_read, projection_read
+from pllm.execution.parameter_projection import (
+    ProjectionOp,
+    parameter_correction,
+    prepare_static_projection_read,
+    projection_read,
+)
 from pllm.host import HostConfig, make_host
 from pllm.model import Projection, SharedLayers
 from pllm.workloads.concertina import (
@@ -138,8 +143,7 @@ def test_concertina_custom_op_matches_reference_and_vmap(experts: int, gates: in
         pool_b,
         pool_gb,
         pool_step,
-        operator=ParameterOverlayOperator.CUSTOM,
-        custom_operator=concertina_gated_low_rank,
+        op=ProjectionOp(ParameterOverlayOperator.CUSTOM, concertina_gated_low_rank),
     )
     torch.testing.assert_close(batched_delta, expected_step1, rtol=1e-12, atol=1e-12)
 
@@ -384,18 +388,16 @@ def test_static_instance_budget_enforcement() -> None:
     workspace = prepare_static_projection_read(
         hidden,
         (a_gates, b, gb, step),
-        ParameterOverlayOperator.CUSTOM,
+        ProjectionOp(ParameterOverlayOperator.CUSTOM, concertina_gated_low_rank),
         budget=1 << 20,
         blas_workspace_bytes=0,
-        custom_operator=concertina_gated_low_rank,
     )
     assert workspace > 0
     with pytest.raises(ValueError, match="projection execution budget"):
         prepare_static_projection_read(
             hidden,
             (a_gates, b, gb, step),
-            ParameterOverlayOperator.CUSTOM,
+            ProjectionOp(ParameterOverlayOperator.CUSTOM, concertina_gated_low_rank),
             budget=workspace - 1,
             blas_workspace_bytes=0,
-            custom_operator=concertina_gated_low_rank,
         )

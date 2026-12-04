@@ -21,7 +21,7 @@ from pllm.contracts.hidden_locator import HiddenPhase
 from pllm.contracts.packed_rows import label_rows
 from pllm.contracts.parameter_overlay import (
     FieldView,
-    ProjectionDelta,
+    ParameterOverlayOperator,
     ProjectionOperands,
 )
 from pllm.contracts.request_identity import RequestIdentity
@@ -42,6 +42,7 @@ from pllm.contracts.write_contract import (
 from pllm.cost_estimates import _copy_kernels
 from pllm.execution.overlay_batch import DecodeOverlay, OverlayBatch
 from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate, overlay_gradient
+from pllm.execution.parameter_projection import ProjectionOp
 from pllm.execution.ptts.page_bundle import DeferredCopies, PageWrite
 from pllm.execution.ptts.request_state import RequestStateSelection, ResourceSelection
 from pllm.execution.ptts.slot_pools import SlotPools, TailBounds
@@ -252,12 +253,12 @@ def test_gradient_split_slots_preserve_source_and_accumulate_across_calls(path: 
     def loss(weight: torch.Tensor, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         return (x @ weight.T - y).square().sum(-1)
 
-    effect = ProjectionDelta("state", (), weight="delta")
     update = GradientUpdate(
         overlay_gradient(loss),
         overlay_gradient(loss, batched=True),
         PoolSGD(0.1),
-        effect,
+        ProjectionOp(ParameterOverlayOperator.DENSE_ADD),
+        ("delta",),
         2,
         flush,
         {"weight": "delta", "x": "input", "y": "target"},

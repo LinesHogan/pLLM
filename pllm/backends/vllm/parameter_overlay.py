@@ -41,8 +41,8 @@ from pllm.execution.overlay_batch import DecodeOverlay, decode_step_slots
 from pllm.execution.overlay_task import OverlayTransition, ProgramOverlay, ProjectionTask
 from pllm.execution.parameter_projection import (
     ROWS_PER_BLOCK,
+    ProjectionOp,
     is_static_instance,
-    parameter_correction,
     prepare_projection_read,
     prepare_static_projection_read,
     projection_block_rows,
@@ -280,20 +280,8 @@ class _StaticProjectionGroup:
     def emit(self, hidden: torch.Tensor, pools: list[torch.Tensor], output: torch.Tensor) -> None:
         for reader, start, end in self.entries:
             weights = tuple(pool[0] for pool in pools[start:end])
-            scale = reader.binding.scale
-            operator = reader.binding.operator
             target = output[:, reader.offset : reader.offset + reader.width]
-            if operator is ParameterOverlayOperator.DENSE_ADD and output.dtype == hidden.dtype:
-                target.addmm_(hidden, weights[0].to(hidden.dtype).transpose(-1, -2), beta=1.0, alpha=scale)
-            elif operator is ParameterOverlayOperator.LOW_RANK_ADD and output.dtype == hidden.dtype:
-                mid = torch.matmul(hidden, weights[0].to(hidden.dtype).transpose(-1, -2))
-                target.addmm_(mid, weights[1].to(hidden.dtype).transpose(-1, -2), beta=1.0, alpha=scale)
-            else:
-                result = parameter_correction(
-                    hidden, weights, operator, batched=False, custom_operator=reader.custom_operator
-                )
-                scaled = result if scale == 1.0 else result * scale
-                target.add_(scaled if scaled.dtype == output.dtype else scaled.to(output.dtype))
+            reader.op.add_into(hidden, weights, target, scale=reader.binding.scale)
 
     def close(self) -> None:
         self.hook.close()
@@ -331,7 +319,7 @@ class ProjectionReader:
         in_program: bool,
         captures_operands: bool = False,
         static_instance: bool = False,
-        custom_operator: Callable[..., torch.Tensor] | None = None,
+        op: ProjectionOp,
         install_hook: bool = True,
         budget_cache: set[_StaticBudgetKey] | None = None,
     ) -> None:
@@ -344,7 +332,7 @@ class ProjectionReader:
         self.pinned, self.in_program, self.embedding = pinned, in_program, embedding
         self.captures_operands = captures_operands
         self.static_instance = static_instance
-        self.custom_operator = custom_operator
+        self.op = op
         self.mlp_input: torch.Tensor | None = None
         self.apply_count = self.updated_apply_count = 0
         # This invocation's exact segments and their consumer: the step's task, or a custom forward's lanes.
@@ -419,10 +407,9 @@ class ProjectionReader:
         prepare_static_projection_read(
             sample_hidden,
             sample_weights,
-            self.binding.operator,
+            self.op,
             budget,
             blas_workspace_bytes=blas_workspace_bytes(),
-            custom_operator=self.custom_operator,
         )
         if cache is not None:
             cache.add(key)
@@ -444,10 +431,9 @@ class ProjectionReader:
                 )
             self.programs[count] = prepare_projection_read(
                 examples,
-                self.binding.operator,
+                self.op,
                 budget,
                 blas_workspace_bytes=blas_bytes,
-                custom_operator=self.custom_operator,
             )
             self.read(self.captured[:count], self.pools, self.table, count)
 
@@ -739,7 +725,7 @@ class ParameterOverlay:
             for state in arena.plan.semantic_graph.states
             if state.scope is StateScope.INSTANCE and state.immutable
         )
-        operators = dict(overlay_operators) if overlay_operators is not None else {}
+        operators = overlay_operators or {}
         budget_cache: set[_StaticBudgetKey] = set()
         readers: list[ProjectionReader] = []
         static_by_module: dict[int, tuple[LinearBase, list[ProjectionReader]]] = {}
@@ -751,7 +737,6 @@ class ParameterOverlay:
                 overlay_phases=self.phases,
                 static_instances=static_instances,
             )
-            custom_fn = operators[binding.operator_id] if binding.operator is ParameterOverlayOperator.CUSTOM else None
             reader = ProjectionReader(
                 decoder,
                 binding,
@@ -765,7 +750,7 @@ class ParameterOverlay:
                 in_program=in_program,
                 captures_operands=bool(self.phases),
                 static_instance=static_binding,
-                custom_operator=custom_fn,
+                op=ProjectionOp.from_binding(binding, operators),
                 install_hook=not static_binding,
                 budget_cache=budget_cache,
             )

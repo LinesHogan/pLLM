@@ -69,7 +69,7 @@ def binding_case(*, alias=False, write_failure=False, runtime=False, missing=Non
     def write(data, batch):
         if write_failure:
             raise ArithmeticError("writer failed after private allocation")
-        view = inject.view("delta", b.dimensions)
+        view = inject.view("delta")
         view.read(batch.roots[0][view.field]).copy_(batch.results[encoded.symbol, "value"])
         return TaskOutput(changed=(0,), update_count=1)
 
@@ -90,7 +90,7 @@ def binding_case(*, alias=False, write_failure=False, runtime=False, missing=Non
                 ActivationPatchBinding(
                     inject.declaration.resource,
                     i,
-                    (inject.view("delta", b.dimensions),),
+                    (inject.view("delta"),),
                     1,
                     1,
                     ActivationPatchOperator.ADD,

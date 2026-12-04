@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from pllm.contracts.parameter_overlay import ParameterOverlayOperator
+from pllm.execution.parameter_projection import ProjectionOp
 from pllm.execution.torch_private import blas_workspace_bytes
 
 
@@ -21,14 +22,14 @@ def test_pinned_projection_borrows():
     owners = torch.tensor([0, 1, 2, 4, 5, 6, 7, -1], device="cuda")
     values = (hidden, slots, rows, owners, pool)
     execution = prepare_projection_read(
-        values, ParameterOverlayOperator.HEAD_ADD, 128 << 20, blas_workspace_bytes=blas_workspace_bytes()
+        values, ProjectionOp(ParameterOverlayOperator.HEAD_ADD), 128 << 20, blas_workspace_bytes=blas_workspace_bytes()
     )
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU], record_shapes=True) as profile:
         result = execution(*values)[0]
     assert not any(
         event.name == "aten::clone" and event.input_shapes[0] == list(pool.shape) for event in profile.events()
     )
-    torch.testing.assert_close(result, projection_read(*values, operator=ParameterOverlayOperator.HEAD_ADD)[0])
+    torch.testing.assert_close(result, projection_read(*values, op=ProjectionOp(ParameterOverlayOperator.HEAD_ADD))[0])
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -41,7 +42,9 @@ def test_pinned_projection_borrows():
     for state_slots in ((3, 1), (7, 2), (1, 3)):
         slots.copy_(torch.tensor(state_slots, device="cuda")[:, None])
         graph.replay()
-        torch.testing.assert_close(captured, projection_read(*values, operator=ParameterOverlayOperator.HEAD_ADD)[0])
+        torch.testing.assert_close(
+            captured, projection_read(*values, op=ProjectionOp(ParameterOverlayOperator.HEAD_ADD))[0]
+        )
         assert pointers == tuple(value.data_ptr() for value in values)
     assert not captured[-1].any()
 
@@ -77,12 +80,12 @@ def test_projection_math_budget_and_allocator_peak(operator):
         samples = tuple(
             torch.empty_strided(value.shape, value.stride(), dtype=value.dtype, device=value.device) for value in values
         )
-        usage = measure(lambda: projection_read(*samples, operator=operator))
+        usage = measure(lambda: projection_read(*samples, op=ProjectionOp(operator)))
     scratch = blas_workspace_bytes()
     budget = usage.workspace + scratch
     with pytest.raises(ValueError, match="budget"):
-        prepare_projection_read(values, operator, budget - 1, blas_workspace_bytes=scratch)
-    execute = prepare_projection_read(values, operator, budget, blas_workspace_bytes=scratch)
+        prepare_projection_read(values, ProjectionOp(operator), budget - 1, blas_workspace_bytes=scratch)
+    execute = prepare_projection_read(values, ProjectionOp(operator), budget, blas_workspace_bytes=scratch)
     execute(*values)
     torch.cuda.synchronize()
     baseline = torch.cuda.memory_allocated()
@@ -191,8 +194,7 @@ def test_custom_projection_operator_cpu_and_static_budget():
         a,
         b,
         gate,
-        operator=ParameterOverlayOperator.CUSTOM,
-        custom_operator=scaled_low_rank,
+        op=ProjectionOp(ParameterOverlayOperator.CUSTOM, scaled_low_rank),
     )
     expected = torch.cat(
         (
@@ -206,18 +208,16 @@ def test_custom_projection_operator_cpu_and_static_budget():
     usage = prepare_static_projection_read(
         hidden,
         (a[1], b[1], gate[1]),
-        ParameterOverlayOperator.CUSTOM,
+        ProjectionOp(ParameterOverlayOperator.CUSTOM, scaled_low_rank),
         budget=1 << 20,
         blas_workspace_bytes=0,
-        custom_operator=scaled_low_rank,
     )
     assert usage > 0
     with pytest.raises(ValueError, match="budget"):
         prepare_static_projection_read(
             hidden,
             (a[1], b[1], gate[1]),
-            ParameterOverlayOperator.CUSTOM,
+            ProjectionOp(ParameterOverlayOperator.CUSTOM, scaled_low_rank),
             budget=usage - 1,
             blas_workspace_bytes=0,
-            custom_operator=scaled_low_rank,
         )
