@@ -8,14 +8,12 @@ from __future__ import annotations
 
 import atexit
 import os
-from base64 import b64decode, b64encode
 from collections import deque
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from functools import partial
-from math import prod
 from threading import Condition, Thread
 from time import monotonic_ns
 from typing import Literal, Protocol
@@ -24,6 +22,7 @@ from uuid import uuid4
 import torch
 from torch._C._autograd import DeviceType
 
+from pllm.contracts.codec import decode_tensor_b64, encode_tensor_b64
 from pllm.contracts.packed_rows import PackedPhaseRow
 from pllm.contracts.request_identity import RequestIdentity
 from pllm.contracts.semantic_graph import ScheduleDecision, TaskId
@@ -101,13 +100,8 @@ class TraceEvent:
         """Reconstruct an independent CPU value, including exact NaN/Inf and integer bits."""
         if self.tensor_data is None or self.tensor_dtype is None:
             raise ValueError("trace event has no bounded tensor snapshot")
-        dtype = self.tensor_dtype.torch
-        raw = bytearray(b64decode(self.tensor_data, validate=True))
-        assert len(raw) == prod(self.tensor_shape) * dtype.itemsize <= MAX_SNAPSHOT_BYTES
-        return (
-            torch.frombuffer(raw, dtype=dtype).reshape(self.tensor_shape)
-            if raw
-            else torch.empty(self.tensor_shape, dtype=dtype)
+        return decode_tensor_b64(
+            self.tensor_data, self.tensor_shape, self.tensor_dtype.torch, max_bytes=MAX_SNAPSHOT_BYTES
         )
 
 
@@ -207,7 +201,7 @@ class _TraceEntry:
             host, ready = self.payload
             if ready is not None:
                 ready.synchronize()
-            payload = b64encode(host.reshape(-1).view(torch.uint8).numpy().tobytes()).decode("ascii")
+            payload = encode_tensor_b64(host)
         if self.layers is None:
             layers = event.layers
         else:

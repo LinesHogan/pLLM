@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import json
+import pickle
+from base64 import b64decode, b64encode
+from collections.abc import Callable
 from enum import IntEnum
 from hashlib import sha256
-from typing import TypeVar
+from math import prod
+from typing import Protocol, TypeVar
 
 import torch
 from cattrs import Converter
@@ -68,3 +73,41 @@ def decode_boundary(payload: str, target: type[T]) -> T:
         return _converter.structure(json.loads(payload), target)
     except (TypeError, AttributeError, KeyError, ValueError, ForbiddenExtraKeysError) as exc:
         raise ValueError("invalid closed boundary payload") from exc
+
+
+class _Pickler(Protocol):
+    def dump(self, obj: object, /) -> None: ...
+
+
+def encode_pickle_b64(value: object, pickler: Callable[[io.BytesIO], _Pickler] = pickle.Pickler) -> str:
+    """Frame a trusted process message using the sender's reduction rules."""
+    buffer = io.BytesIO()
+    pickler(buffer).dump(value)
+    return b64encode(buffer.getvalue()).decode("ascii")
+
+
+def decode_pickle_b64(payload: str) -> object:
+    """Unpickle a message from a trusted peer."""
+    return pickle.loads(b64decode(payload))
+
+
+def encode_tensor_b64(tensor: torch.Tensor) -> str:
+    raw = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+    return b64encode(raw).decode("ascii")
+
+
+def decode_tensor_b64(
+    data: str, shape: tuple[int, ...], dtype: torch.dtype, *, max_bytes: int | None = None
+) -> torch.Tensor:
+    """Validate the frame before allocating writable CPU tensor storage."""
+    size = prod(shape) * dtype.itemsize
+    if any(dim < 0 for dim in shape) or len(data) != 4 * ((size + 2) // 3):
+        raise ValueError("tensor byte count differs from its declared shape")
+    if max_bytes is not None and size > max_bytes:
+        raise ValueError("tensor exceeds the maximum byte count")
+    raw = bytearray(b64decode(data, validate=True))
+    if len(raw) != size:
+        raise ValueError("tensor byte count differs from its declared shape")
+    if not raw:
+        return torch.empty(shape, dtype=dtype, device="cpu")
+    return torch.frombuffer(raw, dtype=dtype).reshape(shape)

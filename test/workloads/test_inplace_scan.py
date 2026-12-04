@@ -527,6 +527,54 @@ def test_functional_graph_rejects_transformed_captures():
     torch.vmap(check_capture)(weight.unsqueeze(0))
 
 
+def test_functional_graph_cache_rechecks_live_captures_and_preserves_update():
+    from pllm.execution.scan_analysis import functional_graph, readout_graph
+
+    weight = torch.ones(2)
+    specs = ((weight.shape, weight.stride(), weight.dtype, weight.device),) * 2
+
+    def step(carry, rows):
+        return carry + weight, rows - carry
+
+    source = functional_graph(step, specs)
+    readout = readout_graph(step, specs)
+    assert source is not None and readout is not None
+    assert functional_graph(step, specs) is source
+    updated, output = source(weight, weight)
+    torch.testing.assert_close(updated, 2 * weight)
+    torch.testing.assert_close(readout(weight, weight), output)
+    weight.requires_grad_(True)
+    assert functional_graph(step, specs) is None
+    weight.requires_grad_(False)
+    assert functional_graph(step, specs) is source
+
+    with torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(weight, torch.ones_like(weight))
+
+        def dual_step(carry, rows):
+            return carry + dual, rows
+
+        assert functional_graph(dual_step, specs) is None
+        with torch.inference_mode():
+            assert functional_graph(dual_step, specs) is None
+
+
+def test_functional_graph_traces_unhashable_callable():
+    from pllm.execution.scan_analysis import functional_graph
+
+    class Step:
+        __hash__ = None
+
+        def __call__(self, carry, rows):
+            return carry + rows, rows
+
+    value = torch.ones(1)
+    specs = ((value.shape, value.stride(), value.dtype, value.device),) * 2
+    source = functional_graph(Step(), specs)
+    assert source is not None
+    torch.testing.assert_close(source(value, value), (value * 2, value))
+
+
 def test_scan_with_only_valid_rows_mapped(monkeypatch):
     context = ScanContext(TensorPolicy(True), 2, torch.device("cuda"), blas_workspace_bytes=0)
 

@@ -8,11 +8,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch._subclasses.fake_tensor import (
-    DataDependentOutputException,
-    DynamicOutputShapeException,
-    FakeTensor,
     FakeTensorMode,
-    UnsupportedFakeTensorException,
 )
 from torch.fx import GraphModule, Node
 from torch.fx.node import Argument
@@ -20,12 +16,11 @@ from torch.utils._pytree import tree_leaves
 
 from pllm.contracts.write_contract import IndexedSparseWrite
 from pllm.execution.cross_step import TransitionAnalysis, transition_outputs
+from pllm.execution.fx_utils import FX_TRACE_ERRORS, aten_op_name, cut_graph, has_unresolved_device, rebind_graph_device
 from pllm.execution.indexed_sparse_access import (
     IndexedSparseOp,
-    cut_graph,
     indexed_sparse_access,
     proven_in_bounds,
-    rebind_graph_device,
 )
 
 if TYPE_CHECKING:
@@ -89,7 +84,7 @@ def lower_sparse_step(analysis: TransitionAnalysis, names: tuple[str, ...]) -> S
     if source is None or not names:
         return None
     if any(
-        node.op == "call_function" and node.target is not getitem and not str(node.target).startswith("aten.")
+        node.op == "call_function" and node.target is not getitem and not aten_op_name(node.target)
         for node in source.graph.nodes
     ):
         # A custom op with a fake implementation can still synchronize the host in its CUDA kernel.
@@ -154,14 +149,9 @@ def lower_sparse_step(analysis: TransitionAnalysis, names: tuple[str, ...]) -> S
 
 def _can_batch(program: SparseStepProgram, source: GraphModule, gathered: list[Node]) -> bool:
     # A scalar trace alone does not establish that its math batches, or that constants can move to a worker.
-    if any(isinstance(t, FakeTensor) or t.is_meta for t in (*source.buffers(), *source.parameters())):
-        return False
     incoming = next(node for node in source.graph.nodes if node.op == "placeholder")
     sample: torch.Tensor = incoming.meta["val"]
-    if any(
-        isinstance(device := node.kwargs.get("device"), torch.device) and device.type != sample.device.type
-        for node in source.graph.nodes
-    ):
+    if has_unresolved_device(source, sample.device.type):
         return False
     try:
         with FakeTensorMode(allow_non_fake_inputs=True):
@@ -175,14 +165,7 @@ def _can_batch(program: SparseStepProgram, source: GraphModule, gathered: list[N
                 torch.vmap(read.indices)(*args)
                 args.append(batch(node))
             torch.vmap(program.transition)(*args)
-    except (
-        RuntimeError,
-        NotImplementedError,
-        ValueError,
-        DataDependentOutputException,
-        DynamicOutputShapeException,
-        UnsupportedFakeTensorException,
-    ):
+    except FX_TRACE_ERRORS:
         # Shape-only execution is optional; any unsupported batching rule selects dense storage.
         return False
     return True

@@ -320,10 +320,8 @@ def _host_rows(
         tl.store(output + row * width + column, value, column < width)
 
 
-@torch.library.custom_op("pllm::host_rows", mutates_args=())
-def host_rows(source: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
-    """Read GPU-indexed pinned rows with a bounded grid, leaving SMs for the forward."""
-    output = source.new_empty((*rows.shape, source.shape[1]))
+def launch_host_rows_into(source: torch.Tensor, rows: torch.Tensor, output: torch.Tensor) -> None:
+    """Gather GPU-indexed rows into contiguous caller-owned output using a bounded grid."""
     if output.numel():
         block = 2048
         tiles = rows.numel() * triton.cdiv(source.shape[1], block)
@@ -340,6 +338,13 @@ def host_rows(source: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
             rows.numel(),
             block,
         )
+
+
+@torch.library.custom_op("pllm::host_rows", mutates_args=())
+def host_rows(source: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """Read GPU-indexed pinned rows with a bounded grid, leaving SMs for the forward."""
+    output = source.new_empty((*rows.shape, source.shape[1]))
+    launch_host_rows_into(source, rows, output)
     return output
 
 

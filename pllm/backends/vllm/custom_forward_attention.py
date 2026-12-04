@@ -222,6 +222,44 @@ def merge_diagonal(
     return output
 
 
+def split_fa2_kv_cache(kv_cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expose FA2 key and value views in [blocks, tokens, heads, width] order."""
+    key, value = kv_cache.transpose(1, 2).chunk(2, dim=-1)
+    return key, value
+
+
+def fa2_paged_read(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    metadata: FlashAttentionMetadata,
+    scale: float,
+    *,
+    peek: bool = False,
+    output: torch.Tensor | None = None,
+    window: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return FA2 output and its native [heads, tokens] log-sum-exp."""
+    return flash_attn_varlen_func(
+        q=q,
+        k=k,
+        v=v,
+        out=output,
+        cu_seqlens_q=metadata.query_start_loc,
+        max_seqlen_q=metadata.max_query_len,
+        seqused_k=(metadata.seq_lens - 1).clamp_min(0) if peek else metadata.seq_lens,
+        max_seqlen_k=max(0, metadata.max_seq_len - 1) if peek else metadata.max_seq_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=[window - 1, 0] if window else [-1, -1],
+        block_table=metadata.block_table,
+        scheduler_metadata=None if peek else metadata.scheduler_metadata,
+        num_splits=0 if peek else metadata.max_num_splits,
+        return_softmax_lse=True,
+        fa_version=2,
+    )
+
+
 def peek_attention(
     attention: Attention,
     positions: torch.Tensor,
@@ -234,21 +272,8 @@ def peek_attention(
     assert isinstance(attention.impl, FlashAttentionImpl)
     q = query.view(-1, attention.num_heads, attention.head_size)
     k, v = (tensor.view(-1, attention.num_kv_heads, attention.head_size) for tensor in (key, value))
-    cached_k, cached_v = cache.transpose(1, 2).chunk(2, dim=-1)
-    off, lse = flash_attn_varlen_func(
-        q=q,
-        k=cached_k,
-        v=cached_v,
-        cu_seqlens_q=metadata.query_start_loc,
-        max_seqlen_q=metadata.max_query_len,
-        seqused_k=(metadata.seq_lens - 1).clamp_min(0),
-        max_seqlen_k=max(0, metadata.max_seq_len - 1),
-        softmax_scale=attention.impl.scale,
-        causal=True,
-        block_table=metadata.block_table,
-        return_softmax_lse=True,
-        fa_version=2,
-    )
+    cached_k, cached_v = split_fa2_kv_cache(cache)
+    off, lse = fa2_paged_read(q, cached_k, cached_v, metadata, attention.impl.scale, peek=True)
     return merge_diagonal(q, k, v, off, lse, positions, attention.impl.scale).reshape(query.shape)
 
 

@@ -14,12 +14,13 @@ import torch
 from torch._ops import OpOverload
 from torch.fx import Node
 from torch.fx.experimental.proxy_tensor import make_fx
-from torch.fx.node import Argument, Target, map_arg
+from torch.fx.node import Argument, map_arg
 from torch.utils._pytree import tree_flatten, tree_leaves
 
 from pllm.contracts.parameter_overlay import ParameterOverlayOperator, ProjectionDelta
 from pllm.execution.binding_base import Field
 from pllm.execution.declaration import Dimensions
+from pllm.execution.fx_utils import aten_op_name, is_functional_op
 from pllm.execution.tensor_frame import UpdateOutput
 
 ShardRole = int | Literal["partial"] | None
@@ -51,14 +52,9 @@ _SIZES_AT_ZERO = {"ones", "zeros", "full"}
 _SIZES_AT_ONE = {"view", "_unsafe_view", "reshape", "expand", "new_full", "new_ones", "new_zeros"}
 
 
-def _op_name(op: Target) -> str:
-    label = str(op)
-    return label.split(".")[1] if isinstance(op, OpOverload) and label.startswith("aten.") else ""
-
-
 def _shape_factory(node: Node) -> bool:
     """Factories borrow shape/device metadata without consuming the source's values."""
-    return _op_name(node.target) in {"new_full", "new_ones", "new_zeros", "zeros_like", "ones_like", "full_like"}
+    return aten_op_name(node.target) in {"new_full", "new_ones", "new_zeros", "zeros_like", "ones_like", "full_like"}
 
 
 def _value_nodes(nodes: tuple[Node, ...]) -> set[Node]:
@@ -142,7 +138,7 @@ def _check_arguments(a: Node, b: Node, correspondence: Mapping[Node, Node], size
     if _same_arguments(args, b.args):
         return
     label = str(a.target)
-    name = _op_name(a.target)
+    name = aten_op_name(a.target)
     if name not in _SIZES_AT_ZERO | _SIZES_AT_ONE:
         raise _reject(label)
     index = int(name in _SIZES_AT_ONE)
@@ -199,7 +195,7 @@ def _tuple_roles(node: Node, axes: tuple[int | None, ...], roles: Mapping[Node, 
         if any(axis is not None for axis in axes):
             raise _reject(label)
         return axes
-    name = _op_name(op)
+    name = aten_op_name(op)
     source = inputs[0]
     role = roles[source]
     if role is None or any(roles[extra] is not None for extra in inputs[1:]):
@@ -249,9 +245,9 @@ def _tensor_role(
         raise _reject(label) from error
     if not inputs and axis is None:
         return axis
-    if not isinstance(op, OpOverload) or (axis is None and op._schema.is_mutable):  # pyright: ignore[reportPrivateUsage]
+    if not isinstance(op, OpOverload) or (axis is None and not is_functional_op(a.target)):
         raise _reject(label)
-    name = _op_name(a.target)
+    name = aten_op_name(a.target)
     if axis is None:
         partial_role = _partial_role(name, a, roles)
         if partial_role is None:

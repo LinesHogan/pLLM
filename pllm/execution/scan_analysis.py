@@ -13,6 +13,7 @@ from torch.fx import Graph, GraphModule, Node
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.node import Argument, Target
 
+from pllm.execution.fx_utils import cut_graph, is_functional_op
 from pllm.execution.torch_private import disable_current_modes, fx_graph_cse, needs_serial_scan
 
 ChunkResult = TypeVar("ChunkResult")
@@ -442,7 +443,9 @@ class _Extract:
 
 
 def _capture_needs_serial(captures: tuple[torch.Tensor, ...]) -> bool:
-    return any(value.requires_grad or needs_serial_scan(value) for value in captures)
+    # Inference mode hides forward-AD tangents even when a cached graph still captures a dual.
+    with torch.inference_mode(False):
+        return any(value.requires_grad or needs_serial_scan(value) for value in captures)
 
 
 _TEMP_VIEW_MUTATIONS: dict[OpOverload, OpOverload] = {
@@ -463,15 +466,13 @@ def _is_temp_view_mutation(node: Node, input_storages: set[torch.UntypedStorage]
     return isinstance(meta, torch.Tensor) and meta.untyped_storage() not in input_storages
 
 
-def functional_graph(step: Callable[..., Any], specs: Specs) -> GraphModule | None:
+def _trace_functional_graph(step: Callable[..., Any], specs: Specs) -> GraphModule | None:
     """Trace shape-only inputs and reject effects before removing unused computations."""
     with disable_current_modes(), torch.inference_mode(False), FakeTensorMode(allow_non_fake_inputs=True):
         samples = tuple(
             torch.empty_strided(shape, stride, dtype=dtype, device=device) for shape, stride, dtype, device in specs
         )
         source = make_fx(lambda *args: step(*args), tracing_mode="fake")(*samples)
-        if _capture_needs_serial((*source.parameters(), *source.buffers())):
-            return None
         input_storages = {
             node.meta["val"].untyped_storage()
             for node in source.graph.nodes
@@ -487,15 +488,27 @@ def functional_graph(step: Callable[..., Any], specs: Specs) -> GraphModule | No
                 node.target = _TEMP_VIEW_MUTATIONS[target]
                 rewritten = True
                 continue
-            if target is not operator.getitem and (
-                not isinstance(target, OpOverload)
-                or target._schema.is_mutable  # pyright: ignore[reportPrivateUsage]
-                or torch.Tag.nondeterministic_seeded in target.tags
-            ):  # pyright: ignore[reportPrivateUsage]
+            if target is not operator.getitem and not is_functional_op(target):
                 return None
         if rewritten:
             source.recompile()
         return source
+
+
+_cached_functional_graph = lru_cache(maxsize=128)(_trace_functional_graph)
+
+
+def functional_graph(step: Callable[..., Any], specs: Specs) -> GraphModule | None:
+    """Reuse the structural trace while checking its live captures on every invocation."""
+    try:
+        hash(step)
+    except TypeError:
+        source = _trace_functional_graph(step, specs)
+    else:
+        source = _cached_functional_graph(step, specs)
+    if source is None or _capture_needs_serial((*source.parameters(), *source.buffers())):
+        return None
+    return source
 
 
 def analyze(step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs: Specs) -> ScanAnalysis | None:
@@ -551,12 +564,9 @@ def readout_graph(step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs:
     output = next(node for node in source.graph.nodes if node.op == "output")
     match output.args[0]:
         case (Node(), Node() as readout):
-            output.args = (readout,)
+            return cut_graph(source, readout)
         case _:
             return None
-    source.graph.eliminate_dead_code()
-    source.recompile()
-    return source
 
 
 @lru_cache(maxsize=128)

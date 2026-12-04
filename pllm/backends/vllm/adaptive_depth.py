@@ -10,9 +10,9 @@ from vllm.forward_context import override_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.attention.backends.flash_attn import FlashAttentionImpl
 
-from pllm.backends.vllm.custom_forward_attention import BatchAttentionBuffers, attention_mode
+from pllm.backends.vllm.custom_forward_attention import BatchAttentionBuffers
 from pllm.execution.cuda_graph import device_branch
-from pllm.execution.token_program import KV, Segment
+from pllm.execution.token_program import Segment
 from pllm.execution.token_program_executor import execute_segment
 
 if TYPE_CHECKING:
@@ -48,7 +48,6 @@ class AdaptiveSlice:
             size: BatchAttentionBuffers(wave.attention.context, owner.attentions, owner.domain.positions, size)
             for size in self.widths
         }
-        self.positions = wave.positions
 
     @property
     def resident_bytes(self) -> int:
@@ -61,16 +60,6 @@ class AdaptiveSlice:
             for metadata in (bucket.metadata[attention.layer_name],)
             for tensor in (metadata.query_start_loc, metadata.seq_lens, metadata.slot_mapping, metadata.block_table)
         )
-
-    def layer(
-        self, ordinal: int, hidden: torch.Tensor, residual: torch.Tensor | None, kv: KV
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run the native layer with the bucket's positions and attention context."""
-        owner = self.wave.custom_forward
-        with attention_mode(owner.attentions[ordinal], self.positions, kv):
-            hidden, residual = owner.model.layers[ordinal](self.positions, hidden, residual)
-        assert residual is not None
-        return hidden, residual
 
     def propagate(self, step: Segment, hidden: torch.Tensor, active: torch.Tensor) -> None:
         """Use native QKV/QK-norm/RoPE and value rewrites, omitting attention and the output projection."""
@@ -104,7 +93,7 @@ class AdaptiveSlice:
             owner.sites.frozen(step.start, step.stop, hidden)
         with device_branch(count == width, share_stream=True):
             with owner.sites_rows(self.wave.indices[0]) as stream:
-                full = execute_segment(step, hidden, self.wave.layer, stream)
+                full = execute_segment(step, hidden, partial(owner.native_layer, self.wave.positions), stream)
                 for destination, value in zip(output, full, strict=True):
                     destination.copy_(value)
         with device_branch(count < width):
@@ -139,7 +128,7 @@ class AdaptiveSlice:
                 metadata = bucket.metadata[attention.layer_name]
                 metadata.slot_mapping.masked_fill_(~selected.flatten(), -1)
                 metadata.seq_lens.masked_fill_(~selected.flatten(), 1)
-        self.positions = wave.positions.index_select(0, rows)
+        positions = wave.positions.index_select(0, rows)
         seed = hidden.index_select(0, rows)
         # A wave already groups equal patch presence. Keep its host presence rows;
         # per-request patch fields are gathered with the compacted device indices.
@@ -147,6 +136,6 @@ class AdaptiveSlice:
             override_forward_context(bucket.context),
             owner.sites_rows(wave.indices[0].index_select(0, rows), selected) as stream,
         ):
-            computed = execute_segment(step, seed, self.layer, stream)
+            computed = execute_segment(step, seed, partial(owner.native_layer, positions), stream)
             for destination, value in zip(output, computed, strict=True):
                 destination.index_copy_(0, rows, torch.where(selected, value, seed))

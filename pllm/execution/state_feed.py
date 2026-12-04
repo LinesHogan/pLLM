@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import base64
 import ctypes
-import io
 import os
-import pickle
 from collections import deque
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
@@ -21,7 +18,7 @@ from typing import Self, overload
 
 import torch
 
-from pllm.contracts.codec import decode_boundary, encode_boundary
+from pllm.contracts.codec import decode_boundary, decode_pickle_b64, encode_boundary, encode_pickle_b64
 from pllm.contracts.compilation import PlanBundle
 from pllm.contracts.packed_rows import PackedSamplerRowBatch
 from pllm.contracts.state_feed import FEED_SLOTS, FeedBinding, FeedOrder
@@ -377,14 +374,12 @@ class Feed(_FeedWriter):
 
 def encode_feed(feed: Feed) -> str:
     """Transfer the writer's file descriptors through the multiprocessing resource sharer."""
-    buffer = io.BytesIO()
-    ForkingPickler(buffer).dump(feed)
-    return base64.b64encode(buffer.getvalue()).decode("ascii")
+    return encode_pickle_b64(feed, ForkingPickler)
 
 
 def decode_feed(payload: str) -> Feed:
     """Claim the writer exported by one worker."""
-    feed = pickle.loads(base64.b64decode(payload))
+    feed = decode_pickle_b64(payload)
     assert isinstance(feed, Feed)
     return feed
 

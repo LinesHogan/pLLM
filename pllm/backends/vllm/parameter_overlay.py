@@ -13,7 +13,6 @@ from functools import partial
 
 import numpy as np
 import torch
-from torch._subclasses.fake_tensor import FakeTensorMode
 from vllm.model_executor.layers.linear import LinearBase, QKVParallelLinear, RowParallelLinear
 
 from pllm.backends.vllm import compat
@@ -401,12 +400,10 @@ class ProjectionReader:
         )
         if cache is not None and key in cache:
             return
-        with torch.inference_mode(False), FakeTensorMode(allow_non_fake_inputs=True):
-            sample_hidden = self.captured.new_empty((self.rows, inputs))
-            sample_weights = tuple(pool[0] for pool in self.pools)
         prepare_static_projection_read(
-            sample_hidden,
-            sample_weights,
+            (self.rows, inputs),
+            self.captured.dtype,
+            tuple(pool[0] for pool in self.pools),
             self.op,
             budget,
             blas_workspace_bytes=blas_workspace_bytes(),
@@ -423,14 +420,8 @@ class ProjectionReader:
             else capacities(self.requests if math is not None else self.rows)
         )
         for count in counts:
-            with torch.inference_mode(False), FakeTensorMode(allow_non_fake_inputs=True):
-                examples = (
-                    self.captured.new_empty((count, self.captured.shape[1])),
-                    *self.ports(self.table, count),
-                    *self.pools,
-                )
             self.programs[count] = prepare_projection_read(
-                examples,
+                (self.captured[:count], *self.ports(self.table, count), *self.pools),
                 self.op,
                 budget,
                 blas_workspace_bytes=blas_bytes,

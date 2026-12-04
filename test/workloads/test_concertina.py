@@ -386,7 +386,8 @@ def test_static_instance_budget_enforcement() -> None:
     gb = torch.randn(2, dtype=torch.bfloat16)
     step = torch.tensor(0, dtype=torch.int64)
     workspace = prepare_static_projection_read(
-        hidden,
+        hidden.shape,
+        hidden.dtype,
         (a_gates, b, gb, step),
         ProjectionOp(ParameterOverlayOperator.CUSTOM, concertina_gated_low_rank),
         budget=1 << 20,
@@ -395,7 +396,8 @@ def test_static_instance_budget_enforcement() -> None:
     assert workspace > 0
     with pytest.raises(ValueError, match="projection execution budget"):
         prepare_static_projection_read(
-            hidden,
+            hidden.shape,
+            hidden.dtype,
             (a_gates, b, gb, step),
             ProjectionOp(ParameterOverlayOperator.CUSTOM, concertina_gated_low_rank),
             budget=workspace - 1,

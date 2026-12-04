@@ -26,6 +26,8 @@ import triton
 import triton.language as tl
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
+from pllm.kernels.page_copy import launch_host_rows_into
+
 ROWS_TABLE, WIDTH, N_PICK = 2048, 151936, 128  # 宽行：每行 ~297 KiB，共 ~594 MiB
 BLOCK = 2048  # 每个 tile 读 2048 个 bf16 = 4 KiB 连续字节
 
@@ -43,25 +45,6 @@ def naive_rows(
     tl.store(output + row * width + column, value, column < width)
 
 
-@triton.jit
-def bounded_rows(
-    source: torch.Tensor,
-    rows: torch.Tensor,
-    output: torch.Tensor,
-    count: int,
-    width: tl.constexpr,
-    block: tl.constexpr,
-) -> None:
-    # 同样的循环体，但 grid 固定；program 以 num_programs 为步长跨步领取 tile。
-    tiles = tl.cdiv(width, block)
-    for tile in tl.range(tl.program_id(0), count * tiles, tl.num_programs(0)):
-        row = tile // tiles
-        column = tile % tiles * block + tl.arange(0, block)
-        index = tl.load(rows + row).to(tl.int64)
-        value = tl.load(source + index * width + column, column < width, 0)
-        tl.store(output + row * width + column, value, column < width)
-
-
 def sm_count() -> int:
     return int(torch.cuda.get_device_properties(0).multi_processor_count)  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
 
@@ -69,10 +52,6 @@ def sm_count() -> int:
 def run_naive(view: torch.Tensor, idx: torch.Tensor, out: torch.Tensor) -> None:
     tiles = triton.cdiv(WIDTH, BLOCK)
     naive_rows[(N_PICK * tiles,)](view, idx, out, WIDTH, BLOCK)
-
-
-def run_bounded(view: torch.Tensor, idx: torch.Tensor, out: torch.Tensor) -> None:
-    bounded_rows[(max(1, sm_count() // 4),)](view, idx, out, N_PICK, WIDTH, BLOCK)
 
 
 def make_forward(target_ms: float = 3.0) -> tuple[Callable[[], torch.Tensor], int]:
@@ -127,7 +106,7 @@ def main() -> None:
 
     # 2) 正确性：与 CPU 上 torch 的参考 gather 逐比特比较（当 int16 比，避免 NaN 位型干扰）
     reference = table[idx.cpu()].view(torch.int16)
-    for name, run in (("naive", run_naive), ("bounded", run_bounded)):
+    for name, run in (("naive", run_naive), ("bounded", launch_host_rows_into)):
         out.zero_()
         run(view, idx, out)
         torch.cuda.synchronize()
@@ -154,7 +133,7 @@ def main() -> None:
     # 4) 测量
     t_fwd = median_ms(forward)
     print(f"{'kernel':<9}{'gather':>9}{'GB/s':>8}{'forward':>9}{'concurrent':>12}{'overlap saved':>15}")
-    for name, run in (("naive", run_naive), ("bounded", run_bounded)):
+    for name, run in (("naive", run_naive), ("bounded", launch_host_rows_into)):
         t_gather = median_ms(lambda: run(view, idx, out))
         t_both = median_ms(concurrent(run))
         saved = t_fwd + t_gather - t_both  # 完全串行为 0；完全藏住则等于 min(forward, gather)

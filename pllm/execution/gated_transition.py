@@ -11,7 +11,7 @@ from torch.fx import GraphModule
 
 from pllm.contracts.write_contract import FieldKey
 from pllm.execution.cuda_graph import device_branch
-from pllm.execution.indexed_sparse_access import rebind_graph_device
+from pllm.execution.fx_utils import rebind_graph_device
 from pllm.kernels.page_copy import copy_pages
 
 

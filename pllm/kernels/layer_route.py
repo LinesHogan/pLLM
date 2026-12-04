@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from pllm.kernels.paged_projection import paged_dot_tile
+
 
 @triton.jit
 def _routed_tap_copy_kernel(
@@ -399,6 +401,17 @@ def _routed_lora_down_kernel(
 
 
 @triton.jit
+def _add_scaled_projection(
+    dst_ptrs: tl.tensor, acc: tl.tensor, scale: float, mask: tl.tensor, hidden_ptr: torch.Tensor, out_ptr: torch.Tensor
+) -> None:
+    prev = tl.load(dst_ptrs, mask=mask, other=0.0)
+    corr = acc.to(hidden_ptr.dtype.element_ty)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
+    scaled = (corr.to(tl.float32) * scale).to(hidden_ptr.dtype.element_ty)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
+    delta = scaled.to(out_ptr.dtype.element_ty)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
+    tl.store(dst_ptrs, prev + delta, mask=mask)
+
+
+@triton.jit
 def _routed_lora_up_kernel(
     hidden_ptr: torch.Tensor,
     mid_ptr: torch.Tensor,
@@ -433,11 +446,7 @@ def _routed_lora_up_kernel(
         b = b_raw.to(hidden_ptr.dtype.element_ty).to(tl.float32)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
         acc += m * b
     dst_ptrs = out_ptr + row.to(tl.int64) * out_stride0 + (out_offset + cols).to(tl.int64) * out_stride1
-    prev = tl.load(dst_ptrs, mask=mask, other=0.0)
-    corr = acc.to(hidden_ptr.dtype.element_ty)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
-    scaled = (corr.to(tl.float32) * scale).to(hidden_ptr.dtype.element_ty)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
-    delta = scaled.to(out_ptr.dtype.element_ty)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
-    tl.store(dst_ptrs, prev + delta, mask=mask)
+    _add_scaled_projection(dst_ptrs, acc, scale, mask, hidden_ptr, out_ptr)
 
 
 @triton.jit
@@ -447,10 +456,12 @@ def _routed_dense_add_kernel(
     owners_ptr: torch.Tensor,
     w_pool_ptr: torch.Tensor,
     out_ptr: torch.Tensor,
-    h_stride: int,
+    h_row_stride: int,
+    h_col_stride: int,
     slots_stride: int,
     w_slot_stride: int,
     w_out_stride: int,
+    w_col_stride: int,
     out_stride0: int,
     out_stride1: int,
     out_offset: int,
@@ -458,29 +469,22 @@ def _routed_dense_add_kernel(
     out_features: int,
     block_rows: int,
     scale: float,
+    BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     owner = tl.load(owners_ptr + row)
     if owner < 0:
         return
-    col = tl.program_id(1)
+    cols = tl.program_id(1).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = cols < out_features
     block_idx = owner // block_rows
     w_slot = tl.load(slots_ptr + block_idx * slots_stride).to(tl.int64)
-    acc = tl.zeros((), dtype=tl.float32)
-    for k_start in range(0, in_features, BLOCK_K):
-        ks = k_start + tl.arange(0, BLOCK_K)
-        mask = ks < in_features
-        x = tl.load(hidden_ptr + row.to(tl.int64) * h_stride + ks, mask=mask, other=0.0).to(tl.float32)
-        w_raw = tl.load(w_pool_ptr + w_slot * w_slot_stride + col * w_out_stride + ks, mask=mask, other=0.0)
-        w = w_raw.to(hidden_ptr.dtype.element_ty).to(tl.float32)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
-        acc += tl.sum(x * w, axis=0)
-    dst_ptr = out_ptr + row.to(tl.int64) * out_stride0 + (out_offset + col) * out_stride1
-    prev = tl.load(dst_ptr)
-    corr = acc.to(hidden_ptr.dtype.element_ty)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
-    scaled = (corr.to(tl.float32) * scale).to(hidden_ptr.dtype.element_ty)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
-    delta = scaled.to(out_ptr.dtype.element_ty)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
-    tl.store(dst_ptr, prev + delta)
+    x_base = hidden_ptr + row.to(tl.int64) * h_row_stride
+    w_base = w_pool_ptr + w_slot * w_slot_stride + cols[:, None] * w_out_stride
+    acc = paged_dot_tile(x_base, w_base, in_features, h_col_stride, w_col_stride, mask, True, BLOCK_N, BLOCK_K)
+    dst_ptrs = out_ptr + row.to(tl.int64) * out_stride0 + (out_offset + cols) * out_stride1
+    _add_scaled_projection(dst_ptrs, acc, scale, mask, hidden_ptr, out_ptr)
 
 
 def gated_low_rank_add(
@@ -554,17 +558,19 @@ def gated_dense_add(
     rows, in_features = hidden.shape
     if rows == 0:
         return
-    contiguous = hidden if hidden.stride(-1) == 1 else hidden.contiguous()
-    _routed_dense_add_kernel[(rows, width)](
-        contiguous,
+    block_n = 8
+    _routed_dense_add_kernel[(rows, triton.cdiv(width, block_n))](
+        hidden,
         slots,
         owners,
         w_pool,
         output,
-        contiguous.stride(0),
+        hidden.stride(0),
+        hidden.stride(1),
         slots.stride(0),
         w_pool.stride(0),
         w_pool.stride(1),
+        w_pool.stride(2),
         output.stride(0),
         output.stride(1),
         offset,
@@ -572,6 +578,7 @@ def gated_dense_add(
         width,
         block_rows,
         scale,
+        BLOCK_N=block_n,
         BLOCK_K=256,
     )
 

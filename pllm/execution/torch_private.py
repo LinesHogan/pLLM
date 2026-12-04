@@ -50,6 +50,7 @@ from torch._subclasses.fake_tensor import (
 )
 from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode
 from torch.fx.graph import _PyTreeCodeGen  # pyright: ignore[reportPrivateUsage]
+from torch.fx.node import Target
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.overrides import TorchFunctionMode
 from torch.utils import _python_dispatch
@@ -57,6 +58,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves, tree_structure
 from torch.utils.flop_counter import flop_registry
 
+from pllm.execution.fx_utils import is_functional_op
 from pllm.kernels.page_copy import host_rows
 
 if TYPE_CHECKING:
@@ -1312,7 +1314,7 @@ def tensor_decompositions(operators: tuple[OpOverload, ...]) -> dict[OpOverload,
     }
 
 
-def check_functional_aten(target: object, *, per_token: bool = False) -> None:
+def check_functional_aten(target: Target, *, per_token: bool = False) -> None:
     definition = custom_op_definition(target)
     if definition is not None:
         op = custom_op(definition)
@@ -1323,12 +1325,7 @@ def check_functional_aten(target: object, *, per_token: bool = False) -> None:
                 '(register_vmap) or call it with over="span"'
             )
         return
-    if (
-        not isinstance(target, OpOverload)
-        or target.namespace != "aten"
-        or target._schema.is_mutable  # pyright: ignore[reportPrivateUsage]
-        or torch.Tag.nondeterministic_seeded in target.tags
-    ):
+    if not is_functional_op(target, aten_only=True):
         raise ValueError(f"export requires deterministic functional ATen operators, got {target}")
 
 

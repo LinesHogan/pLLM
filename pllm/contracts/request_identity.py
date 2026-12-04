@@ -17,21 +17,27 @@ class RequestKeyField(StrEnum):
     ROUTE = "route"
 
 
+_KEY_FIELD_BITS = {
+    RequestKeyField.REQUEST_ID: 1,
+    RequestKeyField.PROMPT_INDEX: 2,
+    RequestKeyField.SAMPLE_INDEX: 4,
+    RequestKeyField.ROUTE: 8,
+}
+
+
+def key_field_mask(fields: tuple[RequestKeyField, ...]) -> int:
+    mask = 0
+    for field in fields:
+        mask |= _KEY_FIELD_BITS[field]
+    return mask
+
+
 def ordered_key_fields(
     fields: tuple[RequestKeyField, ...],
 ) -> tuple[RequestKeyField, ...]:
     """Return one exact canonical request-key declaration or reject it."""
 
-    canonical = tuple(
-        field
-        for field in (
-            RequestKeyField.REQUEST_ID,
-            RequestKeyField.PROMPT_INDEX,
-            RequestKeyField.SAMPLE_INDEX,
-            RequestKeyField.ROUTE,
-        )
-        if field in fields
-    )
+    canonical = tuple(field for field in _KEY_FIELD_BITS if field in fields)
     if not fields or fields != canonical:
         raise ValueError("request key fields must be closed, sorted, and unique")
     return fields

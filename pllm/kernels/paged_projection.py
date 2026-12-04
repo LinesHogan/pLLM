@@ -6,6 +6,30 @@ import triton.language as tl
 
 
 @triton.jit
+def paged_dot_tile(
+    x_base: tl.tensor,
+    w_base: tl.tensor,
+    features: int,
+    input_col: int,
+    pool_col: int,
+    n_mask: tl.tensor,
+    cast_input: tl.constexpr,
+    block_n: tl.constexpr,
+    block_k: tl.constexpr,
+) -> tl.tensor:
+    acc = tl.zeros((block_n,), dtype=tl.float32)
+    for k0 in range(0, features, block_k):
+        ks = k0 + tl.arange(0, block_k).to(tl.int64)
+        k_mask = ks < features
+        x = tl.load(x_base + ks * input_col, mask=k_mask, other=0.0)
+        w = tl.load(w_base + ks[None, :] * pool_col, mask=n_mask[:, None] & k_mask[None, :], other=0.0)
+        if cast_input:
+            w = w.to(x.dtype)
+        acc += tl.sum(w.to(tl.float32) * x[None, :].to(tl.float32), axis=1)
+    return acc
+
+
+@triton.jit
 def _paged_dense_mv(
     inputs: torch.Tensor,
     pool: torch.Tensor,
@@ -33,21 +57,13 @@ def _paged_dense_mv(
     count = tl.load(counts + row)
     slot = tl.load(slots + row)
     out_ptrs = output + row * output_row + ns * output_col
-    acc = tl.zeros((block_n,), dtype=tl.float32)
     if (count <= 0) | (slot < 0):
-        tl.store(out_ptrs, acc.to(output.dtype.element_ty), mask=n_mask)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
+        tl.store(out_ptrs, tl.zeros((block_n,), tl.float32), mask=n_mask)
     else:
         # Pool strides can exceed 2**31 elements across admitted state pages.
         x_base = inputs + row * input_row
         w_base = pool + slot.to(tl.int64) * pool_page + ns[:, None] * pool_row
-        for k0 in range(0, features, block_k):
-            ks = k0 + tl.arange(0, block_k).to(tl.int64)
-            k_mask = ks < features
-            x = tl.load(x_base + ks * input_col, mask=k_mask, other=0.0)
-            w = tl.load(w_base + ks[None, :] * pool_col, mask=n_mask[:, None] & k_mask[None, :], other=0.0)
-            if cast_input:
-                w = w.to(x.dtype)
-            acc += tl.sum(w.to(tl.float32) * x[None, :].to(tl.float32), axis=1)
+        acc = paged_dot_tile(x_base, w_base, features, input_col, pool_col, n_mask, cast_input, block_n, block_k)
         result = acc.to(output.dtype.element_ty)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]
         if scaled:
             result = (result.to(tl.float32) * scale).to(output.dtype.element_ty)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType, reportAttributeAccessIssue]

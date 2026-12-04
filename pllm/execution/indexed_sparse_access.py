@@ -1,16 +1,13 @@
 """Recognize whole-entry ATen accesses for storage planning and sparse lowering."""
 
-from collections.abc import Sequence
-from copy import deepcopy
 from dataclasses import dataclass
 from operator import attrgetter
 from typing import Literal
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
-from torch.fx import Graph, GraphModule, Node
-from torch.fx.node import Argument, map_arg
-from torch.utils._pytree import tree_leaves, tree_map_only
+from torch.fx import GraphModule, Node
+from torch.utils._pytree import tree_leaves
 
 
 @dataclass(frozen=True)
@@ -95,32 +92,3 @@ def proven_in_bounds(node: Node, source: GraphModule, count: int, *, advanced: b
             for arg in args[1:]
         )
     return False
-
-
-def rebind_graph_device(module: GraphModule, device: torch.device) -> GraphModule:
-    bound = GraphModule(module, deepcopy(module.graph)).to(device)
-    for node in bound.graph.nodes:
-        node.args = tree_map_only(torch.device, lambda _: device, node.args)
-        node.kwargs = tree_map_only(torch.device, lambda _: device, dict(node.kwargs))
-    bound.recompile()
-    return bound
-
-
-def cut_graph(
-    source: GraphModule, value: Argument, gathered: Sequence[Node] = (), *, negate: bool = False
-) -> GraphModule:
-    graph = Graph()
-    mapping = {n: graph.placeholder(n.name) for n in source.graph.nodes if n.op == "placeholder"}
-
-    mapping.update({n: graph.placeholder(n.name) for n in gathered})
-
-    def copy(node: Node) -> Node:
-        if node not in mapping:
-            mapping[node] = graph.node_copy(node, copy)
-        return mapping[node]
-
-    result = map_arg(value, copy)
-    if negate:
-        result = graph.call_function(torch.ops.aten.logical_not.default, (result,))
-    graph.output(result)
-    return GraphModule(source, graph)

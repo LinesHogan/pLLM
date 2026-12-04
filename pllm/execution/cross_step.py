@@ -4,19 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from operator import attrgetter
 from typing import Any
 
 import torch
-from torch._subclasses.fake_tensor import (
-    DataDependentOutputException,
-    DynamicOutputShapeException,
-    FakeTensor,
-    UnsupportedFakeTensorException,
-)
 from torch.fx import GraphModule, Node
 from torch.fx.node import Argument, map_arg
-from torch.utils._pytree import tree_leaves
 
 from pllm.contracts.write_contract import (
     IN_PLACE,
@@ -26,8 +18,9 @@ from pllm.contracts.write_contract import (
     IndexedSparseWrite,
     WriteContract,
 )
+from pllm.execution.fx_utils import FX_TRACE_ERRORS, cut_graph, has_unresolved_device
 from pllm.execution.gated_transition import GatedTransition
-from pllm.execution.indexed_sparse_access import cut_graph, indexed_sparse_access
+from pllm.execution.indexed_sparse_access import indexed_sparse_access
 from pllm.execution.scan_analysis import functional_graph
 from pllm.execution.torch_private import needs_serial_scan
 
@@ -82,24 +75,6 @@ def _dependencies(value: Argument) -> set[Node]:
     return result
 
 
-def _has_meta_device(module: GraphModule) -> bool:
-    """Reject extracted subgraphs that baked `device='meta'` into factory ops during meta tracing."""
-    for value in (*module.parameters(), *module.buffers()):
-        if value.is_meta or isinstance(value, FakeTensor):
-            return True
-    for node in module.graph.nodes:
-        if node.op == "get_attr":
-            value = attrgetter(str(node.target))(module)
-            if isinstance(value, torch.Tensor) and (value.is_meta or isinstance(value, FakeTensor)):
-                return True
-        if any(
-            isinstance(value, torch.device) and value.type == "meta"
-            for value in (*tree_leaves(node.args), *tree_leaves(node.kwargs))
-        ):
-            return True
-    return False
-
-
 def _extract_gate(
     source: GraphModule,
     output: Argument,
@@ -118,7 +93,7 @@ def _extract_gate(
     gate = cut_graph(source, condition, negate=negated)
     readout = cut_graph(source, output)
     heavy = cut_graph(source, values)
-    if any(_has_meta_device(graph) for graph in (gate, readout, heavy)):
+    if any(has_unresolved_device(graph) for graph in (gate, readout, heavy)):
         return None
     return GatedTransition(gate, readout, heavy, fields, tuple(values))
 
@@ -189,12 +164,5 @@ def analyze_pure_transition(
         contract = WriteContract(tuple(writes), resource)
         gated = _extract_gate(source, output, state_fields, contract, groups)
         return TransitionAnalysis(source, contract, gated, state_fields)
-    except (
-        RuntimeError,
-        NotImplementedError,
-        ValueError,
-        DataDependentOutputException,
-        DynamicOutputShapeException,
-        UnsupportedFakeTensorException,
-    ):
+    except FX_TRACE_ERRORS:
         return TransitionAnalysis(None, fallback, None, state_fields)

@@ -206,7 +206,8 @@ def test_custom_projection_operator_cpu_and_static_budget():
     torch.testing.assert_close(batched_out, expected)
 
     usage = prepare_static_projection_read(
-        hidden,
+        hidden.shape,
+        hidden.dtype,
         (a[1], b[1], gate[1]),
         ProjectionOp(ParameterOverlayOperator.CUSTOM, scaled_low_rank),
         budget=1 << 20,
@@ -215,7 +216,8 @@ def test_custom_projection_operator_cpu_and_static_budget():
     assert usage > 0
     with pytest.raises(ValueError, match="budget"):
         prepare_static_projection_read(
-            hidden,
+            hidden.shape,
+            hidden.dtype,
             (a[1], b[1], gate[1]),
             ProjectionOp(ParameterOverlayOperator.CUSTOM, scaled_low_rank),
             budget=usage - 1,

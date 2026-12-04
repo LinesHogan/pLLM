@@ -248,6 +248,30 @@ def projection_read(
     return (result.index_select(0, owners.clamp_min(0)).masked_fill((owners < 0)[:, None], 0),)
 
 
+_WorkspaceSpec = tuple[tuple[int, ...], tuple[int, ...], torch.dtype, torch.device]
+
+
+def _workspace_spec(value: torch.Tensor) -> _WorkspaceSpec:
+    return value.shape, value.stride(), value.dtype, value.device
+
+
+def _check_workspace_budget(
+    specs: tuple[_WorkspaceSpec, ...],
+    run: Callable[..., torch.Tensor | tuple[torch.Tensor, ...]],
+    budget: int,
+    *,
+    blas_workspace_bytes: int,
+) -> int:
+    with disable_current_modes(), torch.inference_mode(False), FakeTensorMode():
+        samples = tuple(
+            torch.empty_strided(shape, stride, dtype=dtype, device=device) for shape, stride, dtype, device in specs
+        )
+        usage = measure(lambda: run(*samples))
+    if usage.workspace + blas_workspace_bytes > budget:
+        raise ValueError("increase the projection execution budget to fund its tensor and BLAS workspace")
+    return usage.workspace
+
+
 def prepare_projection_read(
     examples: tuple[torch.Tensor, ...],
     op: ProjectionOp,
@@ -257,30 +281,30 @@ def prepare_projection_read(
 ) -> Callable[..., tuple[torch.Tensor, ...]]:
     """Fund direct ATen temporaries without charging borrowed field-pool storage."""
     function = partial(projection_read, op=op)
-    with disable_current_modes(), torch.inference_mode(False), FakeTensorMode():
-        samples = tuple(torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=t.device) for t in examples)
-        usage = measure(lambda: function(*samples))
-    # The GPU boundary supplies library scratch; shape tracing itself never queries CUDA.
-    if usage.workspace + blas_workspace_bytes > budget:
-        raise ValueError("increase the projection execution budget to fund its tensor and BLAS workspace")
+    _check_workspace_budget(
+        tuple(map(_workspace_spec, examples)), function, budget, blas_workspace_bytes=blas_workspace_bytes
+    )
     return function
 
 
 def prepare_static_projection_read(
-    hidden: torch.Tensor,
+    hidden_shape: tuple[int, int],
+    hidden_dtype: torch.dtype,
     weights: tuple[torch.Tensor, ...],
     op: ProjectionOp,
     budget: int,
     *,
     blas_workspace_bytes: int,
 ) -> int:
-    """Verify FakeTensorMode workspace budget for a direct static-instance projection operator."""
-    with disable_current_modes(), torch.inference_mode(False), FakeTensorMode():
-        sample_hidden = torch.empty_strided(hidden.shape, hidden.stride(), dtype=hidden.dtype, device=hidden.device)
-        sample_weights = tuple(
-            torch.empty_strided(w.shape, w.stride(), dtype=w.dtype, device=w.device) for w in weights
-        )
-        usage = measure(lambda: op.apply(sample_hidden, sample_weights))
-    if usage.workspace + blas_workspace_bytes > budget:
-        raise ValueError("increase the projection execution budget to fund its tensor and BLAS workspace")
-    return usage.workspace
+    """Measure a contiguous hidden batch against the static weights' actual layouts."""
+
+    def run(hidden: torch.Tensor, *samples: torch.Tensor) -> torch.Tensor:
+        return op.apply(hidden, samples)
+
+    hidden = (hidden_shape, (max(hidden_shape[1], 1), 1), hidden_dtype, weights[0].device)
+    return _check_workspace_budget(
+        (hidden, *map(_workspace_spec, weights)),
+        run,
+        budget,
+        blas_workspace_bytes=blas_workspace_bytes,
+    )
