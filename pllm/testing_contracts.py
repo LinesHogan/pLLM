@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import dataclass, field, replace
@@ -9,15 +10,11 @@ from functools import partial
 from math import lcm, prod
 from traceback import format_exception_only
 from types import MappingProxyType
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import torch
-from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
-from pllm.backends.vllm.compat import admit_parallel
-from pllm.backends.vllm.compile_facts import compile_facts
-from pllm.backends.vllm.model_shape import ModelShape
 from pllm.config import ModelConfig
 from pllm.contracts.backend_attachment import AttachmentGraphMode, AttachmentHiddenResource, BackendAttachment
 from pllm.contracts.codec import boundary_digest
@@ -27,9 +24,10 @@ from pllm.contracts.packed_hidden import HiddenRowBatch, HiddenRows
 from pllm.contracts.packed_rows import PackedRows, RowLabeler, label_rows
 from pllm.contracts.parameter_overlay import ProjectionOperands
 from pllm.contracts.request_identity import RequestIdentity
-from pllm.contracts.sampler import SamplerFeedback, SamplerStage
+from pllm.contracts.sampler import PackedSamplerGuidanceBatch, SamplerFeedback, SamplerStage
 from pllm.contracts.semantic_graph import (
     AnchorId,
+    SamplerFeedbackInputSource,
     StateResource,
     StateScope,
     StateSelectionInputSource,
@@ -46,6 +44,7 @@ from pllm.execution.runtime_facts import model_timeline
 from pllm.execution.state_execution import StateExecution, StateTaskContext
 from pllm.execution.step_driver import StepDriver
 from pllm.execution.step_input import StepInput
+from pllm.execution.task_memory import seeded_site_state
 from pllm.execution.tensor_declaration import TensorDeclaration
 from pllm.execution.tensor_executor import reads_rows
 from pllm.execution.tensor_frame import TensorFrame
@@ -54,8 +53,11 @@ from pllm.execution.token_program import Segment, TokenProgram
 from pllm.execution.trace import TraceEventKind
 from pllm.testing_forward import CheckAttention, CheckForward
 from pllm.testing_kernels import check_sites, compare_method, replay_cells
-from pllm.testing_timing import VersionChecks
+from pllm.testing_timing import Point, StateVersion, VersionChecks
 from pllm.workload import Workload, backend_requirements_of, component_workloads, read_workload
+
+if TYPE_CHECKING:
+    from pllm.backends.vllm.model_shape import ModelShape
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +85,15 @@ class CheckResult:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class ContractOutcome:
+    """Whether the full request schedules ran and which device replays lacked a CPU reference."""
+
+    result: CheckResult
+    ran_schedules: bool
+    device_equivalence_skips: tuple[str, ...]
+
+
 class ContractError(AssertionError):
     """All observed contract failures, with the responsible method or framework routing named."""
 
@@ -100,7 +111,6 @@ class OperationResult:
 
 
 # Keys use token positions, not engine-step numbers: mixed schedules advance independently.
-Point = tuple[str, int]
 Values = dict[tuple[str, int, str], torch.Tensor]
 
 
@@ -118,6 +128,8 @@ class _Run:
     shared_resources: frozenset[str] = frozenset()
     immutable_resources: frozenset[str] = frozenset()
     shared_values: set[tuple[str, int, str]] = field(default_factory=lambda: set())
+    shared_sampler_points: set[Point] = field(default_factory=lambda: set())
+    shared_publications: set[StateVersion] = field(default_factory=lambda: set())
 
     def record(
         self,
@@ -160,9 +172,20 @@ class _Run:
                 for name, value in zip(task.outputs, outputs, strict=True)
             }
             self.operations[point] = OperationResult(MappingProxyType(arguments), MappingProxyType(results))
-            if self.reads_shared(task, data, index, point[:2]):
+            shared = self.reads_shared(task, data, index, point[:2])
+            if (
+                data.fixed is not None
+                and task.training is not None
+                and task.training.declaration.scope is StateScope.REQUEST
+            ):
+                lineage = self.timing.lineages[point[0], task.resource]
+                version = int(data.fixed.for_resource(task.resource).index.versions[index])
+                if shared or (lineage, version) in self.shared_publications:
+                    self.shared_publications.add((lineage, version + 1))
+            if shared:
                 self.shared_values.update((*point[:2], f"method {task.symbol}.{name}") for name in results)
                 if task.sampler_stage is not None:
+                    self.shared_sampler_points.add(point[:2])
                     self.shared_values.update(
                         (*point[:2], name) for name in (f"sampler {task.symbol}", f"sampler weight {task.symbol}")
                     )
@@ -178,9 +201,21 @@ class _Run:
         }
 
     def reads_shared(self, task: TensorTask, data: TensorFrame, index: int, point: Point) -> bool:
-        for source in task.sources.values():
-            if isinstance(source, StateSelectionInputSource) and str(source.resource) in self.shared_resources:
-                if data.fixed is not None and int(data.fixed.for_resource(source.resource).index.versions[index]) > 0:
+        for name, source in task.sources.items():
+            if (
+                isinstance(source, SamplerFeedbackInputSource)
+                and task.ports[name].row_input == "sampled_tokens"
+                and point in self.shared_sampler_points
+            ):
+                return True
+            if isinstance(source, StateSelectionInputSource) and data.fixed is not None:
+                version = int(data.fixed.for_resource(source.resource).index.versions[index])
+                if str(source.resource) in self.shared_resources and version > 0:
+                    return True
+                if (
+                    not source.metadata
+                    and (self.timing.lineages[point[0], source.resource], version) in self.shared_publications
+                ):
                     return True
             if (
                 isinstance(source, TaskResultInputSource)
@@ -201,6 +236,7 @@ SIMULATED_CAPABILITIES = (
 _IDS = tuple(RequestIdentity(name, index, index, f"route-{index}") for index, name in enumerate(("r2", "r0", "r1")))
 _PROMPTS = (5, 1, 9)
 _LOGITS_CHANNEL = 90
+_LM_HEAD_CHANNEL = 91
 
 
 def _schedule(
@@ -459,8 +495,13 @@ def _input_token_rows(
     return torch.cat(rows)
 
 
-def _feedback(value: StepInput, shape: ModelShape, perturbed: int | None) -> SamplerFeedback:
+def _feedback(
+    value: StepInput, shape: ModelShape, perturbed: int | None, *, guidance: tuple[PackedSamplerGuidanceBatch, ...]
+) -> SamplerFeedback:
     rows = value.rows.inspect(value.sampler_rows.packed_indices)
+    if not rows:
+        logits = torch.empty((0, shape.vocab_size))
+        return SamplerFeedback(value.sampler_rows, logits, logits.argmax(-1))
     logits = torch.cat(
         tuple(
             _token_values(
@@ -473,7 +514,23 @@ def _feedback(value: StepInput, shape: ModelShape, perturbed: int | None) -> Sam
             for row in rows
         )
     )
-    return SamplerFeedback(value.sampler_rows, logits, logits.argmax(-1))
+    guided = logits.clone()
+    for stage in guidance:
+        indices = list(stage.affected_row_ids)
+        if not indices:
+            continue
+        if stage.stage is SamplerStage.PACKED_PRE_FILTER_ADD:
+            guided[indices] = guided[indices] + stage.values.to(guided.dtype)
+        elif stage.stage is SamplerStage.PACKED_POST_FILTER_EXACT and stage.beta != 0.0:
+            head = _random((shape.vocab_size, shape.hidden_size), _LM_HEAD_CHANNEL)
+            pred = stage.values.to(guided.dtype) @ head.T
+            beta = (
+                stage.beta
+                if stage.row_weights is None
+                else stage.beta * stage.row_weights.to(guided.dtype).unsqueeze(1)
+            )
+            guided[indices] = (1.0 + beta) * guided[indices] - beta * pred
+    return SamplerFeedback(value.sampler_rows, logits, guided.argmax(-1))
 
 
 def _field_name(declaration: TensorDeclaration, resource: str, index: int) -> str:
@@ -483,18 +540,24 @@ def _field_name(declaration: TensorDeclaration, resource: str, index: int) -> st
     return ",".join(names) if names else f"field_{index}"
 
 
-def _state_values(
-    execution: StateExecution, rows: PackedRows, declaration: TensorDeclaration
-) -> dict[str, torch.Tensor]:
-    selection = execution.directory.select(rows)
-    immutable = {state.resource for state in declaration.graph.states if state.immutable}
-    return {
-        f"state {group.resource}.{_field_name(declaration, str(group.resource), index)}": value.detach().clone()
-        for group in selection.groups
-        if group.resource not in immutable
-        for ref in group.refs
-        for index, value in enumerate(execution.snapshot(ref))
-    }
+def _record_state(run: _Run, execution: StateExecution, rows: PackedRows, declaration: TensorDeclaration) -> None:
+    (row,) = rows
+    for group in execution.directory.select(rows).groups:
+        resource = str(group.resource)
+        if resource in run.immutable_resources:
+            continue
+        (ref,) = group.refs
+        version = ref.lineage_id, ref.version_id
+        for index, value in enumerate(execution.snapshot(ref)):
+            key = (
+                row.identity.request_id,
+                row.token_offset,
+                f"state {resource}.{_field_name(declaration, resource, index)}",
+            )
+            run.values[key] = value.detach().clone()
+            if (resource in run.shared_resources and ref.version_id > 0) or version in run.shared_publications:
+                run.shared_values.add(key)
+            run.timing.values[key] = frozenset(run.timing.published.get(version, ()))
 
 
 def _shared_resources(declaration: TensorDeclaration) -> frozenset[str]:
@@ -544,7 +607,8 @@ def _projection_step(driver: StepDriver, context: StateTaskContext, value: StepI
 def _drive_step(
     driver: StepDriver,
     value: StepInput,
-    feedback: SamplerFeedback,
+    shape: ModelShape,
+    perturbed: int | None,
     run: _Run,
     forward_anchor: AnchorId | None,
     sites: Callable[[Mapping[tuple[TaskSymbol, str], torch.Tensor]], None] | None,
@@ -554,6 +618,7 @@ def _drive_step(
     after_forward, sample, commit. False when the driver skipped it because the workload reads none of its rows."""
     execution = driver.execution
     run.timing.begin(execution, value)
+    run.shared_sampler_points.clear()
     observed = len(run.operations)
     context = driver.begin(replace(value, hidden=None, hidden_readiness=None, operands=()), None)
     if context is not None and execution.arena.plan.semantic_graph.updates_in_forward:
@@ -576,6 +641,7 @@ def _drive_step(
             run.values[*point, f"sampler {stage.member}"] = stage.values[index].detach().clone()
             if stage.row_weights is not None:
                 run.values[*point, f"sampler weight {stage.member}"] = stage.row_weights[index].detach().clone()
+    feedback = _feedback(value, shape, perturbed, guidance=context.guidance)
     driver.sample(feedback, None)
     for entry in () if execution.arena.plan.semantic_graph.updates_in_forward else context.data().entries:
         rows = tuple(row for row in value.rows.rows if row.identity == entry.identity)
@@ -698,7 +764,7 @@ def _run(
         for symbol, task in tasks.items()
     }
     planned = attachment if (attachment is not None and not tasks) else workload.plan_backend(facts, observed)
-    deployment = workload.bind_backend(facts, planned, observed, map_host=get_accelerator_view_from_cpu_tensor)
+    deployment = workload.bind_backend(facts, planned, observed, map_host=None)
     execution = deployment.execution
     forward = None if declaration.custom_forward_programs is None else CheckForward(execution)
     attention = (
@@ -754,7 +820,8 @@ def _run(
             if not _drive_step(
                 driver,
                 value,
-                _feedback(value, shape, perturbed),
+                shape,
+                perturbed,
                 run,
                 forward_anchor,
                 sites,
@@ -767,19 +834,8 @@ def _run(
                     for row, output in zip(value.rows.rows, forward.output, strict=True)
                 )
             producers = value.rows.producer_rows(None)
-            for index, row in enumerate(producers):
-                selected = producers[index : index + 1]
-                for group in execution.directory.select(selected).groups:
-                    if str(group.resource) in run.shared_resources and any(ref.version_id > 0 for ref in group.refs):
-                        run.shared_values.update(
-                            (row.identity.request_id, row.token_offset, name)
-                            for name in _state_values(execution, selected, declaration)
-                            if name.startswith(f"state {group.resource}.")
-                        )
-                run.values.update(
-                    ((row.identity.request_id, row.token_offset, name), tensor)
-                    for name, tensor in _state_values(execution, selected, declaration).items()
-                )
+            for index in range(len(producers)):
+                _record_state(run, execution, producers[index : index + 1], declaration)
     finally:
         driver.finish_call(wait=True)
         driver.release()
@@ -824,6 +880,29 @@ def _fault(reference: _Run, candidate: _Run, point: Point) -> str:
     )
 
 
+def export_disappearance_failures(
+    left_counts: Mapping[str, int],
+    right_counts: Mapping[str, int],
+    both_counts: Mapping[str, int],
+    *,
+    variant: str,
+    require_overlap: bool = False,
+    cause: str = "",
+    allow_zero: frozenset[str] = frozenset(),
+) -> list[str]:
+    failures: list[str] = []
+    for group in sorted(left_counts.keys() | right_counts.keys()):
+        left, right = left_counts.get(group, 0), right_counts.get(group, 0)
+        if (left > 0) != (right > 0) and group not in allow_zero:
+            reason = "missing completely in one run"
+        elif require_overlap and left and right and not both_counts.get(group):
+            reason = "no overlapping export rows compared"
+        else:
+            continue
+        failures.append(f"[{variant}] {group}: {reason} ({left} vs {right} rows)" + (f"; {cause}" if cause else ""))
+    return failures
+
+
 def _compare(
     reference: _Run,
     candidate: _Run,
@@ -835,21 +914,28 @@ def _compare(
 ) -> list[str]:
     failures = [f"[{variant}] {failure}" for failure in candidate.failures]
     expected, actual = reference.outputs(), candidate.outputs()
+    left_counts, right_counts, both_counts = Counter[str](), Counter[str](), Counter[str]()
     for key in dict.fromkeys((*expected, *actual)):
         name, token, output = key
         if (key not in expected and output.startswith("state ")) or request is not None and name != request:
             continue
-        if shared and key in reference.shared_values | candidate.shared_values:
-            continue
+        left, right = expected.get(key), actual.get(key)
+        group = output.rpartition(".")[0] + "." if output.startswith("method ") else output
+        if group in exports and variant != "isolation":
+            left_counts[group] += int(left is not None)
+            right_counts[group] += int(right is not None)
+            both_counts[group] += int(left is not None and right is not None)
+            if left is None or right is None:
+                continue
+        if shared and (key in reference.shared_values or key in candidate.shared_values):
+            if group not in exports or (left is not None and right is not None):
+                continue
         if (
             variant in ("mixed", "preempted")
             and key in reference.timing.values
             and key in candidate.timing.values
             and reference.timing.values[key] != candidate.timing.values[key]
         ):
-            continue
-        left, right = expected.get(key), actual.get(key)
-        if (left is None or right is None) and any(output.startswith(prefix) for prefix in exports):
             continue
         difference = (
             "missing or unexpectedly executed output" if left is None or right is None else _difference(left, right)
@@ -865,6 +951,15 @@ def _compare(
                 )
                 + timing
             )
+    failures.extend(
+        export_disappearance_failures(
+            left_counts,
+            right_counts,
+            both_counts,
+            variant=variant,
+            require_overlap=variant in ("row permutation", "mixed", "preempted"),
+        )
+    )
     return failures
 
 
@@ -872,6 +967,9 @@ def contract_facts(
     workload: Workload, config: ModelConfig, *, requirements: BackendRequirements | None = None
 ) -> tuple[ModelShape, BackendCompileFacts]:
     """Build CPU contract-check facts and model dimensions without loading model weights."""
+    from pllm.backends.vllm.compile_facts import compile_facts
+    from pllm.backends.vllm.model_shape import ModelShape
+
     if requirements is None:
         requirements = workload.backend_requirements()
     shape = ModelShape.of_config(
@@ -909,7 +1007,7 @@ def _variants(
     sample_limit: int | None,
     device_equivalence: bool = False,
     attachment: BackendAttachment | None = None,
-) -> list[str]:
+) -> tuple[list[str], bool]:
     _run_checked = partial(
         _run, sample_limit=sample_limit, device_equivalence=device_equivalence, attachment=attachment
     )
@@ -952,9 +1050,9 @@ def _variants(
         preempted = _run_checked(workload, facts, declaration, shape, (0, 1, 2), preempted=replay)
         if preempted.preemption_skip is not None:
             skipped.append(CheckSkip("preempted", preempted.preemption_skip))
-            break
+            return failures, True
         failures.extend(_compare(alone, preempted, "preempted", shared=shared, exports=exports))
-    return failures
+    return failures, False
 
 
 def _component_independence(workload: Workload, config: ModelConfig) -> list[str]:
@@ -1050,27 +1148,21 @@ def _check_neutral(neutral: Workload, config: ModelConfig, failures: list[str]) 
     return None
 
 
-def _initial_parameters(
-    declaration: TensorDeclaration, programs: tuple[TokenProgram, ...], seed: int
-) -> dict[StateInput, torch.Tensor]:
-    """Give the adaptive oracle the same declared initial fields as the state executor."""
-    sources = tuple(dict.fromkeys(source for program in programs for _, source in program.parameters))
-    layouts = {entry.resource: entry.layout for entry in declaration.layouts.layouts}
-    roots = {
-        resource: tuple(torch.zeros(field.shape, dtype=field.dtype.torch) for field in layouts[resource].fields)
-        for resource in dict.fromkeys(source.resource for source in sources)
-    }
-    for resource, root in roots.items():
-        declaration.initializer(resource, torch.device("cpu"), seed)((root,), (None,))
-    return {source: source.view.read(roots[source.resource][source.view.field]) for source in sources}
-
-
 def check_contracts(workload: Workload, config: ModelConfig, *, device_equivalence: bool = False) -> CheckResult:
     """Check request schedules, replay and state visibility on CPU, without loading a model.
 
     Uses fixed per-token inputs, real planner/executor paths and the runners' row labeller.
     ContractError lists every discrepancy; unsupported model and host effects have explicit skips.
     """
+    return check_contract_outcome(workload, config, device_equivalence=device_equivalence).result
+
+
+def check_contract_outcome(
+    workload: Workload, config: ModelConfig, *, device_equivalence: bool = False
+) -> ContractOutcome:
+    from pllm.backends.vllm.compat import admit_parallel
+
+    replay_skips: list[str] = []
     passed: list[str] = []
     skipped: list[CheckSkip] = []
     context = read_workload(workload)
@@ -1081,7 +1173,9 @@ def check_contracts(workload: Workload, config: ModelConfig, *, device_equivalen
         skipped.append(CheckSkip("TP rank equality", "CPU schedules do not run TP workers; verify on multiple GPUs"))
     if requirements.causal_training or requirements.feeds:
         reason = "requires a causal model" if requirements.causal_training else "requires a host feed"
-        return CheckResult(tuple(passed), (*skipped, CheckSkip("CPU schedules", reason)))
+        return ContractOutcome(
+            CheckResult(tuple(passed), (*skipped, CheckSkip("CPU schedules", reason))), False, (reason,)
+        )
     try:
         shape, facts = contract_facts(workload, config, requirements=requirements)
         facts, declaration = workload.specialize(facts, config.execution, context=context)
@@ -1094,23 +1188,17 @@ def check_contracts(workload: Workload, config: ModelConfig, *, device_equivalen
     _, ops, _ = estimate_tasks(declaration, facts, config.execution, padded_vocab_size=shape.padded_vocab_size)
     missing = tuple(op.name for op in ops if not op.cpu_reference)
     if missing:
-        return CheckResult(
-            tuple(passed),
-            tuple(
-                CheckSkip(
-                    "CPU schedules", f'no CPU kernel for {name}: add {name.split("::")[-1]}.register_kernel("cpu", ...)'
-                )
-                for name in missing
-            ),
+        reasons = tuple(
+            f'no CPU kernel for {name}: add {name.split("::")[-1]}.register_kernel("cpu", ...)' for name in missing
         )
+        skipped.extend(CheckSkip("CPU schedules", reason) for reason in reasons)
+        return ContractOutcome(CheckResult(tuple(passed), tuple(skipped)), False, reasons)
     from pllm.execution.residual_state_schedule import StepMemorySchedule
     from pllm.testing_residual import check_step_schedule
 
     steps = [rewrite for rewrite in declaration.sites.rewrites if rewrite.memory is not None]
     if steps:
-        deployment = workload.bind_backend(
-            facts, attachment, declaration, map_host=get_accelerator_view_from_cpu_tensor
-        )
+        deployment = workload.bind_backend(facts, attachment, declaration, map_host=None)
         try:
             for rewrite in steps:
                 schedule = StepMemorySchedule(rewrite, deployment.execution.arena, 3, 4)
@@ -1130,19 +1218,26 @@ def check_contracts(workload: Workload, config: ModelConfig, *, device_equivalen
         )
     programs = tuple((declaration.custom_forward_programs or {}).values())
     if any(program.adaptive for program in programs):
-        _check_adaptive(declaration, programs, shape, facts, config.seed, passed, skipped)
-    if (
+        replay_skips.extend(_check_adaptive(declaration, programs, shape, facts, config.seed, passed, skipped))
+    exports = frozenset(
+        prefix
+        for task in declaration.tensor_tasks.values()
+        if task.export is not None
+        for prefix in (f"method {task.symbol}.", f"export {task.export.name}", f"export_layer {task.export.name}")
+    )
+    replayed_residual = bool(
         ops
         and requirements.custom_residual
         and not programs
         and all(rewrite.memory is None for rewrite in declaration.sites.rewrites)
-    ):
-        failures = _variants(
+    )
+    if replayed_residual:
+        failures, _ = _variants(
             workload,
             facts,
             declaration,
             shape,
-            frozenset(),
+            exports,
             skipped,
             sample_limit=requirements.sample_limit,
             device_equivalence=device_equivalence,
@@ -1163,30 +1258,19 @@ def check_contracts(workload: Workload, config: ModelConfig, *, device_equivalen
             or any(program.over == "span" or program.entries for program in programs)
         )
     ):
-        return CheckResult(
-            tuple(passed),
-            (
-                *skipped,
-                CheckSkip(
-                    "model-site execution",
-                    "CPU decoder does not execute residual hooks, overlays, spans or PositionState",
-                ),
-            ),
-        )
+        reason = "CPU decoder does not execute residual hooks, overlays, spans or PositionState"
+        skipped.append(CheckSkip("model-site execution", reason))
+        if not (replayed_residual or declaration.overlay_operators):
+            replay_skips.append(reason)
+        return ContractOutcome(CheckResult(tuple(passed), tuple(skipped)), False, tuple(replay_skips))
     if programs:
         passed.append("custom-forward instance reads / CPU decoder")
     if declaration.graph.trains_on_batch and not requirements.hidden_inputs and not requirements.sampler_stages:
-        return CheckResult(
-            tuple(passed), (CheckSkip("CPU schedules", "host-batch-only workload; no request computation"),)
-        )
-    exports = frozenset(
-        prefix
-        for task in declaration.tensor_tasks.values()
-        if task.export is not None
-        for prefix in (f"method {task.symbol}.", f"export {task.export.name}", f"export_layer {task.export.name}")
-    )
+        reason = "host-batch-only workload; no request computation"
+        skipped.append(CheckSkip("CPU schedules", reason))
+        return ContractOutcome(CheckResult(tuple(passed), tuple(skipped)), False, (*replay_skips, reason))
     skipped.extend(_unchecked_effects(requirements, declaration, attachment, programs, exports))
-    failures = _variants(
+    failures, preemption_skipped = _variants(
         workload,
         facts,
         declaration,
@@ -1197,10 +1281,10 @@ def check_contracts(workload: Workload, config: ModelConfig, *, device_equivalen
         device_equivalence=device_equivalence,
         attachment=attachment,
     )
-    passed.extend(_schedule_properties(declaration, skipped))
+    passed.extend(_schedule_properties(declaration, skipped, preemption_skipped))
     if failures:
         raise ContractError(tuple(failures))
-    return CheckResult(tuple(passed), tuple(skipped))
+    return ContractOutcome(CheckResult(tuple(passed), tuple(skipped)), True, tuple(replay_skips))
 
 
 def _check_custom_projection_operators(
@@ -1255,11 +1339,16 @@ def _check_adaptive(
     seed: int,
     passed: list[str],
     skipped: list[CheckSkip],
-) -> None:
+) -> list[str]:
     """Check adaptive-depth programs against the CPU decoder oracle, bitwise when no request exits."""
     from pllm.testing_depth import check_depth, check_never_exit
 
-    parameters = _initial_parameters(declaration, programs, seed)
+    replay_skips: list[str] = []
+    parameters: dict[StateInput, torch.Tensor] = {}
+    for source in dict.fromkeys(source for program in programs for _, source in program.parameters):
+        value = seeded_site_state(declaration, source, None, seed)
+        assert isinstance(value, torch.Tensor)
+        parameters[source] = value
     dtype = facts.probe.tensor_dtype.torch
     for program in programs:
         if not program.adaptive:
@@ -1270,7 +1359,9 @@ def _check_adaptive(
             or declaration.sites.rewrites
             or declaration.effects.route_bounds
         ):
-            skipped.append(CheckSkip("adaptive decoder", "PositionState and model-site composition need GPU"))
+            reason = "PositionState and model-site composition need GPU"
+            skipped.append(CheckSkip("adaptive decoder", reason))
+            replay_skips.append(reason)
             continue
         try:
             passed.extend(check_depth(program, shape.layer_count, shape.hidden_size, dtype, parameters))
@@ -1281,6 +1372,7 @@ def _check_adaptive(
     if parameters:
         passed.append("custom-forward instance reads / CPU decoder")
     skipped.append(CheckSkip("model arithmetic", "CPU fake decoder; native kernels need GPU"))
+    return replay_skips
 
 
 def _unchecked_effects(
@@ -1335,7 +1427,9 @@ def _unchecked_effects(
     return skipped
 
 
-def _schedule_properties(declaration: TensorDeclaration, skipped: list[CheckSkip]) -> list[str]:
+def _schedule_properties(
+    declaration: TensorDeclaration, skipped: list[CheckSkip], preemption_skipped: bool
+) -> list[str]:
     """The properties the schedule variants checked; adds a skip for each that does not apply."""
     passed: list[str] = []
     if any(
@@ -1365,7 +1459,7 @@ def _schedule_properties(declaration: TensorDeclaration, skipped: list[CheckSkip
                 "model application needs GPU; operand math and step-entry state are checked",
             )
         )
-    if not any(skip.property == "preempted" for skip in skipped):
+    if not preemption_skipped:
         passed.append("preempted")
     return passed
 
@@ -1384,10 +1478,9 @@ def check(workload: Workload, config: ModelConfig, *, neutral: Workload | None =
     failures: list[str] = []
     result = CheckResult((), ())
     try:
-        result = check_contracts(workload, config)
-        if len(component_workloads(workload)) > 1 and not any(
-            skip.property in ("CPU schedules", "model-site execution", "adaptive decoder") for skip in result.skipped
-        ):
+        outcome = check_contract_outcome(workload, config)
+        result = outcome.result
+        if len(component_workloads(workload)) > 1 and outcome.ran_schedules:
             failures.extend(_component_independence(workload, config))
             result = replace(result, passed=(*result.passed, "component independence"))
     except ContractError as error:

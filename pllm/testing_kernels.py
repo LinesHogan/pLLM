@@ -4,7 +4,8 @@ The CPU run supplies the inputs, including state and index tensors. Comparing co
 method and cell outputs keeps device rounding in framework bookkeeping out of the oracle.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 
@@ -21,6 +22,23 @@ from pllm.execution.tensor_task import TensorTask
 from pllm.execution.token_program import Cell, TokenProgram
 
 
+@contextmanager
+def cuda_sync_error() -> Generator[None, None, None]:
+    mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        yield
+    finally:
+        torch.cuda.set_sync_debug_mode(mode)
+
+
+def to_cuda_kwargs(kwargs: Mapping[str, SiteArgument]) -> dict[str, SiteArgument]:
+    return {
+        key: value.to(torch.device("cuda")) if isinstance(value, (torch.Tensor, ModuleCall)) else value
+        for key, value in kwargs.items()
+    }
+
+
 def compare_device(
     name: str,
     function: TensorMath,
@@ -30,16 +48,9 @@ def compare_device(
 ) -> None:
     """Replay one call on the same seeded inputs and check dtype-default tolerances."""
     gpu_args = tuple(value.detach().to("cuda") for value in args)
-    gpu_kwargs = {
-        key: value.to(torch.device("cuda")) if isinstance(value, (torch.Tensor, ModuleCall)) else value
-        for key, value in kwargs.items()
-    }
-    mode = torch.cuda.get_sync_debug_mode()
-    try:
-        torch.cuda.set_sync_debug_mode("error")
+    gpu_kwargs = to_cuda_kwargs(kwargs)
+    with cuda_sync_error():
         actual = function(*gpu_args, **gpu_kwargs)
-    finally:
-        torch.cuda.set_sync_debug_mode(mode)
     try:
         torch.testing.assert_close(actual, expected, check_device=False)
     except AssertionError as error:

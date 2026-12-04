@@ -1,17 +1,21 @@
 """One CPU schedule contract table for the maintained model workloads."""
 
 import json
+import subprocess
+import sys
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
 import pllm
-from pllm import testing
+from pllm import testing, testing_contracts, testing_gpu
 from pllm.backends.vllm import compat
 from pllm.contracts.host_batch import HostBatchValidator
+from pllm.contracts.sampler import PackedSamplerGuidanceBatch, SamplerStage
 from pllm.execution.post_sample import PostSampleOverlap
 from pllm.execution.tensor_declaration import TensorDeclaration
 from pllm.execution.trace import TraceEventKind, TraceSelection
@@ -567,8 +571,6 @@ def test_import_shape_boundary_and_first_export(per_request):
 
 
 def test_check_detects_chunk_local_token_history(model_config):
-    from pllm import testing_contracts
-
     step = testing_contracts.contract_step_input
 
     def shifted(*args, **kwargs):
@@ -609,3 +611,219 @@ def test_host_batch_rejects_reduction_at_declaration(field) -> None:
         ValueError, match="host-batch training returns one scalar and owns its reduction; remove reduction="
     ):
         HostTrainer().build(facts)
+
+
+class FeedbackTrainer(pllm.Workload):
+    learned = pllm.RequestState({"w": (1,)}, optimizer=pllm.AdamW(0.1))
+
+    @pllm.add_logits()
+    def steer(self, logits=pllm.layer_logits((-1,))):
+        return -2 * logits[:, -1]
+
+    @pllm.train(state="learned")
+    def learn(self, w=pllm.parameter("learned", "w"), tokens=pllm.sampled_tokens(), base=pllm.base_logits()):
+        return (w[:, 0] - tokens).square() + base.mean(-1)
+
+
+@dataclass(frozen=True)
+class TrainedSteering(FeedbackTrainer):
+    shared: bool
+
+    @property
+    def bias(self) -> pllm.InstanceState:
+        state = pllm.InstanceState if self.shared else pllm.RequestState
+        return state({"v": (32,)}, optimizer=pllm.AdamW(1.0))
+
+    @pllm.train(state="bias")
+    def fit(self, v=pllm.parameter("bias", "v", per_row=True), logits=pllm.layer_logits((-1,))):
+        return (v - logits[:, -1]).square().mean(-1)
+
+    def trained_bias(self, v=pllm.parameter("bias", "v", per_row=True), logits=pllm.layer_logits((-1,))):
+        return v + logits[:, -1] * 0
+
+    @pllm.add_logits()
+    def steer(self, bias=pllm.result("trained_bias")):
+        return bias
+
+
+def test_training_observes_guided_tokens_and_original_logits(model_config):
+    workload = FeedbackTrainer()
+    shape, facts = testing_contracts.contract_facts(workload, model_config)
+    facts, declaration = workload.specialize(facts, model_config.execution)
+    run = testing_contracts._run(workload, facts, declaration, shape, (2, 0, 1), sample_limit=None)
+    learned = {key[:2]: op.inputs for key, op in run.operations.items() if key[2] == "learn"}
+    assert learned
+    for point, inputs in learned.items():
+        delta = run.values[*point, "sampler steer"]
+        torch.testing.assert_close(delta, -2 * inputs["base"])
+        assert inputs["tokens"].item() == (inputs["base"] + delta).argmax().item()
+        assert inputs["tokens"].item() != inputs["base"].argmax().item()
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+def test_exact_feedback_projects_selected_rows_after_additions(model_config, weighted):
+    shape, _ = testing_contracts.contract_facts(Guided(), model_config)
+    ids = tuple(testing.RequestIdentity(str(i), i, 0) for i in range(3))
+    step = testing.step_input(ids, sampler_order=(2, 0, 1))
+    rows = step.sampler_rows
+    base = testing_contracts._feedback(step, shape, None, guidance=()).base_logits
+    delta = -2 * base[[1, 2]]
+    addition = PackedSamplerGuidanceBatch(rows, delta, (1, 2), stage=SamplerStage.PACKED_PRE_FILTER_ADD)
+    hidden = torch.arange(2 * shape.hidden_size).reshape(2, -1).float()
+    weights = torch.tensor([0.0, 0.75]) if weighted else None
+    exact = PackedSamplerGuidanceBatch(rows, hidden, (2, 0), beta=4.0, row_weights=weights)
+    empty = replace(exact, affected_row_ids=(), values=hidden[:0])
+    disabled = replace(exact, beta=0.0)
+    feedback = testing_contracts._feedback(step, shape, None, guidance=(addition, empty, disabled, exact))
+
+    head = torch.randn(
+        (shape.vocab_size, shape.hidden_size),
+        generator=torch.Generator().manual_seed(testing_contracts._LM_HEAD_CHANNEL),
+    )
+    expected = base.clone()
+    expected[[1, 2]] += delta
+    for i, row in enumerate((2, 0)):
+        beta = exact.beta * (weights[i].item() if weighted else 1.0)
+        expected[row] = (1 + beta) * expected[row] - beta * (head @ hidden[i])
+    torch.testing.assert_close(feedback.base_logits, base)
+    torch.testing.assert_close(feedback.sampled_tokens, expected.argmax(-1))
+
+
+@pytest.mark.parametrize("shared,lag", [(True, 0), (False, 1)])
+def test_sampled_token_training_follows_sampler_provenance(shared, lag, model_config):
+    config = replace(model_config, execution=pllm.ExecutionOptions(publish_lag=lag))
+    assert "mixed prefill/decode" in testing.check(TrainedSteering(shared), config).passed
+
+
+@pytest.mark.parametrize("variant", ["row permutation", "reversed", "mixed", "preempted", "isolation"])
+def test_check_detects_export_disappearance(variant, model_config, monkeypatch):
+    run = testing_contracts._run
+
+    def omit(workload, facts, declaration, shape, order, **kwargs):
+        observed = run(workload, facts, declaration, shape, order, **kwargs)
+        if {
+            "row permutation": order == (0, 1, 2),
+            "reversed": order == (2, 1, 0),
+            "mixed": kwargs.get("mixed"),
+            "preempted": kwargs.get("preempted"),
+            "isolation": kwargs.get("perturbed") is not None,
+        }[variant]:
+            observed.values = {key: value for key, value in observed.values.items() if key[2] != "export hidden_rows"}
+        return observed
+
+    monkeypatch.setattr(testing_contracts, "_run", omit)
+    reason = "missing or unexpectedly executed output" if variant == "isolation" else "missing completely in one run"
+    with pytest.raises(testing.ContractError, match=rf"\[{variant}\].*export hidden_rows.*{reason}"):
+        testing.check(DummyWorkload(), model_config)
+
+
+def test_export_overlap_depends_on_schedule():
+    def observed(*rows):
+        return testing_contracts._Run(values={("r", row, "export x"): torch.tensor(row) for row in rows})
+
+    def compare(left, right, variant):
+        return testing_contracts._compare(observed(*left), observed(*right), variant, exports=frozenset({"export x"}))
+
+    assert not compare((1, 2), (2, 3), "mixed")
+    assert "no overlapping export rows compared" in compare((1,), (2,), "mixed")[0]
+    assert not compare((1,), (2,), "reversed")
+
+
+def test_gpu_export_disappearance_and_sparse_cadence():
+    def observed(*items):
+        return testing_gpu._Run({}, {(0, 0, f"export {name} @{row}"): torch.tensor(row) for name, row in items})
+
+    before = observed(("x", 1), ("xy", 2))
+    after = observed(("xy", 3))
+    failures = before.differences(after, "preempted", "cause")
+    assert len(failures) == 1 and "x: missing completely in one run" in failures[0] and "cause" in failures[0]
+    assert not before.differences(after, "preempted", "cause", allow_zero=frozenset({"x"}))
+    assert not before.differences(observed(("x", 1), ("xy", 1)), "preempted", "cause")
+
+
+def test_gpu_check_preserves_feed_probe_failures(model_config):
+    with (
+        patch.object(pllm, "make_llm"),
+        patch.object(testing_gpu, "check_probe", side_effect=testing.ContractError(("probe mismatch",))),
+        pytest.raises(testing.ContractError, match="probe mismatch"),
+    ):
+        testing_gpu._workload_checks(VideoWorkload(), model_config)
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_gpu_control_and_preemption_engine_lifetime(shared, model_config):
+    workload = TrainedSteering(shared)
+    config = replace(model_config, execution=pllm.ExecutionOptions(publish_lag=0))
+    _, facts = testing_contracts.contract_facts(workload, config)
+    facts, declaration = workload.specialize(facts, config.execution)
+    plan = workload.plan_backend(facts, declaration).plan
+    trials = []
+    engines = []
+    active = None
+
+    @contextmanager
+    def engine(*args, **kwargs):
+        nonlocal active
+        assert active is None
+        active = MagicMock()
+        active.attachment.plan = plan
+        active.runner.require_session().driver.steady_steps = 16
+        engines.append(active)
+        try:
+            yield active
+        finally:
+            active = None
+
+    def trial(handle, prompts, params):
+        assert handle is active
+        trials.append((engines.index(handle), prompts))
+        return testing_gpu._Run({}, {})
+
+    with (
+        patch.object(pllm, "make_llm", engine),
+        patch.object(testing_gpu, "check_probe"),
+        patch.object(testing_gpu, "_run", trial),
+        patch.object(testing_gpu, "_preemption", side_effect=lambda handle, params: trial(handle, "eviction", params)),
+    ):
+        result = testing_gpu._workload_checks(workload, config)
+    assert trials == (
+        [(0, (2, 1, 0))] if shared else [(0, (2, 1, 0)), (0, (0,)), (0, (1,)), (0, (2,)), (1, "eviction")]
+    )
+    assert ("preempted" in {skip.property for skip in result.skipped}) == shared
+    for handle in engines:
+        handle.select_trace.assert_called_once_with(testing_gpu._TRACE)
+
+
+def test_public_testing_import_is_lazy():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import pllm.testing as testing
+assert not any(name == "vllm" or name.startswith("vllm.") for name in sys.modules)
+assert {"pllm.testing_gpu", "pllm.testing_distribution"}.isdisjoint(sys.modules)
+assert set(testing.__all__).issubset(dir(testing))
+for name in testing.__all__:
+    assert getattr(testing, name) is not None
+""",
+        ],
+        check=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("workload", "ran_schedules", "replay_skips"),
+    [
+        (DummyWorkload(), True, ()),
+        (VideoWorkload(), False, ("requires a host feed",)),
+        (RewardHeadWorkload(), False, ("host-batch-only workload; no request computation",)),
+        (Residual(), False, ()),
+        (PositionStack(), False, ("CPU decoder does not execute residual hooks, overlays, spans or PositionState",)),
+    ],
+)
+def test_typed_contract_outcome(workload, ran_schedules, replay_skips, model_config):
+    outcome = testing_contracts.check_contract_outcome(workload, model_config)
+    assert outcome.ran_schedules is ran_schedules
+    assert outcome.device_equivalence_skips == replay_skips

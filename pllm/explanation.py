@@ -6,7 +6,6 @@ from dataclasses import dataclass, replace
 from math import ceil
 from typing import TYPE_CHECKING
 
-from pllm.backends.vllm.kv_layout import layout_capacity
 from pllm.config import ExecutionOptions, ModelConfig
 from pllm.contracts.backend_attachment import TOKEN_CAPTURE_CAPABILITY, AttachmentGraphMode, BackendAttachment
 from pllm.contracts.compilation import PlanBundle
@@ -783,6 +782,7 @@ def explain_facts(
     BLAS scratch is excluded from this CPU-comparable report; make_llm funds it separately.
     """
     from pllm.backends.vllm.admission import admit_workload, eager_reasons
+    from pllm.backends.vllm.kv_layout import layout_capacity
     from pllm.backends.vllm.site_estimates import estimate_sites
 
     if context is None:

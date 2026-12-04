@@ -81,12 +81,11 @@ def _check_bucket(
     destinations = [dst if name in writes else torch.full_like(dst, -1) for name in state]
     table = torch.stack([src * width, count, *([src] * len(state)), *destinations])
     pools = {name: torch.stack([value] * lanes + [torch.ones_like(value)] * lanes) for name, value in state.items()}
-    schedule.pools = tuple(pools.values())
-    schedule.rows = torch.arange(lanes * width)
+    flat_rows = torch.arange(lanes * width)
     bucket = schedule.bucket
     sparse = None
     if program := memory.sparse_program:
-        rows = schedule.rows.view(lanes, width)[torch.arange(width) < count[:, None]]
+        rows = flat_rows.view(lanes, width)[torch.arange(width) < count[:, None]]
         table[0] = count.cumsum(0) - count
         entries: dict[str, SparseEntryPool] = {}
         for name, values in pools.items():
@@ -110,15 +109,20 @@ def _check_bucket(
         bucket = sparse.bucket
     actual = torch.zeros_like(x)
     sources = memory.bucket_sources(schedule.rewrite)
-    bucket(
-        table,
-        count > 0,
-        width,
-        x.flatten(0, 1),
-        y.flatten(0, 1),
-        actual.flatten(0, 1),
-        tuple(extras[source] for source in sources),
-    )
+    original = schedule.pools, schedule.rows
+    try:
+        schedule.pools, schedule.rows = tuple(pools.values()), flat_rows
+        bucket(
+            table,
+            count > 0,
+            width,
+            x.flatten(0, 1),
+            y.flatten(0, 1),
+            actual.flatten(0, 1),
+            tuple(extras[source] for source in sources),
+        )
+    finally:
+        schedule.pools, schedule.rows = original
     if sparse is not None:
         sparse.finish(abort=False)
         for name, pool in sparse.entries.items():
@@ -137,7 +141,8 @@ def _check_bucket(
             )
             torch.testing.assert_close(actual[lane, token : token + 1], expected, msg="padded counted readout")
         torch.testing.assert_close(actual[lane, length:], torch.zeros_like(actual[lane, length:]))
-        for (name, value), pool in zip(state.items(), schedule.pools, strict=True):
+        for name, value in state.items():
+            pool = pools[name]
             torch.testing.assert_close(pool[lane], value, msg=f"padded counted source {name}")
             if length and name in writes:
                 torch.testing.assert_close(pool[lane + lanes], final[name], msg=f"padded counted field {name}")

@@ -13,12 +13,11 @@ from unittest.mock import patch
 
 import torch
 from vllm import SamplingParams
-from vllm.v1.worker.gpu.sample.sampler import Sampler
 
 import pllm
 from pllm.backends.vllm.runtime import VllmLlm
 from pllm.config import ModelConfig
-from pllm.testing_gpu import CHECK_PROMPTS, plain_model
+from pllm.testing_gpu import CHECK_PROMPTS, plain_model, require_single_gpu_config
 from pllm.workload import Workload
 
 _Sample = ParamSpec("_Sample")
@@ -161,6 +160,8 @@ def _record_sample(
 
 @contextmanager
 def _observe(llm: VllmLlm, observation: SamplerObservation) -> Generator[None]:
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+
     runner = llm.require_llm().llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
     sampler = runner.sampler
     assert isinstance(sampler, Sampler)
@@ -293,11 +294,7 @@ def check_distribution(
     this is a measurement; supplied thresholds set result.passed and result.failures without
     discarding the numbers or raising ContractError. NaN distances always fail.
     """
-    if (
-        config.uses_multiprocessing()
-        or max(config.tensor_parallel_size, config.pipeline_parallel_size, config.data_parallel_size) > 1
-    ):
-        raise ValueError("check_distribution needs multiprocessing=False and all parallel sizes=1")
+    require_single_gpu_config(config, "check_distribution")
     texts = tuple(CHECK_PROMPTS if prompts is None else prompts)
     if not texts or any(not prompt for prompt in texts) or tokens < 1 or worst < 1:
         raise ValueError("check_distribution needs nonempty prompts, tokens >= 1 and worst >= 1")

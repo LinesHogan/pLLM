@@ -271,7 +271,7 @@ def _compare_attention_device(
 ) -> None:
     """Run user kernels on identical CPU/CUDA paged inputs, under sync-debug."""
     from pllm.execution.attention import DenseAttention, LatentAttention
-    from pllm.execution.module_graph import ModuleCall
+    from pllm.testing_kernels import cuda_sync_error, to_cuda_kwargs
 
     read = _CheckRead()
     gpu = replace(
@@ -290,16 +290,11 @@ def _compare_attention_device(
     )
     kernel = LatentAttention if kv.is_latent else DenseAttention
     read.kernel = kernel(gpu, q.shape[-1] ** -0.5, int(kv.seq_lens.max()))
-    arguments = {
-        name: value.to(torch.device("cuda")) if isinstance(value, (torch.Tensor, ModuleCall)) else value
-        for name, value in kwargs.items()
-    }
+    arguments = to_cuda_kwargs(kwargs)
     gpu_q = q.to("cuda")
-    mode = torch.cuda.get_sync_debug_mode()
     try:
-        torch.cuda.set_sync_debug_mode("error")
-        actual = function(gpu_q, gpu, **arguments)
+        with cuda_sync_error():
+            actual = function(gpu_q, gpu, **arguments)
     finally:
-        torch.cuda.set_sync_debug_mode(mode)
         read.kernel = None
     torch.testing.assert_close(actual, expected, check_device=False)

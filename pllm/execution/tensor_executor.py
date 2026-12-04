@@ -510,7 +510,8 @@ class TensorExecutor:
             if self.filter_rows
             else data.rows
         )
-        if rows != data.rows or batch.selection is not parent.selection:
+        # Multi-resource operations can arrive already scoped. Other tasks on this frame may select different roots.
+        if rows != data.rows or batch.selection is not parent.selection or parent.resources:
             data = replace(data, rows=rows, plan=None)
         if not data.rows and self.task.phase is not None:
             return None
