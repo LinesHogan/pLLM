@@ -505,6 +505,12 @@ class DecodeOverlay:
         """Acquire the staging slot before the invocation opens private pages."""
         self.host = self.staging.take(self.table.numel()).reshape(self.table.shape)
 
+    def deactivate(self) -> None:
+        """Mask write destinations and zero lane counts before unscheduled capture or dummy passes."""
+        width = len(self.pools)
+        self.table[width : 2 * width].fill_(-1)
+        self.table[-1].zero_()
+
     def prepare(
         self,
         batch: TensorBatch,

@@ -19,13 +19,22 @@ from typing import Any, ClassVar, TypeVar
 import torch
 
 from pllm.config import ExecutionOptions
-from pllm.contracts.backend_attachment import AttachmentGraphMode, BackendAttachment
+from pllm.contracts.backend_attachment import AttachmentGraphMode, BackendAttachment, BackendAttachmentSpec
 from pllm.contracts.compilation import PlanBundle
 from pllm.contracts.hidden_locator import HiddenPhase
-from pllm.contracts.semantic_graph import AnchorId, SchedulerTimeline, SemanticGraph, TaskId
+from pllm.contracts.request_identity import RequestKeyField
+from pllm.contracts.semantic_graph import (
+    AnchorId,
+    SchedulerTimeline,
+    SemanticGraph,
+    StateEffectKind,
+    StateScope,
+    StateSelectionInputSource,
+    TaskId,
+)
 from pllm.contracts.tensor_policy import TensorPolicy
 from pllm.contracts.visibility import VisibilitySource
-from pllm.contracts.write_contract import IndexedSparseWrite
+from pllm.contracts.write_contract import IndexedSparseWrite, OverwriteWrite, PrefixAppendWrite
 from pllm.execution.backend_attachment import (
     attachment_buffer_bytes,
     bind_backend_attachment,
@@ -53,7 +62,10 @@ from pllm.execution.method_inputs import (
     StateIndex,
     StateVersion,
 )
+from pllm.execution.model_sites import StateInput
+from pllm.execution.overlay_task import ChunkUpdate
 from pllm.execution.position_state import PositionState
+from pllm.execution.preemption import preemption_policy_for
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.page_bundle_planning import compile_page_bundle_plan, version_capacity
 from pllm.execution.state_execution import MathBinding, StateExecution
@@ -208,6 +220,7 @@ class Workload:
     def plan_backend(self, facts: BackendCompileFacts, declaration: TensorDeclaration) -> BackendAttachment:
         """Plan the specialized declaration; binding reuses the same declaration."""
         graph, layouts, attachment = declaration.finish()
+        in_place_candidates = _in_place_overwrite_fields(declaration, facts, graph, attachment)
         plan = compile_page_bundle_plan(
             (graph, layouts),
             facts.timeline,
@@ -221,7 +234,24 @@ class Workload:
                 and isinstance(mode := decision.inferred_mode, IndexedSparseWrite)
                 and mode.max_writes is not None
             ),
+            in_place_overwrite_fields=in_place_candidates,
         )
+        # If schedule fallback reverted single-page tails to CoW 2N, top up DecodeOverlay metadata funding.
+        if (
+            declaration.overlay_math is not None
+            and in_place_candidates
+            and not any(
+                p.resource == str(declaration.overlay_math.resource) and p.in_place_fields for p in plan.states.plans
+            )
+        ):
+            extra = _decode_tail_buffer_bytes(
+                declaration, replace(facts, allow_in_place_overwrite=False), graph, ExecutionOptions()
+            ) - _decode_tail_buffer_bytes(declaration, facts, graph, ExecutionOptions(allow_in_place_overwrite=True))
+            if extra > 0:
+                timeline = replace(
+                    plan.timeline, reserved_bytes=tuple(value + extra for value in plan.timeline.reserved_bytes)
+                )
+                plan = replace(plan, timeline=timeline)
         return bind_backend_attachment(
             plan, facts.probe, replace(attachment, guidance_capacity=facts.guidance_capacity)
         )
@@ -417,11 +447,96 @@ def _apply_options(facts: BackendCompileFacts, options: ExecutionOptions) -> Bac
         timeline=timeline,
         state_page_budget_bytes=options.state_page_budget_bytes or facts.state_page_budget_bytes,
         guidance_capacity=options.guidance_capacity if facts.guidance_rejection is None else None,
+        allow_in_place_overwrite=options.allow_in_place_overwrite,
     )
 
 
+def _in_place_overwrite_fields(
+    declaration: TensorDeclaration,
+    facts: BackendCompileFacts,
+    graph: SemanticGraph,
+    attachment: BackendAttachmentSpec,
+) -> dict[str, tuple[int, ...]]:
+    """Select dense carries eligible for single-page destructive overwrite when opted in.
+
+    Requires reset preemption, a request-local ChunkUpdate with no custom-forward path, and
+    no other task or model consumer reading the incoming version of that resource.
+    """
+    math = declaration.overlay_math
+    if (
+        not facts.allow_in_place_overwrite
+        or facts.provider.minimum_pages != 0
+        or math is None
+        or math.custom_forward
+        or not isinstance(math.chunk, ChunkUpdate)
+        or preemption_policy_for(graph, attachment, facts.probe, tuple(declaration.sites.rewrites)) != "reset"
+    ):
+        return {}
+    resource = math.resource
+    state = next((item for item in graph.states if item.resource == resource), None)
+    if (
+        state is None
+        or state.scope is not StateScope.REQUEST
+        or state.immutable
+        or state.placement == "host"
+        or state.resource in graph.admission_reads
+        or any(state.resource in group.borrowed_resources for group in graph.input_groups)
+        or RequestKeyField.REQUEST_ID not in state.key_fields
+        or RequestKeyField.ROUTE in state.key_fields
+    ):
+        return {}
+    # Reject if any other task reads or writes this resource (a separate PUBLISH task is expected).
+    for task in graph.tasks:
+        if task.symbol == math.task:
+            continue
+        if any(
+            effect.resource == resource and effect.kind is not StateEffectKind.PUBLISH for effect in task.effects
+        ) or any(
+            isinstance(port.source, StateSelectionInputSource) and port.source.resource == resource
+            for port in task.inputs
+        ):
+            return {}
+    # Reject if any non-overlay model site, activation patch, or custom attention reads this resource.
+    if (
+        any(
+            str(binding.resource) == resource or str(binding.route_resource) == resource
+            for binding in attachment.activation_bindings
+        )
+        or any(
+            binding.route is not None and binding.route.resource == resource for binding in attachment.overlay_bindings
+        )
+        or any(
+            isinstance(source, StateInput) and source.resource == resource
+            for rewrite in declaration.sites.rewrites
+            for _, source in (*rewrite.read_inputs, *rewrite.inputs)
+        )
+        or any(
+            isinstance(source, StateInput) and source.resource == resource
+            for method in declaration.attention.methods.values()
+            for _, source in method.inputs
+        )
+    ):
+        return {}
+    contract = math.write_contract
+    # All chunk-update fields (carry, prefix tails, and length) are updated in place;
+    # any aborted step poisons the lineage rather than rolling back via private tail lengths.
+    fields = tuple(
+        sorted(
+            {
+                int(key)
+                for key, mode in contract.fields
+                if isinstance(key, int) and isinstance(mode, (OverwriteWrite, PrefixAppendWrite))
+            }
+        )
+    )
+    return {str(resource): fields} if fields else {}
+
+
 def _decode_tail_buffer_bytes(
-    declaration: TensorDeclaration, facts: BackendCompileFacts, graph: SemanticGraph, options: ExecutionOptions
+    declaration: TensorDeclaration,
+    facts: BackendCompileFacts,
+    graph: SemanticGraph,
+    options: ExecutionOptions,
 ) -> int:
     """Fund DecodeOverlay's per-page dirty bounds and per-lane generation staging tables."""
     math, probe = declaration.overlay_math, facts.probe
@@ -433,10 +548,18 @@ def _decode_tail_buffer_bytes(
         or probe.graph_mode is not AttachmentGraphMode.CUDA_GRAPH
     ):
         return 0
-    pages = max(
-        version_capacity(facts.max_admitted_lineages, 0, written=True),
-        facts.provider.minimum_pages,
+    effective = replace(
+        facts, allow_in_place_overwrite=facts.allow_in_place_overwrite or options.allow_in_place_overwrite
     )
+    in_place = _in_place_overwrite_fields(declaration, effective, graph, declaration.effects).get(
+        str(math.resource), ()
+    )
+    tail_pages = (
+        facts.max_admitted_lineages
+        if in_place and facts.provider.minimum_pages == 0
+        else version_capacity(facts.max_admitted_lineages, 0, written=True)
+    )
+    pages = max(tail_pages, facts.provider.minimum_pages)
     requests = probe.max_packed_rows if probe.causal_domain is None else probe.causal_domain.requests
     from pllm.execution.overlay_batch import DecodeOverlay
 

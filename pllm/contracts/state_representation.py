@@ -26,6 +26,8 @@ class StateProviderPlan:
     reserved_bytes: int
     capabilities: tuple[str, ...] = ()
     host_bytes: int = 0
+    # Dense fields planned for single-page destructive in-place overwrite (poison-on-abort).
+    in_place_fields: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

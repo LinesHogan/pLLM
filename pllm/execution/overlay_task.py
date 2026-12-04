@@ -525,7 +525,8 @@ class ProjectionTask:
         selection = self.context.selection.scoped(math.resource)
         plan = _analyze_chunk_rows(math, self.rows.row_batch, selection)
         written = plan.written_fields(math.resource, selection, tuple(range(len(selection.refs))))
-        reusable = plan.in_place_fields
+        destructive = self.context.arena.destructive_in_place_fields(math.resource)
+        reusable = tuple(field for field in plan.in_place_fields if field not in destructive)
         if reusable:
             arena = self.context.arena
             slots, generations = arena.pinned_pages(self.context.pin_for(selection.refs), selection.refs)
@@ -543,6 +544,7 @@ class ProjectionTask:
             fields=written,
             copy_fields=math.write_contract.copy_policy,
             in_place_fields=reusable,
+            destructive_in_place_fields=destructive,
         )
         batch = read_batch(self.context, "private", math.resource, defer_copies=True)
         generations = self.context.arena.write_generations(write, math.resource) if write.deferred is not None else None

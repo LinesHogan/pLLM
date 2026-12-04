@@ -232,6 +232,7 @@ class StateTaskContext:
         *,
         copy_fields: CopyPolicy = CopyOnly(()),
         in_place_fields: tuple[LayoutFieldId, ...] = (),
+        destructive_in_place_fields: tuple[LayoutFieldId, ...] = (),
     ) -> PageWrite:
         """Prepare and retain a private transition, returning its explicit write token."""
         self.check_page_execution()
@@ -243,7 +244,8 @@ class StateTaskContext:
             fields=fields,
             copy_fields=copy_fields,
             in_place_fields=in_place_fields,
-            owner_pin=self.pin if in_place_fields else None,
+            destructive_in_place_fields=destructive_in_place_fields,
+            owner_pin=self.pin if (in_place_fields or destructive_in_place_fields) else None,
         )
         self._obligations.append(_WriteAbort(token))
         return token
@@ -1066,6 +1068,8 @@ class StateExecution:
             stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
             for identity in identities:
                 for ref in self.latest((identity,)):
+                    if self.arena.is_poisoned(ref.lineage_id):
+                        continue
                     for index, value in enumerate(self.snapshot(ref, stream)):
                         self.trace.retired_state(identity, f"state {int(ref.layout_id)}.{index}", value)
         refs = self.directory.retire(identities)

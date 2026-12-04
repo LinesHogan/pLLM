@@ -1027,6 +1027,15 @@ class ParameterOverlay:
                 )
         task.complete(tuple(operands), updates)
 
+    def deactivate_decode(self) -> None:
+        """Keep unscheduled capture, dummy, or profile passes from overwriting live single-page slots."""
+        if self.readiness is not None:
+            # Order deactivation after the previous replay stream before clearing the shared device table.
+            self.readiness.order_on(torch.cuda.current_stream(self.device))
+        for reader in self._dynamic_readers:
+            if reader.decode is not None:
+                reader.decode.deactivate()
+
     def clear(self) -> None:
         for reader in self._dynamic_readers:
             reader.clear()

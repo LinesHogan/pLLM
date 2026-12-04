@@ -75,6 +75,7 @@ struct Row {
     status: u8,
     owners: usize,
     writing: bool,
+    poisoned: bool,
 }
 
 struct Table {
@@ -83,6 +84,8 @@ struct Table {
     mutable: bool,
     // The fields a pin holds: older versions keep only what their readers read.
     pinned: Vec<bool>,
+    // Fields planned for single-page destructive in-place overwrite (no CoW headroom).
+    destructive: Vec<bool>,
     rows: Vec<Row>,
     row_of: HashMap<i64, usize>,
 }
@@ -103,6 +106,7 @@ impl Table {
                 self.row_of.remove(&row.lineage);
                 row.status = 0;
                 row.readiness = 0;
+                row.poisoned = false;
             }
         }
     }
@@ -149,11 +153,27 @@ impl Pages {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReuseKind {
+    None,
+    Restorable,
+    Destructive,
+}
+
+#[derive(Clone, Copy)]
+struct ReusedSlot {
+    resource: usize,
+    row: usize,
+    field: usize,
+    slot: i64,
+    destructive: bool,
+}
+
 struct Write {
     stream: i64,
     targets: Vec<Pages>,
     sources: Vec<Pages>,
-    reused: Vec<(usize, usize, usize, i64)>,
+    reused: Vec<ReusedSlot>,
 }
 
 struct Pin {
@@ -214,7 +234,7 @@ impl Arena {
             .chain(self.writes.values().flat_map(|w| &w.sources))
     }
 
-    fn select(&self, refs: &Refs<'_>, latest: bool) -> PyResult<Vec<Pages>> {
+    fn select(&self, refs: &Refs<'_>, latest: bool, allow_poisoned: bool) -> PyResult<Vec<Pages>> {
         let mut rows = vec![Vec::new(); self.tables.len()];
         let mut seen = HashSet::new();
         for i in 0..refs.layouts.len() {
@@ -233,6 +253,11 @@ impl Arena {
             {
                 return Err(PyValueError::new_err(
                     "invalid state reference or arena row",
+                ));
+            }
+            if !allow_poisoned && entry.poisoned {
+                return Err(PyRuntimeError::new_err(
+                    "state lineage was poisoned by an aborted in-place overwrite; retire or reset it before reading",
                 ));
             }
             if latest
@@ -407,8 +432,16 @@ impl Arena {
             } else {
                 0
             };
-            if (0..pools[resource].width).any(|f| pools[resource].free_count(f) < count + headroom)
-            {
+            // Destructive in-place fields reserve 1 page per lineage (no CoW headroom);
+            // sibling CoW fields still require headroom for private write destinations.
+            if (0..pools[resource].width).any(|f| {
+                let need = if table.destructive[f] {
+                    count
+                } else {
+                    count + headroom
+                };
+                pools[resource].free_count(f) < need
+            }) {
                 self.admission_failures += 1;
                 return Err(PageCapacity::new_err(
                     "page capacity is held by live owners; retry admission asynchronously",
@@ -425,9 +458,10 @@ impl Arena {
         fields: Option<(&[i64], &[i64])>,
         copy_fields: Option<&[i64]>,
         in_place_fields: &[i64],
+        destructive_in_place_fields: &[i64],
         owner_pin: Option<i64>,
     ) -> PyResult<Prepared> {
-        let sources = self.select(refs, true)?;
+        let sources = self.select(refs, true, false)?;
         let mut owner_counts = HashMap::new();
         if let Some(id) = owner_pin {
             let pin = self
@@ -445,15 +479,23 @@ impl Arena {
                 }
             }
         }
-        // Check write masks and free slots across all resources before changing any table or pool,
-        // so a PageCapacity error leaves the whole transition untouched.
+        // Check write masks, exclusivity and free slots across all resources before changing any
+        // table or pool, so an error leaves the whole transition untouched.
         let masks = self.write_masks(&sources, refs, fields)?;
         let mut reusables = Vec::with_capacity(sources.len());
         for (group, mask) in sources.iter().zip(&masks) {
             let pool = &pools[group.resource];
-            let mut reusable = vec![false; mask.len()];
+            let table = &self.tables[group.resource];
+            let mut reusable = vec![ReuseKind::None; mask.len()];
             for field in 0..pool.width {
-                let allow = in_place_fields.contains(&(field as i64));
+                let allow_restorable = in_place_fields.contains(&(field as i64));
+                let allow_destructive = destructive_in_place_fields.contains(&(field as i64));
+                if allow_restorable && allow_destructive {
+                    return Err(PyValueError::new_err(
+                        "a field cannot be both restorable and destructive in-place",
+                    ));
+                }
+                let required_destructive = table.destructive[field];
                 let mut count = 0usize;
                 for i in (field..mask.len()).step_by(pool.width) {
                     if !mask[i] {
@@ -465,9 +507,24 @@ impl Arena {
                         .copied()
                         .unwrap_or(0);
                     // The extra hold belongs to the published table. Duplicate holds in owner_pin or
-                    // an additional hold from an exported pin require a copy before writing.
-                    if allow && own <= 1 && pool.holder_count(field, slot as usize) == own + 1 {
-                        reusable[i] = true;
+                    // an additional hold from an exported pin defeat sole ownership.
+                    let exclusive = own <= 1 && pool.holder_count(field, slot as usize) == own + 1;
+                    if allow_destructive {
+                        if exclusive {
+                            reusable[i] = ReuseKind::Destructive;
+                        } else if required_destructive {
+                            return Err(PyRuntimeError::new_err(
+                                "cannot overwrite an in-place field while another reader holds its page",
+                            ));
+                        } else {
+                            count += 1;
+                        }
+                    } else if required_destructive {
+                        return Err(PyRuntimeError::new_err(
+                            "writing a single-page destructive field requires destructive_in_place_fields opt-in",
+                        ));
+                    } else if allow_restorable && exclusive {
+                        reusable[i] = ReuseKind::Restorable;
                     } else {
                         count += 1;
                     }
@@ -580,11 +637,11 @@ impl Arena {
         }
     }
 
-    fn update_reused_readers(&mut self, write: &Write, mut apply: impl FnMut(&mut Pages, usize)) {
-        if write.reused.is_empty() {
+    fn update_reused_slots(&mut self, entries: &[ReusedSlot], mut apply: impl FnMut(&mut Pages, usize)) {
+        if entries.is_empty() {
             return;
         }
-        let reused: HashSet<_> = write.reused.iter().map(|&(r, _, f, s)| (r, f, s)).collect();
+        let reused: HashSet<_> = entries.iter().map(|r| (r.resource, r.field, r.slot)).collect();
         for group in self
             .pins
             .values_mut()
@@ -613,7 +670,7 @@ impl Arena {
 
     fn publish(&mut self, pools: &mut [&mut Pool], id: i64, completion: i64) {
         let write = self.take_write(id);
-        self.update_reused_readers(&write, |group, pos| group.mutated[pos] = true);
+        self.update_reused_slots(&write.reused, |group, pos| group.mutated[pos] = true);
         for target in &write.targets {
             let table = &mut self.tables[target.resource];
             target.hold(table, pools[target.resource]);
@@ -642,10 +699,24 @@ impl Arena {
 
     fn abort(&mut self, pools: &mut [&mut Pool], id: i64, completion: i64) {
         let write = self.take_write(id);
+        // Conservatively poison every row with an issued destructive alias, even on CPU
+        // (completion == 0), because kernels may have already overwritten the incoming slot.
+        let destructive: Vec<_> = write
+            .reused
+            .iter()
+            .copied()
+            .filter(|entry| entry.destructive)
+            .collect();
+        if !destructive.is_empty() {
+            for entry in &destructive {
+                self.tables[entry.resource].rows[entry.row].poisoned = true;
+            }
+            self.update_reused_slots(&destructive, |group, pos| group.mutated[pos] = true);
+        }
         if completion != 0 {
-            self.update_reused_readers(&write, |group, pos| group.readiness[pos] = completion);
-            for &(resource, row, _, _) in &write.reused {
-                self.tables[resource].rows[row].readiness = completion;
+            self.update_reused_slots(&write.reused, |group, pos| group.readiness[pos] = completion);
+            for entry in &write.reused {
+                self.tables[entry.resource].rows[entry.row].readiness = completion;
             }
         }
         for group in write.targets.iter().chain(&write.sources) {
@@ -662,6 +733,15 @@ impl Arena {
     }
 
     fn check_exact_row(&self, group: &Pages, pos: usize) -> PyResult<()> {
+        let table = &self.tables[group.resource];
+        let row = &table.rows[group.rows[pos]];
+        // Check poisoning before the reused_slot_count == 0 fast path so existing pins cannot
+        // read a lineage whose slot was corrupted by an aborted destructive overwrite.
+        if row.lineage == group.refs[pos].lineage && row.poisoned {
+            return Err(PyRuntimeError::new_err(
+                "state lineage was poisoned by an aborted in-place overwrite; retire or reset it before reading",
+            ));
+        }
         if group.mutated[pos] {
             return Err(PyRuntimeError::new_err(
                 "cannot read an earlier version whose slot was reused in place",
@@ -670,15 +750,13 @@ impl Arena {
         if self.reused_slot_count == 0 {
             return Ok(());
         }
-        let table = &self.tables[group.resource];
-        let row = &table.rows[group.rows[pos]];
         // A historical pin can still hold a slot now owned by a different lineage.
         if (row.writing || row.status != 2 || row.version != group.refs[pos].version)
             && self.writes.values().flat_map(|write| &write.reused).any(
-                |&(resource, _, field, slot)| {
-                    resource == group.resource
-                        && table.pinned[field]
-                        && group.slots[pos * table.pinned.len() + field] == slot
+                |entry| {
+                    entry.resource == group.resource
+                        && table.pinned[entry.field]
+                        && group.slots[pos * table.pinned.len() + entry.field] == entry.slot
                 },
             )
         {
@@ -695,7 +773,7 @@ impl Arena {
         refs: &Refs<'_>,
         stream: i64,
     ) -> PyResult<(i64, Vec<i64>)> {
-        let mut groups = self.select(refs, false)?;
+        let mut groups = self.select(refs, false, false)?;
         for group in &mut groups {
             for pos in 0..group.rows.len() {
                 self.check_exact_row(group, pos)?;
@@ -902,8 +980,8 @@ fn admit_pages(
 fn transition_pages(
     source: &Pages,
     mask: Vec<bool>,
-    reusable: &[bool],
-    reuse_entries: &mut Vec<(usize, usize, usize, i64)>,
+    reusable: &[ReuseKind],
+    reuse_entries: &mut Vec<ReusedSlot>,
     table: &mut Table,
     pool: &mut Pool,
     waits: &mut Vec<i64>,
@@ -920,12 +998,18 @@ fn transition_pages(
         for (row, &arena_row) in source.rows.iter().enumerate() {
             let i = row * pool.width + field;
             let slot = source.slots[i];
-            if mask[i] && !reusable[i] {
+            if mask[i] && reusable[i] == ReuseKind::None {
                 indices.push(i);
             } else {
                 shared.push(slot);
-                if reusable[i] {
-                    reuse_entries.push((source.resource, arena_row, field, slot));
+                if reusable[i] != ReuseKind::None {
+                    reuse_entries.push(ReusedSlot {
+                        resource: source.resource,
+                        row: arena_row,
+                        field,
+                        slot,
+                        destructive: reusable[i] == ReuseKind::Destructive,
+                    });
                     reused_slots.push(slot);
                 }
             }
@@ -1092,14 +1176,22 @@ impl PageLedger {
 impl PageLedger {
     fn reuse_sources(&self, operation: i64) -> Vec<(usize, usize, i64, i64)> {
         let write = &self.arena.writes[&operation];
-        if write.reused.is_empty() {
+        // ReuseGuard tracks restorable prefix-append slots only; destructive overwrites poison on abort.
+        if !write.reused.iter().any(|entry| !entry.destructive) {
             return Vec::new();
         }
+        let destructive: HashSet<_> = write
+            .reused
+            .iter()
+            .filter(|entry| entry.destructive)
+            .map(|entry| (entry.resource, entry.field, entry.slot))
+            .collect();
         let mut sources = Vec::new();
         for (src, dst) in write.sources.iter().zip(&write.targets) {
             for (i, &written) in dst.written.as_ref().unwrap().iter().enumerate() {
-                if written {
-                    sources.push((src.resource, i % src.held.len(), dst.slots[i], src.slots[i]));
+                let field = i % src.held.len();
+                if written && !destructive.contains(&(src.resource, field, dst.slots[i])) {
+                    sources.push((src.resource, field, dst.slots[i], src.slots[i]));
                 }
             }
         }
@@ -1107,27 +1199,35 @@ impl PageLedger {
     }
 
     #[new]
+    #[pyo3(signature = (pools, specs, pinned, destructive=None))]
     fn new(
         py: Python<'_>,
         pools: Vec<Py<SlotLedger>>,
         specs: PyReadonlyArray2<'_, i64>,
         pinned: Vec<Vec<bool>>,
+        destructive: Option<Vec<Vec<bool>>>,
     ) -> PyResult<Self> {
         let specs = column(&specs)?;
         assert_eq!(specs.len(), pools.len() * 3);
         assert_eq!(pinned.len(), pools.len());
+        let destructive = destructive.unwrap_or_else(|| {
+            pinned.iter().map(|fields| vec![false; fields.len()]).collect()
+        });
+        assert_eq!(destructive.len(), pools.len());
         let tables = pools
             .iter()
-            .zip(pinned)
+            .zip(pinned.into_iter().zip(destructive))
             .enumerate()
-            .map(|(i, (p, pinned))| {
+            .map(|(i, (p, (pinned, destructive)))| {
                 let pool = &p.borrow(py).pool;
                 assert_eq!(pinned.len(), pool.width);
+                assert_eq!(destructive.len(), pool.width);
                 Table {
                     layout: specs[i * 3],
                     max_lineages: specs[i * 3 + 1] as usize,
                     mutable: specs[i * 3 + 2] != 0,
                     pinned,
+                    destructive,
                     // Retired lineages keep their row while a pin holds them; the largest field bounds both.
                     rows: (0..pool.capacities.iter().copied().max().unwrap_or(0))
                         .map(|_| Row::default())
@@ -1160,7 +1260,7 @@ impl PageLedger {
         Ok(self.prepared(py, prepared, stream))
     }
 
-    #[pyo3(signature = (refs, fields, copy_fields, completed, in_place_fields=None, owner_pin=None, stream=0))]
+    #[pyo3(signature = (refs, fields, copy_fields, completed, in_place_fields=None, owner_pin=None, stream=0, destructive_in_place_fields=None))]
     fn prepare_transition<'py>(
         &mut self,
         py: Python<'py>,
@@ -1171,8 +1271,14 @@ impl PageLedger {
         in_place_fields: Option<PyReadonlyArray1<'py, i64>>,
         owner_pin: Option<i64>,
         stream: i64,
+        destructive_in_place_fields: Option<PyReadonlyArray1<'py, i64>>,
     ) -> PyResult<PreparedOutput<'py>> {
         let in_place_fields = in_place_fields
+            .as_ref()
+            .map(column)
+            .transpose()?
+            .unwrap_or(&[]);
+        let destructive_in_place_fields = destructive_in_place_fields
             .as_ref()
             .map(column)
             .transpose()?
@@ -1193,6 +1299,7 @@ impl PageLedger {
                     fields,
                     copy_fields,
                     in_place_fields,
+                    destructive_in_place_fields,
                     owner_pin,
                 )
             })
@@ -1274,7 +1381,7 @@ impl PageLedger {
     fn retire<'py>(&mut self, py: Python<'py>, refs: RefColumns<'py>) -> PyResult<Array<'py>> {
         let refs = Refs::read(&refs)?;
         let events = self.with_pools(py, |arena, pools| {
-            let pages = arena.select(&refs, true)?;
+            let pages = arena.select(&refs, true, true)?;
             for group in &pages {
                 let table = &mut arena.tables[group.resource];
                 assert!(group.rows.iter().all(|&r| !table.rows[r].writing));
@@ -1286,6 +1393,28 @@ impl PageLedger {
             Ok::<_, PyErr>(arena.events(pools))
         })?;
         Ok(events.into_pyarray(py))
+    }
+
+    fn is_poisoned(&self, lineage: i64) -> bool {
+        self.arena
+            .tables
+            .iter()
+            .find_map(|table| table.row_of.get(&lineage).map(|&row| table.rows[row].poisoned))
+            .unwrap_or(false)
+    }
+
+    fn poisoned_lineages(&self) -> Vec<i64> {
+        self.arena
+            .tables
+            .iter()
+            .flat_map(|table| {
+                table
+                    .rows
+                    .iter()
+                    .filter(|row| row.status == 2 && row.poisoned)
+                    .map(|row| row.lineage)
+            })
+            .collect()
     }
 
     fn latest_batch<'py>(
@@ -1480,6 +1609,7 @@ mod tests {
             max_lineages: 2,
             mutable: false,
             pinned: vec![pinned],
+            destructive: vec![false],
             rows: (0..capacity).map(|_| Row::default()).collect(),
             row_of: HashMap::new(),
         }]);
@@ -1505,7 +1635,15 @@ mod tests {
         let generation = arena.tables[0].rows[0].generations[0];
         for (version, abort, completion) in [(0, false, 11), (1, true, 12), (1, false, 13)] {
             let prepared = arena
-                .prepare_transition(&mut [&mut pool], &refs(&[version]), None, None, &[0], None)
+                .prepare_transition(
+                    &mut [&mut pool],
+                    &refs(&[version]),
+                    None,
+                    None,
+                    &[0],
+                    &[],
+                    None,
+                )
                 .unwrap();
             assert_eq!(prepared.copies.len(), 1);
             assert_eq!(prepared.copies[0].source, vec![slot]);
@@ -1540,7 +1678,7 @@ mod tests {
             let slot = arena.tables[0].rows[0].slots[0];
             let (pin, _) = arena.pin(&mut [&mut pool], &refs(&[0]), 0).unwrap();
             let prepared = arena
-                .prepare_transition(&mut [&mut pool], &refs(&[0]), None, None, &[0], None)
+                .prepare_transition(&mut [&mut pool], &refs(&[0]), None, None, &[0], &[], None)
                 .unwrap();
             assert_eq!(
                 prepared.copies[0].source == prepared.copies[0].target,
@@ -1568,6 +1706,7 @@ mod tests {
                 None,
                 None,
                 &[0],
+                &[],
                 Some(owner_pin),
             )
             .unwrap();
@@ -1590,6 +1729,7 @@ mod tests {
                 None,
                 None,
                 &[0],
+                &[],
                 Some(owner_pin_2),
             )
             .unwrap();
@@ -1605,7 +1745,15 @@ mod tests {
         let (mut arena, mut pool) = fixture(true, 2);
         let (pin, _) = arena.pin(&mut [&mut pool], &refs(&[0]), 0).unwrap();
         let write = arena
-            .prepare_transition(&mut [&mut pool], &refs(&[0]), None, None, &[0], Some(pin))
+            .prepare_transition(
+                &mut [&mut pool],
+                &refs(&[0]),
+                None,
+                None,
+                &[0],
+                &[],
+                Some(pin),
+            )
             .unwrap();
         assert!(arena.slots(&[pin], &[0], &[], &refs(&[0])).is_err());
         arena.publish(&mut [&mut pool], write.id, 0);
@@ -1626,6 +1774,7 @@ mod tests {
                 Some((&[0, 0], &[])),
                 None,
                 &[],
+                &[],
                 None,
             )
             .unwrap();
@@ -1637,6 +1786,7 @@ mod tests {
                 None,
                 None,
                 &[0],
+                &[],
                 Some(pin_v0),
             )
             .unwrap();
@@ -1655,12 +1805,13 @@ mod tests {
                 None,
                 None,
                 &[0],
+                &[],
                 Some(hold_v0),
             )
             .unwrap();
         arena2.abort(&mut [&mut pool2], aborted.id, 22);
         let cow = arena2
-            .prepare_transition(&mut [&mut pool2], &refs(&[0]), None, None, &[], None)
+            .prepare_transition(&mut [&mut pool2], &refs(&[0]), None, None, &[], &[], None)
             .unwrap();
         arena2.publish(&mut [&mut pool2], cow.id, 33);
         let (late_v0, waits) = arena2.pin(&mut [&mut pool2], &refs(&[0]), 4).unwrap();
@@ -1681,16 +1832,110 @@ mod tests {
         arena.tables[0].rows[1].slots[0] = shared;
         arena.tables[0].rows[1].generations[0] = arena.tables[0].rows[0].generations[0];
         let prepared = arena
-            .prepare_transition(&mut [&mut pool], &refs(&[0]), None, None, &[0], None)
+            .prepare_transition(&mut [&mut pool], &refs(&[0]), None, None, &[0], &[], None)
             .unwrap();
         assert_ne!(prepared.copies[0].source, prepared.copies[0].target);
         arena.publish(&mut [&mut pool], prepared.id, 0);
         assert!(pool.is_sole_owner(0, shared as usize));
         let next = arena
-            .prepare_transition(&mut [&mut pool], &refs(&[1]), None, None, &[0], None)
+            .prepare_transition(&mut [&mut pool], &refs(&[1]), None, None, &[0], &[], None)
             .unwrap();
         assert_eq!(next.copies[0].source, next.copies[0].target);
         arena.abort(&mut [&mut pool], next.id, 0);
         assert_eq!(pool.free_count(0), 2);
+    }
+
+    #[test]
+    fn destructive_field_admits_at_1x_capacity_poisons_only_written_row_on_abort_and_reclaims() {
+        // Field 0 is destructive (capacity N=2); field 1 is CoW (capacity 2N=4).
+        let mut arena = Arena::new(vec![Table {
+            layout: 0,
+            max_lineages: 2,
+            mutable: true,
+            pinned: vec![true, true],
+            destructive: vec![true, false],
+            rows: (0..4).map(|_| Row::default()).collect(),
+            row_of: HashMap::new(),
+        }]);
+        let mut pool = Pool::new(vec![2, 4]);
+        let admit = arena.prepare_admission(&mut [&mut pool], &[0, 0]).unwrap();
+        arena.publish(&mut [&mut pool], admit.id, 0);
+        assert_eq!(pool.free_count(0), 0);
+        assert_eq!(pool.free_count(1), 2);
+
+        let both = Refs {
+            layouts: &[0, 0],
+            lineages: &[1, 2],
+            versions: &[0, 0],
+            rows: None,
+        };
+        let (owner_pin, _) = arena.pin(&mut [&mut pool], &both, 0).unwrap();
+
+        // Missing destructive opt-in fails closed when writing field 0.
+        assert!(arena
+            .prepare_transition(&mut [&mut pool], &both, None, None, &[], &[], Some(owner_pin))
+            .is_err());
+
+        // External pin defeats sole ownership on field 0 and fails closed rather than allocating.
+        let one = Refs {
+            layouts: &[0],
+            lineages: &[1],
+            versions: &[0],
+            rows: None,
+        };
+        let (external_pin, _) = arena.pin(&mut [&mut pool], &one, 0).unwrap();
+        assert!(arena
+            .prepare_transition(&mut [&mut pool], &both, None, None, &[], &[0], Some(owner_pin))
+            .is_err());
+        arena.release_pin(&mut [&mut pool], external_pin, 0, false, 0);
+
+        // Mixed batch: lineage 1 writes field 0+1 (destructive), lineage 2 writes field 1 only.
+        let write = arena
+            .prepare_transition(
+                &mut [&mut pool],
+                &both,
+                Some((&[0, 2, 3], &[0, 1, 1])),
+                None,
+                &[],
+                &[0],
+                Some(owner_pin),
+            )
+            .unwrap();
+        assert_eq!(pool.free_count(0), 0);
+        arena.abort(&mut [&mut pool], write.id, 0);
+
+        // Lineage 1 is poisoned (existing pin and new pins/transitions fail); lineage 2 stays live.
+        assert!(arena.tables[0].rows[0].poisoned);
+        assert!(!arena.tables[0].rows[1].poisoned);
+        assert!(arena.slots(&[owner_pin], &[0], &[], &one).is_err());
+        assert!(arena.pin(&mut [&mut pool], &one, 0).is_err());
+        assert!(arena
+            .prepare_transition(&mut [&mut pool], &one, None, None, &[], &[0], None)
+            .is_err());
+        let two = Refs {
+            layouts: &[0],
+            lineages: &[2],
+            versions: &[0],
+            rows: None,
+        };
+        let (pin_two, _) = arena.pin(&mut [&mut pool], &two, 0).unwrap();
+        arena.release_pin(&mut [&mut pool], pin_two, 0, false, 0);
+        arena.release_pin(&mut [&mut pool], owner_pin, 0, false, 0);
+
+        // Retiring the poisoned lineage succeeds cleanly, reclaims its slots, and resets poison.
+        let retire_pages = arena.select(&both, true, true).unwrap();
+        for group in &retire_pages {
+            let table = &mut arena.tables[group.resource];
+            for &row in &group.rows {
+                table.rows[row].status = 3;
+            }
+            group.release(table, &mut pool, 0, 1);
+        }
+        assert_eq!(pool.free_count(0), 2);
+        assert_eq!(pool.free_count(1), 4);
+        assert!(!arena.tables[0].rows[0].poisoned);
+        let readmit = arena.prepare_admission(&mut [&mut pool], &[0, 0]).unwrap();
+        arena.publish(&mut [&mut pool], readmit.id, 0);
+        assert_eq!(pool.free_count(0), 0);
     }
 }
