@@ -110,10 +110,14 @@ def main():
     )
     primitive = handle.runner.require_session().custom_forward
     layer = primitive.model.layers[23]
-    native_layer, native_capture, native_replay = ProgramWave.layer, ProgramWave.capture, torch.cuda.CUDAGraph.replay
+    native_layer, native_capture, native_replay = (
+        VllmCustomForward.native_layer,
+        ProgramWave.capture,
+        torch.cuda.CUDAGraph.replay,
+    )
     native_forward = VllmCustomForward.forward
     recordings, numerical, checked = {}, [], []
-    active_records = None
+    active_wave, active_records = None, None
 
     def sparse_forward(primitive, *args, **kwargs):
         context = get_forward_context()
@@ -133,8 +137,8 @@ def main():
             return native_forward(primitive, *args, **kwargs)
 
     def capture(wave):
-        nonlocal active_records
-        active_records = []
+        nonlocal active_wave, active_records
+        active_wave, active_records = wave, []
         cells = [(a.kv_cache, wave.attention.metadata[a.layer_name].slot_mapping) for a in primitive.attentions]
         before = [cache[slots // cache.shape[2], :, slots % cache.shape[2]].clone() for cache, slots in cells]
         native_capture(wave)
@@ -143,17 +147,18 @@ def main():
                 cache[slots // cache.shape[2], :, slots % cache.shape[2]], saved, rtol=0, atol=0, equal_nan=True
             )
         recordings[wave.graph] = wave, active_records
-        active_records = None
+        active_wave = active_records = None
 
-    def called(wave, ordinal, hidden, residual, kv="commit"):
+    def called(owner, positions, ordinal, hidden, residual, kv="commit"):
         selected = ordinal == 23 and torch.cuda.is_current_stream_capturing()
         operands = (
-            (wave.positions.clone(), hidden.clone(), None if residual is None else residual.clone()) if selected else ()
+            (positions.clone(), hidden.clone(), None if residual is None else residual.clone()) if selected else ()
         )
-        result = native_layer(wave, ordinal, hidden, residual, kv)
+        result = native_layer(owner, positions, ordinal, hidden, residual, kv)
         if selected:
+            assert active_wave is not None and active_records is not None
             cache = layer.self_attn.attn.kv_cache
-            slots = wave.attention.metadata[layer.self_attn.attn.layer_name].slot_mapping
+            slots = active_wave.attention.metadata[layer.self_attn.attn.layer_name].slot_mapping
             current = cache[slots // cache.shape[2], :, slots % cache.shape[2]].clone()
             active_records.append((operands, tuple(value.clone() for value in result), current))
         return result
@@ -180,7 +185,7 @@ def main():
 
     try:
         with (
-            patch.object(ProgramWave, "layer", called),
+            patch.object(VllmCustomForward, "native_layer", called),
             patch.object(ProgramWave, "capture", capture),
             patch.object(torch.cuda.CUDAGraph, "replay", replay),
             patch.object(primitive.model, "forward", partial(sparse_forward, primitive)),

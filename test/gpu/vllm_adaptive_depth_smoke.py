@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import dataclass
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -237,7 +238,7 @@ class Audit:
         wave = selection.wave
         if count == len(hidden):
             with wave.custom_forward.sites_rows(wave.indices[0]) as stream:
-                return execute_segment(step, hidden, wave.layer, stream)
+                return execute_segment(step, hidden, partial(wave.custom_forward.native_layer, wave.positions), stream)
         selection.propagate(step, hidden, active)
         output = tuple(hidden.clone() for _ in step.taps)
         if count:

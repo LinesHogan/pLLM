@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from unittest.mock import patch
 
 import torch
@@ -138,7 +139,7 @@ class PerCallReference:
         count = int(active.sum())
         self.compacted.add(count)
         if count == len(hidden):
-            return execute_segment(step, hidden, wave.layer)
+            return execute_segment(step, hidden, partial(wave.custom_forward.native_layer, wave.positions))
         selection.propagate(step, hidden, active)
         output = tuple(hidden.clone() for _ in step.taps)
         if count:
