@@ -26,12 +26,15 @@ class ArithmeticJudge(FTTTJudge):
         )
 
 
-def test_fttt_matches_edit_oracle_and_settles_judge_retry() -> None:
+@pytest.mark.parametrize("peak_budget", (None, 1 << 20))
+def test_fttt_matches_edit_oracle_and_settles_judge_retry(peak_budget) -> None:
     with pytest.raises(ValueError):
         FTTTConfig(edit_scale=float("nan"))
     config = FTTTConfig(rank=2, learning_rate=0.05, feedback_feature_size=3, max_retries=2)
     service = FTTTFeedbackQueue(config, ArithmeticJudge())
-    host = HostConfig(torch.device("cpu"), hidden_size=4, seed=7, max_input_rows=1, execution_peak_budget_bytes=1 << 20)
+    host = HostConfig(
+        torch.device("cpu"), hidden_size=4, seed=7, max_input_rows=1, execution_peak_budget_bytes=peak_budget
+    )
     workload = FTTTFeedback(service, host)
     identity = RequestIdentity("arithmetic", 0, 0)
     hidden = torch.tensor([[-1.0, -0.25, 0.5, 1.0]])

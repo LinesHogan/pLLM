@@ -180,3 +180,34 @@ def test_custom_forward_parameters_are_invariant_across_cells(width, direct):
         )
         expected = (gate + 1).expand_as(seed) if direct else ((seed + gate) + 1) * (1 + gate) + 1 + gate
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+def test_span_cannot_freeze_shape_dependent_control_flow():
+    from pllm.execution.token_program import TokenProgram
+
+    for threshold in (1, 2, 3):
+
+        def branch(layers):
+            return layers.embeddings + (1 if layers.embeddings.shape[0] <= threshold else 2)
+
+        with pytest.raises(ValueError, match="cannot branch"):
+            TokenProgram.trace(branch, TokenTensor((1, 4), torch.float32, "cpu"), 1, over="span")
+
+
+def test_generated_gate_and_literal_in_repeated_where_operand():
+    from pllm.execution.token_program import TokenProgram
+    from pllm.execution.token_program_executor import execute_token_program
+
+    tensor = TokenTensor((1, 4), torch.float32, "cpu")
+    assert TokenProgram.trace(lambda layers: layers(active=layers.generated)[-1], tensor, 1).role_sensitive
+
+    def route(layers):
+        value = layers.embeddings + torch.tensor([1.0, 2.0, 3.0, 4.0])
+        return torch.where(layers.generated, value, value)
+
+    program = TokenProgram.trace(route, tensor, 1)
+    seed = torch.zeros(2, 4)
+    output, _ = execute_token_program(
+        program, seed, torch.arange(2), torch.tensor([[True], [False]]), (), None, lambda: None
+    )
+    torch.testing.assert_close(output, torch.arange(1.0, 5.0).expand_as(seed))

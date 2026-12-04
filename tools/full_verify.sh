@@ -15,12 +15,13 @@ while [ "$#" -gt 0 ]; do
 Usage: ROOT=<checkout> PY=<venv/bin/python> bash tools/full_verify.sh [options] [cpu|gpu|stage...]
 Default: static checks + tier 0 CPU + tier 1 GPU core + affected tier 2 groups.
 --base REF  Compare changed paths with merge-base(REF, HEAD); default main, including dirty paths.
-            When HEAD is that merge-base (e.g. on main), every feature group runs.
---all       Run every feature group for scheduled/release sweeps.
+            When HEAD is that merge-base (e.g. on main), all default feature groups run.
+--all       Run all default feature groups for scheduled/release sweeps.
 --explain   Print selected feature groups and the changed paths requiring them; do not run tests.
 --list cpu|gpu|all  Print the selected stages, suitable for cluster_verify.
 Stages: ruff format pyright typing layers docs cpu gpu-core graph-replay enginecore-capture enginecore-io,
         plus feature group names from tools/verify_groups.py. Explicit stages run only those stages.
+Concertina runs for Concertina changes or an explicit concertina stage and reads CONCERTINA_SOURCE (a local checkpoint or cached HF repository).
 TP stages are selected only under vLLM 0.32; with fewer than two visible GPUs they record exit=NOT_RUN (a failure).
 CPU tests hide CUDA. Local GPU work holds PLLM_GPU_LOCK (default /tmp/pllm-gpu.lock); set PLLM_CPU_AFFINITY for taskset.
 Logs, exit codes and per-stage wall seconds go to LOGS (default .verify). No test retries.
@@ -94,7 +95,10 @@ run_stage() {
     typing) "$PY" tools/check_typing.py ;;
     layers) "$PY" tools/check_import_layers.py ;;
     docs) "${CPU[@]}" "$PY" tools/check_docs.py ;;
-    cpu) pytest_cpu -m 'not gpu' test/boundary test/workloads ;;
+    cpu)
+      local suites=(test/boundary test/workloads)
+      [ ! -d test/trainkit ] || suites+=(test/trainkit)
+      pytest_cpu -m 'not gpu' "${suites[@]}" ;;
     release) pytest_cpu test/release ;;
     gpu-core) pytest_gpu --import-mode=importlib -m gpu test/boundary test/workloads test/gpu/core ;;
     graph-replay) smoke esamp_cuda_graph_replay_smoke ;;
@@ -118,6 +122,12 @@ run_stage() {
     feeds) pytest_gpu test/gpu/features/test_state_feed_cuda.py test/gpu/features/test_video_session.py ;;
     esamp) smoke vllm_esamp_smoke ;;
     feedback) smoke vllm_override_smoke || rc=1; smoke fttt_cuda_smoke || rc=1; smoke vllm_grpo_smoke || rc=1; return "$rc" ;;
+    concertina)
+      if [ -z "${CONCERTINA_SOURCE:-}" ]; then
+        echo "Set CONCERTINA_SOURCE to the folded checkpoint" >&2
+        return 2
+      fi
+      smoke vllm_concertina_smoke --source "$CONCERTINA_SOURCE" --prepared "${CONCERTINA_PREPARED:-$LOGS/concertina-checkpoint}" ;;
     reft) smoke vllm_reft_smoke ;;
     inplace) smoke vllm_inplace_ttt_smoke ;;
     tlm) smoke vllm_tlm_smoke ;;

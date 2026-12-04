@@ -21,6 +21,7 @@ from pllm.execution.ptts.slot_pools import Slots
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.state_execution import StateTaskContext
 from pllm.kernels.layer_route import (
+    affine_patch_delta,
     gate_owners_by_layer,
     gated_dense_add,
     gated_low_rank_add,
@@ -72,7 +73,6 @@ class RouteSlotGather:
         *,
         latest: bool,
         out: torch.Tensor,
-        require_publish: bool = False,
     ) -> None:
         """Populate `out[:len(selected_rows)]` on device from PTTS field `(resource, view)` and fill the rest with -1."""
         out.fill_(-1)
@@ -83,19 +83,6 @@ class RouteSlotGather:
         identities = tuple(rows.request_identities[int(i)] for i in ids)
         versions = context.read_versions(identities, resource, directory, latest=latest)
         _, refs = zip(*versions, strict=True)
-        if (
-            latest
-            and require_publish
-            and context.held_input is None
-            and requires_step_publish(context.arena.plan, resource)
-        ):
-            selected_refs = context.selection.for_resource(resource).refs
-            if any(ref in selected_refs for ref in refs):
-                raise RuntimeError(
-                    f'ActivationPatch(refresh="step") found no new version of {resource!r} at this decode step: the '
-                    "method that writes it before the forward did not publish one. Publish every decode step or use "
-                    'refresh="admission"'
-                )
         state_refs = StateRefs.of(refs)
         pin = context.pin_for(state_refs)
         for identity, ref in zip(identities, refs, strict=True):
@@ -115,6 +102,7 @@ class RouteSlotGather:
 
 __all__ = [
     "RouteSlotGather",
+    "affine_patch_delta",
     "gate_owners_by_layer",
     "gated_dense_add",
     "gated_low_rank_add",

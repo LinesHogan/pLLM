@@ -41,8 +41,8 @@ class PagedAccessPlan:
         return slot // paged.cache.shape[2], slot % paged.cache.shape[2]
 
 
-def bind_paged_access(rows: Sequence[PackedPhaseRow], layers: tuple[PagedLayer, ...]) -> PagedAccessPlan:
-    """Check that each request's rows are consecutive positions and record their intervals.
+def validate_paged_rows(rows: Sequence[PackedPhaseRow]) -> None:
+    """Check that each request's packed rows have one identity and consecutive positions.
 
     A layer reads [0, token) and replaces token; its read of the newly written
     current KV happens within that same layer call.
@@ -62,6 +62,10 @@ def bind_paged_access(rows: Sequence[PackedPhaseRow], layers: tuple[PagedLayer, 
             raise ValueError("KV rows require unique packed identities and consecutive request positions")
         row_ids.add(row.packed_row_index)
         limits[row.request_ordinal] = row.token_offset + 1
+
+
+def bind_paged_access(rows: Sequence[PackedPhaseRow], layers: tuple[PagedLayer, ...]) -> PagedAccessPlan:
+    validate_paged_rows(rows)
     if any(not layer.name for layer in layers) or len({layer.name for layer in layers}) != len(layers):
         raise ValueError("paged layers require distinct logical names")
     if any(layer.cache.ndim != 4 or layer.slots.ndim != 1 for layer in layers):

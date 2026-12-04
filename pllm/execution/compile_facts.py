@@ -91,7 +91,9 @@ class BackendRequirements:
     def check_prefix_cache(self) -> None:
         """Reject a token-keyed cache for a workload with a state- or position-dependent prefix."""
         if self.prefix_cache_unsafe_reason:
-            raise ValueError(f"disable prefix caching (enable_prefix_caching=False): {self.prefix_cache_unsafe_reason}")
+            raise ValueError(
+                f"disable prefix caching and KV offload (enable_prefix_caching=False, kv_offload=None): {self.prefix_cache_unsafe_reason}"
+            )
 
     @classmethod
     def from_model_reads(

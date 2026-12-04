@@ -665,8 +665,10 @@ def _specialize(
     workload: Workload, facts: BackendCompileFacts, config: ModelConfig
 ) -> tuple[BackendCompileFacts, TensorDeclaration, tuple[str, ...]]:
     errors: tuple[str, ...] = ()
+    # Like prefix caching, offload reuses blocks by token prefix hash. Explain must flag state- or position-dependent K/V.
+    prefix_caching = config.enable_prefix_caching or config.kv_offload is not None
     try:
-        funded, binding = workload.specialize(facts, config.execution, prefix_caching=config.enable_prefix_caching)
+        funded, binding = workload.specialize(facts, config.execution, prefix_caching=prefix_caching)
     except ValueError as error:
         if (
             config.execution.execution_peak_budget_bytes is None
@@ -683,7 +685,7 @@ def _specialize(
                 state_page_budget_bytes=0,
                 cuda_graph_pool_budget_bytes=None,
             ),
-            prefix_caching=config.enable_prefix_caching,
+            prefix_caching=prefix_caching,
         )
         errors = (str(error),)
     return (

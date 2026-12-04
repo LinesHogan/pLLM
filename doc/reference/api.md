@@ -969,8 +969,7 @@ mean/P99 TV <= .01/.05. Successful checks report the comparison and measured dis
 Causal batches also check that permuting sequences and weights preserves an AdamW update.
 Workloads with custom ops replay CPU-script method and cell inputs on CUDA and compare outputs
 with dtype-default tolerances. The fake decoder excludes model arithmetic from that comparison.
-Needs a CUDA device; multiprocessing and parallel workers are unsupported. The child starts like a
-multiprocessing "spawn" process, so a script that calls this at module level needs `if __name__ == "__main__":`.
+Needs a CUDA device; multiprocessing and parallel workers are unsupported. The child has a 30-minute timeout.
 
 ### `pllm.testing.check_distribution`
 

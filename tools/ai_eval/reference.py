@@ -1,5 +1,6 @@
 """Hidden executable reference workloads used to validate this evaluation harness, never given to the author agent."""
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -56,11 +57,14 @@ class DoLa(pllm.Workload):
         """Return an additive sampler delta."""
         lp = logits.log_softmax(-1)
         final, early = lp[:, -1:], lp[:, :-1]
-        mix = ((final.exp() + early.exp()) / 2).log()
-        jsd = (final.exp() * (final - mix) + early.exp() * (early - mix)).sum(-1)
+        mix = torch.logaddexp(final, early) - math.log(2)
+        jsd = (
+            final.exp() * (final - mix).masked_fill(final == -torch.inf, 0)
+            + early.exp() * (early - mix).masked_fill(early == -torch.inf, 0)
+        ).sum(-1)
         chosen = early[torch.arange(len(logits), device=logits.device), jsd.argmax(-1)]
         mask = final[:, 0].exp() >= self.tau * final[:, 0].exp().amax(-1, keepdim=True)
-        return torch.where(mask, final[:, 0] - chosen, -torch.inf) - logits[:, -1]
+        return torch.where(mask, final[:, 0] - chosen - logits[:, -1], -torch.inf)
 
 
 class PromptLoRA(pllm.Workload):

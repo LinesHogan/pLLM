@@ -9,6 +9,8 @@ import torch
 from cattrs import structure
 from vllm.config import LoadConfig, ModelConfig as VllmModelConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig, AutoGPTQLinearMethod
+from vllm.model_executor.layers.quantization.utils.gptq_utils import get_linear_quant_method
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -186,9 +188,16 @@ def _head_rejection(model: VllmModelConfig, shape: _ConfigShape, architecture: s
     if model.quantization is not None and architecture != "GptOssForCausalLM":
         quantization = get_quant_config(model, LoadConfig())
         quantization.maybe_update_config(model.model, hf_config=model.hf_config, revision=model.revision)
-        method = quantization.get_quant_method(head, prefix="model.embed_tokens" if tied_embedding else "lm_head")
-        if method is not None:
-            head.quant_method = method
+        prefix = "model.embed_tokens" if tied_embedding else "lm_head"
+        if isinstance(quantization, AutoGPTQConfig):
+            # Let vLLM apply its per-layer quantization rules. A selected GPTQ head only needs
+            # a marker here: constructing AutoGPTQLinearMethod checks the GPU's Marlin support.
+            if get_linear_quant_method(quantization, head, prefix, bool) is True:
+                return f"LM-head method {AutoGPTQLinearMethod.__name__} needs exact dense projection"
+        else:
+            method = quantization.get_quant_method(head, prefix=prefix)
+            if method is not None:
+                head.quant_method = method
     scale = shape.logit_scale if architecture in ("LlamaForCausalLM", "MistralForCausalLM", "Phi3ForCausalLM") else 1.0
     return guidance_head_rejection(head, scale, model.head_dtype, shape.final_logit_softcapping)
 
