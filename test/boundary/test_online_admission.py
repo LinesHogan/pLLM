@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 from vllm import SamplingParams
 from vllm.sampling_params import RequestOutputKind
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.output_processor import OutputProcessor
+from vllm.v1.engine.parallel_sampling import ParentRequest
 
 import pllm
 from pllm import testing
@@ -61,13 +65,30 @@ def test_online_sampling_roundtrip_and_route_stripping() -> None:
     assert read_online(SamplingParams()) is None
 
 
+@contextmanager
+def _cpu_driver(workload, facts) -> Iterator[StepDriver]:
+    compiled = workload.compile_backend(facts)
+    driver = StepDriver(compiled.execution, compiled.attachment)
+    try:
+        compiled.execution.admit_instances()
+        yield driver
+    finally:
+        driver.finish_call()
+        driver.release()
+        driver.close()
+
+
+def _run_driver_step(driver, step):
+    driver.begin(step, None)
+    driver.after_forward(step, None)
+    driver.sample(None, None)
+    driver.commit(None)
+
+
 def test_step_driver_staggered_online_admission_and_drain() -> None:
     binding = testing.final_hidden_binding(2)
     facts = testing.backend_facts(8, (binding,), max_lineages=4, memory_bytes=1 << 20, layer_count=2)
-    compiled = _OnlineStepWorkload().compile_backend(facts)
-    compiled.execution.admit_instances(None)
-    driver = StepDriver(compiled.execution, compiled.attachment)
-    try:
+    with _cpu_driver(_OnlineStepWorkload(), facts) as driver:
         req_a = RequestIdentity("req-a", 0, 0)
         req_b = RequestIdentity("req-b", 1, 0)
         req_cancel = RequestIdentity("req-cancel", 2, 0)
@@ -82,10 +103,7 @@ def test_step_driver_staggered_online_admission_and_drain() -> None:
         assert "req-a" in driver.admitted
 
         step0 = testing.step_input((req_a,), {binding: torch.randn(1, 8)}, step_id=0)
-        driver.begin(step0, None)
-        driver.after_forward(step0, None)
-        driver.sample(None, None)
-        driver.commit(None)
+        _run_driver_step(driver, step0)
 
         driver.stage_online(req_b)
         driver.stage_online(req_cancel)
@@ -95,28 +113,19 @@ def test_step_driver_staggered_online_admission_and_drain() -> None:
         assert "req-a" in driver.admitted and "req-b" in driver.admitted
 
         step1 = testing.step_input((req_a, req_b), {binding: torch.randn(2, 8)}, step_id=1)
-        driver.begin(step1, None)
-        driver.after_forward(step1, None)
-        driver.sample(None, None)
-        driver.commit(None)
+        _run_driver_step(driver, step1)
 
         driver.schedule(finished=("req-a",), preempted=(), new=())
         assert "req-a" not in driver.admitted and "req-b" in driver.admitted
 
         step2 = testing.step_input((req_b,), {binding: torch.randn(1, 8)}, step_id=2)
-        driver.begin(step2, None)
-        driver.after_forward(step2, None)
-        driver.sample(None, None)
-        driver.commit(None)
+        _run_driver_step(driver, step2)
 
         driver.schedule(finished=("req-b",), preempted=(), new=())
         diag = driver.execution.diagnostics()
         assert diag.active_states == 0
         assert diag.inference_pins == 0
         assert diag.pending_state_releases == 0
-    finally:
-        driver.release()
-        driver.close()
 
 
 @dataclass(frozen=True)
@@ -155,32 +164,42 @@ def test_async_admits_host_control_workloads(monkeypatch, workload) -> None:
     from pllm.backends.vllm import serving
 
     config = pllm.ModelConfig("Qwen/Qwen2.5-0.5B-Instruct")
-    assert not config.uses_multiprocessing()
-    assert config.uses_multiprocessing(async_engine=True)
-    engine = object.__new__(_WorkloadAsyncLLM)
+    engine = Mock(spec=_WorkloadAsyncLLM)
+    engine_args = Mock()
 
     def args(config, options, *, cuda_graphs):
         assert os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] == "1"
         assert options["worker_cls"] == "pllm.worker.GPUWorker"
         assert ("scheduler_cls" in options) == (workload is not None)
-        return Mock()
+        return engine_args
 
     monkeypatch.setattr(serving, "_async_engine_args", args)
-    monkeypatch.setattr(_WorkloadAsyncLLM, "from_vllm_config", Mock(return_value=engine))
-    assert pllm.make_async_llm(config, workload=workload).engine is engine
+    construct = Mock(return_value=engine)
+    monkeypatch.setattr(_WorkloadAsyncLLM, "from_vllm_config", construct)
+    handle = pllm.make_async_llm(config, workload=workload)
+    engine_args.create_engine_config.assert_called_once_with()
+    construct.assert_called_once_with(engine_args.create_engine_config.return_value, start_engine_loop=True)
+    assert handle.engine is engine
+    requirements = workload.backend_requirements() if workload is not None else None
+    assert handle._requirements == requirements
+    assert handle._eager_reason == (
+        "@pllm.custom_forward schedules model slices and owns their wave graphs"
+        if requirements and requirements.custom_forward
+        else ""
+    )
 
 
 def test_async_rejects_explicit_single_process() -> None:
+    config = pllm.ModelConfig("unused")
+    assert not config.uses_multiprocessing()
+    assert config.uses_multiprocessing(async_engine=True)
     with pytest.raises(ValueError, match="multiprocessing=False"):
         pllm.make_async_llm(pllm.ModelConfig("unused", multiprocessing=False))
 
 
 def test_train_batch_while_request_is_admitted() -> None:
     facts = testing.backend_facts(8, (testing.final_hidden_binding(2),), layer_count=2, memory_bytes=1 << 20)
-    compiled = _BatchWorkload().compile_backend(facts)
-    driver = StepDriver(compiled.execution, compiled.attachment)
-    driver.execution.admit_instances()
-    try:
+    with _cpu_driver(_BatchWorkload(), facts) as driver:
         identity = RequestIdentity("in-flight", 0, 0)
         driver.stage_online(identity)
         driver.schedule((), (), (identity.request_id,))
@@ -191,10 +210,6 @@ def test_train_batch_while_request_is_admitted() -> None:
         assert first.parameters["v"].ne(second.parameters["v"]).all()
         assert driver.execution.latest(())[0].version_id == 2
         assert driver.execution.diagnostics().completed_sampler_pins == 0
-    finally:
-        driver.finish_call()
-        driver.release()
-        driver.close()
 
 
 @dataclass(frozen=True)
@@ -208,11 +223,9 @@ class _ImportedRoute(pllm.Workload):
 
 def test_import_idle_live_and_dormant_route() -> None:
     facts = testing.backend_facts(8, (testing.final_hidden_binding(2),), layer_count=2, memory_bytes=1 << 20)
-    compiled = _ImportedRoute().compile_backend(facts)
-    driver = StepDriver(compiled.execution, compiled.attachment)
     update = StateImport((torch.arange(4.0).reshape(1, 4),))
     identity = RequestIdentity("reader", 0, 0, route="tenant")
-    try:
+    with _cpu_driver(_ImportedRoute(), facts) as driver:
         assert driver.import_state(update, route="tenant") == 1
         driver.stage_online_import(identity.request_id, update)
         driver.stage_online(identity)
@@ -222,51 +235,42 @@ def test_import_idle_live_and_dormant_route() -> None:
         torch.testing.assert_close(driver.execution.snapshot(ref)[0], update.values[0][0])
         driver.schedule((identity.request_id,), (), ())
         assert driver.import_state(update, route="tenant") == 4
-    finally:
-        driver.finish_call()
-        driver.release()
-        driver.close()
 
 
-def test_async_generate_uses_final_only_without_mutating_caller_params(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    seen: list[SamplingParams | None] = []
+def test_async_generate_uses_final_only_without_mutating_caller_params() -> None:
+    engine = Mock(spec=_WorkloadAsyncLLM)
     fake_output = Mock(finished=True)
 
-    async def fake_stream(
-        self: AsyncVllmLlm,
-        prompt: str,
-        sampling_params: SamplingParams | None = None,
-        *,
-        request_id: str | None = None,
-        route: str = "",
-        state_import: StateImport[torch.Tensor] | None = None,
-    ):
-        seen.append(sampling_params)
+    async def generate(prompt, params, request_id):
         yield fake_output
 
-    monkeypatch.setattr(AsyncVllmLlm, "stream", fake_stream)
-    handle = object.__new__(AsyncVllmLlm)
+    engine.generate.side_effect = generate
+    handle = AsyncVllmLlm(engine, pllm.ModelConfig("unused"))
     caller_params = SamplingParams(max_tokens=8, n=2)
     result = asyncio.run(handle.generate("hello", caller_params))
     assert result is fake_output
     assert caller_params.output_kind == RequestOutputKind.CUMULATIVE
-    assert len(seen) == 1 and seen[0] is not None and seen[0] is not caller_params
-    assert seen[0].output_kind == RequestOutputKind.FINAL_ONLY
+    engine.generate.assert_called_once()
+    prompt, params, request_id = engine.generate.call_args.args
+    assert prompt == "hello" and request_id == "pllm-0"
+    assert params is not caller_params and params.output_kind == RequestOutputKind.FINAL_ONLY
+    assert params.n == 2 and params.max_tokens == 8
+    engine.abort.assert_not_called()
 
 
-@dataclass
-class _FakeRequest:
-    request_id: str
-    sampling_params: SamplingParams
+class _StubWorkloadAsyncLLM(_WorkloadAsyncLLM):
+    def __init__(self, processor: OutputProcessor) -> None:
+        self.output_processor = processor
+
+    def shutdown(self, timeout: float | None = None) -> None:
+        pass
 
 
 def test_bind_online_policy_stamps_parent_children_at_output_processor() -> None:
     recorded: list[tuple[str, CachePolicy, OnlineRequest | None]] = []
 
     def fake_register(
-        request: _FakeRequest,
+        request: EngineCoreRequest,
         prompt: str | None,
         parent_req: object | None = None,
         request_index: int = 0,
@@ -276,25 +280,26 @@ def test_bind_online_policy_stamps_parent_children_at_output_processor() -> None
             (request.request_id, CachePolicy.read(request.sampling_params), read_online(request.sampling_params))
         )
 
-    engine = object.__new__(_WorkloadAsyncLLM)
-    engine.output_processor = SimpleNamespace(request_states={}, add_request=fake_register)  # type: ignore[assignment]
+    engine = _StubWorkloadAsyncLLM(Mock(spec=OutputProcessor, request_states={}, add_request=fake_register))
     policy = CachePolicy(1, True, "isolate")
     engine.bind_online_policy(policy=policy, sample_limit=2, requires_route=False, has_route_state=False)
 
-    parent = SimpleNamespace(request_id="parent-1", n=2)
+    parent = Mock(spec=ParentRequest, request_id="parent-1", n=2)
     for idx in range(2):
-        child = _FakeRequest(f"{idx}_parent-1", SamplingParams(max_tokens=4))
-        engine.output_processor.add_request(child, "hi", parent, idx, None)  # type: ignore[arg-type]
+        child = Mock(spec=EngineCoreRequest, request_id=f"{idx}_parent-1", sampling_params=SamplingParams(max_tokens=4))
+        engine.output_processor.add_request(child, "hi", parent, idx, None)
 
     assert recorded == [
         ("0_parent-1", policy, OnlineRequest(route="", sample_index=0, prompt_index=0)),
         ("1_parent-1", policy, OnlineRequest(route="", sample_index=1, prompt_index=0)),
     ]
 
-    oversized_parent = SimpleNamespace(request_id="parent-2", n=3)
-    oversized_child = _FakeRequest("0_parent-2", SamplingParams(max_tokens=4))
+    oversized_parent = Mock(spec=ParentRequest, request_id="parent-2", n=3)
+    oversized_child = Mock(
+        spec=EngineCoreRequest, request_id="0_parent-2", sampling_params=SamplingParams(max_tokens=4)
+    )
     with pytest.raises(ValueError, match="sample index 2"):
-        engine.output_processor.add_request(oversized_child, "hi", oversized_parent, 0, None)  # type: ignore[arg-type]
+        engine.output_processor.add_request(oversized_child, "hi", oversized_parent, 0, None)
 
 
 def test_weighted_ce_control_uses_model_vocabulary_and_returns_fields() -> None:
@@ -305,12 +310,9 @@ def test_weighted_ce_control_uses_model_vocabulary_and_returns_fields() -> None:
     facts = testing.backend_facts(
         8, (testing.final_hidden_binding(2),), layer_count=2, vocab_size=32, memory_bytes=1 << 20
     )
-    compiled = OutputLoRAWorkload(OutputLoRAConfig(rank=2)).compile_backend(facts)
-    driver = StepDriver(compiled.execution, compiled.attachment)
-    driver.execution.admit_instances()
     hidden = torch.ones(1, 8)
     labels = torch.tensor([5])
-    try:
+    with _cpu_driver(OutputLoRAWorkload(OutputLoRAConfig(rank=2)), facts) as driver:
         with pytest.raises(ValueError, match="WeightedCEBatch"):
             driver.train_batch(WeightedCEBatch(hidden, torch.zeros(1, 31), labels, torch.ones(1)))
         batch = WeightedCEBatch(hidden, torch.zeros(1, 32), labels, torch.ones(1))
@@ -319,9 +321,6 @@ def test_weighted_ce_control_uses_model_vocabulary_and_returns_fields() -> None:
         assert step.loss is not None and step.loss.isfinite().all()
         assert step.parameters["a"].shape == (8, 2)
         assert step.parameters["b"].shape == (2, 32)
-    finally:
-        driver.release()
-        driver.close()
 
 
 def test_fanout_copies_fields_before_publication_and_discards_failed_edits() -> None:

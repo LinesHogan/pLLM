@@ -7,8 +7,8 @@ import time
 from pathlib import Path
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
-from vllm import SamplingParams
+from transformers import AutoModelForCausalLM
+from vllm import RequestOutput, SamplingParams
 
 import pllm
 from pllm import testing
@@ -21,33 +21,57 @@ DEFAULT_PROMPTS = [
 ]
 
 
-def _hf_reference(
-    model_dir: str, prompts: list[str], max_new_tokens: int
-) -> tuple[list[str], list[torch.Tensor], float]:
-    """Run official HF ConcertinaForCausalLM with trust_remote_code=True on cuda:0."""
-    tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+def _check_hf_reference(model_dir: str, results: list[RequestOutput], max_new_tokens: int, *, benchmark: bool) -> None:
+    """Score each actual pLLM prefix in one teacher-forced HF forward per prompt."""
     model = (
         AutoModelForCausalLM.from_pretrained(model_dir, trust_remote_code=True, dtype=torch.bfloat16)
         .to("cuda:0")
         .eval()
     )
-    outputs: list[str] = []
-    first_logits: list[torch.Tensor] = []
+    elapsed = 0.0
     total_tokens = 0
-    t0 = time.perf_counter()
-    with torch.no_grad():
-        for prompt in prompts:
-            encoded = tokenizer(prompt, return_tensors="pt").to(model.device)
-            first = model(**encoded).logits[0, -1].float().cpu()
-            first_logits.append(first)
-            generated = model.generate(**encoded, max_new_tokens=max_new_tokens, do_sample=False)
-            new_tokens = generated[0, encoded["input_ids"].shape[1] :]
-            total_tokens += int(new_tokens.numel())
-            outputs.append(tokenizer.decode(new_tokens, skip_special_tokens=True))
-    elapsed = time.perf_counter() - t0
-    del model
-    torch.cuda.empty_cache()
-    return outputs, first_logits, total_tokens / max(elapsed, 1e-6)
+    with torch.inference_mode():
+        for idx, result in enumerate(results):
+            seq = result.outputs[0]
+            prompt = result.prompt_token_ids
+            assert prompt and len(seq.token_ids) > 0 and seq.logprobs is not None
+            ids = torch.tensor([[*prompt, *seq.token_ids[:-1]]], device=model.device)
+            logits = model(input_ids=ids).logits[0, len(prompt) - 1 :]
+            top = logits.float().log_softmax(dim=-1).topk(8)
+            for step, (token, actual, tokens, scores) in enumerate(
+                zip(seq.token_ids, seq.logprobs, top.indices.tolist(), top.values.tolist(), strict=True)
+            ):
+                assert token == tokens[0], f"Prompt {idx} step {step} top-1 mismatch: HF={tokens[0]} pLLM={token}"
+                diffs = [abs(actual[t].logprob - score) for t, score in zip(tokens, scores, strict=True) if t in actual]
+                assert len(diffs) >= 6 and all(diff <= 0.15 for diff in diffs), (
+                    f"Prompt {idx} step {step}: {len(diffs)}/8 matched, max difference {max(diffs, default=float('inf')):.4f}"
+                )
+            if benchmark:
+                torch.cuda.synchronize()
+                start = time.perf_counter()
+                generated = model.generate(
+                    input_ids=ids[:, : len(prompt)], max_new_tokens=max_new_tokens, do_sample=False
+                )
+                torch.cuda.synchronize()
+                elapsed += time.perf_counter() - start
+                total_tokens += generated.shape[1] - len(prompt)
+    if benchmark:
+        print(f"HF Concertina bs=1 throughput: {total_tokens / elapsed:.1f} tok/s")
+
+
+def _check_tied_weights(model, config: ConcertinaConfig) -> None:
+    """Check the in-process decoder without retaining its CUDA weights for the HF pass."""
+    layers = model.model.layers
+    for group in config.groups:
+        leader = layers[group[0]]
+        for follower_idx in group[1:]:
+            follower = layers[follower_idx]
+            assert follower.self_attn.qkv_proj.weight.data_ptr() == leader.self_attn.qkv_proj.weight.data_ptr()
+            assert follower.self_attn.o_proj.weight.data_ptr() == leader.self_attn.o_proj.weight.data_ptr()
+            assert follower.mlp.gate_up_proj.weight.data_ptr() == leader.mlp.gate_up_proj.weight.data_ptr()
+            assert follower.mlp.down_proj.weight.data_ptr() == leader.mlp.down_proj.weight.data_ptr()
+    unique_bytes = sum(p.numel() * p.element_size() for p in {p.data_ptr(): p for p in model.parameters()}.values())
+    print(f"pLLM unique base model params: {unique_bytes / (1 << 30):.2f} GiB")
 
 
 def main() -> None:
@@ -58,6 +82,7 @@ def main() -> None:
     parser.add_argument("--max-model-len", type=int, default=1024)
     parser.add_argument("--max-num-seqs", type=int, default=64)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.5)
+    parser.add_argument("--benchmark-hf", action="store_true", help="Also time HF greedy generation.")
     parser.add_argument("--skip-hf", action="store_true")
     parser.add_argument("--check-on-gpu", action="store_true", help="Run pllm.testing.check_on_gpu contract suite.")
     args = parser.parse_args()
@@ -71,14 +96,6 @@ def main() -> None:
         config = ConcertinaConfig.from_checkpoint(str(prepared_dir))
     else:
         _, config = prepare_concertina_checkpoint(args.source, str(prepared_dir))
-
-    hf_texts: list[str] = []
-    hf_logits: list[torch.Tensor] = []
-    if not args.skip_hf:
-        hf_texts, hf_logits, hf_tps = _hf_reference(args.source, DEFAULT_PROMPTS, args.max_tokens)
-        print(f"HF Concertina bs=1 throughput: {hf_tps:.1f} tok/s")
-        for i, text in enumerate(hf_texts):
-            print(f"HF[{i}]: {text!r}")
 
     workload = ConcertinaWorkload(config)
     model_cfg = pllm.ModelConfig(
@@ -111,53 +128,15 @@ def main() -> None:
         print(f"pLLM eager_reason={diag.eager_reason!r}")
         assert diag.eager_reason == "", f"expected CUDA graphs on GPU, got {diag.eager_reason!r}"
 
-        # Verify zero-copy linear weight tying across all folded groups when running in-process.
-        runner = llm._runner
-        if runner is not None:
-            layers = runner.decoder.model.model.layers
-            for group in config.groups:
-                leader = layers[group[0]]
-                for follower_idx in group[1:]:
-                    follower = layers[follower_idx]
-                    assert follower.self_attn.qkv_proj.weight.data_ptr() == leader.self_attn.qkv_proj.weight.data_ptr()
-                    assert follower.self_attn.o_proj.weight.data_ptr() == leader.self_attn.o_proj.weight.data_ptr()
-                    assert follower.mlp.gate_up_proj.weight.data_ptr() == leader.mlp.gate_up_proj.weight.data_ptr()
-                    assert follower.mlp.down_proj.weight.data_ptr() == leader.mlp.down_proj.weight.data_ptr()
-            unique_bytes = sum(
-                p.numel() * p.element_size()
-                for p in {p.data_ptr(): p for p in runner.decoder.model.parameters()}.values()
-            )
-            print(f"pLLM unique base model params: {unique_bytes / (1 << 30):.2f} GiB")
+        if llm._runner is not None:
+            _check_tied_weights(llm.runner.decoder.model, config)
 
         params = SamplingParams(temperature=0.0, max_tokens=args.max_tokens, logprobs=8)
-        pllm_texts: list[str] = []
+        results = []
         for idx, prompt in enumerate(DEFAULT_PROMPTS):
-            out = llm.generate([prompt], params, use_tqdm=False)
-            seq = out[0].outputs[0]
-            text = seq.text
-            pllm_texts.append(text)
-            print(f"pLLM[{idx}]: {text!r}")
-            if hf_logits:
-                hf_lp = torch.log_softmax(hf_logits[idx], dim=-1)
-                top8_hf = torch.topk(hf_lp, 8)
-                first_lp = seq.logprobs[0] if seq.logprobs else {}
-                pllm_top1 = seq.token_ids[0]
-                diffs = [
-                    abs(float(first_lp[int(tid)].logprob) - float(val))
-                    for tid, val in zip(top8_hf.indices.tolist(), top8_hf.values.tolist(), strict=True)
-                    if int(tid) in first_lp
-                ]
-                max_diff = max(diffs) if diffs else float("inf")
-                print(
-                    f"Logprobs[{idx}]: top1_match={int(top8_hf.indices[0]) == pllm_top1} "
-                    f"matched={len(diffs)}/8 top8_max_diff={max_diff:.4f}"
-                )
-                assert int(top8_hf.indices[0]) == pllm_top1, (
-                    f"Prompt {idx} top-1 token mismatch: HF={int(top8_hf.indices[0])} vs pLLM={pllm_top1}"
-                )
-                assert len(diffs) >= 6 and max_diff <= 0.15, (
-                    f"Prompt {idx} top-8 logprob diff {max_diff:.4f} (matched={len(diffs)}/8) exceeds 0.15 BF16 bound"
-                )
+            result = llm.generate([prompt], params, use_tqdm=False)[0]
+            results.append(result)
+            print(f"pLLM[{idx}]: {result.outputs[0].text!r}")
 
         # Verify concurrent batch isolation on deterministic continuation prompts (bs=16 matches bs=1).
         batch_params = SamplingParams(temperature=0.0, max_tokens=16)
@@ -181,6 +160,8 @@ def main() -> None:
             toks = sum(len(o.outputs[0].token_ids) for o in outs)
             print(f"CONCERTINA_BENCH bs={bs} toks={toks} dt={dt:.3f}s tok_per_s={toks / dt:.1f}")
 
+    if not args.skip_hf:
+        _check_hf_reference(args.source, results, args.max_tokens, benchmark=args.benchmark_hf)
     print("CONCERTINA_GPU_SMOKE_PASS")
 
 

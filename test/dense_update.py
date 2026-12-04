@@ -7,6 +7,21 @@ import torch
 
 import pllm
 from pllm.model import Projection
+from pllm.testing import backend_facts
+
+SCAN_TARGET = Projection("down_proj", 0)
+
+
+def scan_facts(device, dtype):
+    return backend_facts(
+        7,
+        device=device.type,
+        pages=4,
+        memory_bytes=65536,
+        max_rows=8,
+        dtype=dtype,
+        targets={SCAN_TARGET: (7, 5)},
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,4 +79,4 @@ class DenseUpdate(pllm.Workload):
         return delta + (self.config.learning_rate * torch.mm(targets.T, inputs)).to(delta), output
 
 
-__all__ = ["DenseUpdateConfig", "DenseUpdate"]
+__all__ = ["DenseUpdateConfig", "DenseUpdate", "SCAN_TARGET", "scan_facts"]

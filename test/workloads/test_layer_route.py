@@ -4,17 +4,216 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, replace
+from math import isfinite
 
 import numpy as np
 import pytest
 import torch
 
 import pllm
+from pllm.contracts.sampler import SamplerFeedback
+from pllm.execution.step_driver import StepDriver, StepOpen
 from pllm.io import StateImport
-from pllm.testing import RequestIdentity, check, check_on_gpu
+from pllm.testing import RequestIdentity, check
+from pllm.testing_contracts import _resolve_routed_hidden, contract_facts, contract_step_input
 
 CPU_CONFIG = pllm.ModelConfig("Qwen/Qwen2.5-0.5B-Instruct", max_num_seqs=4, max_num_batched_tokens=32)
+
+
+@contextmanager
+def _cpu_driver(workload, *, admit=True):
+    shape, facts = contract_facts(workload, CPU_CONFIG)
+    _, decl = workload.specialize(facts, CPU_CONFIG.execution)
+    dep = workload.bind_backend(facts, workload.plan_backend(facts, decl), decl)
+    driver = StepDriver(dep.execution, dep.attachment)
+    with ExitStack() as cleanup:
+        cleanup.callback(driver.close)
+        if admit:
+            driver.execution.admit_instances()
+            cleanup.callback(driver.release)
+        cleanup.callback(driver.finish_call, wait=True)
+        yield driver, shape, facts, decl
+
+
+def _sample_and_commit(driver, step, vocab_size):
+    rows = len(step.sampler_rows.packed_indices)
+    driver.sample(
+        SamplerFeedback(step.sampler_rows, torch.zeros(rows, vocab_size), torch.zeros(rows, dtype=torch.long)), None
+    )
+    driver.commit()
+
+
+def _probe_workload(over, dtype=torch.int64):
+    class Probe(pllm.Workload):
+        ctrl = pllm.InstanceState({"layer": pllm.Field((), dtype)})
+        route = pllm.model.LayerRoute("ctrl", over=over)
+
+        @pllm.export(name="probe", max_rows=4, max_cols=1)
+        def read(self, r: torch.Tensor = route.residual()) -> torch.Tensor:
+            return r.float().norm(dim=-1, keepdim=True)
+
+    return Probe()
+
+
+class BadColocatedAdapterShape(pllm.Workload):
+    ctrl = pllm.InstanceState(
+        {
+            "layer": pllm.Field((3,), torch.int64),
+            "a": pllm.Field(lambda ins, _: (4, ins)),
+            "b": pllm.Field(lambda _, outs: (outs, 4)),
+        },
+        init=pllm.Imported(),
+    )
+    route = pllm.model.LayerRoute("ctrl", over=(2, 6))
+    lora = route.adapter(targets=("q_proj",), operator="low_rank")
+
+
+class BadBankShape(pllm.Workload):
+    ctrl = pllm.InstanceState({"layer": pllm.Field((), torch.int64)}, init=pllm.Imported())
+    bank = pllm.InstanceState(
+        {"w": pllm.Field((7, 7))},
+        layers=(2, 6),
+        init=pllm.Computed(lambda fields, g: None),
+    )
+    route = pllm.model.LayerRoute("ctrl", over=(2, 6))
+    overlay = route.adapter("bank", targets=("q_proj",), weight="w", operator="dense")
+
+
+class ConflictingOver(pllm.Workload):
+    ctrl = pllm.InstanceState(
+        {"layer": pllm.Field((), torch.int64), "vec": lambda m: (m.hidden_size,)},
+        init=pllm.Imported(),
+    )
+    r1 = pllm.model.LayerRoute("ctrl", over=(4, 8))
+    r2 = pllm.model.LayerRoute("ctrl", over=(4, 12))
+    patch = r1.patch(operator="add", decode=True)
+
+    @pllm.export(name="probe", max_rows=4, max_cols=1)
+    def read(self, r: torch.Tensor = r2.residual()) -> torch.Tensor:
+        return r.float().norm(dim=-1, keepdim=True)
+
+
+class ColocatedOptimizerRejected(pllm.Workload):
+    ctrl = pllm.InstanceState(
+        {
+            "layer": pllm.Field((), torch.int64),
+            "a": pllm.Field(lambda ins, _: (4, ins)),
+            "b": pllm.Field(lambda _, outs: (outs, 4)),
+        },
+        optimizer=pllm.AdamW(lr=1e-3),
+        init=pllm.Computed(lambda f, g: f["a_0"].fill_(0.1)),
+    )
+    route = pllm.model.LayerRoute("ctrl", over=(2, 6))
+    lora = route.adapter(targets=("q_proj",), operator="low_rank")
+
+
+class RoutedCausalModelRejected(pllm.Workload):
+    ctrl = pllm.InstanceState({"layer": pllm.Field((), torch.int64)})
+    weights = pllm.InstanceState(
+        {
+            "a": pllm.Field(lambda ins, _: (4, ins)),
+            "b": pllm.Field(lambda _, outs: (outs, 4)),
+        },
+        optimizer=pllm.AdamW(lr=1e-3),
+        init=pllm.Computed(lambda f, g: f["a_0"].fill_(0.1)),
+    )
+    route = pllm.model.LayerRoute("ctrl", over=(2, 6))
+    lora = route.adapter("weights", targets=("q_proj",), operator="low_rank")
+
+    @pllm.train(state="weights")
+    def fit(
+        self,
+        tokens: torch.Tensor = pllm.batch("input_ids"),
+        model: pllm.CausalModel = pllm.causal_model("lora"),
+    ) -> torch.Tensor:
+        return model(tokens).sum(dim=-1)
+
+
+class RoutedAdapterWithTrainInForwardRejected(pllm.Workload):
+    ctrl = pllm.InstanceState(
+        {
+            "layer": pllm.Field((), torch.int64),
+            "a": pllm.Field(lambda ins, _: (4, ins)),
+            "b": pllm.Field(lambda _, outs: (outs, 4)),
+        },
+        init=pllm.Imported(),
+    )
+    fast = pllm.RequestState({"w": pllm.Field(lambda ins, outs: (outs, ins))})
+    route = pllm.model.LayerRoute("ctrl", over=(2, 6))
+    lora = route.adapter(targets=("q_proj",), operator="low_rank")
+
+    @pllm.train_in_forward(state="fast", targets=(pllm.model.Projection("v_proj", 0),), weight="w")
+    def adapt_fast(
+        self,
+        x: torch.Tensor = pllm.operand("input"),
+        w: torch.Tensor = pllm.parameter("fast", "w"),
+    ) -> pllm.UpdateOutput:
+        return pllm.UpdateOutput(
+            x @ w.to(x.dtype).T,
+            x.new_ones((), dtype=torch.bool),
+            x.new_ones((), dtype=torch.long),
+            x.new_tensor(len(x), dtype=torch.long),
+        )
+
+
+class LiveRouteKeyedAdmissionRejected(pllm.Workload):
+    req = pllm.RequestState(
+        {"layer": pllm.Field((), torch.int64), "vec": lambda m: (m.hidden_size,)},
+        key_fields=("route",),
+        init=pllm.Imported(),
+    )
+    route = pllm.model.LayerRoute("req", over=(2, 6))
+    patch = route.patch(operator="add", decode=True, refresh="admission")
+
+
+class WritableRequestAdmissionRejected(pllm.Workload):
+    req = pllm.RequestState({"layer": pllm.Field((), torch.int64), "vec": lambda m: (m.hidden_size,)})
+    route = pllm.model.LayerRoute("req", over=(2, 6))
+    patch = route.patch(operator="add", decode=True, refresh="admission")
+
+    @pllm.on(pllm.Phase.BEFORE_FORWARD)
+    @pllm.write(state="req", fields=("layer",))
+    def flip(self, cur: torch.Tensor = pllm.parameter("req", "layer", per_row=True)) -> tuple[torch.Tensor]:
+        return (cur + 2,)
+
+
+@pytest.mark.parametrize(
+    "workload, reason",
+    (
+        pytest.param(_probe_workload((20, -4)), "duplicate layers", id="DuplicateNegative"),
+        pytest.param(_probe_workload((4, 99)), "must name layers within", id="OutOfBounds"),
+        pytest.param(_probe_workload((4, 8), torch.float32), "0-d int64 scalar", id="BadDtype"),
+        pytest.param(BadColocatedAdapterShape(), "0-d int64 scalar", id="BadColocatedAdapterShape"),
+        pytest.param(BadBankShape(), "must be shaped", id="BadBankShape"),
+        pytest.param(ConflictingOver(), "conflicting candidate sets", id="ConflictingOver"),
+        pytest.param(ColocatedOptimizerRejected(), "cannot declare optimizer=", id="ColocatedOptimizerRejected"),
+        pytest.param(
+            RoutedCausalModelRejected(),
+            "does not support dynamically routed LayerRoute.adapter",
+            id="RoutedCausalModelRejected",
+        ),
+        pytest.param(
+            RoutedAdapterWithTrainInForwardRejected(),
+            "does not yet combine with a pllm.model.Adapter",
+            id="RoutedAdapterWithTrainInForwardRejected",
+        ),
+        pytest.param(
+            LiveRouteKeyedAdmissionRejected(),
+            'refresh="admission" on RequestState requires a frozen per-request state',
+            id="LiveRouteKeyedAdmissionRejected",
+        ),
+        pytest.param(
+            WritableRequestAdmissionRejected(),
+            'refresh="admission" on RequestState requires a frozen per-request state',
+            id="WritableRequestAdmissionRejected",
+        ),
+    ),
+)
+def test_invalid_layer_route(workload, reason):
+    with pytest.raises(ValueError, match=reason):
+        pllm.explain(workload, CPU_CONFIG)
 
 
 def test_layer_route_declaration_and_validation() -> None:
@@ -24,54 +223,14 @@ def test_layer_route_declaration_and_validation() -> None:
     with pytest.raises(ValueError, match="duplicate"):
         pllm.model.LayerRoute("ctrl", over=(4, 4))
 
-    class DuplicateNegative(pllm.Workload):
-        ctrl = pllm.InstanceState({"layer": pllm.Field((), torch.int64)})
-        route = pllm.model.LayerRoute("ctrl", over=(20, -4))  # 24-layer Qwen2.5-0.5B -> both resolve to 20
+    route_val = pllm.model.LayerRoute("ctrl", over=(2, 6))
+    with pytest.raises(ValueError, match="decode=True"):
+        route_val.patch(decode=False, refresh="step")
+    with pytest.raises(ValueError, match="decode=True"):
+        route_val.patch(decode=False, on_missing="hold")
 
-        @pllm.export(name="probe", max_rows=4, max_cols=1)
-        def read(self, r: torch.Tensor = route.residual()) -> torch.Tensor:
-            return r.float().norm(dim=-1, keepdim=True)
 
-    with pytest.raises(ValueError, match="duplicate layers"):
-        pllm.explain(DuplicateNegative(), CPU_CONFIG)
-
-    class OutOfBounds(pllm.Workload):
-        ctrl = pllm.InstanceState({"layer": pllm.Field((), torch.int64)})
-        route = pllm.model.LayerRoute("ctrl", over=(4, 99))
-
-        @pllm.export(name="probe", max_rows=4, max_cols=1)
-        def read(self, r: torch.Tensor = route.residual()) -> torch.Tensor:
-            return r.float().norm(dim=-1, keepdim=True)
-
-    with pytest.raises(ValueError, match="must name layers within"):
-        pllm.explain(OutOfBounds(), CPU_CONFIG)
-
-    class BadDtype(pllm.Workload):
-        ctrl = pllm.InstanceState({"layer": pllm.Field((), torch.float32)})
-        route = pllm.model.LayerRoute("ctrl", over=(4, 8))
-
-        @pllm.export(name="probe", max_rows=4, max_cols=1)
-        def read(self, r: torch.Tensor = route.residual()) -> torch.Tensor:
-            return r.float().norm(dim=-1, keepdim=True)
-
-    with pytest.raises(ValueError, match="0-d int64 scalar"):
-        pllm.explain(BadDtype(), CPU_CONFIG)
-
-    class BadColocatedAdapterShape(pllm.Workload):
-        ctrl = pllm.InstanceState(
-            {
-                "layer": pllm.Field((3,), torch.int64),
-                "a": pllm.Field(lambda ins, _: (4, ins)),
-                "b": pllm.Field(lambda _, outs: (outs, 4)),
-            },
-            init=pllm.Imported(),
-        )
-        route = pllm.model.LayerRoute("ctrl", over=(2, 6))
-        lora = route.adapter(targets=("q_proj",), operator="low_rank")
-
-    with pytest.raises(ValueError, match="0-d int64 scalar"):
-        pllm.explain(BadColocatedAdapterShape(), CPU_CONFIG)
-
+def test_colocated_adapter_import_field_order():
     class MiddleFieldOrderSingleTarget(pllm.Workload):
         ctrl = pllm.InstanceState(
             {
@@ -84,146 +243,12 @@ def test_layer_route_declaration_and_validation() -> None:
         route = pllm.model.LayerRoute("ctrl", over=(-1, 2))
         lora = route.adapter(targets=("q_proj",), operator="low_rank")
 
-    from pllm.testing_contracts import contract_facts
-
     _, facts = contract_facts(MiddleFieldOrderSingleTarget(), CPU_CONFIG)
     _, decl = MiddleFieldOrderSingleTarget().specialize(facts, CPU_CONFIG.execution)
     assert [name for name, _ in decl.effects.import_fields] == ["a_0", "layer", "b_0"]
 
-    class BadBankShape(pllm.Workload):
-        ctrl = pllm.InstanceState({"layer": pllm.Field((), torch.int64)}, init=pllm.Imported())
-        bank = pllm.InstanceState(
-            {"w": pllm.Field((7, 7))},
-            layers=(2, 6),
-            init=pllm.Computed(lambda fields, g: None),
-        )
-        route = pllm.model.LayerRoute("ctrl", over=(2, 6))
-        overlay = route.adapter("bank", targets=("q_proj",), weight="w", operator="dense")
-
-    with pytest.raises(ValueError, match="must be shaped"):
-        pllm.explain(BadBankShape(), CPU_CONFIG)
-
-    route_val = pllm.model.LayerRoute("ctrl", over=(2, 6))
-    with pytest.raises(ValueError, match="decode=True"):
-        route_val.patch(decode=False, refresh="step")
-    with pytest.raises(ValueError, match="decode=True"):
-        route_val.patch(decode=False, on_missing="hold")
-
-    class ConflictingOver(pllm.Workload):
-        ctrl = pllm.InstanceState(
-            {"layer": pllm.Field((), torch.int64), "vec": lambda m: (m.hidden_size,)},
-            init=pllm.Imported(),
-        )
-        r1 = pllm.model.LayerRoute("ctrl", over=(4, 8))
-        r2 = pllm.model.LayerRoute("ctrl", over=(4, 12))
-        patch = r1.patch(operator="add", decode=True)
-
-        @pllm.export(name="probe", max_rows=4, max_cols=1)
-        def read(self, r: torch.Tensor = r2.residual()) -> torch.Tensor:
-            return r.float().norm(dim=-1, keepdim=True)
-
-    with pytest.raises(ValueError, match="conflicting candidate sets"):
-        pllm.explain(ConflictingOver(), CPU_CONFIG)
-
-    class ColocatedOptimizerRejected(pllm.Workload):
-        ctrl = pllm.InstanceState(
-            {
-                "layer": pllm.Field((), torch.int64),
-                "a": pllm.Field(lambda ins, _: (4, ins)),
-                "b": pllm.Field(lambda _, outs: (outs, 4)),
-            },
-            optimizer=pllm.AdamW(lr=1e-3),
-            init=pllm.Computed(lambda f, g: f["a_0"].fill_(0.1)),
-        )
-        route = pllm.model.LayerRoute("ctrl", over=(2, 6))
-        lora = route.adapter(targets=("q_proj",), operator="low_rank")
-
-    with pytest.raises(ValueError, match="cannot declare optimizer="):
-        pllm.explain(ColocatedOptimizerRejected(), CPU_CONFIG)
-
-    class RoutedCausalModelRejected(pllm.Workload):
-        ctrl = pllm.InstanceState({"layer": pllm.Field((), torch.int64)})
-        weights = pllm.InstanceState(
-            {
-                "a": pllm.Field(lambda ins, _: (4, ins)),
-                "b": pllm.Field(lambda _, outs: (outs, 4)),
-            },
-            optimizer=pllm.AdamW(lr=1e-3),
-            init=pllm.Computed(lambda f, g: f["a_0"].fill_(0.1)),
-        )
-        route = pllm.model.LayerRoute("ctrl", over=(2, 6))
-        lora = route.adapter("weights", targets=("q_proj",), operator="low_rank")
-
-        @pllm.train(state="weights")
-        def fit(
-            self,
-            tokens: torch.Tensor = pllm.batch("input_ids"),
-            model: pllm.CausalModel = pllm.causal_model("lora"),
-        ) -> torch.Tensor:
-            return model(tokens).sum(dim=-1)
-
-    with pytest.raises(ValueError, match="does not support dynamically routed LayerRoute.adapter"):
-        pllm.explain(RoutedCausalModelRejected(), CPU_CONFIG)
-
-    class RoutedAdapterWithTrainInForwardRejected(pllm.Workload):
-        ctrl = pllm.InstanceState(
-            {
-                "layer": pllm.Field((), torch.int64),
-                "a": pllm.Field(lambda ins, _: (4, ins)),
-                "b": pllm.Field(lambda _, outs: (outs, 4)),
-            },
-            init=pllm.Imported(),
-        )
-        fast = pllm.RequestState({"w": pllm.Field(lambda ins, outs: (outs, ins))})
-        route = pllm.model.LayerRoute("ctrl", over=(2, 6))
-        lora = route.adapter(targets=("q_proj",), operator="low_rank")
-
-        @pllm.train_in_forward(state="fast", targets=(pllm.model.Projection("v_proj", 0),), weight="w")
-        def adapt_fast(
-            self,
-            x: torch.Tensor = pllm.operand("input"),
-            w: torch.Tensor = pllm.parameter("fast", "w"),
-        ) -> pllm.UpdateOutput:
-            return pllm.UpdateOutput(
-                x @ w.to(x.dtype).T,
-                x.new_ones((), dtype=torch.bool),
-                x.new_ones((), dtype=torch.long),
-                x.new_tensor(len(x), dtype=torch.long),
-            )
-
-    with pytest.raises(ValueError, match="does not yet combine with a pllm.model.Adapter"):
-        pllm.explain(RoutedAdapterWithTrainInForwardRejected(), CPU_CONFIG)
-
-    class LiveRouteKeyedAdmissionRejected(pllm.Workload):
-        req = pllm.RequestState(
-            {"layer": pllm.Field((), torch.int64), "vec": lambda m: (m.hidden_size,)},
-            key_fields=("route",),
-            init=pllm.Imported(),
-        )
-        route = pllm.model.LayerRoute("req", over=(2, 6))
-        patch = route.patch(operator="add", decode=True, refresh="admission")
-
-    with pytest.raises(ValueError, match='refresh="admission" on RequestState requires a frozen per-request state'):
-        pllm.explain(LiveRouteKeyedAdmissionRejected(), CPU_CONFIG)
-
-    class WritableRequestAdmissionRejected(pllm.Workload):
-        req = pllm.RequestState({"layer": pllm.Field((), torch.int64), "vec": lambda m: (m.hidden_size,)})
-        route = pllm.model.LayerRoute("req", over=(2, 6))
-        patch = route.patch(operator="add", decode=True, refresh="admission")
-
-        @pllm.on(pllm.Phase.BEFORE_FORWARD)
-        @pllm.write(state="req", fields=("layer",))
-        def flip(self, cur: torch.Tensor = pllm.parameter("req", "layer", per_row=True)) -> tuple[torch.Tensor]:
-            return (cur + 2,)
-
-    with pytest.raises(ValueError, match='refresh="admission" on RequestState requires a frozen per-request state'):
-        pllm.explain(WritableRequestAdmissionRejected(), CPU_CONFIG)
-
 
 def test_layer_route_prefix_caching_and_preemption_policies() -> None:
-    from pllm.execution.step_driver import StepDriver
-    from pllm.testing_contracts import contract_facts
-
     class ObservationOnlyRoute(pllm.Workload):
         ctrl = pllm.InstanceState({"layer": pllm.Field((), torch.int64)}, init=pllm.Imported())
         route = pllm.model.LayerRoute("ctrl", over=(2, 8, -1))
@@ -238,14 +263,8 @@ def test_layer_route_prefix_caching_and_preemption_policies() -> None:
     )
     report = pllm.explain(obs, cached_cfg)
     assert report.eager_reason == ""
-    _, facts = contract_facts(obs, CPU_CONFIG)
-    _, decl = obs.specialize(facts, CPU_CONFIG.execution)
-    dep = obs.bind_backend(facts, obs.plan_backend(facts, decl), decl)
-    driver = StepDriver(dep.execution, dep.attachment)
-    try:
+    with _cpu_driver(obs, admit=False) as (driver, _, _, _):
         assert driver.preemption == "keep"
-    finally:
-        driver.close()
 
     class MutableRoutedEdit(pllm.Workload):
         ctrl = pllm.InstanceState(
@@ -259,20 +278,13 @@ def test_layer_route_prefix_caching_and_preemption_policies() -> None:
     with pytest.raises(ValueError, match="enable_prefix_caching=False"):
         pllm.explain(edit, cached_cfg)
 
-    _, edit_facts = contract_facts(edit, CPU_CONFIG)
-    _, edit_decl = edit.specialize(edit_facts, CPU_CONFIG.execution)
-    edit_dep = edit.bind_backend(edit_facts, edit.plan_backend(edit_facts, edit_decl), edit_decl)
-    edit_driver = StepDriver(edit_dep.execution, edit_dep.attachment)
-    edit_dep.execution.admit_instances()
-    try:
-        assert edit_driver.preemption == "reset"
+    with _cpu_driver(edit) as (driver, _, _, _):
+        assert driver.preemption == "reset"
         identities = (RequestIdentity("r0", 0, 0),)
-        edit_driver.stage(identities, None)
-        edit_driver.schedule((), (), ("r0",))
+        driver.stage(identities, None)
+        driver.schedule((), (), ("r0",))
         with pytest.raises(RuntimeError, match="preempted a request"):
-            edit_driver.schedule((), ("r0",), ())
-    finally:
-        edit_driver.close()
+            driver.schedule((), ("r0",), ())
 
     class SharedSampleIndexOnlineImport(pllm.Workload):
         req = pllm.RequestState(
@@ -284,14 +296,8 @@ def test_layer_route_prefix_caching_and_preemption_policies() -> None:
         patch = route.patch(operator="add", decode=True)
 
     shared = SharedSampleIndexOnlineImport()
-    _, sh_facts = contract_facts(shared, CPU_CONFIG)
-    _, sh_decl = shared.specialize(sh_facts, CPU_CONFIG.execution)
-    sh_dep = shared.bind_backend(sh_facts, shared.plan_backend(sh_facts, sh_decl), sh_decl)
-    sh_driver = StepDriver(sh_dep.execution, sh_dep.attachment)
-    try:
-        assert sh_driver.preemption == "reset"
-    finally:
-        sh_driver.close()
+    with _cpu_driver(shared, admit=False) as (driver, _, _, _):
+        assert driver.preemption == "reset"
 
 
 def test_layer_route_explain_and_step_refresh_page_budget() -> None:
@@ -318,14 +324,7 @@ def test_layer_route_explain_and_step_refresh_page_budget() -> None:
     assert "row permutation" in result.passed
 
 
-def test_layer_route_admission_pin_in_forward_and_custom_forward_cpu() -> None:
-    from pllm.backends.vllm.activation import VllmActivationPatch
-    from pllm.contracts.sampler import SamplerFeedback
-    from pllm.execution.layer_route import RouteSlotGather
-    from pllm.execution.step_driver import StepDriver, StepOpen
-    from pllm.testing_contracts import _resolve_routed_hidden, contract_facts, contract_step_input
-
-    # 1) Admission pin captures batch StateImport published at request.prepare (version 1, not version 0).
+def test_admission_pin_reads_staged_import_version():
     class AdmissionPinWithRequestState(pllm.Workload):
         inst = pllm.InstanceState(
             {"layer": pllm.Field((), torch.int64), "vec": lambda m: (m.hidden_size,)},
@@ -340,12 +339,7 @@ def test_layer_route_admission_pin_in_forward_and_custom_forward_cpu() -> None:
             return (b + 1.0,)
 
     adm_wl = AdmissionPinWithRequestState()
-    shape, facts = contract_facts(adm_wl, CPU_CONFIG)
-    _, decl = adm_wl.specialize(facts, CPU_CONFIG.execution)
-    dep = adm_wl.bind_backend(facts, adm_wl.plan_backend(facts, decl), decl)
-    driver = StepDriver(dep.execution, dep.attachment)
-    dep.execution.admit_instances()
-    try:
+    with _cpu_driver(adm_wl) as (driver, shape, facts, _):
         identities = (RequestIdentity("r0", 0, 0),)
         staged = StateImport((torch.tensor(6, dtype=torch.int64), torch.ones(shape.hidden_size)))
         driver.stage(identities, staged)
@@ -354,22 +348,18 @@ def test_layer_route_admission_pin_in_forward_and_custom_forward_cpu() -> None:
         ctx = driver.begin(step0, None)
         assert ctx is not None
         res_inst = pllm.contracts.semantic_graph.StateResource("inst")
-        ((_, ref_adm),) = ctx.read_versions(identities, res_inst, dep.execution.directory, latest=False)
-        ((_, ref_step),) = ctx.read_versions(identities, res_inst, dep.execution.directory, latest=True)
+        ((_, ref_adm),) = ctx.read_versions(identities, res_inst, driver.execution.directory, latest=False)
+        ((_, ref_step),) = ctx.read_versions(identities, res_inst, driver.execution.directory, latest=True)
         assert ref_adm.version_id == 1
         assert ref_step.version_id == 1
         driver.after_forward(step0, None)
-        driver.sample(
-            SamplerFeedback(step0.sampler_rows, torch.zeros((1, shape.vocab_size)), torch.zeros(1, dtype=torch.long)),
-            None,
-        )
-        driver.commit()
-    finally:
-        driver.finish_call(wait=True)
-        driver.release()
-        driver.close()
+        _sample_and_commit(driver, step0, shape.vocab_size)
 
-    # 2) One-time StateImport + step-refreshed patch survives VllmActivationPatch.prepare on decode step 1.
+
+def test_step_refreshed_patch_preserves_independent_tap_routes():
+    from pllm.backends.vllm.activation import VllmActivationPatch
+    from pllm.execution.layer_route import RouteSlotGather
+
     class ImportedStepPatch(pllm.Workload):
         ctrl = pllm.InstanceState(
             {"layer": pllm.Field((), torch.int64), "vec": lambda m: (m.hidden_size,)},
@@ -379,27 +369,22 @@ def test_layer_route_admission_pin_in_forward_and_custom_forward_cpu() -> None:
         patch = route.patch(operator="add", decode=True)
 
     imp_wl = ImportedStepPatch()
-    imp_shape, imp_facts = contract_facts(imp_wl, CPU_CONFIG)
-    _, imp_decl = imp_wl.specialize(imp_facts, CPU_CONFIG.execution)
-    imp_dep = imp_wl.bind_backend(imp_facts, imp_wl.plan_backend(imp_facts, imp_decl), imp_decl)
-    imp_driver = StepDriver(imp_dep.execution, imp_dep.attachment)
-    vllm_patch = VllmActivationPatch(
-        imp_dep.attachment.spec.activation_bindings, imp_dep.attachment.probe.max_packed_rows, imp_dep.execution.arena
-    )
-    imp_dep.execution.admit_instances()
-    try:
+    with _cpu_driver(imp_wl) as (driver, shape, facts, _):
+        vllm_patch = VllmActivationPatch(
+            driver.attachment.spec.activation_bindings, driver.attachment.probe.max_packed_rows, driver.execution.arena
+        )
         identities = (RequestIdentity("r0", 0, 0),)
-        imp_driver.import_state(StateImport((torch.tensor(6, dtype=torch.int64), torch.ones(imp_shape.hidden_size))))
-        imp_driver.stage(identities, None)
-        imp_driver.schedule((), (), ("r0",))
-        s0 = contract_step_input(imp_shape, imp_facts, ((0, 5, 0),), 0, None, identities)
-        c0 = imp_driver.begin(s0, None)
+        driver.import_state(StateImport((torch.tensor(6, dtype=torch.int64), torch.ones(shape.hidden_size))))
+        driver.stage(identities, None)
+        driver.schedule((), (), ("r0",))
+        s0 = contract_step_input(shape, facts, ((0, 5, 0),), 0, None, identities)
+        c0 = driver.begin(s0, None)
         assert c0 is not None
-        vllm_patch.prepare(s0.rows, c0, imp_dep.execution.directory)
+        vllm_patch.prepare(s0.rows, c0, driver.execution.directory)
         # Reusing a tap port for a shorter selection or a different mask must preserve other taps' routes.
-        binding = imp_dep.attachment.spec.activation_bindings[0]
+        binding = driver.attachment.spec.activation_bindings[0]
         assert binding.route_resource is not None and binding.route_field is not None
-        routes = RouteSlotGather(5, torch.device("cpu")).for_step(s0.rows, c0, imp_dep.execution.directory)
+        routes = RouteSlotGather(5, torch.device("cpu")).for_step(s0.rows, c0, driver.execution.directory)
         route = binding.route_resource, binding.route_field
         selected = np.array([2, 0, 3])
         target = torch.empty(5, dtype=torch.long)
@@ -412,23 +397,20 @@ def test_layer_route_admission_pin_in_forward_and_custom_forward_cpu() -> None:
         routes.gather_into(selected, *route, latest=True, out=target, allowed_layers=(2,))
         assert other.tolist() == [6, 6, 6, -1, -1]
         assert target.tolist() == [-1] * 5
-        imp_driver.after_forward(s0, None)
-        imp_driver.commit()
+        driver.after_forward(s0, None)
+        driver.commit()
 
-        s1 = contract_step_input(imp_shape, imp_facts, ((0, 1, 5),), 1, None, identities)
-        c1 = imp_driver.begin(s1, None)
+        s1 = contract_step_input(shape, facts, ((0, 1, 5),), 1, None, identities)
+        c1 = driver.begin(s1, None)
         assert c1 is not None
-        vllm_patch.prepare(s1.rows, c1, imp_dep.execution.directory)
+        vllm_patch.prepare(s1.rows, c1, driver.execution.directory)
         assert int(vllm_patch.patches[pllm.contracts.semantic_graph.StateResource("ctrl"), 6].table[0, 0].item()) == 1
         assert int(vllm_patch.patches[pllm.contracts.semantic_graph.StateResource("ctrl"), 2].table[0, 0].item()) == 0
-        imp_driver.after_forward(s1, None)
-        imp_driver.commit()
-    finally:
-        imp_driver.finish_call(wait=True)
-        imp_driver.release()
-        imp_driver.close()
+        driver.after_forward(s1, None)
+        driver.commit()
 
-    # 3) StepOpen.IN_FORWARD (@pllm.train_in_forward(visibility="exact") + separate imported LayerRoute + writer) across 2 decode steps.
+
+def test_in_forward_routed_tap_observes_both_decode_steps():
     in_fwd_events: list[pllm.io.TraceEvent] = []
 
     class InForwardPlusRoutedTap(pllm.Workload):
@@ -465,55 +447,35 @@ def test_layer_route_admission_pin_in_forward_and_custom_forward_cpu() -> None:
             in_fwd_events.append(event)
 
     inf_wl = InForwardPlusRoutedTap()
-    inf_shape, inf_facts = contract_facts(inf_wl, CPU_CONFIG)
-    _, inf_decl = inf_wl.specialize(inf_facts, CPU_CONFIG.execution)
-    inf_dep = inf_wl.bind_backend(inf_facts, inf_wl.plan_backend(inf_facts, inf_decl), inf_decl)
-    inf_driver = StepDriver(inf_dep.execution, inf_dep.attachment)
-    assert inf_driver.open is StepOpen.IN_FORWARD
-    inf_dep.execution.admit_instances()
-    try:
+    with _cpu_driver(inf_wl) as (driver, shape, facts, decl):
+        assert driver.open is StepOpen.IN_FORWARD
         identities = (RequestIdentity("r0", 0, 0),)
-        inf_driver.stage(identities, StateImport((torch.tensor(6, dtype=torch.int64),)))
-        inf_driver.schedule((), (), ("r0",))
-        step0 = contract_step_input(inf_shape, inf_facts, ((0, 5, 0),), 0, None, identities)
-        ctx = inf_driver.begin(step0, None)
+        driver.stage(identities, StateImport((torch.tensor(6, dtype=torch.int64),)))
+        driver.schedule((), (), ("r0",))
+        step0 = contract_step_input(shape, facts, ((0, 5, 0),), 0, None, identities)
+        ctx = driver.begin(step0, None)
         assert ctx is not None
         (transition_task,) = (
             pllm.contracts.semantic_graph.TaskId(i)
-            for i, t in enumerate(inf_dep.attachment.plan.semantic_graph.tasks)
-            if t.symbol == inf_dep.attachment.spec.in_forward
+            for i, t in enumerate(driver.attachment.plan.semantic_graph.tasks)
+            if t.symbol == driver.attachment.spec.in_forward
         )
-        inf_driver.part(ctx, step0, transition_task, complete=True)
-        inf_driver.after_forward(step0, None)
-        inf_driver.sample(
-            SamplerFeedback(
-                step0.sampler_rows, torch.zeros((1, inf_shape.vocab_size)), torch.zeros(1, dtype=torch.long)
-            ),
-            None,
-        )
-        inf_driver.commit()
+        driver.part(ctx, step0, transition_task, complete=True)
+        driver.after_forward(step0, None)
+        _sample_and_commit(driver, step0, shape.vocab_size)
 
         for step_id in (1, 2):
-            step_d = contract_step_input(inf_shape, inf_facts, ((0, 1, 4 + step_id),), step_id, None, identities)
-            ctx_d = inf_driver.begin(step_d, None)
+            step_d = contract_step_input(shape, facts, ((0, 1, 4 + step_id),), step_id, None, identities)
+            ctx_d = driver.begin(step_d, None)
             assert ctx_d is not None
-            resolved_d = _resolve_routed_hidden(inf_shape, inf_facts, inf_decl, inf_dep.execution, None, step_d, ctx_d)
-            inf_driver.after_forward(resolved_d, None)
-            inf_driver.sample(
-                SamplerFeedback(
-                    resolved_d.sampler_rows, torch.zeros((1, inf_shape.vocab_size)), torch.zeros(1, dtype=torch.long)
-                ),
-                None,
-            )
-            inf_driver.commit()
-        inf_dep.execution.trace.drain()
+            resolved_d = _resolve_routed_hidden(shape, facts, decl, driver.execution, None, step_d, ctx_d)
+            driver.after_forward(resolved_d, None)
+            _sample_and_commit(driver, resolved_d, shape.vocab_size)
+        driver.execution.trace.drain()
         assert [ev.layers for ev in in_fwd_events[-2:]] == [(6,), (6,)]
-    finally:
-        inf_driver.finish_call(wait=True)
-        inf_driver.release()
-        inf_driver.close()
 
-    # 4) @pllm.custom_forward: AFTER_FORWARD writer avoids cycle, BEFORE_FORWARD writer attaches published_0.
+
+def test_custom_forward_route_writer_dependencies():
     class CustomForwardNextStepRoute(pllm.Workload):
         ctrl = pllm.InstanceState({"layer": pllm.Field((), torch.int64)})
         bank = pllm.InstanceState(
@@ -561,6 +523,8 @@ def test_layer_route_admission_pin_in_forward_and_custom_forward_cpu() -> None:
     fwd_task = next(t for t in cf_decl.graph.tasks if t.symbol == "forward")
     assert any(inp.name == "published_0" for inp in fwd_task.inputs)
 
+
+def test_truncated_custom_forward_reports_skipped_layers():
     skipped_events: list[pllm.io.TraceEvent] = []
 
     class TruncatedCustomForwardTap(pllm.Workload):
@@ -673,16 +637,8 @@ def test_layer_route_import_validation_and_export_provenance_cpu() -> None:
             events.append(event)
 
     workload = LiveProbe()
-    from pllm.contracts.sampler import SamplerFeedback
-    from pllm.execution.step_driver import StepDriver
-    from pllm.testing_contracts import _resolve_routed_hidden, contract_facts, contract_step_input
 
-    shape, facts = contract_facts(workload, CPU_CONFIG)
-    _, declaration = workload.specialize(facts, CPU_CONFIG.execution)
-    deployment = workload.bind_backend(facts, workload.plan_backend(facts, declaration), declaration)
-    driver = StepDriver(deployment.execution, deployment.attachment)
-    deployment.execution.admit_instances()
-    try:
+    with _cpu_driver(workload) as (driver, shape, facts, decl):
         with pytest.raises(ValueError, match="not in over=\\(2, 6, 10\\) or -1"):
             driver.import_state(StateImport((torch.tensor(5, dtype=torch.int64),)))
 
@@ -693,46 +649,26 @@ def test_layer_route_import_validation_and_export_provenance_cpu() -> None:
         driver.begin(step0, None)
         driver.after_forward(step0, None)
         if driver.step is not None:
-            driver.sample(
-                SamplerFeedback(
-                    step0.sampler_rows, torch.zeros((2, shape.vocab_size)), torch.zeros(2, dtype=torch.long)
-                ),
-                None,
-            )
-            driver.commit()
+            _sample_and_commit(driver, step0, shape.vocab_size)
 
         for step_id, target_layer in ((1, 6), (2, -1), (3, 10)):
             driver.import_state(StateImport((torch.tensor(target_layer, dtype=torch.int64),)))
             driver.schedule((), (), ())
             raw = contract_step_input(shape, facts, ((0, 1, 4 + step_id), (1, 1, step_id)), step_id, None, identities)
             ctx = driver.begin(raw, None)
-            resolved = _resolve_routed_hidden(shape, facts, declaration, deployment.execution, None, raw, ctx)
+            resolved = _resolve_routed_hidden(shape, facts, decl, driver.execution, None, raw, ctx)
             driver.after_forward(resolved, None)
-            driver.sample(
-                SamplerFeedback(
-                    resolved.sampler_rows, torch.zeros((2, shape.vocab_size)), torch.zeros(2, dtype=torch.long)
-                ),
-                None,
-            )
-            driver.commit()
+            _sample_and_commit(driver, resolved, shape.vocab_size)
 
-        deployment.execution.trace.drain()
+        driver.execution.trace.drain()
         assert [event.layers for event in events[-3:]] == [(6, 6), (-1, -1), (10, 10)]
         assert torch.count_nonzero(events[-2].tensor()) == 0
         assert torch.count_nonzero(events[-3].tensor()) > 0
         assert not torch.allclose(events[-3].tensor(), events[-1].tensor())
-    finally:
-        driver.finish_call(wait=True)
-        driver.release()
-        driver.close()
 
 
-def test_layer_route_before_forward_write_and_all_tokens_export_cpu() -> None:
-    from pllm.contracts.sampler import SamplerFeedback
-    from pllm.execution.step_driver import StepDriver
-    from pllm.testing_contracts import _resolve_routed_hidden, contract_facts, contract_step_input
-
-    # 1) BEFORE_FORWARD @pllm.write updates a zero-initialized route to layer 2 -> TraceEvent.layers must be (2, 2).
+def test_layer_route_before_forward_write_updates_export() -> None:
+    # BEFORE_FORWARD @pllm.write updates a zero-initialized route to layer 2 -> TraceEvent.layers must be (2, 2).
     bf_events: list[pllm.io.TraceEvent] = []
 
     class BeforeForwardRouteWrite(pllm.Workload):
@@ -752,12 +688,7 @@ def test_layer_route_before_forward_write_and_all_tokens_export_cpu() -> None:
             bf_events.append(event)
 
     bf_wl = BeforeForwardRouteWrite()
-    shape, facts = contract_facts(bf_wl, CPU_CONFIG)
-    _, decl = bf_wl.specialize(facts, CPU_CONFIG.execution)
-    dep = bf_wl.bind_backend(facts, bf_wl.plan_backend(facts, decl), decl)
-    driver = StepDriver(dep.execution, dep.attachment)
-    dep.execution.admit_instances()
-    try:
+    with _cpu_driver(bf_wl) as (driver, shape, facts, decl):
         identities = (RequestIdentity("r0", 0, 0), RequestIdentity("r1", 1, 0))
         driver.stage(identities, None)
         driver.schedule((), (), ("r0", "r1"))
@@ -765,34 +696,19 @@ def test_layer_route_before_forward_write_and_all_tokens_export_cpu() -> None:
         driver.begin(step0, None)
         driver.after_forward(step0, None)
         if driver.step is not None:
-            driver.sample(
-                SamplerFeedback(
-                    step0.sampler_rows, torch.zeros((2, shape.vocab_size)), torch.zeros(2, dtype=torch.long)
-                ),
-                None,
-            )
-            driver.commit()
+            _sample_and_commit(driver, step0, shape.vocab_size)
 
         raw1 = contract_step_input(shape, facts, ((0, 1, 5), (1, 1, 1)), 1, None, identities)
         ctx1 = driver.begin(raw1, None)
-        resolved1 = _resolve_routed_hidden(shape, facts, decl, dep.execution, None, raw1, ctx1)
+        resolved1 = _resolve_routed_hidden(shape, facts, decl, driver.execution, None, raw1, ctx1)
         driver.after_forward(resolved1, None)
-        driver.sample(
-            SamplerFeedback(
-                resolved1.sampler_rows, torch.zeros((2, shape.vocab_size)), torch.zeros(2, dtype=torch.long)
-            ),
-            None,
-        )
-        driver.commit()
-        dep.execution.trace.drain()
+        _sample_and_commit(driver, resolved1, shape.vocab_size)
+        driver.execution.trace.drain()
         assert bf_events[-1].layers == (2, 2)
         assert torch.count_nonzero(bf_events[-1].tensor()) > 0
-    finally:
-        driver.finish_call(wait=True)
-        driver.release()
-        driver.close()
 
-    # 2) tokens="all" export over RequestState (multi-token prefill per request + 32 KiB event splitting).
+
+def test_all_tokens_export_splits_events_and_preserves_provenance():
     all_tok_events: list[pllm.io.TraceEvent] = []
 
     class AllTokensRequestExport(pllm.Workload):
@@ -821,36 +737,22 @@ def test_layer_route_before_forward_write_and_all_tokens_export_cpu() -> None:
     assert "request isolation" in all_result.passed
     assert "mixed prefill/decode" in all_result.passed
 
-    a_shape, a_facts = contract_facts(all_wl, CPU_CONFIG)
-    _, a_decl = all_wl.specialize(a_facts, CPU_CONFIG.execution)
-    a_dep = all_wl.bind_backend(a_facts, all_wl.plan_backend(a_facts, a_decl), a_decl)
-    a_driver = StepDriver(a_dep.execution, a_dep.attachment)
-    all_tok_events.clear()
-    try:
+    with _cpu_driver(all_wl, admit=False) as (driver, shape, facts, decl):
+        all_tok_events.clear()
         ids = (RequestIdentity("r0", 0, 0), RequestIdentity("r1", 1, 0), RequestIdentity("r2", 2, 0))
-        a_driver.stage(ids, None)
-        a_driver.schedule((), (), ("r0", "r1", "r2"))
+        driver.stage(ids, None)
+        driver.schedule((), (), ("r0", "r1", "r2"))
         # 5 + 1 + 6 = 12 total prefill tokens -> max_rows=10 keeps 10 (drops 2), split into 4 + 4 + 2 rows.
-        raw = contract_step_input(a_shape, a_facts, ((0, 5, 0), (1, 1, 0), (2, 6, 0)), 0, None, ids)
-        ctx = a_driver.begin(raw, None)
-        resolved = _resolve_routed_hidden(a_shape, a_facts, a_decl, a_dep.execution, None, raw, ctx)
-        a_driver.after_forward(resolved, None)
-        a_driver.sample(
-            SamplerFeedback(
-                resolved.sampler_rows, torch.zeros((2, a_shape.vocab_size)), torch.zeros(2, dtype=torch.long)
-            ),
-            None,
-        )
-        a_driver.commit()
-        a_dep.execution.trace.drain()
+        raw = contract_step_input(shape, facts, ((0, 5, 0), (1, 1, 0), (2, 6, 0)), 0, None, ids)
+        ctx = driver.begin(raw, None)
+        resolved = _resolve_routed_hidden(shape, facts, decl, driver.execution, None, raw, ctx)
+        driver.after_forward(resolved, None)
+        _sample_and_commit(driver, resolved, shape.vocab_size)
+        driver.execution.trace.drain()
         assert [len(ev.identities) for ev in all_tok_events] == [4, 4, 2]
         assert [ev.dropped_rows for ev in all_tok_events] == [2, 0, 0]
         assert all(len(ev.layers) == len(ev.identities) == len(ev.positions) for ev in all_tok_events)
         assert all(layer in (2, 6) for ev in all_tok_events for layer in ev.layers)
-    finally:
-        a_driver.finish_call(wait=True)
-        a_driver.release()
-        a_driver.close()
 
 
 def test_layer_route_request_adapter_and_layer_logits_cpu_contracts() -> None:
@@ -928,13 +830,10 @@ def test_layer_route_gpu_self_routing_write_and_layer_bank_cpu_contracts() -> No
 
 
 @pytest.mark.gpu
-def test_layer_route_gpu_contracts_and_live_switching() -> None:
-    from vllm import SamplingParams
-
+def test_layer_route_cuda_kernel_rounding_and_strided_outputs() -> None:
     from pllm.backends.vllm.activation import activation_delta
     from pllm.kernels.layer_route import gated_dense_add, gated_low_rank_add, masked_patch_affine_into
 
-    # --- 0. Exact CUDA kernel rounding & non-unit stride checks ---
     h_fp16 = torch.tensor([[2048.0, 0.0]], device="cuda", dtype=torch.float16)
     w_fp16 = torch.ones((1, 1, 2), device="cuda", dtype=torch.float16)
     b_fp16 = torch.ones((1, 1), device="cuda", dtype=torch.float16)
@@ -979,6 +878,29 @@ def test_layer_route_gpu_contracts_and_live_switching() -> None:
     torch.testing.assert_close(out_lora_tp[:, ::2], ref_scaled, rtol=0, atol=0)
     torch.testing.assert_close(out_lora_tp[:, 1::2], torch.full((1, 2), -77.0, device="cuda"))
 
+
+_GPU_PROMPTS = ["Continue the sequence: 1, 2, 3,", "The capital of France is", "Water boils at"]
+
+
+def _gpu_config(**overrides):
+    return replace(
+        pllm.ModelConfig(
+            "Qwen/Qwen2.5-0.5B-Instruct",
+            max_model_len=64,
+            max_num_seqs=4,
+            max_num_batched_tokens=64,
+            gpu_memory_utilization=0.25,
+            kv_cache_memory_bytes=32 << 20,
+            cuda_graphs=True,
+        ),
+        **overrides,
+    )
+
+
+@pytest.mark.gpu
+def test_routed_workload_gpu_contract():
+    from pllm.testing import check_on_gpu
+
     @dataclass(frozen=True)
     class RoutedGpuWorkload(pllm.Workload):
         scale: float = 1.0
@@ -1005,34 +927,21 @@ def test_layer_route_gpu_contracts_and_live_switching() -> None:
         def probe(self, r: torch.Tensor = pllm.model.LayerRoute("req", over=(2, 10, 18)).residual()) -> torch.Tensor:
             return self.scale * r[:, :4].float()
 
-    gpu_contract_cfg = pllm.ModelConfig(
-        "Qwen/Qwen2.5-0.5B-Instruct",
-        max_model_len=64,
-        max_num_seqs=3,
-        max_num_batched_tokens=64,
-        gpu_memory_utilization=0.25,
-        kv_cache_memory_bytes=32 << 20,
-        execution=pllm.ExecutionOptions(cuda_graph_pool_budget_bytes=256 << 20),
+    gpu_contract_cfg = _gpu_config(
+        max_num_seqs=3, cuda_graphs="auto", execution=pllm.ExecutionOptions(cuda_graph_pool_budget_bytes=256 << 20)
     )
     contract = check_on_gpu(RoutedGpuWorkload(scale=1.0), gpu_contract_cfg)
     assert "explain/probe" in contract.passed
     assert "host syncs: eight steady decode steps" in contract.passed
     assert "solo vs batched: reversed, chunked and mixed batches match each key group alone" in contract.passed
 
-    live_cfg = pllm.ModelConfig(
-        "Qwen/Qwen2.5-0.5B-Instruct",
-        max_model_len=64,
-        max_num_seqs=4,
-        max_num_batched_tokens=64,
-        gpu_memory_utilization=0.25,
-        kv_cache_memory_bytes=32 << 20,
-        cuda_graphs=True,
-    )
-    greedy = SamplingParams(max_tokens=5, temperature=0.0)
-    prompts = ["Continue the sequence: 1, 2, 3,", "The capital of France is", "Water boils at"]
-    gen = torch.Generator().manual_seed(42)
 
-    # --- A. Static-reference GPU equivalence: LOW_RANK_AFFINE (rank=260 fallback + rank=4 fast path) + shared norm ---
+@pytest.mark.gpu
+def test_routed_affine_matches_static_layer_and_shared_norm():
+    from vllm import SamplingParams
+
+    greedy = SamplingParams(max_tokens=5, temperature=0.0)
+    gen = torch.Generator().manual_seed(42)
     w_aff = torch.randn((4, 896), generator=gen, dtype=torch.bfloat16) * 2.5
     b_aff = torch.randn((4,), generator=gen, dtype=torch.bfloat16) * 2.5
     q_mat, _ = torch.linalg.qr(torch.randn((896, 4), generator=gen, dtype=torch.float32))
@@ -1079,20 +988,20 @@ def test_layer_route_gpu_contracts_and_live_switching() -> None:
             else:
                 routed_aff_shared10.append(event.tensor())
 
-    with pllm.make_llm(live_cfg, workload=StaticAffineL10()) as llm_ref:
+    with pllm.make_llm(_gpu_config(), workload=StaticAffineL10()) as llm_ref:
         llm_ref.import_state(StateImport((w_aff, b_aff, r_aff)))
-        ref_aff_tokens = llm_ref.generate([prompts[1]], greedy)[0].outputs[0].token_ids
+        ref_aff_tokens = llm_ref.generate([_GPU_PROMPTS[1]], greedy)[0].outputs[0].token_ids
         llm_ref.trace_snapshot()
 
-    with pllm.make_llm(live_cfg, workload=RoutedAffineWithSharedNorm()) as llm_routed:
+    with pllm.make_llm(_gpu_config(), workload=RoutedAffineWithSharedNorm()) as llm_routed:
         assert llm_routed.diagnostics().eager_reason == ""
         llm_routed.import_state(StateImport((torch.tensor(10, dtype=torch.int64), w_aff, b_aff, r_aff)))
-        routed_aff_tokens = llm_routed.generate([prompts[1]], greedy)[0].outputs[0].token_ids
+        routed_aff_tokens = llm_routed.generate([_GPU_PROMPTS[1]], greedy)[0].outputs[0].token_ids
         llm_routed.trace_snapshot()
         routed_aff_active = list(routed_aff_res)
         routed_aff_shared = list(routed_aff_shared10)
         llm_routed.import_state(StateImport((torch.tensor(-1, dtype=torch.int64), w_aff, b_aff, r_aff)))
-        disabled_aff_tokens = llm_routed.generate([prompts[1]], greedy)[0].outputs[0].token_ids
+        disabled_aff_tokens = llm_routed.generate([_GPU_PROMPTS[1]], greedy)[0].outputs[0].token_ids
 
     assert routed_aff_tokens == ref_aff_tokens
     assert disabled_aff_tokens != ref_aff_tokens
@@ -1102,7 +1011,11 @@ def test_layer_route_gpu_contracts_and_live_switching() -> None:
         torch.testing.assert_close(r_val, ref_val, rtol=5e-2, atol=5e-2)
         torch.testing.assert_close(r_val, s_val, rtol=0, atol=0)
 
-    # Also verify rank > 256 affine fallback captures CUDA graphs cleanly with 0 host syncs:
+
+@pytest.mark.gpu
+def test_large_rank_affine_changes_output_on_active_layer():
+    from vllm import SamplingParams
+
     class LargeRankAffine(pllm.Workload):
         inst = pllm.InstanceState(
             {"layer": pllm.Field((), torch.int64), "w": (260, 896), "b": (260,), "r": (896, 260)},
@@ -1111,21 +1024,34 @@ def test_layer_route_gpu_contracts_and_live_switching() -> None:
         route = pllm.model.LayerRoute("inst", over=(2, 10))
         patch = route.patch(first_tokens=0, last_tokens=1, decode=True)
 
-    with pllm.make_llm(live_cfg, workload=LargeRankAffine()) as llm_hi:
-        assert llm_hi.diagnostics().eager_reason == ""
-        llm_hi.import_state(
-            StateImport(
-                (
-                    torch.tensor(-1, dtype=torch.int64),
-                    torch.zeros((260, 896), dtype=torch.bfloat16),
-                    torch.zeros((260,), dtype=torch.bfloat16),
-                    torch.zeros((896, 260), dtype=torch.bfloat16),
-                )
-            )
-        )
-        assert len(llm_hi.generate([prompts[0]], greedy)[0].outputs[0].token_ids) == 5
+    gen = torch.Generator().manual_seed(42)
+    weights = tuple(
+        torch.randn(shape, generator=gen, dtype=torch.bfloat16) for shape in ((260, 896), (260,), (896, 260))
+    )
+    greedy = SamplingParams(max_tokens=5, temperature=0.0, logprobs=8)
+    with pllm.make_llm(_gpu_config(), workload=LargeRankAffine()) as engine:
+        assert engine.diagnostics().eager_reason == ""
+        first_step_scores = []
+        for layer in (-1, 10):
+            engine.import_state(StateImport((torch.tensor(layer), *weights)))
+            output = engine.generate([_GPU_PROMPTS[0]], greedy)[0].outputs[0]
+            if layer == -1:
+                assert len(output.token_ids) == 5
+            assert output.logprobs and len(output.logprobs[0]) >= 8
+            scores = {token: score.logprob for token, score in output.logprobs[0].items()}
+            assert all(isfinite(value) for value in scores.values())
+            first_step_scores.append(scores)
+        # Both first-step distributions condition on exactly the same prompt.
+        disabled, active = first_step_scores
+        assert active != pytest.approx(disabled, abs=1e-3)
 
-    # --- B. Static-reference GPU equivalence: Heterogeneous batch LOW_RANK Adapter (q_proj + down_proj) ---
+
+@pytest.mark.gpu
+def test_heterogeneous_routed_lora_matches_static_layers():
+    from vllm import SamplingParams
+
+    gen = torch.Generator().manual_seed(42)
+    greedy = SamplingParams(max_tokens=5, temperature=0.0)
     lora_q_a = torch.randn((3, 4, 896), generator=gen, dtype=torch.bfloat16) * 0.4
     lora_q_b = torch.randn((3, 896, 4), generator=gen, dtype=torch.bfloat16) * 0.4
     lora_d_a = torch.randn((3, 4, 4864), generator=gen, dtype=torch.bfloat16) * 0.4
@@ -1147,11 +1073,11 @@ def test_layer_route_gpu_contracts_and_live_switching() -> None:
                 scale=0.75,
             )
 
-        with pllm.make_llm(live_cfg, workload=StaticLoRA()) as ref_llm:
+        with pllm.make_llm(_gpu_config(), workload=StaticLoRA()) as ref_llm:
             ref_llm.import_state(
                 StateImport((lora_q_a[req_idx], lora_q_b[req_idx], lora_d_a[req_idx], lora_d_b[req_idx]))
             )
-            return list(ref_llm.generate(prompts, greedy)[req_idx].outputs[0].token_ids)
+            return list(ref_llm.generate(_GPU_PROMPTS, greedy)[req_idx].outputs[0].token_ids)
 
     ref_lora_l2 = run_static_lora(2, 0)
     ref_lora_l18 = run_static_lora(18, 1)
@@ -1180,11 +1106,11 @@ def test_layer_route_gpu_contracts_and_live_switching() -> None:
                 per_req_layers[identity.prompt_index].append(layer)
                 per_req_all_toks[identity.prompt_index] += 1
 
-    with pllm.make_llm(live_cfg, workload=HeterogeneousBatchLoRA()) as llm_het:
+    with pllm.make_llm(_gpu_config(), workload=HeterogeneousBatchLoRA()) as llm_het:
         assert llm_het.diagnostics().eager_reason == ""
         het_layers = torch.tensor([2, 18, -1], dtype=torch.int64)
         het_outs = llm_het.generate(
-            prompts,
+            _GPU_PROMPTS,
             greedy,
             batch=StateImport((het_layers, lora_q_a, lora_q_b, lora_d_a, lora_d_b)),
         )
@@ -1192,7 +1118,7 @@ def test_layer_route_gpu_contracts_and_live_switching() -> None:
         active_layers = {k: list(v) for k, v in per_req_layers.items()}
         active_toks = dict(per_req_all_toks)
         zero_outs = llm_het.generate(
-            prompts,
+            _GPU_PROMPTS,
             greedy,
             batch=StateImport(
                 (
@@ -1213,7 +1139,12 @@ def test_layer_route_gpu_contracts_and_live_switching() -> None:
     assert set(active_layers[2]) == {-1}
     assert all(active_toks[idx] >= 6 for idx in (0, 1, 2))
 
-    # --- C. Live InstanceState switching (including mid-generation online switch during active decode + prefill) ---
+
+@pytest.mark.gpu
+def test_live_route_switch_during_generation():
+    from vllm import SamplingParams
+
+    greedy = SamplingParams(max_tokens=5, temperature=0.0)
     captured_events: list[pllm.io.TraceEvent] = []
 
     class LiveSwitch(pllm.Workload):
@@ -1237,21 +1168,21 @@ def test_layer_route_gpu_contracts_and_live_switching() -> None:
     zero_vec = torch.zeros(896, dtype=torch.bfloat16)
     strong_vec = torch.full((896,), 2.5, dtype=torch.bfloat16)
 
-    with pllm.make_llm(live_cfg, workload=LiveSwitch()) as llm_live:
+    with pllm.make_llm(_gpu_config(), workload=LiveSwitch()) as llm_live:
         assert llm_live.diagnostics().eager_reason == ""
         captured_events.clear()
         llm_live.import_state(StateImport((torch.tensor(-1, dtype=torch.int64), strong_vec)))
-        out_disabled = llm_live.generate([prompts[1]], greedy)[0].outputs[0].token_ids
+        out_disabled = llm_live.generate([_GPU_PROMPTS[1]], greedy)[0].outputs[0].token_ids
         llm_live.trace_snapshot()
         events_disabled = list(captured_events)
 
         captured_events.clear()
         llm_live.import_state(StateImport((torch.tensor(4, dtype=torch.int64), zero_vec)))
-        out_zero_l4 = llm_live.generate([prompts[1]], greedy)[0].outputs[0].token_ids
+        out_zero_l4 = llm_live.generate([_GPU_PROMPTS[1]], greedy)[0].outputs[0].token_ids
 
         captured_events.clear()
         llm_live.import_state(StateImport((torch.tensor(16, dtype=torch.int64), strong_vec)))
-        out_steered_l16 = llm_live.generate([prompts[1]], greedy)[0].outputs[0].token_ids
+        out_steered_l16 = llm_live.generate([_GPU_PROMPTS[1]], greedy)[0].outputs[0].token_ids
 
     assert out_disabled == out_zero_l4
     assert out_steered_l16 != out_disabled
@@ -1261,16 +1192,7 @@ def test_layer_route_gpu_contracts_and_live_switching() -> None:
 
     # Mid-generation online live switch while online-a is decoding and online-b enters chunked prefill.
     async def run_mid_flight_switch() -> tuple[list[int], list[int], set[int], set[int]]:
-        online_cfg = pllm.ModelConfig(
-            "Qwen/Qwen2.5-0.5B-Instruct",
-            max_model_len=64,
-            max_num_seqs=4,
-            max_num_batched_tokens=8,
-            enable_chunked_prefill=True,
-            gpu_memory_utilization=0.25,
-            kv_cache_memory_bytes=32 << 20,
-            cuda_graphs=True,
-        )
+        online_cfg = _gpu_config(max_num_batched_tokens=8, enable_chunked_prefill=True)
         b_prompt = " ".join(f"word{i}" for i in range(20))
         async with pllm.make_async_llm(online_cfg, workload=LiveSwitch()) as engine:
             await engine.import_state(StateImport((torch.tensor(4, dtype=torch.int64), zero_vec)))
@@ -1279,7 +1201,7 @@ def test_layer_route_gpu_contracts_and_live_switching() -> None:
             async def consume_a() -> None:
                 switched = False
                 async for out in engine.stream(
-                    prompts[0], SamplingParams(max_tokens=28, temperature=0.0), request_id="online-a"
+                    _GPU_PROMPTS[0], SamplingParams(max_tokens=28, temperature=0.0), request_id="online-a"
                 ):
                     n = len(out.outputs[0].token_ids)
                     if n >= 2 and not switched:

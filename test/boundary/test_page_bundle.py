@@ -15,94 +15,90 @@ from pllm.contracts.hidden_locator import HiddenPhase
 from pllm.contracts.parameter_overlay import Projection, ProjectionOperands
 from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.write_contract import CopyAll, CopyOnly, DeferCopies
-from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.overlay_batch import DecodeOverlay, OverlayBatch, OverlayTile
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.request_state import RequestStateSelection, ResourceSelection
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.tensor_program import TensorBatch
 from test.dense_update import DenseUpdate, DenseUpdateConfig
-from test.state_fixtures import page_arena
+from test.state_fixtures import CPUStaging, page_arena
 
 F0 = LayoutFieldId(0)
 
 
-class _TailUpdates:
-    """A decode reader and the private pages shared with the other overlay writers."""
+def _overlay_arena(device):
+    target = Projection("down_proj", 0)
+    workload = DenseUpdate(DenseUpdateConfig((target,), tokens="all", chunk_size=4))
+    facts = testing.backend_facts(1, pages=3, memory_bytes=65536, max_rows=8, targets={target: (1, 1)})
+    plan = workload.plan_backend(*workload.specialize(facts, ExecutionOptions())).plan
+    arena = PageBundleArena(plan, device=device)
+    math = workload.build(facts).overlay_math
+    return arena, math, tuple(arena.pools[str(math.resource)].dense_slabs.values())
+
+
+def _decode_operand(math, row):
+    return ProjectionOperands(
+        testing.RequestIdentity("tail", 0, 0),
+        math.targets[0],
+        HiddenPhase.DECODE,
+        row,
+        row,
+        row,
+        row.new_zeros((), dtype=torch.bool),
+        row,
+    )
+
+
+def _decode_batch(arena, operand, resource, refs, write, stream):
+    indices = np.array([0], dtype=np.int64)
+    rows = testing.step_input((operand.identity,), tokens=(HiddenPhase.DECODE,), sampler_order=()).rows.rows
+    selection = RequestStateSelection(rows, (ResourceSelection(resource, {}, refs, indices),))
+    roots = arena.lazy_roots((write,), indices, write.after_refs)
+    return TensorBatch(selection, roots, write.after_refs, stream, deferred=write.deferred)
+
+
+class _TailHarness:
+    """A decode reader sharing leased pages with the other tail writers."""
 
     def __init__(self, device, monkeypatch):
+        self.arena, self.math, self.pools = _overlay_arena(device)
         self.stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
-        target = Projection("down_proj", 0)
-        workload = DenseUpdate(DenseUpdateConfig((target,), tokens="all", chunk_size=4))
-        facts = testing.backend_facts(1, pages=3, memory_bytes=65536, max_rows=8, targets={target: (1, 1)})
-        plan = workload.plan_backend(*workload.specialize(facts, ExecutionOptions())).plan
-        self.arena = PageBundleArena(plan, device=device)
-        self.math = workload.build(facts).overlay_math
         self.resource = str(self.math.resource)
         self.field = LayoutFieldId(self.math.buffers.index("_pending_rows_inputs"))
-        self.identity = testing.RequestIdentity("tail", 0, 0)
         self.row = torch.ones((1, 1), device=device)
+        self.operand = _decode_operand(self.math, self.row)
         self.length = self.row.new_zeros((1,), dtype=torch.long)
-        self.indices = np.array([0], dtype=np.int64)
-        rows = testing.step_input((self.identity,), tokens=(HiddenPhase.DECODE,), sampler_order=()).rows.rows
         if device.type == "cpu":
-            # vLLM stages decode tables in pinned memory. Use the table directly in the CPU oracle.
-            monkeypatch.setattr("pllm.execution.overlay_batch.PinnedStaging", lambda **_: PinnedStaging())
-        self.pools = tuple(self.arena.pools[self.resource].dense_slabs.values())
+            monkeypatch.setattr("pllm.execution.overlay_batch.PinnedStaging", CPUStaging)
         self.decode = DecodeOverlay(
             self.math,
             0,
             self.pools,
             {},
             1,
-            plan.timeline.tensor_policy,
+            self.arena.plan.timeline.tensor_policy,
             self.math.keys,
             track_tail=partial(self.arena.track_tail, self.resource),
         )
-        if device.type == "cpu":
-            self.decode.host = self.decode.table.numpy()
-            monkeypatch.setattr(self.decode.staging, "copy_to", lambda _: None)
         self.refs = self.arena.publish(self.arena.prepare_admission((self.resource,), self.stream)).after_refs
-        group = ResourceSelection(self.math.resource, {}, self.refs, self.indices)
-        self.selection = RequestStateSelection(rows, (group,))
 
     def transition(self):
         return self.arena.prepare_transition(self.refs, self.stream, copy_fields=DeferCopies())
 
     def append_first_row(self, write, value, *, known_generation=True):
-        roots = self.arena.lazy_roots((write,), self.indices, write.after_refs)
-        batch = self.batch(write, roots)
+        batch = _decode_batch(self.arena, self.operand, self.math.resource, self.refs, write, self.stream)
         generations = self.arena.write_generations(write, self.resource)
-        if self.row.is_cuda:
-            self.decode.reserve()
-        self.decode.prepare(batch, (self.identity,), generations if known_generation else None)
+        self.decode.reserve()
+        self.decode.prepare(batch, (self.operand.identity,), generations if known_generation else None)
         for field in self.decode.tail_fields:
             self.decode.append(field, slice(0, 1), self.row * value, self.length)
-        slots = roots.slot_matrix()[1][0]
+        slots = batch.roots.slot_matrix()[1][0]
         self.pools[-1][slots[-1]] = 1
         return batch, int(slots[self.field]), generations[0, self.field]
 
-    def batch(self, write, roots):
-        return TensorBatch(
-            self.selection,
-            roots,
-            write.after_refs,
-            self.stream,
-            deferred=write.deferred,
-        )
-
     def extend(self, writer, write, batch, slot, monkeypatch):
         if writer in ("serial", "tile"):
-            operand = ProjectionOperands(
-                self.identity,
-                self.math.targets[0],
-                HiddenPhase.DECODE,
-                self.row * 2,
-                self.row * 2,
-                self.row,
-                self.length.new_zeros((), dtype=torch.bool),
-                self.row,
-            )
+            operand = replace(self.operand, hidden=self.row * 2, desired=self.row * 2)
             monkeypatch.setattr(OverlayTile, "batchable", writer == "tile")
             # Invoke the writers on the already leased pools. Neither gets a fresh field_slots borrow.
             executor = OverlayBatch(self.math)
@@ -146,11 +142,8 @@ class _TailUpdates:
     "writer",
     ("serial", "tile", "write_field", "fill_versions", "raw_pool", "pool_tensors", "pool_views", "unknown_generation"),
 )
-def test_decode_recycles_tail_after_another_writer_extends_it(device_name, writer, monkeypatch):
-    device = torch.device(device_name)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA required")
-    updates = _TailUpdates(device, monkeypatch)
+def test_decode_recycles_tail_after_another_writer_extends_it(device, writer, monkeypatch):
+    updates = _TailHarness(device, monkeypatch)
     pool = updates.pools[updates.field]
     write = updates.transition()
     batch, slot, generation = updates.append_first_row(write, 1)
@@ -184,25 +177,13 @@ def _admit(arena, count: int = 2):
     return receipt.after_refs
 
 
-def test_no_grad_overlay_tile_never_reads_mapped_count(device_name, monkeypatch):
-    device = torch.device(device_name)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA required")
-    updates = _TailUpdates(device, monkeypatch)
-    operand = ProjectionOperands(
-        updates.identity,
-        updates.math.targets[0],
-        HiddenPhase.DECODE,
-        updates.row,
-        updates.row,
-        updates.row,
-        updates.length.new_zeros((), dtype=torch.bool),
-        updates.row,
-    )
+def test_no_grad_overlay_tile_never_reads_mapped_count(device, monkeypatch):
+    _, math, pools = _overlay_arena(device)
+    operand = _decode_operand(math, torch.ones((1, 1), device=device))
     monkeypatch.setattr(OverlayTile, "batchable", True)
-    tile = OverlayTile(updates.math, updates.pools, operand, 2, 1, True, {})
+    tile = OverlayTile(math, pools, operand, 2, 1, True, {})
     tile.table[-1].fill_(1)
-    updates.pools[-1][:2] = updates.length.new_tensor([0, 3])
+    pools[-1][:2] = pools[-1].new_tensor([0, 3])
     tile.table[:-1, 1] = 1
 
     def forbid_read(*_):
@@ -215,29 +196,17 @@ def test_no_grad_overlay_tile_never_reads_mapped_count(device_name, monkeypatch)
     assert tile.output[3].tolist() == [0, 4]
 
 
-def test_repeated_private_serial_update_never_reads_device_count(device_name, monkeypatch):
-    device = torch.device(device_name)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA required")
-    updates = _TailUpdates(device, monkeypatch)
-    write = updates.transition()
-    roots = updates.arena.lazy_roots((write,), updates.indices, write.after_refs)
-    batch = updates.batch(write, roots)
-    math = updates.math
+def test_repeated_private_serial_update_never_reads_device_count(device, monkeypatch):
+    arena, math, pools = _overlay_arena(device)
+    stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
+    operand = _decode_operand(math, torch.ones((1, 1), device=device))
+    refs = arena.publish(arena.prepare_admission((str(math.resource),), stream)).after_refs
+    write = arena.prepare_transition(refs, stream, copy_fields=DeferCopies())
+    batch = _decode_batch(arena, operand, math.resource, refs, write, stream)
     monkeypatch.setattr(type(math), "chunk_offset", lambda *_: None)
-    operand = ProjectionOperands(
-        updates.identity,
-        math.targets[0],
-        HiddenPhase.DECODE,
-        updates.row,
-        updates.row,
-        updates.row,
-        updates.length.new_zeros((), dtype=torch.bool),
-        updates.row,
-    )
-    plan = math.chunk.prepare(math.inputs(operand, dict(zip(math.buffers, (p[0] for p in updates.pools), strict=True))))
-    slots = np.repeat(roots.slot_matrix()[1].T, 5, axis=1)
-    writable = np.repeat(roots.writable_matrix().T, 5, axis=1)
+    plan = math.chunk.prepare(math.inputs(operand, dict(zip(math.buffers, (p[0] for p in pools), strict=True))))
+    slots = np.repeat(batch.roots.slot_matrix()[1].T, 5, axis=1)
+    writable = np.repeat(batch.roots.writable_matrix().T, 5, axis=1)
 
     def forbid_read(*_):
         pytest.fail("serial update read its device count")
@@ -250,19 +219,19 @@ def test_repeated_private_serial_update_never_reads_device_count(device_name, mo
             0,
             slots,
             writable,
-            updates.pools,
+            pools,
             batch,
             plan,
             {},
-            batch.overlay_tails(0, len(updates.pools)),
+            batch.overlay_tails(0, len(pools)),
         )
     assert [int(result.trained_rows) for result in results] == [0, 0, 0, 4, 0]
-    carry = updates.pools[0][slots[0, 0]]
+    carry = pools[0][slots[0, 0]]
     expected = carry.new_full(carry.shape, 4 * 1e-3)
     torch.testing.assert_close(carry, expected, atol=0, rtol=0)
     torch.testing.assert_close(results[-1].output, expected, atol=0, rtol=0)
-    updates.arena.abort(write)
-    updates.arena.retire(updates.refs)
+    arena.abort(write)
+    arena.retire(refs)
 
 
 def test_partial_write_cannot_expose_unowned_fields() -> None:
@@ -307,13 +276,18 @@ def test_reused_raw_write_rejected_even_when_all_fields_owned(policy) -> None:
     arena.retire(refs)
 
 
-def test_snapshot_waits_for_mapped_host_views_before_cloning(monkeypatch) -> None:
-    arena = page_arena()
-    refs = _admit(arena, 1)
+def _mock_cuda_stream(arena, monkeypatch):
     stream = Mock(cuda_stream=0)
     monkeypatch.setattr(arena, "_require_stream", lambda _: None)
     monkeypatch.setattr(arena, "_record", lambda _: None)
     monkeypatch.setattr("pllm.execution.ptts.page_bundle.stream_scope", lambda _: nullcontext())
+    return stream
+
+
+def test_snapshot_waits_for_mapped_host_views_before_cloning(monkeypatch) -> None:
+    arena = page_arena()
+    refs = _admit(arena, 1)
+    stream = _mock_cuda_stream(arena, monkeypatch)
     pin = arena.pin_exact(refs, stream)
     value = arena.borrow_field(pin, refs[0], F0)
     stream.synchronize.side_effect = lambda: value.fill_(7)
@@ -609,10 +583,7 @@ def test_token_ids_collide_only_within_the_issuing_arena():
 def test_exported_owner_forces_copy_until_remote_ack(monkeypatch):
     arena = page_arena()
     refs = _admit(arena, 1)
-    stream = Mock(cuda_stream=0)
-    monkeypatch.setattr(arena, "_require_stream", lambda _: None)
-    monkeypatch.setattr(arena, "_record", lambda _: None)
-    monkeypatch.setattr("pllm.execution.ptts.page_bundle.stream_scope", lambda _: nullcontext())
+    stream = _mock_cuda_stream(arena, monkeypatch)
     pin = arena.pin_exact(refs, stream)
     channel = Mock()
     monkeypatch.setattr("pllm.execution.ptts.page_bundle.CudaIpcStorage.export", lambda *_: None)
