@@ -336,6 +336,7 @@ class VllmCustomForward(CustomForwardPrimitive):
                         effect.rows == "all" or row.role.value == effect.rows,
                         () if self.activation is None else self.activation.presence(row.packed_row_index),
                         row.role.value == "decode",
+                        # ProgramWave.body captures per-row overlay updates, so overlay presence changes the graph.
                         overlay is not None,
                     )
                     groups.setdefault(signature, []).append(row)
@@ -402,6 +403,7 @@ class VllmCustomForward(CustomForwardPrimitive):
                     adaptive,
                     parameters=self.parameters,
                 )
+            # The final layer's custom_residual reads sites.rows and wave_inverse during norm, inside this scope.
             return self.model.norm(hidden), hidden, saved
 
     def span(

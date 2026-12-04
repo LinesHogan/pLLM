@@ -309,6 +309,7 @@ fn shift_anchors(
     for (position, &id) in index.order.iter().enumerate() {
         rank[id] = position;
     }
+    // Later shifts can raise the peak. Keep the lowest peak tried for the error if the budget is unreachable.
     let mut best_seen = plan.clone();
     // Every successful push advances at least one lower bound by one anchor.
     while let Some(anchor) = plan.bottleneck {
@@ -326,6 +327,7 @@ fn shift_anchors(
             anchors[id] = task.anchor_id;
             bounds[id].0 = task.anchor_id;
             if task.read_origin == ReadOrigin::Latest {
+                // A shifted Latest task must still satisfy select_lanes' requirement that anchor_id + 1 < window.1.
                 bounds[id].1 -= 1;
             } else if let Some(latest) = min_latest {
                 if task.anchor_id < latest {

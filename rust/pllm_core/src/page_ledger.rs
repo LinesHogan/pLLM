@@ -445,6 +445,8 @@ impl Arena {
                 }
             }
         }
+        // Check write masks and free slots across all resources before changing any table or pool,
+        // so a PageCapacity error leaves the whole transition untouched.
         let masks = self.write_masks(&sources, refs, fields)?;
         let mut reusables = Vec::with_capacity(sources.len());
         for (group, mask) in sources.iter().zip(&masks) {
@@ -462,6 +464,8 @@ impl Arena {
                         .get(&(group.resource, field, slot))
                         .copied()
                         .unwrap_or(0);
+                    // The extra hold belongs to the published table. Duplicate holds in owner_pin or
+                    // an additional hold from an exported pin require a copy before writing.
                     if allow && own <= 1 && pool.holder_count(field, slot as usize) == own + 1 {
                         reusable[i] = true;
                     } else {

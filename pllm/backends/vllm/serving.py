@@ -482,6 +482,7 @@ class AsyncVllmLlm:
         self._closed = True
         try:
             if self._started and self.backend_attachment is not None:
+                # Async shutdown can have requests in flight. closing=True lets the worker drain them on detach.
                 await self.engine.collective_rpc(
                     "workload_command", timeout=30.0, args=(BackendCommand.DETACH.value, encode_boundary(True))
                 )

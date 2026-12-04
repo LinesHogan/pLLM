@@ -78,6 +78,8 @@ class VideoWorkload(pllm.Workload):
             (qp.flatten() / 63, residual.flatten().sqrt(), motion.flatten() / (2**0.5), segmentation.flatten() / 3)
         )
         n = signal.numel()
+        # A mirrored 2N-point real FFT and half-sample phase shift compute the type-II DCT in O(N log N)
+        # without allocating a dense (hidden, N) cosine matrix.
         spectrum = _rfft(torch.cat((signal, signal.flip(0))))
         phase = torch.arange(n + 1, dtype=signal.dtype, device=signal.device) * (pi / (2 * n))
         coefficients = (spectrum.real * phase.cos() + spectrum.imag * phase.sin()) * 0.5

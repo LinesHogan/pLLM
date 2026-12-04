@@ -43,6 +43,8 @@ def initial_values(
 ) -> torch.Tensor:
     """The module's own initialization (or loaded weights), flattened; one build per bind."""
     if pretrained is None:
+        # torch.manual_seed also seeds CUDA. Keep seeding on CPU until CUDA is initialized so forking
+        # its RNG state does not initialize a device during module setup.
         devices = list(range(torch.cuda.device_count())) if torch.cuda.is_initialized() else []
         with fork_rng(devices):
             (manual_seed if devices else cpu_manual_seed)(seed)
@@ -50,6 +52,7 @@ def initial_values(
         parameters = list(module.parameters())
     else:
         module = skeleton(factory, dimensions)
+        # Record tied names while they still share a parameter. assign=True can replace each alias independently.
         canonical = {id(param): name for name, param in module.named_parameters()}
         aliases = [
             (name, canonical[id(param)])

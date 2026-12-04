@@ -398,6 +398,8 @@ def _workload_checks(workload: Workload, config: ModelConfig) -> CheckResult:
         driver.check_host_syncs()
         solo = None
         try:
+            # Run the batched control before solo requests change handle state so it starts as clean as
+            # the fresh handles used for eviction and eager comparisons.
             batched = _run(handle, _REVERSED, params)
             if isolation is None:
                 solo = _run(handle, (0,), params).merged(_run(handle, (1,), params)).merged(_run(handle, (2,), params))
@@ -499,6 +501,7 @@ def check_on_gpu(workload: Workload, config: ModelConfig, *, neutral: Workload |
         **os.environ,
         "PYTHONPATH": os.pathsep.join(sys.path),
         "VLLM_BATCH_INVARIANT": "1",
+        # vLLM 0.27.1 can reuse incompatible cached graphs across ordinary and batch-invariant modes.
         "VLLM_CACHE_ROOT": os.path.join(vllm_envs.VLLM_CACHE_ROOT, "batch-invariant"),
     }
     # Keep engine logs on stdout/stderr and pass the result over a dedicated inherited file.
@@ -526,6 +529,7 @@ def check_on_gpu(workload: Workload, config: ModelConfig, *, neutral: Workload |
 
 def _check_in_child() -> None:
     workload, neutral, config = pickle.load(sys.stdin.buffer)
+    # Keep the library alive through the checks because destroying it unregisters its autograd kernels.
     _kernels = enable_batch_invariance()
     try:
         outcome = run_gpu_checks(

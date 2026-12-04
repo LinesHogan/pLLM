@@ -921,6 +921,8 @@ def _compare(
             continue
         left, right = expected.get(key), actual.get(key)
         group = output.rpartition(".")[0] + "." if output.startswith("method ") else output
+        # Isolation preserves each export row for the unperturbed request. Reversing requests can shift
+        # which rows emit an export, but an entire export group must not disappear.
         if group in exports and variant != "isolation":
             left_counts[group] += int(left is not None)
             right_counts[group] += int(right is not None)

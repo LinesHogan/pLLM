@@ -224,6 +224,7 @@ class OverlayBatch:
             return tile
         tile = OverlayTile(self.math, pools, operand, self.states if bounded else count, rows, train, invariants)
         if not tile.batchable:
+            # Only fixed bucket sizes belong in the cache. Oversized prompts can each have a different row count.
             if rows in self.capacities():
                 self.tiles[key] = tile
             return tile
@@ -574,6 +575,8 @@ class DecodeOverlay:
                         self.write_sequence,
                     )
                 )
+            # On abort, clean tails can truncate at the committed _pending_length. Dirty tails have no
+            # trusted watermark, so restoring them requires a full page snapshot.
             dirty = [slot for lane, slot in lanes if staged[lane] < 0]
             if dirty:
                 pool = self.pools[field]

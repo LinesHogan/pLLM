@@ -278,6 +278,7 @@ class VllmLlm:
             return
         try:
             if not self._closed and self.backend_attachment is not None:
+                # An empty DETACH keeps closing=False so synchronous shutdown checks that the driver is idle.
                 self.command(BackendCommand.DETACH)
         finally:
             self._shutdown()
@@ -545,6 +546,7 @@ class VllmLlm:
             raise ValueError('routes= needs a request state keyed by "route" and one value per prompt')
         if has_route and routes is None:
             raise ValueError("a route-keyed request state requires per-prompt routes")
+        # backend_attachment can change between calls, so validate against the currently attached plan.
         HostBatchValidator.for_attachment(self.attachment, vocab_size=self.vocab_size).validate(
             batch, prompt_count=len(texts)
         )

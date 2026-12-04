@@ -51,6 +51,7 @@ class PinnedStaging:
 
     def take(self, size: int) -> npt.NDArray[np.int64]:
         """A zeroed int64 view of pinned host storage, valid until the next `take`."""
+        # An oversized request can never fit, so WindowBackpressure would retry forever.
         if self._bounded and size > self._capacity:
             raise ValueError(f"pinned staging size {size} exceeds reserved capacity {self._capacity}")
         index = next(
@@ -68,6 +69,7 @@ class PinnedStaging:
             self._current = (torch.empty(capacity, dtype=torch.long, pin_memory=True), torch.cuda.Event())
         else:
             self._current = self._buffers.pop(index)
+        # Move the used buffer to the tail so a full ring waits on its oldest in-flight event at index 0.
         self._buffers.append(self._current)
         host = self._current[0].numpy()[:size]
         host.fill(0)

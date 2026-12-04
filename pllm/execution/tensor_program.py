@@ -110,6 +110,7 @@ class PooledRoots(Sequence[tuple[torch.Tensor, ...]]):
 
     def slot_matrix(self) -> tuple[str, Slots]:
         slots = np.asarray(self.slots, dtype=np.int64)
+        # A broadcast_to view can have zero strides. repeat gives Rust's _core.fill_table a C-contiguous matrix.
         return self.resource, np.repeat(slots[:, None], len(self.pools), axis=1)
 
     def writable_matrix(self) -> npt.NDArray[np.bool_]:
@@ -172,6 +173,8 @@ class TensorBatch:
         tracked: bool,
     ) -> tuple[torch.Tensor, tuple[int, ...]]:
         """Resolve just the participating states under their issued access tokens."""
+        # Handle mixed ownership before the shortcuts so read-only rows are validated and writable copies
+        # materialize unless the batch defers them.
         if writable.any() and not writable.all():
             return roots.mixed_field_slots(field, writable, materialize=self.deferred is None)
         if self.deferred is not None or (writable.all() and tracked):

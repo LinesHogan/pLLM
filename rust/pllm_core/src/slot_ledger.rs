@@ -279,6 +279,8 @@ impl SlotLedger {
         self.pool.released.entry(field).or_default();
     }
 
+    /// Peek without freeing slots so a failed sparse retirement can retry without losing them.
+    /// Only `acknowledge_releases` makes successfully retired slots reusable.
     fn released_slots(&self) -> Vec<(usize, Vec<i64>, Vec<i64>)> {
         self.pool
             .released

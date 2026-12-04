@@ -712,6 +712,7 @@ def _specialize(
                 state_page_budget_bytes=0,
                 cuda_graph_pool_budget_bytes=None,
             ),
+            # lower_workload mutates the WorkloadContext in place, so retry with a fresh context.
             context=None,
             prefix_caching=config.enable_prefix_caching,
         )

@@ -80,6 +80,7 @@ def execute_gated_transition(
             pools[key].index_select(0, sources[i, lane : lane + 1])[0] for i, key in enumerate(fields)
         ) + tuple(t[lane] for t in inputs)
         if capturing:
+            # Zero the gate and readout outside device_branch so skipped lanes have initialized values on replay.
             gate = torch.zeros_like(active[lane])
             output = None if result_template is None else torch.zeros_like(result_template)
             with device_branch(active[lane], share_stream=True):

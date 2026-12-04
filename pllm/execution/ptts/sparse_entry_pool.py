@@ -454,6 +454,8 @@ class SparseEntryPool:
         stream = self._stream(stream)
         self.collect_completed()
         touched = {slot for pair in pairs for slot in pair}
+        # Drain the FIFO through the last overlapping write or retirement so _host_map[sources] is current.
+        # Later steps touching unrelated slots can stay queued.
         while self._pending_slots(touched):
             self._flush_one()
         sources, destinations = np.asarray(pairs, dtype=np.int64).T

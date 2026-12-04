@@ -187,6 +187,8 @@ class StepMemory:
                 for name, value in current.items()
             }
         current = cast_state_for_storage(current, state)
+        # save_tail writes in place. Cloning protects make_fx and grad inputs and preserves the original
+        # length used to index rows below.
         current.update((name, state[name].clone()) for name in PENDING_FIELDS)
         save_tail(
             (current["_pending_rows_x"], current["_pending_rows_y"]), joined, current["_pending_length"], progress

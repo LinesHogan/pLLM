@@ -199,6 +199,8 @@ class TensorExecutor:
                     self.read_fields.setdefault(port.source.resource, set()).add(port.field)
             for resource in task.policy.parameter_gradients:
                 self.read_fields.setdefault(resource, set()).add(0)
+        # Activation gradients need backward edges through staged dependencies. Only parameter gradients
+        # need the separate float32 parameter leaf.
         self.differentiates = self.optimizer is not None or any(task.differentiable for task in dependencies)
         self.differentiates_parameters = self.optimizer is not None or any(
             task.policy.parameter_gradients for task in dependencies
@@ -628,6 +630,8 @@ class TensorExecutor:
                 continue
             keys = tuple((task.symbol, name) for name in task.outputs)
             rowwise = reads_rows(task, self.tasks)
+            # Re-evaluate when row geometry changes, when staging would sever backward edges, or when
+            # export or training has effects beyond the cached rows.
             if (
                 task is self.task
                 or task.export is not None

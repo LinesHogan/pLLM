@@ -174,6 +174,7 @@ impl RowLabeler {
                 }
             }
             start += count as usize;
+            // A zero-token request adds no packed rows, so start - 1 would be -1 or the previous request's row.
             if count > 0 {
                 links.push(start as i64 - 1);
             }

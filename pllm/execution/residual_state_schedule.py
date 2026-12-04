@@ -205,6 +205,8 @@ class StepMemorySchedule:
 
         extras = dict(gather_site_inputs(sources, invariants, indices.view(len(active), width)))
         if memory.buffered:
+            # Inactive lanes gather slot 0, which can hold another request's tail length. Zero it so
+            # vmap and make_fx keep those lanes' row indices in bounds.
             fields["_pending_length"].masked_fill_(~active, 0)
         fields, output = self.counted(fields, x, y, count, extras)
         changed = memory.written_fields

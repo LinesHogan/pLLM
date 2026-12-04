@@ -356,6 +356,8 @@ class Feed(_FeedWriter):
 
     @staticmethod
     def publish_ranks(feeds: tuple[Feed, ...], fields: dict[str, torch.Tensor]) -> None:
+        # IPC sends cannot roll back. Validate every rank, check liveness and copy to each device before
+        # the first send, then fail all ranks together on error to prevent further tensor-parallel skew.
         with Feed.live_ranks(feeds, fields):
             copies = [{name: tensor.to(feed._device) for name, tensor in fields.items()} for feed in feeds]
             for feed, tensors in zip(feeds, copies, strict=True):
