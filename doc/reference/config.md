@@ -60,6 +60,7 @@ print(pllm.explain(DummyWorkload(), config).eager_reason == "")
 | `tuning` | `"heuristic"` | `"heuristic"` 用确定的规则选实现；`"measured"` 在启动时实测并选更快的实现 | 想用实测选择换启动时间时 |
 | `publish_lag` | `1` | 训练或写入在第 n 步算出的新版本，从第 n + 1 + `publish_lag` 步起被读到 | 设 `0` 得到严格顺序（第 n 步的更新第 n + 1 步可见），代价是训练不再和下一步 forward 重叠；原因见[核心概念](../explain/core-concepts.md) |
 | `guidance_capacity` | `4096` | `@pllm.guide_sampling` 每行只引导 top-k / top-p 之后 logits 最高的这么多 token，尾部不引导；必须是 32 到 4096 之间的 2 的幂，`None` 表示对整个词表精确引导 | 采样集合通常比它大时调大；越小越慢，因为超出容量的行要走 top-K 选择 |
+| `allow_in_place_overwrite` | `False` |  |  |
 <!-- end of generated ExecutionOptions fields -->
 
 ## KVOffload：KV 卸载到 CPU

@@ -1067,11 +1067,16 @@ class TensorDeclaration:
             for binding in bindings
             for res in (binding.resource, *(() if binding.route is None else (binding.route.resource,)))
         )
-        admission_reads = tuple(
-            StateResource(res)
-            for binding in bindings
-            if binding.route is None or binding.route.refresh == "admission"
-            for res in (binding.resource, *(() if binding.route is None else (binding.route.resource,)))
+        # In-forward training overlays read their step's live request state rather than an admission pin.
+        admission_reads = (
+            ()
+            if transition is not None
+            else tuple(
+                StateResource(res)
+                for binding in bindings
+                if binding.route is None or binding.route.refresh == "admission"
+                for res in (binding.resource, *(() if binding.route is None else (binding.route.resource,)))
+            )
         )
         self.model_reads(all_reads, at_admission=False)
         if admission_reads:

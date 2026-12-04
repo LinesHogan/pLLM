@@ -257,9 +257,11 @@ class WorkloadModelRunner(OverlayGraphRunner):
         super().initialize_kv_cache(kv_cache_config, is_profiling, kv_cache_allocation_context, extensible)
 
     def capture_model(self, *, profile_only: bool = False) -> int:
-        """Capture and warm up with no hidden-slot destinations, including deferred capture."""
+        """Capture and warm up with no hidden-slot or decode-overlay destinations, including deferred capture."""
         if self.hidden_taps is not None:
             self.hidden_taps.clear()
+        if self.workload_session is not None and self.workload_session.parameter_overlay is not None:
+            self.workload_session.parameter_overlay.deactivate_decode()
         return super().capture_model(profile_only=profile_only)
 
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
@@ -332,6 +334,8 @@ class WorkloadModelRunner(OverlayGraphRunner):
         if session is None or dummy_run or is_profile:
             if self.hidden_taps is not None:
                 self.hidden_taps.clear()
+            if session is not None and session.parameter_overlay is not None:
+                session.parameter_overlay.deactivate_decode()
             return super().execute_model(*arguments)
         try:
             session.before_execute(scheduler_output)

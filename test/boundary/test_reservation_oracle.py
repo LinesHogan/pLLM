@@ -97,7 +97,15 @@ class PeakArena(PageBundleArena):
         return token
 
     def prepare_transition(
-        self, sources, stream=None, *, fields=None, copy_fields=CopyAll(), in_place_fields=(), owner_pin=None
+        self,
+        sources,
+        stream=None,
+        *,
+        fields=None,
+        copy_fields=CopyAll(),
+        in_place_fields=(),
+        destructive_in_place_fields=(),
+        owner_pin=None,
     ):
         token = super().prepare_transition(
             sources,
@@ -105,6 +113,7 @@ class PeakArena(PageBundleArena):
             fields=fields,
             copy_fields=copy_fields,
             in_place_fields=in_place_fields,
+            destructive_in_place_fields=destructive_in_place_fields,
             owner_pin=owner_pin,
         )
         self._sample()

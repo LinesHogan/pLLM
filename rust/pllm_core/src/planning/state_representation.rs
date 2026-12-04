@@ -20,6 +20,8 @@ pub(crate) struct StateProviderPlan {
     pub(crate) reserved_bytes: u64,
     #[serde(default)]
     host_bytes: u64,
+    #[serde(default)]
+    pub(crate) in_place_fields: Vec<u64>,
     pub(crate) capabilities: Vec<String>,
 }
 
@@ -81,6 +83,7 @@ mod tests {
             page_capacities: vec![2],
             reserved_bytes,
             host_bytes: 0,
+            in_place_fields: vec![],
             capabilities: vec![],
         };
         let mut decision = StateRepresentationDecision {

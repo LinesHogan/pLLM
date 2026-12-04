@@ -7,6 +7,7 @@ from math import prod
 from pathlib import Path
 
 from pllm.contracts.compilation import PlanBundle
+from pllm.contracts.request_identity import RequestKeyField
 from pllm.contracts.semantic_graph import (
     SchedulerTimeline,
     SemanticGraph,
@@ -38,6 +39,7 @@ def compile_page_bundle_plan(
     state_page_budget_bytes: int,
     *,
     sparse_step_entries: tuple[tuple[str, int, int], ...] = (),
+    in_place_overwrite_fields: Mapping[str, tuple[int, ...]] = {},
 ) -> PlanBundle:
     """Reserve state pages and compile against both budgets. A lagged schedule with no model
     reads can retain extra boundary versions whose count is known only after placement.
@@ -45,21 +47,34 @@ def compile_page_bundle_plan(
     graph, layouts = declaration
     layout_decision = intern_tensor_layouts(layouts)
     reserve = partial(
-        _reserve_states, graph, layouts, layout_decision, provider, max_admitted_lineages, sparse_step_entries
+        _reserve_states,
+        graph,
+        layouts,
+        layout_decision,
+        provider,
+        max_admitted_lineages,
+        sparse_step_entries,
     )
-    states = reserve(0)
+    states = reserve(0, in_place_overwrite_fields)
     schedule = None
     if timeline.visibility is not None and timeline.visibility.lag > 0 and not graph.model_reads:
         unbudgeted = compile_schedule(graph, replace(timeline, execution_peak_budget_bytes=None), state=states)
         history = max((task.read_distance for task in unbudgeted.tasks), default=0)
         if history:
-            states = reserve(history)
+            states = reserve(history, {})
         elif (state_page_budget_bytes == 0 or states.reserved_bytes <= state_page_budget_bytes) and (
             timeline.execution_peak_budget_bytes is None
             or unbudgeted.peak_memory_bytes <= timeline.execution_peak_budget_bytes
         ):
             schedule = unbudgeted
     if schedule is None:
+        schedule = compile_schedule(graph, timeline, state=states, state_page_budget_bytes=state_page_budget_bytes)
+    # Post-sample overlap and side-stream tasks repin/retain whole-step pins across steps,
+    # defeating single-page destructive sole ownership; fall back to transactional CoW if scheduled.
+    if in_place_overwrite_fields and any(
+        task.read_origin == "latest" or task.read_distance > 0 or task.lane == "side" for task in schedule.tasks
+    ):
+        states = reserve(max((task.read_distance for task in schedule.tasks), default=0), {})
         schedule = compile_schedule(graph, timeline, state=states, state_page_budget_bytes=state_page_budget_bytes)
     return PlanBundle(graph, timeline, schedule, states, layouts, layout_decision, sparse_step_entries)
 
@@ -72,6 +87,7 @@ def _reserve_states(
     max_admitted_lineages: int,
     sparse_step_entries: tuple[tuple[str, int, int], ...],
     history: int,
+    in_place_overwrite_fields: Mapping[str, tuple[int, ...]] = {},
 ) -> StateRepresentationDecision:
     """Reserve one plan per state and check that host tables fit available memory."""
     plans = tuple(
@@ -83,6 +99,7 @@ def _reserve_states(
             graph=graph,
             history=history,
             step_entries={field: count for name, field, count in sparse_step_entries if name == entry.resource},
+            in_place_candidates=in_place_overwrite_fields.get(entry.resource, ()),
         )
         for entry, binding in zip(layouts.layouts, layout_decision.bindings, strict=True)
     )
@@ -190,6 +207,7 @@ class PageBundleProviderFacts:
         graph: SemanticGraph,
         history: int,
         step_entries: Mapping[int, int] = {},
+        in_place_candidates: tuple[int, ...] = (),
     ) -> StateProviderPlan:
         """Reserve every version one state can hold at once, so a transition never waits for a page.
 
@@ -199,7 +217,8 @@ class PageBundleProviderFacts:
         state = next(state for state in graph.states if state.resource == resource)
         instance = state.scope is StateScope.INSTANCE
         lineages = 1 if instance else max_admitted_lineages
-        if any(state.resource in group.borrowed_resources for group in graph.input_groups):
+        borrowed = any(state.resource in group.borrowed_resources for group in graph.input_groups)
+        if borrowed:
             capacity = FEED_SLOTS
         elif instance and state.immutable:
             capacity = 1
@@ -215,8 +234,40 @@ class PageBundleProviderFacts:
         else:
             capacity = version_capacity(max_admitted_lineages, history, written=not state.immutable)
         writer_capacity = version_capacity(lineages, 0, written=True)
+        # Single-page destructive overwrite applies only to dense, device-placed, request-local
+        # states with zero retained history, no extra test-harness pins, and no admission pins.
+        eligible_in_place = (
+            tuple(
+                sorted(
+                    {
+                        field_id
+                        for field_id in in_place_candidates
+                        if 0 <= field_id < len(layout.fields)
+                        and layout.fields[field_id].sparse_dim is None
+                        and field_id not in state.writer_fields
+                    }
+                )
+            )
+            if (
+                in_place_candidates
+                and self.minimum_pages == 0
+                and history == 0
+                and not borrowed
+                and not instance
+                and not state.immutable
+                and state.placement != "host"
+                and state.resource not in graph.admission_reads
+                and RequestKeyField.REQUEST_ID in state.key_fields
+                and RequestKeyField.ROUTE not in state.key_fields
+            )
+            else ()
+        )
+        in_place_set = frozenset(eligible_in_place)
         capacities = tuple(
-            max(self.minimum_pages, writer_capacity if field in state.writer_fields else capacity)
+            max(
+                self.minimum_pages,
+                lineages if field in in_place_set else (writer_capacity if field in state.writer_fields else capacity),
+            )
             for field in range(len(layout.fields))
         )
         reserved_bytes = sum(
@@ -236,6 +287,7 @@ class PageBundleProviderFacts:
             page_capacities=capacities,
             reserved_bytes=0 if state.placement == "host" else reserved_bytes,
             host_bytes=reserved_bytes if state.placement == "host" else 0,
+            in_place_fields=eligible_in_place,
             capabilities=tuple(
                 sorted(
                     (

@@ -73,6 +73,9 @@ class ExecutionOptions:
     # Peaked full-vocabulary rows use their true nucleus. None opts out to exact dense.
     # LM heads the bounded path cannot read (TP>1, quantized, scaled) select exact dense automatically.
     guidance_capacity: int | None = 4096
+    # Allow single-page destructive in-place overwrites for proven request-local dense carries.
+    # Cuts fast-weight VRAM in half; an aborted step poisons affected lineages instead of rolling back.
+    allow_in_place_overwrite: bool = False
 
     def __post_init__(self) -> None:
         if self.guidance_capacity is not None and self.guidance_capacity not in (
@@ -94,6 +97,8 @@ class ExecutionOptions:
             raise ValueError("max_host_training_rows must be >= 1")
         if self.cuda_graph_pool_budget_bytes is not None and self.cuda_graph_pool_budget_bytes < 1:
             raise ValueError("cuda_graph_pool_budget_bytes must be positive")
+        if type(self.allow_in_place_overwrite) is not bool:
+            raise ValueError("allow_in_place_overwrite must be a bool")
 
 
 @dataclass(frozen=True, slots=True)

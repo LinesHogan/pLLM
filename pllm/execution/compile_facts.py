@@ -175,6 +175,7 @@ class BackendCompileFacts:
     checkpoint: str = ""
     guidance_capacity: int | None = None
     guidance_rejection: str | None = None
+    allow_in_place_overwrite: bool = False
 
     @property
     def device(self) -> torch.device:

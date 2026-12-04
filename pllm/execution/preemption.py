@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal
 
-from pllm.contracts.backend_attachment import BackendAttachment, DecodeRefresh
+from pllm.contracts.backend_attachment import (
+    BackendAttachment,
+    BackendAttachmentSpec,
+    DecodeRefresh,
+    ModelProbe,
+)
 from pllm.contracts.host_batch import StateImport
 from pllm.contracts.request_identity import RequestKeyField
 from pllm.contracts.semantic_graph import HostServiceInputSource, SemanticGraph, StateEffectKind, StateScope
@@ -20,33 +25,38 @@ def preemption_policy(attachment: BackendAttachment, sites: tuple[ResidualRewrit
     before each request's first forward) also retain it: vLLM's recompute reads the version the request pinned, so
     it rebuilds the same K/V. A reset also needs the plan's recompute_rejection to be empty before replay begins.
     """
-    graph = attachment.plan.semantic_graph
+    return preemption_policy_for(attachment.plan.semantic_graph, attachment.spec, attachment.probe, sites)
+
+
+def preemption_policy_for(
+    graph: SemanticGraph,
+    spec: BackendAttachmentSpec,
+    probe: ModelProbe,
+    sites: tuple[ResidualRewrite, ...],
+) -> Literal["keep", "reset"]:
+    """Shared preemption classifier used by both physical state planning and StepDriver."""
     adaptive = any(task.custom_forward is not None and task.custom_forward.adaptive for task in graph.tasks)
     applied = {
-        *(str(binding.resource) for binding in attachment.spec.overlay_bindings),
-        *(binding.route.resource for binding in attachment.spec.overlay_bindings if binding.route is not None),
-        *(str(binding.resource) for binding in attachment.spec.activation_bindings),
-        *(
-            str(binding.route_resource)
-            for binding in attachment.spec.activation_bindings
-            if binding.route_resource is not None
-        ),
+        *(str(binding.resource) for binding in spec.overlay_bindings),
+        *(binding.route.resource for binding in spec.overlay_bindings if binding.route is not None),
+        *(str(binding.resource) for binding in spec.activation_bindings),
+        *(str(binding.route_resource) for binding in spec.activation_bindings if binding.route_resource is not None),
     }
     step_refreshed = {
         *(
             res
-            for binding in attachment.spec.overlay_bindings
+            for binding in spec.overlay_bindings
             if binding.route is not None and binding.route.refresh == "step"
             for res in (str(binding.resource), binding.route.resource)
         ),
         *(
             str(binding.resource)
-            for binding in attachment.spec.activation_bindings
+            for binding in spec.activation_bindings
             if binding.decode_refresh is DecodeRefresh.STEP
         ),
         *(
             str(binding.route_resource)
-            for binding in attachment.spec.activation_bindings
+            for binding in spec.activation_bindings
             if binding.route_resource is not None and binding.route_refresh is DecodeRefresh.STEP
         ),
     }
@@ -56,7 +66,7 @@ def preemption_policy(attachment: BackendAttachment, sites: tuple[ResidualRewrit
         or applied & _shared_imported_request(graph)
         or step_refreshed & _live_imported_instance(graph)
         or custom
-        or attachment.probe.custom_attention
+        or probe.custom_attention
         or adaptive
     ):
         return "reset"

@@ -57,7 +57,7 @@ pllm.ModelConfig(model: str, dtype: Literal['bfloat16', 'float16', 'float32'] = 
 ### `pllm.ExecutionOptions`
 
 ```text
-pllm.ExecutionOptions(max_host_training_rows: int = 1, cuda_graph_pool_budget_bytes: int | None = None, state_page_budget_bytes: int = 0, execution_peak_budget_bytes: int | None = None, allow_numerical_transforms: bool = True, tuning: Literal['heuristic', 'measured'] = 'heuristic', publish_lag: int = 1, guidance_capacity: int | None = 4096)
+pllm.ExecutionOptions(max_host_training_rows: int = 1, cuda_graph_pool_budget_bytes: int | None = None, state_page_budget_bytes: int = 0, execution_peak_budget_bytes: int | None = None, allow_numerical_transforms: bool = True, tuning: Literal['heuristic', 'measured'] = 'heuristic', publish_lag: int = 1, guidance_capacity: int | None = 4096, allow_in_place_overwrite: bool = False)
 ```
 
 Framework execution policy; lag counts post-sampler steps hidden from readers.

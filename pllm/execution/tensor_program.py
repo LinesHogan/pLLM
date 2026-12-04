@@ -669,6 +669,7 @@ class TensorOperation:
                         batch.selection.refs.take(selected),
                         fields=fields,
                         copy_fields=self.copy_policy,
+                        destructive_in_place_fields=context.arena.destructive_in_place_fields(self.resource),
                     )
                 batch = self.batch(context, "private")
             output = self.trace_body(data, batch) if self.body is None else self.body(data, batch, context)

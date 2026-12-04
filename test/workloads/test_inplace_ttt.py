@@ -755,9 +755,20 @@ def run_paper_schedule(deployed, body, overlay, ids, prompts, expected, track):
     print(f"{track}: output max_abs={output_error:.9g}, state max_abs={state_error:.9g}")
 
 
-def _paper_ttt_fixture(tmp_path, track, scale, *, device, seed, prompt_length):
+def _paper_ttt_fixture(
+    tmp_path,
+    track,
+    scale,
+    *,
+    device,
+    seed,
+    prompt_length,
+    allow_in_place_overwrite: bool = False,
+    max_lineages: int | None = None,
+):
     from safetensors.torch import save_file
 
+    from pllm.config import ExecutionOptions
     from pllm.contracts.backend_attachment import AttachmentGraphMode
     from pllm.workloads import InPlaceTTTConfig, InPlaceTTTWorkload
 
@@ -786,11 +797,21 @@ def _paper_ttt_fixture(tmp_path, track, scale, *, device, seed, prompt_length):
         ),
         checkpoint=str(tmp_path),
     )
+    if max_lineages is not None:
+        facts = replace(facts, max_admitted_lineages=max_lineages)
+    if allow_in_place_overwrite:
+        facts = replace(facts, provider=replace(facts.provider, minimum_pages=0))
     if device == "cuda":
         facts = replace(facts, probe=replace(facts.probe, graph_mode=AttachmentGraphMode.CUDA_GRAPH))
     prompts = tuple(torch.randn(prompt_length, 3) for _ in range(2))
     expected = tuple(paper_oracle(body, x, convs, projs, track, 3.0) for x in prompts)
-    return workload.compile_backend(facts), body.to(device), tuple(x.to(device) for x in prompts), expected
+    options = ExecutionOptions(allow_in_place_overwrite=allow_in_place_overwrite)
+    return (
+        workload.compile_backend(facts, options=options),
+        body.to(device),
+        tuple(x.to(device) for x in prompts),
+        expected,
+    )
 
 
 @pytest.mark.parametrize("track,scale", (("T1", 1.0), ("T2", 1.0), ("T2", 1e-8), ("T2", 0.0)))
@@ -895,6 +916,198 @@ def test_decode_overlay_shares_incomplete_carries_and_borrows_checkpoint_invaria
                         )
                     done[i] = end
         execution.retire(ids, wait=True)
+    finally:
+        overlay.close()
+
+
+def test_destructive_in_place_overwrite_uses_single_page_and_poisons_on_abort(tmp_path):
+    """Opt-in destructive overwrite cuts delta pools to N pages, runs full-capacity chunk crossings,
+    rejects concurrent external pins, poisons aborted lineages, and cleanly reclaims all N seats."""
+    from types import SimpleNamespace
+
+    from pllm.backends.vllm.parameter_overlay import ParameterOverlay
+    from pllm.execution.ptts.state_refs import StateRefs
+    from pllm.testing_contracts import scheduled_step
+
+    deployed, body, prompts, expected = _paper_ttt_fixture(
+        tmp_path,
+        "T1",
+        1.0,
+        device="cpu",
+        seed=29,
+        prompt_length=9,
+        allow_in_place_overwrite=True,
+        max_lineages=2,
+    )
+    plan = next(p for p in deployed.attachment.plan.states.plans if p.resource == "dense_fast_weights")
+    assert plan.in_place_fields == (0, 1, 2, 3, 4, 5, 6, 7)
+    assert plan.page_capacities == (2,) * 8
+
+    execution = deployed.execution
+    execution.admit_instances()
+    ids = (RequestIdentity("a", 0, 0), RequestIdentity("b", 1, 0))
+    decoder = SimpleNamespace(model=SimpleNamespace(model=body), projection=body.projection)
+    bindings = deployed.attachment.spec.overlay_bindings
+    targets = tuple(binding.target for binding in bindings)
+    overlay = ParameterOverlay(decoder, bindings, execution.arena, 16, 2, 0, (), in_forward=True, graphs=False)
+    try:
+        with (
+            patch("pllm.backends.vllm.parameter_overlay.frozen_weight", side_effect=lambda m: m.weight.detach()),
+            torch.no_grad(),
+        ):
+            # Full-capacity (N=2, 0 free delta pages) prefill + decode across chunk boundaries matches oracle.
+            run_paper_schedule(deployed, body, overlay, ids, prompts, expected, "T1")
+            assert execution.arena.pools["dense_fast_weights"].free_count(0) == 2
+
+            # Admitting both seats leaves 0 free delta pages; external pin blocks overwrite cleanly.
+            refs = tuple(
+                ref for ref in execution.admit(ids) if execution.arena.root(ref).resource == "dense_fast_weights"
+            )
+            assert execution.arena.pools["dense_fast_weights"].free_count(0) == 0
+            external_pin = execution.arena.pin_exact(StateRefs.of((refs[0],)))
+            try:
+                value = scheduled_step(ids, [4, 4], [4, 4], [0, 0], {})
+                context, task = _begin_projection_task(deployed, value, targets)
+                overlay.prepare(value.rows, context, execution.directory, task)
+                with pytest.raises(RuntimeError, match="another reader holds its page"):
+                    body(torch.cat((prompts[0][:4], prompts[1][:4])))
+                overlay.clear()
+                # Failure inside the projection already cancelled the step; lineage stays unpoisoned.
+                assert not execution.arena.is_poisoned(refs[0].lineage_id)
+            finally:
+                execution.arena.release_pin(external_pin)
+
+            # A partial mid-step cancel after target 0 runs poisons the written lineages instead of rolling back.
+            value = scheduled_step(ids, [4, 4], [4, 4], [0, 0], {})
+            context, task = _begin_projection_task(deployed, value, targets)
+            operands = tuple(
+                _operand(
+                    identity,
+                    targets[0],
+                    HiddenPhase.PREFILL,
+                    torch.zeros(4, 5),
+                    prompts[i][:4],
+                    torch.zeros(3, 5),
+                )
+                for i, identity in enumerate(ids)
+            )
+            task.run(operands)
+            execution.cancel_step(context)
+            assert all(execution.arena.is_poisoned(ref.lineage_id) for ref in refs)
+            with pytest.raises(RuntimeError, match="poisoned"):
+                execution.snapshot(refs[0])
+            with pytest.raises(RuntimeError, match="poisoned"):
+                execution.arena.root(refs[0])
+            # Poisoned lineages still own their physical pages until retirement.
+            usage_while_poisoned = execution.arena.usage()
+            assert usage_while_poisoned.live_field_pages >= 16
+            assert usage_while_poisoned.allocated_payload_bytes > 0
+            # Retirement reclaims all poisoned pages cleanly (even when state tracing is enabled).
+            from pllm.execution.trace import TraceSelection
+
+            execution.trace.configure(TraceSelection(states=True))
+            execution.retire(ids)
+            assert execution.arena.pools["dense_fast_weights"].free_count(0) == 2
+            assert not execution.arena.poisoned_lineages()
+            # Fresh N=2 admissions succeed with full accuracy.
+            run_paper_schedule(deployed, body, overlay, ids, prompts, expected, "T1")
+    finally:
+        overlay.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="DecodeOverlay pinned staging uses CUDA")
+@pytest.mark.gpu
+def test_decode_overlay_destructive_in_place_overwrite_at_full_capacity(tmp_path):
+    """CUDA pinned decode runs all N admitted seats with 0 free delta pages and safe dummy deactivation."""
+    from types import SimpleNamespace
+
+    from pllm.backends.vllm.parameter_overlay import ParameterOverlay
+    from pllm.testing_contracts import scheduled_step
+
+    deployed, body, prompts, expected = _paper_ttt_fixture(
+        tmp_path,
+        "T1",
+        1.0,
+        device="cuda",
+        seed=31,
+        prompt_length=6,
+        allow_in_place_overwrite=True,
+        max_lineages=2,
+    )
+    plan = next(p for p in deployed.attachment.plan.states.plans if p.resource == "dense_fast_weights")
+    assert plan.in_place_fields == (0, 1, 2, 3, 4, 5, 6, 7)
+    assert plan.page_capacities == (2,) * 8
+
+    targets = tuple(binding.target for binding in deployed.attachment.spec.overlay_bindings)
+    execution = deployed.execution
+    stream = torch.cuda.current_stream()
+    execution.admit_instances(stream)
+    ids = (RequestIdentity("a", 0, 0), RequestIdentity("b", 1, 0))
+    decoder = SimpleNamespace(model=SimpleNamespace(model=body), projection=body.projection)
+    overlay = ParameterOverlay(
+        decoder,
+        deployed.attachment.spec.overlay_bindings,
+        execution.arena,
+        16,
+        2,
+        1 << 20,
+        deployed.attachment.spec.overlay_phases,
+        in_forward=True,
+        graphs=True,
+        math=execution.math.parameter_overlay,
+    )
+    try:
+        refs = tuple(
+            ref for ref in execution.admit(ids, stream) if execution.arena.root(ref).resource == "dense_fast_weights"
+        )
+        assert execution.arena.pools["dense_fast_weights"].free_count(0) == 0
+        done = [0, 0]
+        with (
+            patch("pllm.backends.vllm.parameter_overlay.frozen_weight", side_effect=lambda m: m.weight.detach()),
+            torch.no_grad(),
+        ):
+            for counts in ((2, 2), (1, 1), (1, 1), (1, 1)):
+                value = scheduled_step(ids, list(counts), [2, 2], done, {})
+                overlay.reserve()
+                context, task = _begin_projection_task(deployed, value, targets, submit=True, stream=stream)
+                overlay.prepare(value.rows, context, execution.directory, task)
+                assert execution.arena.pools["dense_fast_weights"].free_count(0) == 0
+                result = body(
+                    torch.cat(tuple(x[start : start + n] for x, start, n in zip(prompts, done, counts, strict=True)))
+                )
+                overlay.take_operands()
+                overlay.clear()
+                _publish_projection(execution, context, stream)
+                execution.finish_step(context, stream)
+                for i, (ref, actual) in enumerate(zip(refs, torch.split(result, counts), strict=True)):
+                    end = done[i] + counts[i]
+                    torch.testing.assert_close(actual.cpu(), expected[i][0][done[i] : end], rtol=1e-4, atol=1e-5)
+                    fields = execution.snapshot(execution.arena.latest(ref.lineage_id), stream)
+                    for layer in range(2):
+                        torch.testing.assert_close(
+                            fields[4 * layer].cpu(), expected[i][1][layer][end // 4], rtol=1e-4, atol=1e-5
+                        )
+                    done[i] = end
+            # Post-live dummy/capture deactivation on another stream must wait on replay readiness
+            # and execute a real dummy forward without mutating any live single-page deltas.
+            before = tuple(execution.snapshot(execution.arena.latest(ref.lineage_id), stream) for ref in refs)
+            dummy_stream = torch.cuda.Stream()
+            with torch.cuda.stream(dummy_stream):
+                overlay.deactivate_decode()
+                for reader in overlay.readers:
+                    assert reader.decode is not None
+                    assert int(reader.decode.table[-1].sum().item()) == 0
+                    assert bool(
+                        (reader.decode.table[len(reader.decode.pools) : 2 * len(reader.decode.pools)] == -1).all()
+                    )
+                _ = body(torch.cat((prompts[0][:1], prompts[1][:1])))
+            stream.wait_stream(dummy_stream)
+            for ref, snap in zip(refs, before, strict=True):
+                after = execution.snapshot(execution.arena.latest(ref.lineage_id), stream)
+                for a, b in zip(after, snap, strict=True):
+                    torch.testing.assert_close(a.cpu(), b.cpu())
+        execution.retire(ids, wait=True)
+        assert execution.arena.pools["dense_fast_weights"].free_count(0) == 2
     finally:
         overlay.close()
 

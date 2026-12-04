@@ -407,7 +407,11 @@ class PageBundleArena:
             [field not in pools.writer_fields for field in range(len(pools.capacities))]
             for pools in self.pools.values()
         ]
-        self._ledger = _core.PageLedger([pool.ledger for pool in self.pools.values()], specs, pinned)
+        destructive = [
+            [field in self._plans[resource].in_place_fields for field in range(len(pools.capacities))]
+            for resource, pools in self.pools.items()
+        ]
+        self._ledger = _core.PageLedger([pool.ledger for pool in self.pools.values()], specs, pinned, destructive)
         self._write_hooks: dict[int, list[tuple[Callable[[], None], Callable[[], None]]]] = {}
         self._initializers: dict[int, dict[tuple[str, int, int], torch.Tensor]] = {}
         self.pin_revision = 0
@@ -425,6 +429,21 @@ class PageBundleArena:
     def owned_resources(self) -> tuple[str, ...]:
         """Internal materialization partition; the original plan remains complete."""
         return self._owned_resources
+
+    def destructive_in_place_fields(self, resource: str) -> tuple[LayoutFieldId, ...]:
+        """Fields planned for single-page destructive in-place overwrite on `resource`."""
+        plan = self._plans.get(resource)
+        return () if plan is None else tuple(LayoutFieldId(field) for field in plan.in_place_fields)
+
+    def is_poisoned(self, lineage: LineageId) -> bool:
+        """Whether `lineage` was poisoned by an aborted destructive in-place overwrite."""
+        self._require_live()
+        return self._ledger.is_poisoned(int(lineage))
+
+    def poisoned_lineages(self) -> tuple[LineageId, ...]:
+        """All live lineages currently poisoned by an aborted destructive in-place overwrite."""
+        self._require_live()
+        return tuple(LineageId(lineage) for lineage in self._ledger.poisoned_lineages())
 
     @property
     def active_states(self) -> int:
@@ -555,6 +574,10 @@ class PageBundleArena:
 
     def root(self, ref: StateRef) -> PageBundle:
         self._require_live()
+        if self.is_poisoned(ref.lineage_id):
+            raise RuntimeError(
+                "state lineage was poisoned by an aborted in-place overwrite; retire or reset it before reading"
+            )
         for group in (*self._inspect("live"), *self._inspect("held")):
             index = group.position(ref)
             if index is not None:
@@ -582,6 +605,7 @@ class PageBundleArena:
         fields: tuple[tuple[LayoutFieldId, ...], ...] | None = None,
         copy_fields: CopyPolicy = CopyAll(),
         in_place_fields: tuple[LayoutFieldId, ...] = (),
+        destructive_in_place_fields: tuple[LayoutFieldId, ...] = (),
         owner_pin: PagePin | None = None,
     ) -> PageWrite:
         """Unwritten fields share the source. Deferred writers claim each destination before overwriting it."""
@@ -604,6 +628,7 @@ class PageBundleArena:
                 np.asarray(in_place_fields, dtype=np.int64),
                 None if owner_pin is None else owner_pin.pin_id,
                 _stream_id(stream),
+                np.asarray(destructive_in_place_fields, dtype=np.int64) if destructive_in_place_fields else None,
             )
 
         try:
@@ -614,7 +639,7 @@ class PageBundleArena:
                 prepared = prepare()
             except _core.PageCapacity as error:
                 raise RuntimeError(str(error)) from error
-        if owner_pin is not None and in_place_fields:
+        if owner_pin is not None and (in_place_fields or destructive_in_place_fields):
             # Cached borrows must recheck the ledger when a reader surrenders its slot.
             self.pin_revision += 1
         return self._prepare(prepared, sources, stream, copy_fields=copy_fields, track_reuse=bool(in_place_fields))
