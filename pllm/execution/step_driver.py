@@ -41,7 +41,7 @@ from pllm.execution.step_input import StepInput
 
 if TYPE_CHECKING:
     from pllm.contracts.semantic_graph import AnchorId
-    from pllm.execution.tensor_declaration import TensorOutput
+    from pllm.execution.tensor_frame import TensorOutput
     from pllm.execution.tensor_program import FunctionMath
 
 

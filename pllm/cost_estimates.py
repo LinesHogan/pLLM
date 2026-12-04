@@ -216,8 +216,7 @@ def _pre_copy_bytes(
     Counts assume every admitted request writes on this decode step. Deferred copies
     can still occur at publication; zero here is not a claim of zero total traffic.
     """
-    task = binding.tensor_tasks.get(symbol)
-    if task is not None and task.phase is HiddenPhase.PREFILL:
+    if binding.task_phase(symbol) is HiddenPhase.PREFILL:
         return 0, 0
     if operation.mode == "read":
         return 0, 0
@@ -391,10 +390,12 @@ def estimate_tasks(
             binding.graph.trains_on_batch
             and data.step.batch is None
             and task is None
+            and symbol not in binding.writers
             and symbol not in binding.publications
         ):
             continue  # A missing host batch bypasses its body; zero would misreport untraced model math.
-        data = task_example(data, None if task is None else task.phase)
+        phase = binding.task_phase(symbol)
+        data = task_example(data, phase)
         with FlopCounterMode(display=False) as counter, CustomOpTrace() as trace, KernelCountMode() as kernels:
             operation.memory(data, batch)
         _append_calls(calls, trace, str(symbol), facts.max_admitted_lineages)
@@ -471,9 +472,9 @@ def estimate_tasks(
             or any(binding.members[name].effect == "train" for name in binding.task_members.get(symbol, ()))
             else 0,
             sampler,
-            0 if task is not None and task.phase is HiddenPhase.PREFILL else kernels.count,
+            0 if phase is HiddenPhase.PREFILL else kernels.count,
             0
-            if task is not None and task.phase is HiddenPhase.PREFILL
+            if phase is HiddenPhase.PREFILL
             else (
                 (0 if symbol not in executables else _copy_kernels(executables[symbol], batch))
                 + _sampler_kernels(binding, facts, symbol, batch, projected_layers, padded_vocab_size, copies_logits)

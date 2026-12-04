@@ -25,7 +25,6 @@ from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.state_execution import StateTaskContext
 from pllm.execution.step_capture import StepCapture
 from pllm.execution.tensor_frame import (
-    FieldRoots,
     FixedRows,
     ParameterGradients,
     RowIndex,
@@ -35,7 +34,7 @@ from pllm.execution.tensor_frame import (
     row_plan,
     training_observations,
 )
-from pllm.execution.tensor_program import ADAM, PageUpdate, TaskOutput, TensorBatch
+from pllm.execution.tensor_program import ADAM, PageUpdate, PooledRoots, ResourceAccess, TaskOutput, TensorBatch
 from pllm.execution.tensor_task import FieldWriter, TensorTask, field_writer_contract
 from pllm.execution.torch_private import MemoryTrace, compiling_method, disable_current_modes, measure
 from pllm.kernels.page_copy import copy_pages, gather_rows
@@ -190,7 +189,6 @@ class TensorExecutor:
     differentiates_parameters: bool = dataclass_field(init=False, default=False)
 
     def __post_init__(self) -> None:
-        assert self.task.writer is None
         self.rowwise = reads_rows(self.task, self.tasks)
         assert self.rowwise or self.optimizer is None
         dependencies = self.task.dependencies(self.tasks)
@@ -272,11 +270,14 @@ class TensorExecutor:
         self, data: TensorFrame, batch: TensorBatch, borrowed: list[tuple[StateResource, int, torch.Tensor, int]]
     ) -> tuple[TensorFrame, TensorBatch]:
         tables: dict[StateResource, FixedRows] = {}
-        batches: dict[StateResource, TensorBatch] = {}
+        resources: dict[StateResource, ResourceAccess] = {}
         for resource, layout in self.layouts.items():
             selected = batch.for_resource(resource) if resource else batch
-            tables[resource], batches[resource] = self._resource_rows(
+            tables[resource], roots = self._resource_rows(
                 resource, selected, layout, self.views[resource], self.resource_pools[resource], borrowed
+            )
+            resources[resource] = ResourceAccess(
+                selected.selection, roots, selected.after_refs, selected.deferred, selected.reuse
             )
         table = tables.pop(self.task.resource)
         frame = replace(
@@ -286,7 +287,9 @@ class TensorExecutor:
             input_gradients={},
             parameter_gradient_fields={},
         )
-        return frame, replace(batches[self.task.resource], resources=batches)
+        return frame, replace(
+            batch, roots=resources[self.task.resource].roots, resources=resources, results={}, observing=False
+        )
 
     def _resource_rows(
         self,
@@ -296,7 +299,7 @@ class TensorExecutor:
         views: tuple[torch.Tensor, ...],
         pools: dict[int, torch.Tensor],
         borrowed: list[tuple[StateResource, int, torch.Tensor, int]],
-    ) -> tuple[FixedRows, TensorBatch]:
+    ) -> tuple[FixedRows, PooledRoots]:
         columns, sources = views[0], views[1]
         # The eager optimizer updates gathered copies of its fields in place.
         copied = (
@@ -335,7 +338,7 @@ class TensorExecutor:
             if self.differentiates_parameters and 0 in reads
             else None,
         )
-        return rows, replace(batch, roots=FieldRoots(fields), results={}, observing=False)
+        return rows, PooledRoots(resource, fields)
 
     def resident(self, capture_bytes: int) -> int:
         """Reserve graph residency for a captured body."""
@@ -582,14 +585,16 @@ class TensorExecutor:
             )
             for resource in resources:
                 selected = batch.for_resource(resource) if resource else batch
-                field_count = selected.slot_matrix()[1].shape[1] if selected.roots else 0
+                field_count = selected.roots.slot_matrix()[1].shape[1] if selected.roots else 0
                 # Borrowing an unused field can claim a deferred copy or materialize a sparse pool.
                 needed = (
                     range(field_count)
                     if self.optimizer is not None and resource == self.task.resource
                     else self.read_fields.get(resource, set())
                 )
-                pools = {field: selected.read_field_slots(field)[0] for field in sorted(needed) if field < field_count}
+                pools = {
+                    field: selected.roots.read_field_slots(field)[0] for field in sorted(needed) if field < field_count
+                }
                 if resource == self.task.resource:
                     states = self.state_count
                 elif self.capture is None:
@@ -842,7 +847,7 @@ class FieldWriteExecutor:
             self.write_contract = self.contract_for(tuple(tuple(field.shape) for field in batch.roots[updated[0]]))
         states = len(batch.roots) if self.capture is None else self.capture.states
         self.targets = tuple(
-            view.read(batch.read_field_slots(view.field)[0], pooled=True) for view in self.writer.fields
+            view.read(batch.roots.read_field_slots(view.field)[0], pooled=True) for view in self.writer.fields
         )
         if not self.buffers or len(self.buffers[0]) != states:
             self.buffers = tuple(target.new_zeros((states, *target.shape[1:])) for target in self.targets)
@@ -851,7 +856,7 @@ class FieldWriteExecutor:
         for buffer, value in zip(self.buffers, values, strict=True):
             assert len(value) == len(selected)
             buffer[: len(value)].copy_(value.detach())
-        tails = batch.tail_bounds()
+        tails = batch.roots.tail_bounds()
         self.bounds = tuple((b := tails.get(view.field)) and b.values for view in self.writer.fields)
         return batch, updated
 

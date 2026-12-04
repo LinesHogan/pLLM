@@ -37,9 +37,7 @@ from pllm.execution.ptts.request_state import RequestStateDirectory
 from pllm.execution.state_execution import StateExecution, StateTaskContext
 from pllm.execution.step_driver import StepDriver
 from pllm.execution.step_input import StepInput
-from pllm.execution.tensor_declaration import StepResult
-from pllm.execution.tensor_frame import TensorFrame
-from pllm.execution.tensor_program import InvocationOutput
+from pllm.execution.tensor_frame import InvocationOutput, StepResult, TensorFrame
 from pllm.workloads import ESampConfig, ESampWorkload, OverRIDEConfig, OverRIDEWorkload, TLMConfig, TLMWorkload
 from pllm.workloads.tlm.workload import TLMMode
 from pllm.workloads.video import VideoWorkload

@@ -41,6 +41,7 @@ from pllm.execution.declaration import Call, Dimensions, LayoutField, Shape, Sta
 from pllm.execution.ptts.page_borrow import borrowed_root
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.tensor_frame import (
+    Observation,
     TensorFrame,
     TensorMath,
     TensorPort,
@@ -48,7 +49,6 @@ from pllm.execution.tensor_frame import (
     feedback_port,
 )
 from pllm.execution.tensor_program import (
-    Observation,
     PoolSGD,
     TaskOutput,
     TensorBatch,
@@ -360,7 +360,7 @@ def declare_weighted_train(
                     if losses.requires_grad
                     else tuple(torch.zeros_like(parameter) for parameter in parameters.values())
                 )
-                application.update((tuple(parameters.values()),), batch.field_slots, gradients)
+                application.update((tuple(parameters.values()),), batch.roots.field_slots, gradients)
                 return losses.detach(), gradients
 
             losses, gradients = step()
@@ -368,7 +368,7 @@ def declare_weighted_train(
                 losses, gradients = step()
         return weighted_training_output(weighted, data, batch, losses, gradients, fields, steps)
 
-    transition = b.compute(
+    return b.compute(
         name,
         inputs={"state": state.read(), "batch": TaskResultInputSource(prepared.symbol, "batch")},
         outputs=("publication",),
@@ -383,14 +383,13 @@ def declare_weighted_train(
             update_rows="state",
         ),
         function=execute,
+        mode="transition",
+        copy_policy=CopyOnly(()),
+        publish=True,
         input_shape_mode="training_first",
         select=lambda data, selection: () if data.weighted is None else data.weighted.selected,
         implementations=(native(identity),),
     )
-    b.operations[transition.symbol] = replace(
-        b.operations[transition.symbol], mode="transition", copy_policy=CopyOnly(()), publish=True
-    )
-    return transition
 
 
 def parameter_rows(port: TensorPort) -> TensorPort:
@@ -444,6 +443,7 @@ def declare_tensor(
     export: TensorExport | None = None,
     sampler_stage: SamplerStage | None = None,
     sampler_beta: float = 0.0,
+    sampler_order: int = 0,
     gated: Mapping[str, TensorPort] = {},
 ) -> Call:
     """Declare a tensor task with its final inputs, effects and output adapter. A rows= selector passes the inputs
@@ -477,6 +477,7 @@ def declare_tensor(
         export=export,
         sampler_stage=sampler_stage,
         sampler_beta=sampler_beta,
+        sampler_order=sampler_order,
         training=update,
     )
     return b.compute(

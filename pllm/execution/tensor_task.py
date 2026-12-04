@@ -36,7 +36,7 @@ from pllm.execution.declaration import Call, State
 from pllm.execution.module_graph import ModuleCall
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.tensor_frame import (
-    LeafRoots,
+    Observation,
     TensorFrame,
     TensorMath,
     TensorPort,
@@ -44,7 +44,7 @@ from pllm.execution.tensor_frame import (
     gradient_rows,
     take_rows,
 )
-from pllm.execution.tensor_program import Observation, TaskOutput, TensorBatch
+from pllm.execution.tensor_program import PooledRoots, TaskOutput, TensorBatch
 from pllm.execution.trace import MAX_SNAPSHOT_BYTES
 
 
@@ -79,7 +79,9 @@ class FieldWriter:
         # complete root would materialize unrelated sparse fields for each write.
         target_batch = batch.for_resource(self.resource)
         targets = tuple(
-            view.read(target_batch.read_field_slots(view.field)[0], pooled=True)[:1].expand(len(selected), *view.shape)
+            view.read(target_batch.roots.read_field_slots(view.field)[0], pooled=True)[:1].expand(
+                len(selected), *view.shape
+            )
             for view in self.fields
         )
         return field_values(values, targets, resource=self.resource, validate=validate)
@@ -193,7 +195,6 @@ class TensorTask:
     carries: Mapping[str, LayoutFieldId]
     phase: HiddenPhase | None = None
     resource: StateResource = StateResource("")
-    writer: FieldWriter | None = None
     # A write returns a tuple even when it declares only one field.
     tuple_output: bool = False
     export: TensorExport | None = None
@@ -292,8 +293,8 @@ class TensorTask:
         policy = self.policy
         if policy.parameter_gradients:
             leaf = data.table.leaf
-            assert leaf is not None
-            batch = replace(batch, roots=LeafRoots(leaf, batch.roots))
+            assert leaf is not None and isinstance(batch.roots, PooledRoots)
+            batch = replace(batch, roots=replace(batch.roots, pools=(leaf, *batch.roots.pools[1:])))
         domains = self.domains
         inputs = {key: self.ports[key].read(data, batch) for key in domains}
         if any(inputs[key].dtype != torch.bool or inputs[key].shape != (len(data.rows),) for key in domains):

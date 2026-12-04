@@ -20,7 +20,7 @@ from pllm.contracts.tensor_policy import TensorPolicy
 from pllm.execution.cuda_graph import device_branch
 from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate, chunk_progress, required_chunk_fields
-from pllm.execution.ptts.page_bundle import LazyRoots, ReuseGuard
+from pllm.execution.ptts.page_bundle import ReuseGuard
 from pllm.execution.ptts.slot_pools import Slots, TailBounds
 from pllm.execution.scan import execute_scan
 from pllm.execution.scan_analysis import DenseReadout, chunk_step, dense_readout, row_readout
@@ -104,13 +104,12 @@ class OverlayBatch:
         width = len(self.math.buffers)
         tail_bounds = batch.overlay_tails(target, width)
         field_ids = range(target * width, (target + 1) * width)
-        roots = batch.roots.select(np.asarray(indices, dtype=np.int64)) if isinstance(batch.roots, LazyRoots) else None
-        writable = np.full((width, len(indices)), train, dtype=np.bool_)
-        if train and roots is not None:
-            writable = roots.writable_matrix()[:, field_ids].T
+        roots = batch.roots.select(np.asarray(indices, dtype=np.int64))
+        writable = roots.writable_matrix()[:, field_ids].T & train
+        if train:
             assert writable[self.required_fields].all()
         fields = tuple(
-            batch.overlay_field_slots(field, indices, roots, writable=owned, tracked=bool(tail_bounds))
+            batch.overlay_field_slots(field, roots, writable=owned, tracked=bool(tail_bounds))
             for field, owned in zip(field_ids, writable, strict=True)
         )
         pools = tuple(pool for pool, _ in fields)
@@ -430,11 +429,11 @@ def decode_step_slots(
         row.identity: index for row, index in zip(batch.selection.rows, batch.selection.state_indices, strict=True)
     }
     states = np.asarray([indices[identity] for identity in identities], dtype=np.int64)
-    if isinstance(batch.roots, LazyRoots) and len(states):
-        roots = batch.roots.select(states)
-        return states, roots.slot_matrix()[1], roots.writable_matrix()
-    slots = batch.slot_matrix()[1][states]
-    return states, slots, np.ones(slots.shape, dtype=np.bool_)
+    if not len(states):
+        slots = batch.roots.slot_matrix()[1][:0]
+        return states, slots, np.empty(slots.shape, dtype=np.bool_)
+    roots = batch.roots.select(states)
+    return states, roots.slot_matrix()[1], roots.writable_matrix()
 
 
 class DecodeOverlay:

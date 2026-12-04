@@ -42,11 +42,10 @@ from pllm.execution.host_runtime import HostConfig, measured_timeline
 from pllm.execution.model_sites import EarlierInput, PatchInput, Place, ResultInput, SiteInput, StateInput, TensorTree
 from pllm.execution.module_graph import ModuleCall
 from pllm.execution.ptts.request_state import RequestStateSelection, ResourceSelection
-from pllm.execution.ptts.slot_pools import Slots
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.step_input import StepInput
 from pllm.execution.tensor_frame import TensorFrame
-from pllm.execution.tensor_program import MemoryOperation, TensorBatch
+from pllm.execution.tensor_program import EMPTY_ROOTS, MemoryOperation, PooledRoots, ResourceAccess, TensorBatch
 from pllm.execution.token_program import Segment
 from pllm.execution.torch_private import GatherTrace, fixed_shapes
 
@@ -100,14 +99,6 @@ def _hidden_storage(facts: BackendCompileFacts, resource: PackedHiddenResourceBi
     return meta(count, facts.probe.hidden_size, dtype=facts.probe.tensor_dtype.torch)
 
 
-def _example_field_slots(fields: tuple[torch.Tensor, ...], field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
-    return fields[field], tuple(range(len(fields[field])))
-
-
-def _example_slot_matrix(resource: str, fields: tuple[torch.Tensor, ...]) -> tuple[str, Slots]:
-    return resource, np.repeat(np.arange(len(fields[0]), dtype=np.int64)[:, None], len(fields), axis=1)
-
-
 def example(
     binding: TensorDeclaration, facts: BackendCompileFacts, options: ExecutionOptions, *, tokens: bool = False
 ) -> tuple[TensorFrame, TensorBatch]:
@@ -141,8 +132,7 @@ def example(
         else None
     )
     groups: list[ResourceSelection] = []
-    roots: list[tuple[torch.Tensor, ...]] = []
-    pools: tuple[torch.Tensor, ...] = ()
+    offset = 0
     resource_pools: dict[str, tuple[torch.Tensor, ...]] = {}
     for state, layout in zip(binding.graph.states, binding.layouts.layouts, strict=True):
         states = count if state.scope is StateScope.REQUEST else 1
@@ -152,28 +142,30 @@ def example(
             else (None,)
         )
         refs = StateRefs.of(
-            tuple(StateRef(LayoutId(1), LineageId(i + 1 + len(roots)), VersionId(1)) for i in range(states))
+            tuple(StateRef(LayoutId(1), LineageId(i + 1 + offset), VersionId(1)) for i in range(states))
         )
         groups.append(
             ResourceSelection(
                 state.resource,
                 dict(zip(refs.lineages.tolist(), keys, strict=True)),
                 refs,
-                np.arange(count, dtype=np.int64) + len(roots)
+                np.arange(count, dtype=np.int64) + offset
                 if state.key_fields
-                else np.full(count, len(roots), dtype=np.int64),
+                else np.full(count, offset, dtype=np.int64),
             )
         )
         fields = tuple(meta(states, *field.shape, dtype=field.dtype.torch) for field in layout.layout.fields)
         resource_pools[state.resource] = fields
-        if not pools:
-            pools = fields
-        roots.extend(tuple(field[i] for field in fields) for i in range(states))
+        offset += states
     selection = RequestStateSelection(rows, tuple(groups))
-
+    resources: dict[StateResource, ResourceAccess] = {}
+    for group in groups:
+        selected = selection.scoped(group.resource)
+        fields = resource_pools[group.resource]
+        resources[group.resource] = ResourceAccess(selected, PooledRoots(group.resource, fields), selected.refs)
     batch = TensorBatch(
         selection,
-        tuple(roots),
+        resources[groups[0].resource].roots if len(groups) == 1 else EMPTY_ROOTS,
         selection.refs,
         None,
         feedback=SamplerFeedback(
@@ -181,22 +173,8 @@ def example(
             meta(count, facts.vocab_size or facts.probe.hidden_size),
             meta(count, dtype=torch.long),
         ),
-        field_slots=lambda field: (pools[field], tuple(range(len(pools[field])))),
-        slot_matrix=lambda: ("", np.repeat(np.arange(len(roots), dtype=np.int64)[:, None], len(pools), axis=1)),
+        resources=resources,
     )
-    resources: dict[StateResource, TensorBatch] = {}
-    for group in selection.groups:
-        selected = selection.scoped(group.resource)
-        fields = resource_pools[group.resource]
-        resources[group.resource] = replace(
-            batch,
-            selection=selected,
-            roots=tuple(roots[int(index)] for index in selection.refs.positions(selected.refs)),
-            after_refs=selected.refs,
-            field_slots=partial(_example_field_slots, fields),
-            slot_matrix=partial(_example_slot_matrix, group.resource, fields),
-        )
-    batch = replace(batch, resources=resources)
     host_batch = None
     if binding.graph.training_mode == "weighted_batch":
         keys = tuple(key for key in selection.keys if key is not None)
@@ -245,12 +223,12 @@ def example(
             (
                 i,
                 tuple(
-                    torch.empty_like(view.read(root[view.field]))
-                    for view in binding.imports[str(selection.addresses[i].resource)]
+                    torch.empty_like(view.read(resource_pools[address.resource][view.field][0]))
+                    for view in binding.imports[address.resource]
                 ),
             )
-            for i, root in enumerate(roots)
-            if str(selection.addresses[i].resource) in binding.imports
+            for i, address in enumerate(selection.addresses)
+            if address.resource in binding.imports
         ),
     )
     return data, batch
@@ -353,7 +331,7 @@ def derive_resources(
                 ),
             ),
         )
-        for symbol in (*binding.operations, *binding.tensor_tasks)
+        for symbol in (*binding.operations, *binding.tensor_tasks, *binding.writers)
     )
     requests = example(binding, facts, options)
     tokens = (
@@ -371,17 +349,17 @@ def derive_resources(
     for symbol in producers_first(binding.graph, tuple(operations)):
         operation = operations[symbol]
         task = binding.tensor_tasks.get(symbol)
-        phase = None if task is None else task.phase
+        phase = binding.task_phase(symbol)
         data, batch = (
             tokens
             if symbol in binding.model_site_tasks or phase is HiddenPhase.ALL
             else (task_example(requests[0], phase), requests[1])
         )
         tables = tuple(
-            (str(address.resource), tensor, state.placement == "host")
-            for address, root in zip(batch.selection.addresses, batch.roots, strict=True)
+            (str(state.resource), tensor, state.placement == "host")
             for state in binding.graph.states
-            if state.resource == address.resource and state.immutable
+            if state.immutable
+            for root in batch.for_resource(state.resource).roots
             for tensor in root
         )
         try:
@@ -420,7 +398,7 @@ def derive_resources(
                 )
         # Model overlays capture bounded tiles, not their whole maximum-shape operation.
         required = operation.resident(usage.capture)
-        if task is not None:
+        if task is not None or symbol in binding.writers:
             required_capture = max(required_capture, required)
         resident = required
         if options.cuda_graph_pool_budget_bytes is not None:
@@ -431,8 +409,8 @@ def derive_resources(
             facts.probe.max_packed_rows if symbol in binding.model_site_tasks else len(data.rows),
             facts.probe.hidden_size,
             (
-                (len(batch.roots), options.max_host_training_rows, facts.probe.hidden_size),
-                (len(batch.roots), options.max_host_training_rows, facts.vocab_size),
+                (len(batch.selection.refs), options.max_host_training_rows, facts.probe.hidden_size),
+                (len(batch.selection.refs), options.max_host_training_rows, facts.vocab_size),
             ),
         )
         tasks.append(
@@ -480,10 +458,9 @@ def derive_host_resources(binding: TensorDeclaration, config: HostConfig) -> Sch
     pools = tuple(meta(1, *field.shape, dtype=field.dtype.torch) for field in layout.layout.fields)
     batch = TensorBatch(
         selection,
-        (tuple(pool[0] for pool in pools),),
+        PooledRoots(layout.resource, pools),
         refs,
         None,
-        field_slots=lambda field: (pools[field], (0,)),
     )
     step = StepInput.of_batch(host_batch)
     data = TensorFrame(step, step.rows.rows)

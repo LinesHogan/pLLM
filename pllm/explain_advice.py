@@ -83,8 +83,8 @@ def advice(binding: TensorDeclaration, costs: Mapping[str, EstimatedTask]) -> tu
         contract = None if operation is None else operation.write_contract
         if binding.overlay_math is not None and binding.overlay_math.task == task_symbol:
             contract = binding.overlay_math.write_contract
-        if (resolved := binding.task_write_policies.get(task_symbol)) is not None:
-            contract = resolved[0]
+        if (writer := binding.writers.get(task_symbol)) is not None:
+            contract = binding.writer_contract(writer)
         reason = (
             "pLLM cannot prove that an opaque callable or partial in-place update replaces every element, "
             "so it preserves old field values."

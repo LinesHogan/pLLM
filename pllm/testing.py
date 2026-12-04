@@ -69,7 +69,7 @@ from pllm.testing_distribution import (
 from pllm.testing_gpu import check_on_gpu as check_on_gpu
 
 if TYPE_CHECKING:
-    from pllm.execution.tensor_declaration import TensorOutput
+    from pllm.execution.tensor_frame import TensorOutput
     from pllm.workload import Workload
 
 

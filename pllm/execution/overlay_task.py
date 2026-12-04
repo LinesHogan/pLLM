@@ -32,7 +32,6 @@ from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.visibility import VisibilitySource
 from pllm.contracts.write_contract import IN_PLACE, OVERWRITE, PREFIX_APPEND, WriteContract
 from pllm.execution.parameter_projection import parameter_correction
-from pllm.execution.ptts.page_bundle import LazyRoots
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.ptts.slot_pools import Slots
 from pllm.execution.scan import execute_scan, prepare_scan
@@ -739,13 +738,8 @@ class OverlayTransition:
         width = len(self.buffers)
         if not indices:
             return ()
-        if isinstance(batch.roots, LazyRoots):
-            selected = batch.roots.select(np.asarray(indices, dtype=np.int64))
-            field_slots = selected.field_slots if writing else selected.read_field_slots
-            slot_indices = range(len(indices))
-        else:
-            field_slots = batch.field_slots if writing else batch.read_field_slots
-            slot_indices = indices
+        selected = batch.roots.select(np.asarray(indices, dtype=np.int64))
+        field_slots = selected.field_slots if writing else selected.read_field_slots
         fields = tuple(field_slots(target * width + i) for i in range(width))
         invariants = self.invariant_values(target, batch)
 
@@ -763,7 +757,7 @@ class OverlayTransition:
                 },
                 **invariants,
             }
-            for index in slot_indices
+            for index in range(len(indices))
         )
 
     def chunk_offset(self, row: PackedPhaseRow, count: int) -> int | None:
@@ -922,8 +916,8 @@ class ProgramOverlay:
         self.entry_fields: tuple[torch.Tensor, ...] = ()
         self.fields: tuple[torch.Tensor, ...] = ()
         self.saved: tuple[torch.Tensor, ...] = ()
-        self.gate = torch.zeros((1, 1), device=batch.roots[0][0].device)
-        self.prompt_end = torch.zeros((), device=batch.roots[0][0].device, dtype=torch.bool)
+        self.gate = torch.zeros((1, 1), device=self.batch.roots[0][0].device)
+        self.prompt_end = torch.zeros((), device=self.batch.roots[0][0].device, dtype=torch.bool)
         self.pending: list[ProjectionOperands] = []
         self.ordinary: list[ProjectionOperands] = []
         self.results: list[OverlayTargetResult] = []

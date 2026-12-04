@@ -89,10 +89,6 @@ class _TailUpdates:
             write.after_refs,
             self.stream,
             deferred=write.deferred,
-            slot_matrix=roots.slot_matrix,
-            field_slots=roots.field_slots,
-            unclaimed_field_slots=roots.unclaimed_field_slots,
-            tail_bounds=roots.tail_bounds,
         )
 
     def extend(self, writer, write, batch, slot, monkeypatch):
@@ -110,7 +106,7 @@ class _TailUpdates:
             monkeypatch.setattr(OverlayTile, "batchable", writer == "tile")
             # Invoke the writers on the already leased pools. Neither gets a fresh field_slots borrow.
             executor = OverlayBatch(self.math)
-            slots = batch.slot_matrix()[1].T
+            slots = batch.roots.slot_matrix()[1].T
             tile = OverlayTile(self.math, self.pools, operand, 1, 1, True, {})
             writable = batch.roots.writable_matrix().T
             if writer == "tile":
@@ -139,7 +135,7 @@ class _TailUpdates:
         elif writer == "pool_tensors":
             self.arena.pools[self.resource].tensors[self.field][slot, 1] = 2
         elif writer == "pool_views":
-            _, slots = batch.slot_matrix()
+            _, slots = batch.roots.slot_matrix()
             gens = self.arena.write_generations(write, self.resource)
             self.arena.pools[self.resource].views(slots[0], gens[0])[self.field][1] = 2
         else:

@@ -8,10 +8,10 @@ StateExecution runs them.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal, Never, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -21,7 +21,7 @@ from torch.optim.sgd import sgd
 
 from pllm import _core
 from pllm.contracts.hidden_locator import HiddenPhase
-from pllm.contracts.packed_rows import PackedPhaseRow, PackedRows
+from pllm.contracts.packed_rows import PackedRows
 from pllm.contracts.parameter_overlay import Projection
 from pllm.contracts.request_identity import RequestIdentity
 from pllm.contracts.request_state import RequestStateKey
@@ -32,12 +32,13 @@ from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.write_contract import CopyAll, CopyPolicy, DeferCopies, WriteContract
 from pllm.execution.cuda_stream import CudaStreamReadiness, upload
 from pllm.execution.ptts.page_borrow import BorrowedStateRoot, borrowed_root
-from pllm.execution.ptts.page_bundle import DeferredCopies, LazyRoots, PagePin, PagePublication, PageWrite, ReuseGuard
+from pllm.execution.ptts.page_bundle import DeferredCopies, PagePin, PageWrite, ReuseGuard
 from pllm.execution.ptts.request_state import RequestStateSelection, StateAddress
 from pllm.execution.ptts.slot_pools import Slots, TailBounds
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.state_execution import ProjectionResiduals, StateTaskContext
 from pllm.execution.step_input import StepInput
+from pllm.execution.tensor_frame import InvocationOutput, Observation, TensorFrame, TensorOutput
 from pllm.execution.torch_private import MemoryTrace, MemoryUsage, measure
 from pllm.execution.trace import TraceEventKind
 from pllm.kernels.adamw import AdamWConfig, AdamWFields, apply_adamw, paged_adamw
@@ -47,8 +48,7 @@ if TYPE_CHECKING:
     from pllm.execution.attention_methods import AttentionProgram
     from pllm.execution.model_sites import ResidualRewrite
     from pllm.execution.overlay_task import OverlayTransition
-    from pllm.execution.tensor_declaration import TensorOutput
-    from pllm.execution.tensor_frame import TensorFrame
+
 
 Roots = tuple[tuple[torch.Tensor, ...], ...]
 ProducedVersions = tuple[tuple[StateResource, Literal["private", "published"]], ...]
@@ -57,8 +57,88 @@ ADAM_FIELDS = ("parameters", "step", "exp_avg", "exp_avg_sq")
 ADAM = len(ADAM_FIELDS)
 
 
-def _unwired(*_args: int | StateResource) -> Never:
-    raise RuntimeError("this mathematical batch has no issued page or resource access")
+class StateRoots(Protocol):
+    """Resource views and physical field slots in selection order."""
+
+    def __len__(self) -> int: ...
+    def __iter__(self) -> Iterator[tuple[torch.Tensor, ...]]: ...
+    @overload
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, ...]: ...
+    @overload
+    def __getitem__(self, index: slice) -> Roots: ...
+    def select(self, indices: Slots) -> StateRoots: ...
+    def slot_matrix(self) -> tuple[str, Slots]: ...
+    def writable_matrix(self) -> npt.NDArray[np.bool_]: ...
+    def field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]: ...
+    def read_field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]: ...
+    def unclaimed_field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]: ...
+    def mixed_field_slots(
+        self, field: int, writable_rows: npt.NDArray[np.bool_], *, materialize: bool = True
+    ) -> tuple[torch.Tensor, tuple[int, ...]]: ...
+    def tail_bounds(self) -> Mapping[int, TailBounds]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PooledRoots(Sequence[tuple[torch.Tensor, ...]]):
+    """Ordinary tensor pools with the same row-to-slot mapping for every field."""
+
+    resource: str = ""
+    pools: tuple[torch.Tensor, ...] = ()
+    indices: tuple[int, ...] | None = None
+    bounds: Mapping[int, TailBounds] = field(default_factory=lambda: dict[int, TailBounds]())
+
+    @property
+    def slots(self) -> range | tuple[int, ...]:
+        return self.indices if self.indices is not None else range(len(self.pools[0]) if self.pools else 0)
+
+    def __len__(self) -> int:
+        return len(self.slots)
+
+    @overload
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, ...]: ...
+    @overload
+    def __getitem__(self, index: slice) -> Roots: ...
+    def __getitem__(self, index: int | slice) -> tuple[torch.Tensor, ...] | Roots:
+        if isinstance(index, slice):
+            return tuple(self[i] for i in range(*index.indices(len(self))))
+        slot = self.slots[index]
+        return tuple(pool[slot] for pool in self.pools)
+
+    def select(self, indices: Slots) -> PooledRoots:
+        slots = self.slots
+        return replace(self, indices=tuple(slots[int(i)] for i in indices))
+
+    def slot_matrix(self) -> tuple[str, Slots]:
+        slots = np.asarray(self.slots, dtype=np.int64)
+        return self.resource, np.repeat(slots[:, None], len(self.pools), axis=1)
+
+    def writable_matrix(self) -> npt.NDArray[np.bool_]:
+        return np.ones((len(self), len(self.pools)), dtype=np.bool_)
+
+    def field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
+        return self.pools[field], tuple(self.slots)
+
+    read_field_slots = unclaimed_field_slots = field_slots
+
+    def mixed_field_slots(
+        self, field: int, writable_rows: npt.NDArray[np.bool_], *, materialize: bool = True
+    ) -> tuple[torch.Tensor, tuple[int, ...]]:
+        return self.field_slots(field)
+
+    def tail_bounds(self) -> Mapping[int, TailBounds]:
+        return self.bounds
+
+
+EMPTY_ROOTS = PooledRoots()
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceAccess:
+    selection: RequestStateSelection
+    roots: StateRoots
+    after_refs: Sequence[StateRef]
+    deferred: DeferredCopies | None = None
+    reuse: ReuseGuard | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,59 +146,42 @@ class TensorBatch:
     """Borrowed mathematical operands, never a storage or publication capability."""
 
     selection: RequestStateSelection
-    roots: Sequence[tuple[torch.Tensor, ...]]
+    roots: StateRoots
     after_refs: Sequence[StateRef]
     stream: torch.cuda.Stream | None
     feedback: SamplerFeedback | None = None
     observing: bool = False
-    # Field pool and the slot of every selected state's page, in selection order.
-    field_slots: Callable[[int], tuple[torch.Tensor, tuple[int, ...]]] = _unwired
-    unclaimed_field_slots: Callable[[int], tuple[torch.Tensor, tuple[int, ...]]] = _unwired
-    slot_matrix: Callable[[], tuple[str, Slots]] = _unwired
     results: dict[tuple[TaskSymbol, str], torch.Tensor] = field(
         default_factory=lambda: dict[tuple[TaskSymbol, str], torch.Tensor]()
     )
     borrowed_roots: tuple[BorrowedStateRoot, ...] = ()
     local_pin: PagePin | None = None
-    resources: Mapping[StateResource, TensorBatch] = field(default_factory=lambda: dict[StateResource, TensorBatch]())
+    resources: Mapping[StateResource, ResourceAccess] = field(
+        default_factory=lambda: dict[StateResource, ResourceAccess]()
+    )
     retain_gradients: bool = True
     deferred: DeferredCopies | None = None
     reuse: ReuseGuard | None = None
-    tail_bounds: Callable[[], Mapping[int, TailBounds]] = dict[int, TailBounds]
-
-    def read_field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
-        """Read initialized pages without acquiring writable aliases on a private version."""
-        if isinstance(self.roots, LazyRoots):
-            return self.roots.read_field_slots(field)
-        return self.field_slots(field)
 
     def overlay_field_slots(
         self,
         field: int,
-        indices: tuple[int, ...],
-        roots: LazyRoots | None,
+        roots: StateRoots,
         *,
         writable: npt.NDArray[np.bool_],
         tracked: bool,
     ) -> tuple[torch.Tensor, tuple[int, ...]]:
-        """Borrow a field under the access tokens for just the states participating in this projection."""
-        access = self if roots is None else roots
-        if roots is not None and writable.any() and not writable.all():
+        """Resolve just the participating states under their issued access tokens."""
+        if writable.any() and not writable.all():
             return roots.mixed_field_slots(field, writable, materialize=self.deferred is None)
         if self.deferred is not None or (writable.all() and tracked):
-            pool, slots = access.unclaimed_field_slots(field)
-        elif roots is not None:
-            return roots.mixed_field_slots(field, writable)
-        elif writable.any():
-            pool, slots = access.field_slots(field)
-        else:
-            pool, slots = access.read_field_slots(field)
-        return pool, tuple(slots[i] for i in indices) if roots is None else slots
+            return roots.unclaimed_field_slots(field)
+        return roots.mixed_field_slots(field, writable)
 
     def overlay_tails(self, target: int, width: int) -> dict[int, TailBounds]:
         """Watermarks in this projection's field order for writes into its physical pages."""
         start = target * width
-        return {i - start: bounds for i, bounds in self.tail_bounds().items() if start <= i < start + width}
+        return {i - start: bounds for i, bounds in self.roots.tail_bounds().items() if start <= i < start + width}
 
     def overlay_slots(self, field: int, slot: int, writing: bool) -> tuple[int, int]:
         """Later encounters read the private result of an earlier overwrite."""
@@ -128,15 +191,28 @@ class TensorBatch:
 
     def for_resource(self, resource: StateResource) -> TensorBatch:
         """Use the operation resource without redirecting reads of other states."""
-        return (
-            self
-            if len(self.selection.groups) == 1 and self.selection.groups[0].resource == resource
-            else replace(self.resources[resource], resources=self.resources)
+        if len(self.selection.groups) == 1 and self.selection.groups[0].resource == resource:
+            return self
+        access = self.resources[resource]
+        return replace(
+            self,
+            selection=access.selection,
+            roots=access.roots,
+            after_refs=access.after_refs,
+            deferred=access.deferred,
+            reuse=access.reuse,
         )
 
     def state_free(self) -> TensorBatch:
         """The view of a task that reads no state, whatever the step selected; other states stay reachable."""
-        return replace(self, selection=RequestStateSelection(self.selection.rows, ()), roots=(), after_refs=())
+        return replace(
+            self,
+            selection=RequestStateSelection(self.selection.rows, ()),
+            roots=EMPTY_ROOTS,
+            after_refs=(),
+            deferred=None,
+            reuse=None,
+        )
 
     def parameter_root(self, resource: str) -> tuple[torch.Tensor, ...]:
         borrowed = borrowed_root(self.borrowed_roots, resource)
@@ -146,23 +222,6 @@ class TensorBatch:
         batch = self.for_resource(StateResource(resource))
         assert len(batch.selection.refs) == 1
         return batch.roots[0]
-
-
-@dataclass(frozen=True, slots=True)
-class Observation:
-    name: str
-    value: torch.Tensor
-    row: PackedPhaseRow | None = None
-    ref: StateRef | None = None
-    step_id: int | None = None
-    gradient: bool = False
-    identities: tuple[RequestIdentity, ...] = ()
-    # Each exported row's token position within its request.
-    positions: tuple[int, ...] = ()
-    layers: torch.Tensor | None = None
-    iteration: int = 0
-    export: Literal["drop", "block"] | None = None
-    dropped_rows: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,15 +273,6 @@ def autograd_loss(
         return replace(output, loss=loss.detach(), gradients=gradients)
 
     return execute
-
-
-@dataclass(frozen=True, slots=True)
-class InvocationOutput:
-    selection: RequestStateSelection
-    guidance: tuple[PackedSamplerGuidanceBatch, ...]
-    publication: PagePublication | None
-    loss: torch.Tensor | None = None
-    value: torch.Tensor | None = None
 
 
 def _batch_access(
@@ -287,30 +337,21 @@ def read_batch(
         local_pin=context.pin,
         deferred=deferred,
         reuse=reuse,
-        field_slots=roots.field_slots,
-        unclaimed_field_slots=roots.unclaimed_field_slots,
-        slot_matrix=roots.slot_matrix,
-        tail_bounds=roots.tail_bounds,
         retain_gradients=context.retain_gradients or context.trace.observing,
     )
     if len(context.selection.groups) <= 1:
         return batch
-    resources: dict[StateResource, TensorBatch] = {}
+    resources: dict[StateResource, ResourceAccess] = {}
     for group in context.selection.groups:
         selection = context.selection.scoped(group.resource)
         indices = context.selection.refs.positions(selection.refs)
         selected = roots.select(indices)
-        resources[group.resource] = replace(
-            batch,
+        resources[group.resource] = ResourceAccess(
             selection=selection,
             roots=selected,
             reuse=reuse if group.resource == resource else None,
             deferred=deferred if group.resource == resource else None,
             after_refs=refs.take(indices),
-            field_slots=selected.field_slots,
-            unclaimed_field_slots=selected.unclaimed_field_slots,
-            slot_matrix=selected.slot_matrix,
-            tail_bounds=selected.tail_bounds,
         )
     return replace(batch, resources=resources)
 
@@ -580,7 +621,8 @@ class TensorOperation:
         def run() -> TaskOutput:
             output = self.trace_body(data, batch)
             if self.optimizer is not None and output.gradients:
-                self.apply_gradients(batch.roots, batch.field_slots, batch.roots, output)
+                roots = batch.roots[:]
+                self.apply_gradients(roots, batch.roots.field_slots, roots, output)
             return output
 
         return measure(run)

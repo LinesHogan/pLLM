@@ -156,6 +156,7 @@ class Operation:
         export: TensorExport | None = None,
         sampler_stage: SamplerStage | None = None,
         sampler_beta: float = 0.0,
+        sampler_order: int = 0,
     ) -> Call:
         """Declare tensor mathematics, derivative domains and memory publication."""
         if arguments is None:
@@ -200,6 +201,7 @@ class Operation:
             export=export,
             sampler_stage=sampler_stage,
             sampler_beta=sampler_beta,
+            sampler_order=sampler_order,
         )
 
     @property
@@ -972,7 +974,7 @@ def lower_workload(context: WorkloadContext, b: TensorDeclaration, capabilities:
     )
 
     analyses = analyze_step_memories(b)
-    accesses, task_contracts = analyze_field_accesses(b, analyses)
+    accesses = analyze_field_accesses(b, analyses)
     # Stage 3: pure physical synthesis, then execution binding and composition signing.
     from pllm.execution.sparse_step import SparseStepProgram, lower_sparse_step
 
@@ -1001,7 +1003,6 @@ def lower_workload(context: WorkloadContext, b: TensorDeclaration, capabilities:
             b.logical_states, accesses, verified_sparse_fields=verified - rejected
         )
     b.finalize_layouts(layouts, decisions)
-    b.task_write_policies.update(task_contracts)
     finalize_step_memories(b, analyses, tuple(programs))
     context.validate_pretrained()
     context.sign_composition()

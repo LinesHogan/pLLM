@@ -33,7 +33,7 @@ from pllm.execution.task_memory import producers_first
 from pllm.execution.tensor_declaration import TensorDeclaration
 from pllm.execution.tensor_executor import FieldWriteExecutor, TensorExecutor
 from pllm.execution.tensor_frame import TensorFrame, TensorPort, result_port
-from pllm.execution.tensor_program import TaskOutput, TensorBatch, autograd_loss
+from pllm.execution.tensor_program import PooledRoots, TaskOutput, TensorBatch, autograd_loss
 from pllm.execution.tensor_task import FieldWriter, TensorTask
 from pllm.execution.trace import TraceEventKind, TraceSelection
 from pllm.kernels.adamw import AdamWConfig
@@ -51,11 +51,9 @@ def page_reader(function, observe=None):
     pool = torch.tensor([[7.0]])
     batch = TensorBatch(
         RequestStateSelection(rows, (group,)),
-        ((pool[0],),),
+        PooledRoots("state", (pool,)),
         selected,
         None,
-        field_slots=lambda _: (pool, (0,)),
-        slot_matrix=lambda: ("state", np.array([[0]])),
     )
     source = StateSelectionInputSource("state", HiddenPhase.DECODE)
     port = TensorPort(source, lambda data, batch: batch.roots[0][0], field=0)

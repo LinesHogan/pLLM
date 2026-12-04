@@ -693,8 +693,6 @@ def _run(
     observed = copy(declaration)
     observed.tensor_tasks = {
         symbol: replace(task, observe=partial(run.record, task, rowwise=reads_rows(task, tasks)))
-        if task.writer is None
-        else task
         for symbol, task in tasks.items()
     }
     planned = attachment if (attachment is not None and not tasks) else workload.plan_backend(facts, observed)

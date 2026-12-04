@@ -340,11 +340,8 @@ class Sampler(Effect):
             call = operation.tensor(
                 output_kind=SemanticOutputKind.SAMPLER,
                 sampler_stage=self.stage,
+                sampler_order=len(operation.context.predictions),
                 sampler_beta=0.0 if self.beta is None else self.beta,
-            )
-            binding = operation.context.binding
-            binding.tensor_tasks[call.symbol] = replace(
-                binding.tensor_tasks[call.symbol], sampler_order=len(operation.context.predictions)
             )
             operation.context.predictions.append((call, self))
 

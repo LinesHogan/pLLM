@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -223,8 +224,6 @@ class IdentityFields(pllm.Workload):
 
 
 def test_identity_return_preserves_gate_and_device_specific_math() -> None:
-    from unittest.mock import patch
-
     with torch.inference_mode(), patch("pllm.execution.storage_policy.has_dense_read", wraps=has_dense_read) as reads:
         declaration = binding(IdentityFields())
     memory = declaration.sites.rewrites[0].memory
@@ -483,14 +482,9 @@ def test_row_tensor_task_only_borrows_the_fields_it_reads() -> None:
     data, batch = example(declaration, backend_facts(3, layer_count=2), ExecutionOptions())
     task = next(task for task in declaration.tensor_tasks.values() if task.export is not None)
     executor = TensorExecutor(task, declaration.tensor_tasks)
-    borrowed: list[int] = []
-
-    def borrow(field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
-        borrowed.append(field)
-        return batch.field_slots(field)
-
-    executor._inputs(data, replace(batch, field_slots=borrow))
-    assert borrowed == [declaration.field_views["memory", "label"].field]
+    with patch.object(type(batch.roots), "read_field_slots", wraps=batch.roots.read_field_slots) as borrow:
+        executor._inputs(data, batch)
+    borrow.assert_called_once_with(declaration.field_views["memory", "label"].field)
 
 
 def test_explicit_indexed_hint_and_layout_identity() -> None:

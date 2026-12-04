@@ -42,6 +42,7 @@ from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.write_contract import CopyAll, CopyOnly, CopyPolicy
 from pllm.execution.admission import WindowBackpressure
 from pllm.execution.cuda_stream import CudaStreamReadiness, DeviceCounters
+from pllm.execution.post_sample import PostSampleOverlap
 from pllm.execution.ptts.page_borrow import BorrowedStateRoot
 from pllm.execution.ptts.page_bundle import (
     FieldNumericHealth,
@@ -55,14 +56,12 @@ from pllm.execution.ptts.page_bundle import (
 from pllm.execution.ptts.request_state import RequestStateDirectory, RequestStateSelection
 from pllm.execution.ptts.slot_pools import SlotPools, Slots
 from pllm.execution.ptts.state_refs import StateRefs
+from pllm.execution.tensor_frame import StepResult, TensorFrame, TensorOutput
 from pllm.execution.torch_private import MemoryUsage
 from pllm.execution.trace import ExecutionTrace, TraceEvent, TraceEventKind
 
 if TYPE_CHECKING:
-    from pllm.execution.post_sample import PostSampleOverlap
     from pllm.execution.step_input import StepInput
-    from pllm.execution.tensor_declaration import StepResult, TensorOutput
-    from pllm.execution.tensor_frame import TensorFrame
     from pllm.execution.tensor_program import FunctionMath, TensorBatch
 
 ProjectionResiduals = Mapping[tuple[RequestIdentity, Projection], torch.Tensor]
@@ -558,8 +557,6 @@ class StateExecution:
 
     def _post_sample_overlap(self) -> PostSampleOverlap | None:
         """Bind the latest-version writer lane and the retained-reader policy."""
-        from pllm.execution.post_sample import PostSampleOverlap  # tensor_frame imports this module
-
         tasks = self.plan.tasks
         if not any(task.read_origin == "latest" for task in tasks):
             return None
@@ -745,8 +742,6 @@ class StateExecution:
 
     def run_batch(self, value: StepInput, stream: torch.cuda.Stream | None = None) -> StepResult:
         """Execute only the tasks consuming this host batch, between model steps."""
-        from pllm.execution.tensor_declaration import StepResult
-
         if value.batch is None or not (tasks := self._batch_tasks.get(value.batch.schema)):
             raise ValueError("pass a host batch consumed by this workload")
         if stream is None and self.device.type == "cuda":

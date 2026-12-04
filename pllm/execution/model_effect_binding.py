@@ -30,7 +30,6 @@ from pllm.contracts.parameter_overlay import (
 from pllm.contracts.request_identity import RequestKeyField
 from pllm.contracts.semantic_graph import (
     HiddenInputSource,
-    MathContract,
     PackedRowsInputSource,
     SemanticEffect,
     SemanticInput,
@@ -56,7 +55,7 @@ from pllm.execution.tensor_frame import (
     UpdateOutput,
 )
 from pllm.execution.tensor_program import TaskOutput, TensorBatch
-from pllm.execution.tensor_task import FieldWriter, TensorTask
+from pllm.execution.tensor_task import FieldWriter
 from pllm.execution.token_program import ApplyUpdates, Cell, Over, Segment, TokenProgram, Tokens, TokenTensor
 
 if TYPE_CHECKING:
@@ -168,6 +167,9 @@ def declare_parameter_overlay(
         effect=StateEffectKind.TRANSITION_MAYBE,
         when=When.IN_FORWARD,
         function=math,
+        trace_body=math.trace,
+        version="private" if visibility == "exact" else "input",
+        select_fields=math.written_fields if visibility == "exact" else None,
         select=select,
         implementations=(
             native(identity + ":cpu", "compute/cpu@1", "transition/full_root@1"),
@@ -175,11 +177,6 @@ def declare_parameter_overlay(
         ),
     )
     _bind_visibility(b, transition, source)
-    b.operations[transition.symbol] = replace(b.operations[transition.symbol], trace_body=math.trace)
-    if visibility == "exact":
-        b.operations[transition.symbol] = replace(
-            b.operations[transition.symbol], version="private", select_fields=math.written_fields
-        )
     b.publish(
         transition,
         state,
@@ -241,14 +238,8 @@ def write_result(b: TensorDeclaration, source: Call, state: State, fields: tuple
         implementations=(native(f"tensor.write:{source.symbol}@1", "transition/full_root@1"),),
     )
 
-    _write_task(b, update, writer)
+    b.writers[update.symbol] = writer
     return update
-
-
-def _write_task(b: TensorDeclaration, update: Call, writer: FieldWriter) -> None:
-    b.tensor_tasks[update.symbol] = TensorTask(
-        update.symbol, lambda: (), {}, {}, MathContract(), (), {}, writer.phase, writer.resource, writer
-    )
 
 
 def import_update(b: TensorDeclaration, state: State, identity: str) -> Call:
@@ -263,7 +254,7 @@ def import_update(b: TensorDeclaration, state: State, identity: str) -> Call:
         when=When.BEFORE_FORWARD,
         implementations=(native(identity, "transition/full_root@1"),),
     )
-    _write_task(b, update, writer)
+    b.writers[update.symbol] = writer
     return update
 
 

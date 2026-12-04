@@ -50,15 +50,17 @@ def declarations(task: str, workload: pllm.Workload, config: pllm.ModelConfig) -
         observed = actual.tensor_tasks[name]
         assert observed.sources == method.sources, f"{name}: wrong input/state bindings"
         assert observed.phase == method.phase, f"{name}: wrong token phase"
-        if method.writer is not None:
-            assert observed.writer is not None, f"{name}: missing state writer"
-            assert observed.writer.fields == method.writer.fields, f"{name}: wrong write field order"
-            assert observed.writer.resource == method.writer.resource, f"{name}: wrong write state"
         assert observed.sampler_beta == method.sampler_beta, f"{name}: wrong guidance strength"
         assert observed.policy.reduction == method.policy.reduction, f"{name}: wrong loss reduction"
         if method.training is not None:
             assert observed.training is not None, f"{name}: missing optimizer"
             assert observed.training.optimizer == method.training.optimizer, f"{name}: wrong optimizer"
+    for name, writer in wanted.writers.items():
+        assert name in actual.writers, f"{name}: missing state writer"
+        observed_writer = actual.writers[name]
+        assert observed_writer.phase == writer.phase, f"{name}: wrong write token phase"
+        assert observed_writer.fields == writer.fields, f"{name}: wrong write field order"
+        assert observed_writer.resource == writer.resource, f"{name}: wrong write state"
     for observed, wanted_site in zip(actual.sites.rewrites, wanted.sites.rewrites, strict=True):
         assert (observed.site, observed.places) == (wanted_site.site, wanted_site.places), "wrong residual site/layer"
         assert observed.inputs == wanted_site.inputs, "wrong residual state field binding"

@@ -49,7 +49,15 @@ from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.state_execution import StateTaskContext
 from pllm.execution.tensor_executor import FieldWriteExecutor
 from pllm.execution.tensor_frame import TensorFrame
-from pllm.execution.tensor_program import PoolSGD, TaskOutput, TensorBatch, TensorOperation
+from pllm.execution.tensor_program import (
+    EMPTY_ROOTS,
+    PooledRoots,
+    PoolSGD,
+    ResourceAccess,
+    TaskOutput,
+    TensorBatch,
+    TensorOperation,
+)
 from pllm.execution.tensor_task import FieldWriter
 from test.boundary.test_two_stage_lowering import AutoMemory
 from test.state_fixtures import CPUStaging, refs, transition
@@ -171,11 +179,9 @@ def test_field_writer_preserves_slices_other_fields_and_unselected_rows(
     selection = selection_for(selected_refs)
     batch = TensorBatch(
         selection,
-        tuple(tuple(pool[i] for pool in pools) for i in (0, 1)),
+        PooledRoots("state", pools, (0, 1), storage.tail_bounds),
         selected_refs,
         None,
-        field_slots=lambda f: (pools[f], (0, 1)),
-        tail_bounds=lambda: storage.tail_bounds,
     )
     selected = 0
     scoped = batch
@@ -187,8 +193,8 @@ def test_field_writer_preserves_slices_other_fields_and_unselected_rows(
             selection=RequestStateSelection(
                 selection.rows, (*selection_for(refs(3), "other").groups, *selection.groups)
             ),
-            roots=((torch.zeros(1),), *batch.roots),
-            resources={StateResource("state"): scoped},
+            roots=EMPTY_ROOTS,
+            resources={StateResource("state"): ResourceAccess(scoped.selection, scoped.roots, scoped.after_refs)},
         )
     writer = FieldWriter(None, (FieldView(LayoutFieldId(0), offset, (size,)),), StateResource("state"), None)
     executor = FieldWriteExecutor(writer)
@@ -233,16 +239,9 @@ def test_field_writer_preserves_slices_other_fields_and_unselected_rows(
     assert executor.write_contract.mode(0) == (IN_PLACE if expected_copies else OVERWRITE)
 
     # The writer owns the partial-page preservation copies.
-    def meta_slots(field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
-        return pools[field].to("meta"), (0, 1)
-
     assert _copy_kernels(
         writer_operation(executor.write_contract, CopyOnly(expected_copies)),
-        replace(
-            scoped,
-            roots=tuple(tuple(t.to("meta") for t in row) for row in scoped.roots),
-            field_slots=meta_slots,
-        ),
+        replace(scoped, roots=PooledRoots("state", tuple(pool.to("meta") for pool in pools), (0, 1))),
     ) == len(expected_copies)
 
 
@@ -283,7 +282,7 @@ def test_gradient_split_slots_preserve_source_and_accumulate_across_calls(path: 
     original = tuple(pool[0].clone() for pool in pools)
     deferred = DeferredCopies({"state": 0}, {("state", f): {1: 0} for f in range(3)})
     selection = selection_for(refs())
-    batch = TensorBatch(selection, (), (), None, unclaimed_field_slots=lambda f: (pools[f], (1,)), deferred=deferred)
+    batch = TensorBatch(selection, PooledRoots("state", pools, (1,)), (), None, deferred=deferred)
     overlay = OverlayBatch(math)
     operand = ProjectionOperands(
         RequestIdentity("request", 0, 0),

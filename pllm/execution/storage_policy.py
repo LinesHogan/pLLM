@@ -19,10 +19,8 @@ from pllm.contracts.semantic_graph import (
     SemanticTask,
     StateEffectKind,
     StateSelectionInputSource,
-    TaskSymbol,
 )
 from pllm.contracts.tensor_layout import (
-    LayoutFieldId,
     StateTensorLayout,
     TensorFieldSpec,
     TensorLayoutRequest,
@@ -31,7 +29,6 @@ from pllm.contracts.tensor_layout import (
 from pllm.contracts.write_contract import (
     IN_PLACE,
     CopyAll,
-    CopyOnly,
     CopyPolicy,
     DeferCopies,
     IndexedSparseWrite,
@@ -41,7 +38,6 @@ from pllm.execution.indexed_sparse_access import indexed_sparse_access
 from pllm.execution.logical_state import FieldAccessSummary, FieldStorageDecision, LogicalFieldSpec, LogicalStateSchema
 from pllm.execution.model_sites import StateInput
 from pllm.execution.ptts.page_bundle_planning import sparse_step_copy_bytes
-from pllm.execution.tensor_task import field_writer_contract
 from pllm.execution.torch_private import tensor_node_metadata
 
 if TYPE_CHECKING:
@@ -49,7 +45,6 @@ if TYPE_CHECKING:
     from pllm.execution.model_sites import SiteInput
     from pllm.execution.residual_state_binding import StepMemoryAnalysis
     from pllm.execution.tensor_declaration import TensorDeclaration
-    from pllm.execution.tensor_task import TensorTask
 
 AUTO_SPARSE_MIN_BYTES = 64 * 1024
 AUTO_SPARSE_MIN_ENTRIES = 8
@@ -171,14 +166,10 @@ def synthesize_physical_layouts(
     return TensorLayoutRequest(tuple(layouts)), decisions
 
 
-_TaskContracts = dict[TaskSymbol, tuple[WriteContract | None, CopyPolicy]]
-
-
 def analyze_field_accesses(
     binding: TensorDeclaration, analyses: tuple[StepMemoryAnalysis, ...]
-) -> tuple[dict[tuple[str, int], FieldAccessSummary], _TaskContracts]:
+) -> dict[tuple[str, int], FieldAccessSummary]:
     """Combine residual, overlay and authored task contracts before storage selection."""
-    task_contracts: _TaskContracts = {}
     packed = {state.resource for state in binding.graph.states if state.writer_fields}
     summaries: dict[tuple[str, int], FieldAccessSummary] = {
         (resource, field.field_id): FieldAccessSummary(
@@ -240,15 +231,12 @@ def analyze_field_accesses(
         # Native and overlay callables borrow complete roots; opaque reads cannot prove entry access.
         for port in declarations[symbol].inputs:
             mark_port(port.source)
-    for symbol, task in binding.tensor_tasks.items():
-        declaration = declarations[symbol]
-        contract, policy = resolve_task_write_policy(binding, task)
-        task_contracts[symbol] = contract, policy
+    for symbol, writer in binding.writers.items():
+        add(symbol, binding.writer_contract(writer))
         covered.add(symbol)
-        if contract is None:
-            add_conservative_writes(declaration)
-        else:
-            add(str(symbol), contract)
+    for symbol, task in binding.tensor_tasks.items():
+        covered.add(symbol)
+        add_conservative_writes(declarations[symbol])
         for port in task.ports.values():
             mark_port(port.source, port.field)
     for task in binding.graph.tasks:
@@ -284,7 +272,7 @@ def analyze_field_accesses(
         _mark_dense_readers(method.inputs)
     for program in (binding.custom_forward_programs or {}).values():
         _mark_dense_readers(program.parameters)
-    return summaries, task_contracts
+    return summaries
 
 
 def verified_sparse_fields(
@@ -309,13 +297,6 @@ def verified_sparse_fields(
             if schedules[field] == 1 and writers.issuperset(summaries[field].writers):
                 covered.add(field)
     return frozenset(covered)
-
-
-def resolve_task_write_policy(binding: TensorDeclaration, task: TensorTask) -> tuple[WriteContract | None, CopyPolicy]:
-    if task.writer is None:
-        return None, CopyAll()
-    contract = field_writer_contract(task.writer, binding.logical_states[task.writer.resource].shapes)
-    return contract, CopyOnly(tuple(LayoutFieldId(int(key)) for key, mode in contract.fields if mode.requires_pre_copy))
 
 
 def step_memory_copy_policy(

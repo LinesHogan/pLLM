@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from functools import partial
 from math import prod
 from typing import TYPE_CHECKING, Literal
@@ -26,13 +26,13 @@ from pllm.contracts.backend_attachment import (
 )
 from pllm.contracts.compilation import PlanBundle
 from pllm.contracts.hidden_locator import HiddenPhase
-from pllm.contracts.host_batch import StateImport
+from pllm.contracts.host_batch import CausalTrainBatch, StateImport, WeightedCEBatch, WeightedRowBatch
 from pllm.contracts.member import MemberDeclaration
 from pllm.contracts.packed_rows import PackedPhaseRowBatch, PackedRows
 from pllm.contracts.parameter_overlay import FieldView, ParameterOverlayFieldBinding, Projection
 from pllm.contracts.request_identity import RequestKeyField
 from pllm.contracts.request_state import RequestStateKey
-from pllm.contracts.sampler import PackedSamplerGuidanceBatch, SamplerStage
+from pllm.contracts.sampler import SamplerStage
 from pllm.contracts.semantic_graph import (
     AnchorSymbol,
     ConditionalInputGroup,
@@ -66,7 +66,6 @@ from pllm.contracts.semantic_graph import (
     WorkloadId,
 )
 from pllm.contracts.state_feed import FeedBinding
-from pllm.contracts.state_ref import StateRef
 from pllm.contracts.tensor_layout import (
     LayoutFieldId,
     TensorDType,
@@ -74,7 +73,7 @@ from pllm.contracts.tensor_layout import (
     TensorLayoutRequest,
     normalize_sparse_dim,
 )
-from pllm.contracts.write_contract import CopyAll, CopyPolicy, WriteContract
+from pllm.contracts.write_contract import CopyAll, CopyOnly, CopyPolicy, WriteContract
 from pllm.execution.attention_methods import AttentionProgram
 from pllm.execution.causal_batch import CausalBinder
 from pllm.execution.custom_forward import CustomForwardTask
@@ -83,6 +82,7 @@ from pllm.execution.declaration import (
     Dimensions,
     FieldShard,
     LayoutField,
+    OperationMode,
     State,
     When,
     native,
@@ -94,35 +94,34 @@ from pllm.execution.model_sites import SiteOwners
 from pllm.execution.module_state import copy_initial
 from pllm.execution.overlay_batch import OverlayBatch
 from pllm.execution.overlay_task import OverlayTransition
-from pllm.execution.ptts.page_bundle import PagePublication
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.scan import ScanContext
 from pllm.execution.state_execution import (
     ConditionalProducerTask,
     PublishStateTask,
     TaskGraphImplementation,
+    batch_task_closure,
 )
 from pllm.execution.step_capture import StepCapture
 from pllm.execution.task_memory import example, producers_first, task_example
 from pllm.execution.tensor_executor import FieldWriteExecutor, TensorExecutor, reads_rows
 from pllm.execution.tensor_frame import (
-    OverlayEntry,
+    InvocationOutput,
+    StepResult,
     TensorFrame,
     TensorMath,
     field_values,
-    flat_gradient,
 )
 from pllm.execution.tensor_program import (
     ADAM,
     ADAM_FIELDS,
     FunctionMath,
-    InvocationOutput,
     Roots,
     TaskOutput,
     TensorBatch,
     TensorOperation,
 )
-from pllm.execution.tensor_task import TensorTask
+from pllm.execution.tensor_task import FieldWriter, TensorTask, field_writer_contract
 from pllm.execution.token_program import TokenProgram
 from pllm.execution.torch_private import HostGather, compile_math
 from pllm.kernels.adamw import AdamWConfig
@@ -144,44 +143,6 @@ def _initialize_fields(
     initialize(full, generator)
     for i, shard in shards.items():
         tensors[i].copy_(shard.read(full[i], tuple(tensors[i].shape), rank))
-
-
-@dataclass(frozen=True, slots=True)
-class StepResult:
-    value: torch.Tensor | None
-    invocation: InvocationOutput
-    entries: tuple[OverlayEntry, ...] = ()
-    input_gradients: Mapping[tuple[str, str], torch.Tensor] = field(
-        default_factory=lambda: dict[tuple[str, str], torch.Tensor]()
-    )
-    parameter_gradient_fields: Mapping[StateRef, tuple[torch.Tensor, ...]] = field(
-        default_factory=lambda: dict[StateRef, tuple[torch.Tensor, ...]]()
-    )
-
-    metrics: Mapping[str, torch.Tensor] = field(default_factory=lambda: dict[str, torch.Tensor]())
-    # A host training step's state after its update, by field name: owned copies on the step's stream. Empty for
-    # engine steps.
-    parameters: Mapping[str, torch.Tensor] = field(default_factory=lambda: dict[str, torch.Tensor]())
-
-    @property
-    def parameter_gradients(self) -> Mapping[StateRef, torch.Tensor]:
-        """Explicit flat inspection; execution retains the original gradient fields."""
-        return {ref: flat_gradient(values) for ref, values in self.parameter_gradient_fields.items()}
-
-    @property
-    def loss(self) -> torch.Tensor | None:
-        return self.invocation.loss
-
-    @property
-    def guidance(self) -> tuple[PackedSamplerGuidanceBatch, ...]:
-        return self.invocation.guidance
-
-    @property
-    def publication(self) -> PagePublication | None:
-        return self.invocation.publication
-
-
-TensorOutput = StepResult | torch.Tensor | None
 
 
 def _tensor_math(function: TensorMath, **inputs: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, ...]:
@@ -238,7 +199,6 @@ class TensorDeclaration:
         self.graph = SemanticGraph(WorkloadId(name), ())
         self.logical_states: dict[str, LogicalStateSchema] = {}
         self._layouts: TensorLayoutRequest | None = None
-        self.task_write_policies: dict[TaskSymbol, tuple[WriteContract | None, CopyPolicy]] = {}
         self.layout_decisions: dict[tuple[str, int], FieldStorageDecision] = {}
         self.effects = BackendAttachmentSpec()
         self.operations: dict[TaskSymbol, TensorOperation] = {}
@@ -264,6 +224,7 @@ class TensorDeclaration:
         self.checkpoint = ""
         self.state_sources: dict[str, str] = {}
         self.feeds: tuple[FeedBinding, ...] = ()
+        self.writers: dict[TaskSymbol, FieldWriter] = {}
         self.tensor_tasks: dict[TaskSymbol, TensorTask] = {}
         self.initializers: dict[str, Callable[[tuple[torch.Tensor, ...], torch.Generator], None]] = {}
         # Module states: their flat initial values, built once at bind from the model dimensions and seed.
@@ -363,6 +324,15 @@ class TensorDeclaration:
 
         return initialize
 
+    def task_phase(self, symbol: TaskSymbol) -> HiddenPhase | None:
+        if symbol in self.tensor_tasks:
+            return self.tensor_tasks[symbol].phase
+        writer = self.writers.get(symbol)
+        return None if writer is None else writer.phase
+
+    def writer_contract(self, writer: FieldWriter) -> WriteContract:
+        return field_writer_contract(writer, self.logical_states[writer.resource].shapes)
+
     def select_capture(self, resources: tuple[TaskResourceFact, ...]) -> None:
         """Run each tensor task that was funded resident memory as a captured CUDA graph."""
         captured = {fact.task for fact in resources if fact.resident_bytes}
@@ -375,7 +345,7 @@ class TensorDeclaration:
                         native(f"python.cuda_graph:{self.graph.workload_id}:{task.symbol}@1", "compute/cuda_graph@1"),
                     ),
                 )
-                if task.symbol in self.tensor_tasks and task.symbol in captured
+                if task.symbol in captured and (task.symbol in self.tensor_tasks or task.symbol in self.writers)
                 else task
                 for task in self.graph.tasks
             ),
@@ -387,7 +357,11 @@ class TensorDeclaration:
             return
         for task in plan.schedule.tasks:
             symbol = plan.semantic_graph.tasks[task.task_id].symbol
-            if task.lane == "side" and symbol in self.tensor_tasks and not operations[symbol].resident(1):
+            if (
+                task.lane == "side"
+                and (symbol in self.tensor_tasks or symbol in self.writers)
+                and not operations[symbol].resident(1)
+            ):
                 raise ValueError(
                     "side tensor tasks need fixed row inputs; declare row inputs or move the task before the model"
                 )
@@ -460,11 +434,10 @@ class TensorDeclaration:
         """Build each tensor operation once, with the same scan scope for eager and captured math."""
         capture = facts is not None and "compute/cuda_graph@1" in facts.timeline.capabilities
         limits = {fact.task: fact for fact in resources}
-        operations = {
-            symbol: self._operation(symbol, capture, limits)
-            for symbol in self.operations
-            if symbol not in self.tensor_tasks
-        }
+        assert self.operations.keys().isdisjoint(self.tensor_tasks)
+        assert self.writers.keys().isdisjoint(self.operations.keys() | self.tensor_tasks.keys())
+        operations = {symbol: self._operation(symbol, capture, limits) for symbol in self.operations}
+        capture_limits = limits if capture else {}
         host = {state.resource for state in self.graph.states if state.placement == "host"}
         tasks = {symbol: _host_table_task(task, host) for symbol, task in self.tensor_tasks.items()}
         scans = (
@@ -499,12 +472,14 @@ class TensorDeclaration:
                 task,
                 tasks,
                 facts,
-                limits if capture else {},
+                capture_limits,
                 compiled[symbol],
                 values,
                 map_host,
             )
             operations[symbol] = build() if scans is None else scans.bind(build)()
+        for symbol, writer in self.writers.items():
+            operations[symbol] = self._writer_operation(symbol, writer, facts, capture_limits)
         if scans is None:
             return operations
         return {
@@ -551,55 +526,39 @@ class TensorDeclaration:
         sample: tuple[TensorFrame, TensorBatch] | None = None,
         map_host: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> TensorOperation:
-        """A tensor task's executor: a field writer or a body over masked tables, captured when `limits` funds it."""
-        from pllm.execution.storage_policy import resolve_task_write_policy
-
+        """Bind a masked tensor body and capture it when its row inputs have funded tables."""
         declaration = next(item for item in self.graph.tasks if item.symbol == task.symbol)
         state = task.training
         optimizer = None if state is None else state.page_update()
-        step_capture = self._step_capture(task, facts, limits)
-        executor: TensorExecutor | FieldWriteExecutor
-        if task.writer is None:
-            executor = TensorExecutor(
-                task,
-                tasks,
-                optimizer,
-                capture=step_capture,
-                device=torch.device("cpu") if facts is None else facts.device,
-                filter_rows=task.phase is not None and task.phase is not self.row_phase(),
-                all_rows=task.symbol in self.model_site_tasks,
-                model_site_tasks=self.model_site_tasks,
-                compiled=compiled,
-                reuse_results=self.reuses_results(task),
-            )
-            if sample is not None:
-                host_states = {state.resource for state in self.graph.states if state.placement == "host"}
-                host_inputs = frozenset(
-                    name
-                    for name, source in task.sources.items()
-                    if isinstance(source, StateSelectionInputSource) and source.resource in host_states
-                )
-                executor.warmup(*sample, host_inputs=host_inputs, map_host=map_host)
-        else:
-            executor = FieldWriteExecutor(task.writer, step_capture)
-            layout = self.logical_states[task.writer.resource]
-            executor.write_contract = executor.contract_for(layout.shapes)
-        resource = (
-            task.writer.resource
-            if task.writer is not None
-            else StateResource("")
-            if state is None
-            else state.declaration.resource
+        reuse_results = self.reuses_results(task)
+        step_capture = None
+        if task.export is None and not reuse_results and reads_rows(task, self.tensor_tasks):
+            step_capture = self._step_capture(task.symbol, task.resource, facts, limits)
+        executor = TensorExecutor(
+            task,
+            tasks,
+            optimizer,
+            capture=step_capture,
+            device=torch.device("cpu") if facts is None else facts.device,
+            filter_rows=task.phase is not None and task.phase is not self.row_phase(),
+            all_rows=task.symbol in self.model_site_tasks,
+            model_site_tasks=self.model_site_tasks,
+            compiled=compiled,
+            reuse_results=reuse_results,
         )
-        resolved = self.task_write_policies.get(task.symbol)
-        contract, copies = resolved if resolved is not None else resolve_task_write_policy(self, task)
+        if sample is not None:
+            host_states = {state.resource for state in self.graph.states if state.placement == "host"}
+            host_inputs = frozenset(
+                name
+                for name, source in task.sources.items()
+                if isinstance(source, StateSelectionInputSource) and source.resource in host_states
+            )
+            executor.warmup(*sample, host_inputs=host_inputs, map_host=map_host)
         return TensorOperation(
             declaration.implementations[0].implementation_id,
             executor,
             executor.trace,
-            "write"
-            if task.writer is not None
-            else operation_mode(
+            operation_mode(
                 state,
                 transition=any(
                     effect.kind in (StateEffectKind.TRANSITION, StateEffectKind.TRANSITION_MAYBE)
@@ -607,32 +566,53 @@ class TensorDeclaration:
                 ),
             ),
             optimizer=optimizer,
+            capture_resident=executor.resident,
+            resource=StateResource("") if state is None else state.declaration.resource,
+        )
+
+    def _writer_operation(
+        self,
+        symbol: TaskSymbol,
+        writer: FieldWriter,
+        facts: BackendCompileFacts | None,
+        limits: Mapping[TaskSymbol, TaskResourceFact],
+    ) -> TensorOperation:
+        declaration = next(task for task in self.graph.tasks if task.symbol == symbol)
+        contract = self.writer_contract(writer)
+        executor = FieldWriteExecutor(
+            writer, self._step_capture(symbol, writer.resource, facts, limits), write_contract=contract
+        )
+        copies = CopyOnly(tuple(LayoutFieldId(int(key)) for key, mode in contract.fields if mode.requires_pre_copy))
+        return TensorOperation(
+            declaration.implementations[0].implementation_id,
+            executor,
+            executor.trace,
+            "write",
+            resource=writer.resource,
             write_contract=contract,
             copy_policy=copies,
             capture_resident=executor.resident,
-            resource=resource,
         )
 
     def _step_capture(
-        self, task: TensorTask, facts: BackendCompileFacts | None, limits: Mapping[TaskSymbol, TaskResourceFact]
+        self,
+        symbol: TaskSymbol,
+        resource: StateResource,
+        facts: BackendCompileFacts | None,
+        limits: Mapping[TaskSymbol, TaskResourceFact],
     ) -> StepCapture | None:
-        """Capture a funded writer or row-reading task; exports run eagerly."""
-        if facts is None or task.symbol not in limits or task.export is not None:
+        if facts is None or symbol not in limits:
             return None
-        if self.reuses_results(task) or task.writer is None and not reads_rows(task, self.tensor_tasks):
-            return None
-        # A task without its own resource reads every state of the invocation.
         request = any(
-            task.resource in ("", state.resource) and state.scope is StateScope.REQUEST for state in self.graph.states
+            resource in ("", state.resource) and state.scope is StateScope.REQUEST for state in self.graph.states
         )
-        return StepCapture(limits[task.symbol], facts.max_admitted_lineages if request else 1)
+        return StepCapture(limits[symbol], facts.max_admitted_lineages if request else 1)
 
     def reuses_results(self, task: TensorTask) -> bool:
         """Use materialized results when every input shares the consumer's row domain."""
         return (
             task.training is None
             and task.export is None
-            and task.writer is None
             and task.symbol not in self.model_site_tasks
             and not task.differentiable
             and not task.policy.forward_rows
@@ -678,9 +658,11 @@ class TensorDeclaration:
             data.replacements = tuple(
                 (index, tuple(tensor[row] for tensor in update.values)) for index, row in selected.items()
             )
-        data.replacements = tuple(
-            (index, self._import_values(resource, values, batch.roots[index])) for index, values in data.replacements
-        )
+        if data.replacements:
+            root = batch.for_resource(StateResource(resource)).roots[0]
+            data.replacements = tuple(
+                (index, self._import_values(resource, values, root)) for index, values in data.replacements
+            )
 
     @property
     def model_site_tasks(self) -> frozenset[TaskSymbol]:
@@ -872,6 +854,15 @@ class TensorDeclaration:
         custom_forward: TokenProgramEffect | None = None,
         math: MathContract | None = None,
         function: Callable[[TensorFrame, TensorBatch], TaskOutput] | None = None,
+        mode: OperationMode | None = None,
+        trace_body: Callable[[TensorFrame, TensorBatch], TaskOutput] | None = None,
+        version: Literal["input", "private", "published"] = "input",
+        copy_policy: CopyPolicy = CopyAll(),
+        publish: bool = False,
+        select_fields: Callable[
+            [TensorFrame, RequestStateSelection, tuple[int, ...]], tuple[tuple[LayoutFieldId, ...], ...]
+        ]
+        | None = None,
         input_shape_mode: Literal["hidden", "training_first", "training_all"] = "hidden",
         select: Callable[[TensorFrame, RequestStateSelection], tuple[int, ...]] | None = None,
     ) -> Call:
@@ -909,9 +900,10 @@ class TensorDeclaration:
             optimizer = None if changes is None or changes.optimizer is None else changes.page_update()
             self.operations[task.symbol] = TensorOperation(
                 implementations[0].implementation_id,
-                None,
-                function,
-                operation_mode(
+                None if trace_body is None else lambda data, batch, _context: function(data, batch),
+                function if trace_body is None else trace_body,
+                mode
+                or operation_mode(
                     changes,
                     transition=effect in (StateEffectKind.TRANSITION, StateEffectKind.TRANSITION_MAYBE),
                 ),
@@ -919,7 +911,10 @@ class TensorDeclaration:
                 select=select,
                 optimizer=optimizer,
                 resource=StateResource("") if changes is None else changes.declaration.resource,
-                copy_policy=CopyAll(),
+                copy_policy=copy_policy,
+                publish=publish,
+                version=version,
+                select_fields=select_fields,
             )
         return Call(task.symbol, outputs)
 
@@ -1181,9 +1176,6 @@ class TensorDeclaration:
     def finalize_composition(self) -> None:
         """Bind batch fields and feed routes once composition is complete."""
         if self.graph.training_mode in ("batch", "weighted_batch"):
-            from pllm.contracts.host_batch import CausalTrainBatch, WeightedCEBatch, WeightedRowBatch
-            from pllm.execution.state_execution import batch_task_closure
-
             schemas = (CausalTrainBatch.schema, WeightedCEBatch.schema, WeightedRowBatch.schema)
             trained = {
                 str(effect.resource)

@@ -19,7 +19,7 @@ from pllm.contracts.semantic_graph import StateResource
 from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.tensor_policy import TensorPolicy
 from pllm.contracts.write_contract import CopyAll, DeferCopies
-from pllm.execution.overlay_batch import DecodeOverlay, OverlayBatch, OverlayTile
+from pllm.execution.overlay_batch import DecodeOverlay, OverlayBatch, OverlayTile, decode_step_slots
 from pllm.execution.overlay_task import ChunkUpdate, OverlayTransition
 from pllm.execution.ptts.page_bundle import PageBundleArena, PageWrite
 from pllm.execution.ptts.request_state import RequestStateSelection, ResourceSelection
@@ -138,10 +138,6 @@ def write_batch(arena: PageBundleArena, write: PageWrite, selected: RequestState
         None,
         deferred=write.deferred,
         reuse=write.reuse,
-        slot_matrix=roots.slot_matrix,
-        unclaimed_field_slots=roots.unclaimed_field_slots,
-        field_slots=roots.field_slots,
-        tail_bounds=roots.tail_bounds,
     )
 
 
@@ -149,6 +145,18 @@ def prepare_decode(arena: PageBundleArena, decode: DecodeOverlay, write: PageWri
     batch = write_batch(arena, write, selection(write.after_refs))
     decode.reserve()
     decode.prepare(batch, (IDENTITY,), arena.write_generations(write, RESOURCE))
+
+
+def test_decode_without_participating_states_keeps_layout_width() -> None:
+    arena, _ = arena_and_math()
+    refs = arena.publish(arena.prepare_admission((RESOURCE,))).after_refs
+    write = arena.prepare_transition(refs)
+    batch = write_batch(arena, write, selection(refs))
+    states, slots, owned = decode_step_slots(batch, ())
+    assert not len(states)
+    assert slots.shape == owned.shape == (0, len(arena.pools[RESOURCE].layout.fields))
+    arena.abort(write)
+    arena.retire(refs)
 
 
 def test_decode_reuse_fork_and_abort_watermark_recovery() -> None:
@@ -462,7 +470,7 @@ def test_raw_field_slots_rejects_unsafe_access(lazy, fields, reuse, error) -> No
             arena.field_slots((write,), write.after_refs, TAIL)
     if TAIL not in fields:
         batch = write_batch(arena, write, selection(write.after_refs))
-        pool, (slot,) = batch.read_field_slots(TAIL)
+        pool, (slot,) = batch.roots.read_field_slots(TAIL)
         torch.testing.assert_close(pool[slot], torch.full((4, 3), 91.0))
     arena.abort(write)
     pin = arena.pin_exact(refs)
@@ -526,7 +534,7 @@ def test_planned_incomplete_overlay_shares_carry_and_aborts(path: str) -> None:
     )
     batch = write_batch(arena, write, selected)
     pools = tuple(arena.pools[RESOURCE].dense_slabs.values())
-    _, slots = batch.slot_matrix()
+    _, slots = batch.roots.slot_matrix()
     carry, tail, target, length = (pool[slot] for pool, slot in zip(pools, slots[0], strict=True))
     operand = append_operand(math)
     if path == "decode":
@@ -591,7 +599,7 @@ def test_overlay_carry_ownership_follows_each_selected_state(path: str, deferred
     batch = write_batch(arena, write, selected)
     run(batch)
     pool = arena.pools[RESOURCE].dense_pool(0)
-    shared, private = batch.slot_matrix()[1][:, 0]
+    shared, private = batch.roots.slot_matrix()[1][:, 0]
     if path != "decode":
         slots = np.array([shared, private])
         generations = arena.write_generations(write, RESOURCE)[:, 0]
@@ -612,7 +620,7 @@ def test_private_values_borrows_only_participating_states() -> None:
     rows = label_rows((IDENTITY, replace(IDENTITY, request_id="idle")), [1, 1], [1, 1], [1, 1], 0).row_batch
     selected = RequestStateSelection(PackedRows(rows, indices), (ResourceSelection(RESOURCE, {}, private, indices),))
     roots = arena.lazy_roots((write, pin), indices, private)
-    batch = TensorBatch(selected, roots, private, None, field_slots=roots.field_slots)
+    batch = TensorBatch(selected, roots, private, None)
     math = replace(math, chunk=None)
     (values,) = math.private_values(0, (0,), batch, writing=True)
     values["delta"].fill_(7)
@@ -726,7 +734,7 @@ def test_projection_prepares_private_tails_for_untrusted_fields(dirty) -> None:
     rows = label_rows((IDENTITY,), [1], [1], [1], 0)
     original = arena.root(refs[0]).slots.copy()
     batch, _ = ProjectionTask(Mock(), context, rows, 0, math.targets).prepare(math)
-    slots = batch.slot_matrix()[1][0]
+    slots = batch.roots.slot_matrix()[1][0]
     assert (slots[TAIL] == original[TAIL]) == (dirty is None)
     assert (slots[2] == original[2]) == (dirty != LEN)
     context.finish_pages()
