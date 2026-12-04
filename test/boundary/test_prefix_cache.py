@@ -53,8 +53,8 @@ def test_reuse_and_stateless_routes(policy):
     assert donor.block_hashes == receiver.block_hashes
 
 
-@pytest.mark.parametrize("enabled", (True, False))
-def test_admission_rehashes_before_connector(enabled):
+@pytest.mark.parametrize("enabled,offload", ((True, True), (False, False), (False, True)))
+def test_admission_rehashes_before_connector(enabled, offload):
     scheduler = object.__new__(WorkloadScheduler)
     scheduler.hash_block_size, scheduler.cache_config = (
         4,
@@ -68,7 +68,7 @@ def test_admission_rehashes_before_connector(enabled):
         "none",
     )
     scheduler.scheduler_config = SimpleNamespace(max_num_inflight_kv_loads=0)
-    scheduler.connector = Mock() if enabled else None
+    scheduler.connector = Mock() if offload else None
     incoming = Request(
         "test",
         [1] * 8,
@@ -81,12 +81,12 @@ def test_admission_rehashes_before_connector(enabled):
     def admitted(req):
         assert req.block_hashes != stock
 
-    if enabled:
+    if offload:
         scheduler.connector.on_new_request.side_effect = admitted
     scheduler.add_request(incoming)
-    assert incoming.block_hashes == (request(8).block_hashes if enabled else [])
+    assert incoming.block_hashes == (request(8).block_hashes if enabled or offload else [])
     assert scheduler.requests["test"] is incoming and scheduler.waiting.peek_request() is incoming
-    if enabled:
+    if offload:
         scheduler.connector.on_new_request.assert_called_once_with(incoming)
 
 
@@ -132,3 +132,14 @@ def test_active_replacement_rejected(active):
         StepDriver.require_idle(
             SimpleNamespace(**{name: (True if name == active else None) for name in ("step", "admitted", "_pending")})
         )
+
+
+def test_offload_rejects_state_dependent_prefix_without_local_cache():
+    from pllm.backends.vllm.admission import admit_workload
+    from pllm.execution.compile_facts import BackendRequirements
+
+    requirements = BackendRequirements(prefix_cache_unsafe_reason="prompt KV depends on request state")
+    config = pllm.ModelConfig("local", enable_prefix_caching=False)
+    admit_workload(config, requirements)
+    with pytest.raises(ValueError, match="prompt KV depends on request state"):
+        admit_workload(replace(config, kv_offload=pllm.KVOffload()), requirements)

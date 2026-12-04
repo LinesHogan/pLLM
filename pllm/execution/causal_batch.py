@@ -17,10 +17,33 @@ from pllm.contracts.semantic_graph import MathContract, SemanticInputSource, Sta
 from pllm.execution.declaration import Call, State, When, native
 from pllm.execution.tensor_frame import TensorFrame, UpdateOutput
 from pllm.execution.tensor_program import TaskOutput, TensorBatch, autograd_loss
-from pllm.kernels.label_logprobs import head_logits, label_logprobs
+from pllm.execution.torch_private import MemoryTrace
+from pllm.kernels.label_logprobs import head_logits, label_logprobs, label_scratch_bytes
 
 if TYPE_CHECKING:
     from pllm.execution.tensor_declaration import TensorDeclaration
+
+
+def _trace_label_workspace(
+    trace: MemoryTrace,
+    op: Callable[..., torch.Tensor],
+    types: tuple[type[torch.Tensor], ...],
+    args: tuple[torch.Tensor | float | int, ...],
+    kwargs: dict[str, torch.Tensor | float | int],
+) -> torch.Tensor:
+    # Backward prepends the upstream gradient to the forward operands.
+    hidden, weight, _, vocab, _, _ = args[-6:]
+    assert isinstance(hidden, torch.Tensor) and isinstance(weight, torch.Tensor) and isinstance(vocab, int)
+    result = trace.__torch_dispatch__(op, types, args, {**kwargs})
+    assert isinstance(result, torch.Tensor)
+    MemoryTrace.reserve(label_scratch_bytes(hidden, weight, vocab))
+    return result
+
+
+# These opaque ops' meta kernels expose only their small outputs. Without this hook MemoryTrace misses
+# the [min(rows, 256), vocab] logits scratch.
+for _op in ("pllm::label_logprobs", "pllm::label_logprobs_backward"):
+    torch.library.register_torch_dispatch(_op, MemoryTrace, _trace_label_workspace)  # pyright: ignore[reportUnknownMemberType]
 
 
 @dataclass(frozen=True)

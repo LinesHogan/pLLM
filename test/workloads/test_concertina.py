@@ -339,6 +339,11 @@ def test_prepare_concertina_checkpoint_group_sharing_and_fail_closed(
                 tensors[f"{base}.gb.{step}"] = torch.tensor([0.1, -0.1], dtype=torch.bfloat16)
     save_file(tensors, str(src / "model.safetensors"))
 
+    alias = tmp_path / "alias"
+    alias.symlink_to(src, target_is_directory=True)
+    with pytest.raises(ValueError, match="same directory"):
+        prepare_concertina_checkpoint(str(src), str(alias))
+    assert json.loads((src / "config.json").read_text()) == raw_cfg
     prepared_dir, cfg = prepare_concertina_checkpoint(str(src), str(dst))
     assert (Path(prepared_dir) / "model.safetensors").is_symlink()
     loaded_cfg = ConcertinaConfig.from_checkpoint(prepared_dir)
@@ -369,6 +374,17 @@ def test_prepare_concertina_checkpoint_group_sharing_and_fail_closed(
     # CPU contract check runs concertina_gated_low_rank row-permutation check too.
     check_res = testing.check(workload, model_cfg)
     assert "custom projection operator math / CPU schedules" in check_res.passed
+
+    assert prepare_concertina_checkpoint(str(src), str(dst), copy_weights=True) == (prepared_dir, cfg)
+    assert not (dst / "model.safetensors").is_symlink()
+    old_config = (dst / "config.json").read_bytes()
+    old_adapter = Path(cfg.adapter_path).read_bytes()
+    tensors["model.layers.0.shared.mlp.up_proj.gb.1"] = torch.zeros(5)
+    save_file(tensors, str(src / "model.safetensors"))
+    with pytest.raises(ValueError, match="gate bias"):
+        prepare_concertina_checkpoint(str(src), str(dst))
+    assert (dst / "config.json").read_bytes() == old_config and Path(cfg.adapter_path).read_bytes() == old_adapter
+    assert not list(tmp_path.glob(f".{dst.name}-*"))
 
     # Exercise operator admission even when the installed vLLM rejects every TP workload.
     monkeypatch.setattr(compat, "VLLM_TP_CAPABLE", True)
@@ -402,4 +418,27 @@ def test_static_instance_budget_enforcement() -> None:
             ProjectionOp(ParameterOverlayOperator.CUSTOM, concertina_gated_low_rank),
             budget=workspace - 1,
             blas_workspace_bytes=0,
+        )
+
+
+@pytest.mark.parametrize("shape", [(3, 4), (3, 2, 5, 4), (3, 0, 4)])
+def test_vmap_preserves_leading_dimensions_and_checks_step(shape):
+    hidden = torch.randn(shape)
+    packed, up, bias = torch.randn(5, 4), torch.randn(6, 1, 1), torch.randn(2)
+    steps = torch.tensor([0, 1, 0])
+    result = torch.vmap(concertina_gated_low_rank, in_dims=(0, None, None, None, 0))(hidden, packed, up, bias, steps)
+    expected = torch.stack([concertina_gated_low_rank(h, packed, up, bias, s) for h, s in zip(hidden, steps)])
+    torch.testing.assert_close(result, expected)
+    for invalid in (-1, 2):
+        with pytest.raises((IndexError, RuntimeError)):
+            concertina_gated_low_rank(torch.ones(4), packed, up, bias, torch.tensor(invalid))
+
+
+@pytest.mark.parametrize("step", (-1, 2))
+def test_cuda_path_checks_step_before_launch_on_cpu(step):
+    from pllm.workloads.concertina import _concertina_gated_low_rank_cuda
+
+    with pytest.raises(RuntimeError, match="outside fold depth"):
+        _concertina_gated_low_rank_cuda(
+            torch.ones(4), torch.ones(5, 4), torch.ones(6, 1, 1), torch.zeros(2), torch.tensor(step)
         )

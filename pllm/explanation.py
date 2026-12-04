@@ -692,10 +692,10 @@ def _specialize(
     workload: Workload, facts: BackendCompileFacts, config: ModelConfig, context: WorkloadContext
 ) -> tuple[BackendCompileFacts, TensorDeclaration, tuple[str, ...]]:
     errors: tuple[str, ...] = ()
+    # Like prefix caching, offload reuses blocks by token prefix hash. Explain must flag state- or position-dependent K/V.
+    prefix_caching = config.enable_prefix_caching or config.kv_offload is not None
     try:
-        funded, binding = workload.specialize(
-            facts, config.execution, prefix_caching=config.enable_prefix_caching, context=context
-        )
+        funded, binding = workload.specialize(facts, config.execution, prefix_caching=prefix_caching, context=context)
     except ValueError as error:
         if (
             config.execution.execution_peak_budget_bytes is None
@@ -714,7 +714,7 @@ def _specialize(
             ),
             # lower_workload mutates the WorkloadContext in place, so retry with a fresh context.
             context=None,
-            prefix_caching=config.enable_prefix_caching,
+            prefix_caching=prefix_caching,
         )
         errors = (str(error),)
     return (

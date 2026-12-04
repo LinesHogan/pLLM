@@ -25,6 +25,7 @@ from pllm.execution.ptts.slot_pools import Slots
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.state_execution import StateTaskContext
 from pllm.kernels.layer_route import (
+    affine_patch_delta,
     gate_owners_by_layer,
     gated_dense_add,
     gated_low_rank_add,
@@ -226,6 +227,7 @@ class StepRouteCache:
 __all__ = [
     "RouteSlotGather",
     "StepRouteCache",
+    "affine_patch_delta",
     "gate_owners_by_layer",
     "gated_dense_add",
     "gated_low_rank_add",

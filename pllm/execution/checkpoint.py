@@ -1,6 +1,5 @@
 """Read declared frozen state from safetensors checkpoints for state initialization."""
 
-import json
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -8,59 +7,17 @@ from hashlib import file_digest
 from pathlib import Path
 
 import torch
-from cattrs import structure
 
-
-@dataclass(frozen=True)
-class _Index:
-    weight_map: dict[str, str]
+from pllm.contracts.checkpoint import (
+    SafetensorsIndex as SafetensorsIndex,
+    checkpoint_files as checkpoint_files,
+    resolve_checkpoint_dir as resolve_checkpoint_dir,
+)
 
 
 def checkpoint_directory(model: str, revision: str | None = None) -> str:
     """Resolve the local snapshot that the model loader has already downloaded."""
-    from huggingface_hub import snapshot_download  # pyright: ignore[reportUnknownVariableType]
-
-    # Only the files read here need to be cached: the loader downloads weights and configs, not README.md.
-    return (
-        model
-        if Path(model).is_dir()
-        else snapshot_download(
-            model, revision=revision, local_files_only=True, allow_patterns=["*.safetensors", "*.json"]
-        )
-    )
-
-
-def checkpoint_files(checkpoint: str, names: tuple[str, ...], *, state: str = "") -> tuple[Path, ...]:
-    """Validate declared names before vLLM can reject other, undeclared checkpoint tensors."""
-    from safetensors import safe_open
-
-    directory = Path(checkpoint)
-    index = directory / "model.safetensors.index.json"
-    shards = structure(json.loads(index.read_text()), _Index).weight_map if index.is_file() else {}
-    paths = tuple(
-        directory if directory.is_file() else directory / shards.get(name, "model.safetensors") for name in names
-    )
-    keys_by_path: dict[Path, frozenset[str]] = {}
-    ordered_keys_by_path: dict[Path, tuple[str, ...]] = {}
-    for name, path in zip(names, paths, strict=True):
-        missing = f"tensor {name!r} is missing from checkpoint {checkpoint!r}; use a checkpoint containing it"
-        if not checkpoint or not path.is_file():
-            raise ValueError(missing)
-        keys = keys_by_path.get(path)
-        if keys is None:
-            with safe_open(path, framework="pt", device="cpu") as tensors:
-                ordered = tuple(tensors.keys())
-            keys = frozenset(ordered)
-            keys_by_path[path] = keys
-            ordered_keys_by_path[path] = ordered
-        if name not in keys:
-            raise ValueError(
-                f"{checkpoint} has no tensor {name!r} for state {state!r}; it holds {ordered_keys_by_path[path]}. "
-                "Name the fields like the saved tensors, or save the tensors under the field names"
-                if state
-                else missing
-            )
-    return paths
+    return str(resolve_checkpoint_dir(model, revision, local_only=True))
 
 
 def initialize_checkpoint(

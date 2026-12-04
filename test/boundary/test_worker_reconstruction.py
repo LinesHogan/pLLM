@@ -78,6 +78,8 @@ def _worker(connection: Connection) -> None:
     try:
         install = decode_boundary(connection.recv_bytes().decode(), BackendInstall)
         runner = Mock(installs=0)
+        runner.vllm_config.cache_config.enable_prefix_caching = False
+        runner.vllm_config.kv_transfer_config = None
         WorkloadModelRunner.install_workload(
             runner, decode_workload(install.definition), install.facts, install.options, install.generated_kv
         )

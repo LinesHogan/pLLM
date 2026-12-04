@@ -6,7 +6,6 @@ from operator import getitem
 from typing import Literal
 
 import torch
-from torch._dynamo.source import LocalSource
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
@@ -215,7 +214,7 @@ def _tensor(node: torch.fx.Node) -> torch.Tensor:
     return value
 
 
-def _cell(nodes: list[torch.fx.Node], over: Over, invariants: tuple[str, ...]) -> Cell:
+def _cell(owner: torch.fx.GraphModule, nodes: list[torch.fx.Node], over: Over, invariants: tuple[str, ...]) -> Cell:
     # Recompute symbolic sizes in each fragment so program boundaries carry tensors only.
     needed = set(nodes)
     for node in reversed(tuple(nodes[0].graph.nodes)):
@@ -238,18 +237,27 @@ def _cell(nodes: list[torch.fx.Node], over: Over, invariants: tuple[str, ...]) -
         mapped[node] = graph.node_copy(node, mapped.__getitem__)
     graph.output(tuple(mapped[node] for node in outputs))
     for node in nodes:
+        if node.op == "get_attr":
+            continue
         assert node.op == "call_function"
         # Module parameters are unpacked by split followed by tuple indexing.
         if node.target is not getitem:
             check_functional_aten(node.target, per_token=over == "token")
-    module = torch.fx.GraphModule({}, graph)
+    # make_fx lifts closed-over tensor constants into buffers on owner, which split cells need to resolve get_attr.
+    module = torch.fx.GraphModule(owner, graph)
+
+    def per_row(_seed: torch.Tensor, *args: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return module(*args)
+
+    input_names = tuple(node.name for node in inputs)
+    output_names = tuple(node.name for node in outputs)
+    if over == "span":
+        return Cell(module, per_row, input_names, output_names)
+
     input_rows = tuple(
         node.name not in invariants and bool(_tensor(node).ndim and _tensor(node).shape[0] == 1) for node in inputs
     )
     output_rows = tuple(bool(_tensor(node).ndim and _tensor(node).shape[0] == 1) for node in outputs)
-
-    def per_row(_seed: torch.Tensor, *args: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return module(*args)
 
     mapped_function = torch.vmap(per_row, in_dims=(0, *(None if node.name in invariants else 0 for node in inputs)))
 
@@ -261,12 +269,7 @@ def _cell(nodes: list[torch.fx.Node], over: Over, invariants: tuple[str, ...]) -
         )
         return tuple(value.squeeze(1) if row else value for value, row in zip(results, output_rows, strict=True))
 
-    return Cell(
-        module,
-        per_row if over == "span" else batched,
-        tuple(node.name for node in inputs),
-        tuple(node.name for node in outputs),
-    )
+    return Cell(module, batched, input_names, output_names)
 
 
 @dataclass(frozen=True)
@@ -323,11 +326,10 @@ class TokenProgram:
             return result
 
         shapes = ShapeEnv()
-        rows = (
-            shapes.create_symintnode(shapes.create_symbol(2, LocalSource("rows")), hint=2, source=LocalSource("rows"))
-            if over == "span"
-            else tensor.shape[0]
-        )
+        # A backed hint of 2 lets tracing silently specialize on rows == 2.
+        # An unbacked SymInt keeps the span program valid across batch sizes.
+        with shapes.ignore_fresh_unbacked_symbols():
+            rows = shapes.create_unbacked_symint() if over == "span" else tensor.shape[0]
         with FakeTensorMode(shape_env=shapes), fixed_shapes():
             shape = (rows, *tensor.shape[1:])
             seed = torch.empty(shape, dtype=tensor.dtype, device=tensor.device)
@@ -366,7 +368,7 @@ class TokenProgram:
                     or node.op == "output"
                 ):
                     if pending:
-                        steps.append(_cell(pending, over, invariants))
+                        steps.append(_cell(graph, pending, over, invariants))
                         pending = []
                     if node.target == torch.ops.pllm.position_save.default:
                         steps.append(Save(str(node.args[1]), node.all_input_nodes[0].name))
@@ -427,6 +429,8 @@ class TokenProgram:
         """Generated roles and predecessor storage affect prefix-cache identity."""
         for step in self.steps:
             match step:
+                case Segment(active=active) if active == self.generated:
+                    return True
                 case Cell(inputs=inputs) if self.generated in inputs:
                     return True
                 case _:
@@ -448,8 +452,11 @@ class TokenProgram:
                             values[node] = aliases[node.name] if node.name in aliases else node.name
                         elif node.target in (torch.ops.aten.clone.default, torch.ops.aten.detach.default):
                             values[node] = values[node.all_input_nodes[0]]
-                        elif node.target == torch.ops.aten.where.self and values[node.all_input_nodes[0]] is False:
-                            values[node] = values[node.all_input_nodes[2]]
+                        elif node.target == torch.ops.aten.where.self:
+                            # all_input_nodes deduplicates where(cond, x, x) to two nodes, so index 2 would fail.
+                            cond, _, alternative = node.args
+                            assert isinstance(cond, torch.fx.Node) and isinstance(alternative, torch.fx.Node)
+                            values[node] = values[alternative] if values[cond] is False else node.name
                         elif node.op == "output":
                             aliases.update(
                                 zip(step.outputs, (values[arg] for arg in node.all_input_nodes), strict=True)

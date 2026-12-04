@@ -14,6 +14,13 @@ from torch.nn import functional as F
 _BLOCK_ROWS = 256
 
 
+def label_scratch_bytes(hidden: torch.Tensor, weight: torch.Tensor, vocab_size: int) -> int:
+    """One projection block, including padded logits and two widened vocab intermediates."""
+    rows = min(len(hidden), _BLOCK_ROWS)
+    wide = torch.promote_types(hidden.dtype, torch.float32).itemsize
+    return rows * (weight.shape[0] * hidden.element_size() + 2 * vocab_size * wide)
+
+
 def head_logits(hidden: torch.Tensor, weight: torch.Tensor, vocab_size: int, scale: float) -> torch.Tensor:
     """The LM head as vLLM's logits processor applies it, in the model dtype: drop padded vocabulary rows, scale."""
     return F.linear(hidden, weight)[..., :vocab_size] * scale
@@ -28,6 +35,8 @@ def label_logprobs(
     hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor, vocab_size: int, scale: float, ignore_index: int
 ) -> torch.Tensor:
     """[rows] log-probabilities, in at least FP32, of each row's label; rows labelled ignore_index read 0."""
+    if not len(labels):
+        return _label_logprobs_meta(hidden, weight, labels, vocab_size, scale, ignore_index)
     return torch.cat(
         [
             -F.cross_entropy(
@@ -58,13 +67,16 @@ def label_logprobs_backward(
     ignore_index: int,
 ) -> torch.Tensor:
     """The hidden gradient: grad * (onehot(label) - softmax), rounded to the logits dtype as autograd would."""
+    if not len(labels):
+        return torch.empty_like(hidden)
     blocks: list[torch.Tensor] = []
     for start in range(0, len(labels), _BLOCK_ROWS):
         rows, targets = hidden[start : start + _BLOCK_ROWS], labels[start : start + _BLOCK_ROWS]
         logits = head_logits(rows, weight, vocab_size, scale)
         upstream = grad[start : start + _BLOCK_ROWS].where(targets != ignore_index, 0)[:, None]
         delta = _wide(logits).softmax(-1).mul_(-upstream)
-        delta.scatter_add_(-1, targets.clamp_min(0)[:, None], upstream)
+        # ignore_index can also be >= vocab_size. Column 0 keeps scatter_add_ in bounds and receives zero upstream.
+        delta.scatter_add_(-1, targets.masked_fill(targets == ignore_index, 0)[:, None], upstream)
         blocks.append((delta.to(logits.dtype) * scale) @ weight[:vocab_size])
     return torch.cat(blocks)
 

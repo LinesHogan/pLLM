@@ -121,7 +121,11 @@ class WorkloadModelRunner(OverlayGraphRunner):
             options,
             context=context,
             causal=partial(CausalTraining, self.decoder),
-            prefix_caching=self.vllm_config.cache_config.enable_prefix_caching is True,
+            # KV transfer reuses offloaded blocks by token prefix hash, so state- or position-dependent K/V
+            # needs the same check as prefix caching.
+            prefix_caching=bool(
+                self.vllm_config.cache_config.enable_prefix_caching or self.vllm_config.kv_transfer_config
+            ),
         )
         attachment = workload.plan_backend(facts, declaration)
         policy = CachePolicy.for_attachment(attachment, generated_kv, self.installs)

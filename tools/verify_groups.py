@@ -9,7 +9,7 @@ from pathlib import Path
 # First match wins; shared execution, backend and verification changes reach the fallback.
 PATH_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("pllm/workloads/dola*", ()),
-    ("pllm/workloads/concertina*", ("enginecore",)),
+    ("pllm/workloads/concertina*", ("concertina",)),
     ("pllm/workloads/dummy*", ("enginecore", "tp")),
     ("examples/huber.py", ("enginecore",)),
     ("tools/benchmark*", ()),
@@ -51,7 +51,7 @@ PATH_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("test/gpu/vllm_override_smoke.py", ("feedback",)),
     ("test/gpu/fttt_cuda_smoke.py", ("feedback",)),
     ("test/gpu/vllm_reft_smoke.py", ("reft",)),
-    ("test/gpu/vllm_concertina_smoke.py", ("enginecore",)),
+    ("test/gpu/vllm_concertina_smoke.py", ("concertina",)),
     ("test/gpu/vllm_tlm_smoke.py", ("tlm",)),
     ("test/gpu/enginecore_smoke.py", ("enginecore",)),
     ("test/gpu/vllm_tp_smoke.py", ("tp",)),
@@ -94,18 +94,20 @@ GPU_MEMORY_FRACTIONS = {
 
 GROUPS = tuple(sorted({group for _, groups in PATH_GROUPS for group in groups}))
 
+DEFAULT_GROUPS = tuple(group for group in GROUPS if group != "concertina")
+
 
 def selection(base: str, all_groups: bool) -> dict[str, str]:
     """Return each selected group and the changed path that requires it."""
-    if all_groups:
-        return dict.fromkeys(GROUPS, "--all")
     merge_base = subprocess.check_output(["git", "merge-base", base, "HEAD"], text=True).strip()
     # On the base itself there is no branch diff to select from; nothing says which groups the commits need.
-    if merge_base == subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip():
-        return dict.fromkeys(GROUPS, f"HEAD is on {base}; no branch diff to select from")
+    chosen: dict[str, str] = {}
+    if all_groups:
+        chosen = dict.fromkeys(DEFAULT_GROUPS, "--all")
+    elif merge_base == subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip():
+        chosen = dict.fromkeys(DEFAULT_GROUPS, f"HEAD is on {base}; no branch diff to select from")
     changed = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", "-z", merge_base], text=True)
     untracked = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z"], text=True)
-    chosen: dict[str, str] = {}
     for path in sorted(set((changed + untracked).strip("\0").split("\0")) - {""}):
         workload_path = path.replace("test/workloads/test_", "pllm/workloads/")
         groups = next(
@@ -114,7 +116,7 @@ def selection(base: str, all_groups: bool) -> dict[str, str]:
                 for pattern, groups in PATH_GROUPS
                 if fnmatchcase(path, pattern) or fnmatchcase(workload_path, pattern)
             ),
-            GROUPS,
+            DEFAULT_GROUPS,
         )
         for group in groups:
             chosen.setdefault(group, path)

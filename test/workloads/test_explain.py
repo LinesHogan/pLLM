@@ -127,6 +127,9 @@ def test_builtin_explanations_are_cpu_only_and_json_ready(workload, model_config
     if isinstance(workload, (WindowAttention, SinkAttention, SharedAttention, ReFTWorkload, PromptFactorsWorkload)):
         with pytest.raises(ValueError, match="disable prefix caching"):
             pllm.explain(workload, replace(model_config, enable_prefix_caching=True))
+    if isinstance(workload, ReFTWorkload):
+        with pytest.raises(ValueError, match="disable prefix caching and KV offload"):
+            pllm.explain(workload, replace(model_config, kv_offload=pllm.KVOffload()))
     if isinstance(workload, (Residual, Forward)):
         add, scale = report.custom_ops
         assert add.flops_per_row == 8 and scale.flops_per_row is None

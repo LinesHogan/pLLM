@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 import torch
 
 from pllm.contracts.feedback import CompletionBatch
+from pllm.contracts.host_batch import validate_host_rows
 from pllm.contracts.request_identity import RequestIdentity
 from pllm.contracts.semantic_graph import (
     AnchorId,
@@ -28,6 +29,9 @@ from pllm.execution.declaration import Call
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.page_bundle_planning import PageBundleProviderFacts, compile_page_bundle_plan
 from pllm.execution.state_execution import MathBinding, StateExecution
+from pllm.execution.step_input import StepInput
+from pllm.execution.tensor_frame import TensorFrame
+from pllm.execution.tensor_program import TensorBatch
 from pllm.execution.torch_private import MemoryUsage
 
 
@@ -42,6 +46,17 @@ def bind_host(
     provider = PageBundleProviderFacts(StateDeviceKind(config.device.type))
     plan = compile_page_bundle_plan((graph, layouts), timeline, provider, 1, config.state_page_budget_bytes)
     (anchor,) = (AnchorId(item.ordinal) for item in timeline.anchors if item.symbol == "host.next")
+    # Standalone make_host bypasses vLLM generate() admission. Enforce max_input_rows in prepare_data
+    # before optimizer tasks allocate for the batch.
+    maximum = config.max_input_rows
+    if maximum is not None:
+        prepare = math.math.prepare_data
+
+        def prepare_batch(step: StepInput, batch: TensorBatch) -> TensorFrame:
+            validate_host_rows(step.batch, maximum)
+            return prepare(step, batch)
+
+        math = replace(math, math=replace(math.math, prepare_data=prepare_batch))
     return math.bind(PageBundleArena(plan, device=config.device), anchor)
 
 

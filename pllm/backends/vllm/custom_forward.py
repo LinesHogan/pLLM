@@ -18,7 +18,6 @@ from pllm.backends.vllm.architecture import KvLM
 from pllm.backends.vllm.custom_forward_attention import (
     BatchAttentionBuffers,
     attention_mode,
-    attention_paged_access,
     span_context,
     validate_attention_resources,
 )
@@ -31,11 +30,12 @@ from pllm.execution.cuda_stream import PinnedStaging, upload
 from pllm.execution.custom_forward import CustomForwardPrimitive
 from pllm.execution.model_sites import StateInput
 from pllm.execution.overlay_task import ProgramOperand, ProgramOverlay
+from pllm.execution.paged_access import validate_paged_rows
 from pllm.execution.state_execution import StateTaskContext
 from pllm.execution.step_capture import capture_graph
 from pllm.execution.step_driver import StepDriver
 from pllm.execution.tensor_frame import OverlayTargetResult
-from pllm.execution.token_program import KV, Save, TokenProgram
+from pllm.execution.token_program import KV, Save, Segment, TokenProgram
 from pllm.execution.token_program_executor import Adaptive, Stream, add, execute_token_program, ordinary_pass
 
 Signature = tuple[bool, tuple[bool, ...], bool, bool]
@@ -145,7 +145,7 @@ class ProgramWave:
                 override_forward_context(self.attention.context),
                 get_tp_group().graph_capture(GraphCaptureContext(torch.cuda.current_stream(self.seed.device))),
             ):
-                self.graph, self.output, resident = capture_graph(
+                graph, output, resident = capture_graph(
                     self.seed.device, self.body, restore=restore, pool=self.custom_forward.pool
                 )
             resident += sum(
@@ -153,12 +153,16 @@ class ProgramWave:
                 for wave in self.custom_forward.captures.values()
                 if wave.adaptive is not None
             )
+            # This wave is still outside the cache during its budget check, so count its adaptive buffers separately.
+            if self.adaptive is not None:
+                resident += self.adaptive.resident_bytes
             if resident > self.custom_forward.resident_bytes:
                 raise ValueError(
                     f"custom-forward CUDA graphs need {resident} bytes; raise ExecutionOptions.cuda_graph_pool_budget_bytes above {self.custom_forward.resident_bytes}"
                 )
         finally:
             restore()
+        self.graph, self.output = graph, output
 
 
 class VllmCustomForward(CustomForwardPrimitive):
@@ -189,7 +193,14 @@ class VllmCustomForward(CustomForwardPrimitive):
         )
         self.position_layers, self.allocation = position_layers, allocation_block_size
         self.attentions = tuple(layer.self_attn.attn for layer in self.model.layers)
-        validate_attention_resources(self.attentions, hidden_size=model.config.hidden_size)
+        peek_layers = {
+            layer
+            for program in self.program.values()
+            for step in program.steps
+            if isinstance(step, Segment) and step.kv == "peek"
+            for layer in range(step.start, step.stop)
+        }
+        validate_attention_resources(self.attentions, hidden_size=model.config.hidden_size, peek_layers=peek_layers)
         self.original = self.model.forward
         self._rows: Sequence[PackedPhaseRow] = ()
         self.context: StateTaskContext | None = None
@@ -272,7 +283,7 @@ class VllmCustomForward(CustomForwardPrimitive):
             assert input_ids is not None
             inputs_embeds = self.model.embed_input_ids(input_ids)
         self.hidden, self.positions = inputs_embeds, positions
-        attention_paged_access(get_forward_context(), self.attentions, self.rows)
+        validate_paged_rows(self.rows)
         self.driver.anchor(self.context, self.anchor)
         assert self.output is not None
         return self.output
@@ -344,13 +355,7 @@ class VllmCustomForward(CustomForwardPrimitive):
                 self.span(tuple(span), selected_program, overlay)
             for signature, rows in groups.items():
                 selected = tuple(rows)
-                key = len(rows), signature
-                if key not in self.captures:
-                    self.captures[key] = ProgramWave(self, len(rows), signature)
-                captured = self.captures[key]
-                captured.stage(selected, overlay)
-                if captured.graph is None:
-                    captured.capture()
+                captured = self._stage_wave(selected, signature, overlay)
                 assert captured.graph is not None
                 captured.graph.replay()
                 self.output.index_copy_(0, captured.indices[0], captured.output)
@@ -359,6 +364,21 @@ class VllmCustomForward(CustomForwardPrimitive):
         for row in records:
             if effect.rows == "all" or row.role.value == effect.rows:
                 observe(row.packed_row_index, self.observations[row.packed_row_index : row.packed_row_index + 1])
+
+    def _stage_wave(
+        self, rows: Sequence[PackedPhaseRow], signature: Signature, overlay: ProgramOverlay | None
+    ) -> ProgramWave:
+        key = len(rows), signature
+        captured = self.captures.get(key)
+        if captured is None:
+            captured = ProgramWave(self, len(rows), signature)
+            captured.stage(rows, overlay)
+            captured.capture()
+            # Cache only after capture and its budget check succeed so a failed wave cannot be reused.
+            self.captures[key] = captured
+        else:
+            captured.stage(rows, overlay)
+        return captured
 
     def native_layer(
         self, positions: torch.Tensor, ordinal: int, hidden: torch.Tensor, residual: torch.Tensor | None, kv: KV
