@@ -481,9 +481,14 @@ class PageBundleArena:
     def writable_roots(self, token: PageWrite, *, initialize: bool = False) -> tuple[tuple[torch.Tensor, ...], ...]:
         """Borrow writable fields, completing GPU work before handing storage to a CPU initializer."""
         self._issued_write(token)
+        held = self._held_roots((token,) * len(token.after_refs), token.after_refs)
+        for root, writable in held:
+            if writable is None or len(writable) != len(root.slots):
+                raise ValueError(
+                    "writable_roots requires a write holding all fields of every root; use write_field for partial-field writes"
+                )
         roots = tuple(
-            self.pools[root.resource].views(root.slots, root.generations, host=initialize)
-            for root, _ in self._held_roots((token,) * len(token.after_refs), token.after_refs)
+            self.pools[root.resource].views(root.slots, root.generations, host=initialize) for root, _ in held
         )
         if (
             initialize
@@ -663,7 +668,10 @@ class PageBundleArena:
         ((root, _),) = self._held_roots((pin,), StateRefs.of((ref,)))
         pools = self.pools[root.resource]
         with self._scope(pin.stream):
-            copies = tuple(value.detach().clone() for value in pools.views(root.slots, root.generations, host=True))
+            views = pools.views(root.slots, root.generations, host=True)
+            if pin.stream is not None and any(value.device.type == "cpu" for value in views):
+                pin.stream.synchronize()
+            copies = tuple(value.detach().clone() for value in views)
         if self.device.type == "cuda":
             assert pin.stream is not None
             consumer = torch.cuda.current_stream(self.device)

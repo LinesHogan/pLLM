@@ -25,8 +25,9 @@ from pllm.contracts.hidden_locator import HiddenLayerKind, HiddenPhase, HiddenSi
 from pllm.contracts.host_batch import StateImport
 from pllm.contracts.packed_hidden import HiddenRowBatch, HiddenRows
 from pllm.contracts.packed_rows import PackedRows, RowLabeler, label_rows
-from pllm.contracts.parameter_overlay import ProjectionOperands
-from pllm.contracts.request_identity import RequestIdentity
+from pllm.contracts.parameter_overlay import ParameterOverlayOperator, ProjectionOperands
+from pllm.contracts.request_identity import RequestIdentity, RequestKeyField
+from pllm.contracts.request_state import RequestStateKey
 from pllm.contracts.sampler import SamplerFeedback, SamplerStage
 from pllm.contracts.semantic_graph import (
     AnchorId,
@@ -41,6 +42,8 @@ from pllm.contracts.state_representation import StateDeviceKind
 from pllm.execution.checkpoint import checkpoint_directory
 from pllm.execution.compile_facts import BackendCompileFacts, BackendRequirements
 from pllm.execution.model_sites import StateInput
+from pllm.execution.overlay_task import ChunkUpdate
+from pllm.execution.parameter_projection import projection_read
 from pllm.execution.runtime_facts import model_timeline
 from pllm.execution.state_execution import StateExecution, StateTaskContext
 from pllm.execution.step_driver import StepDriver
@@ -1033,18 +1036,20 @@ def _check_neutral(neutral: Workload, config: ModelConfig, failures: list[str]) 
     return None
 
 
+def _initial_root(declaration: TensorDeclaration, resource: str, seed: int) -> tuple[torch.Tensor, ...]:
+    """Materialize a declared CPU state for the model-method probes."""
+    layout = next(item.layout for item in declaration.layouts.layouts if item.resource == resource)
+    root = tuple(torch.zeros(f.shape, dtype=f.dtype.torch) for f in layout.fields)
+    declaration.initializer(resource, torch.device("cpu"), seed)((root,), (None,))
+    return root
+
+
 def _initial_parameters(
     declaration: TensorDeclaration, programs: tuple[TokenProgram, ...], seed: int
 ) -> dict[StateInput, torch.Tensor]:
     """Give the adaptive oracle the same declared initial fields as the state executor."""
     sources = tuple(dict.fromkeys(source for program in programs for _, source in program.parameters))
-    layouts = {entry.resource: entry.layout for entry in declaration.layouts.layouts}
-    roots = {
-        resource: tuple(torch.zeros(field.shape, dtype=field.dtype.torch) for field in layouts[resource].fields)
-        for resource in dict.fromkeys(source.resource for source in sources)
-    }
-    for resource, root in roots.items():
-        declaration.initializer(resource, torch.device("cpu"), seed)((root,), (None,))
+    roots = {resource: _initial_root(declaration, resource, seed) for resource in {s.resource for s in sources}}
     return {source: source.view.read(roots[source.resource][source.view.field]) for source in sources}
 
 
@@ -1108,6 +1113,7 @@ def check_contracts(workload: Workload, config: ModelConfig, *, device_equivalen
         if failures:
             raise ContractError(tuple(failures))
         passed.append("custom-residual method math / CPU schedules")
+    passed.extend(_check_chunk_readouts(declaration, facts))
     if declaration.overlay_operators:
         _check_custom_projection_operators(declaration, facts, device_equivalence=device_equivalence)
         passed.append("custom projection operator math / CPU schedules")
@@ -1160,18 +1166,132 @@ def check_contracts(workload: Workload, config: ModelConfig, *, device_equivalen
     return CheckResult(tuple(passed), tuple(skipped))
 
 
+def _check_prefix(
+    name: str,
+    update: ChunkUpdate,
+    carry: torch.Tensor,
+    columns: tuple[torch.Tensor, ...],
+    invariants: tuple[torch.Tensor, ...],
+) -> None:
+    """Keep a live prefix fixed while replacing the rest of the chunk with padding."""
+    _, full = update.step(carry.clone(), *columns, *invariants)
+    for count in range(1, update.chunk):
+        padded = tuple(torch.cat((column[:count], torch.zeros_like(column[count:]))) for column in columns)
+        _, partial_chunk = update.step(carry.clone(), *padded, *invariants)
+        _check_close(
+            partial_chunk[:count],
+            full[:count],
+            f"[prefix causality] {name}: future rows changed earlier readouts (prefix length {count})",
+            columns[0].dtype,
+        )
+
+
+def _check_chunk_readouts(declaration: TensorDeclaration, facts: BackendCompileFacts) -> list[str]:
+    """Probe exact overlay and stateful residual readouts on a complete CPU chunk."""
+    dtype = facts.probe.tensor_dtype.torch
+    checked: list[str] = []
+    for rewrite in declaration.sites.rewrites:
+        memory = rewrite.memory
+        if memory is None or memory.chunk < 2:
+            continue
+        states = (memory.carry, *memory.invariants(rewrite))
+        roots = {s.resource: _initial_root(declaration, s.resource, facts.initialization_seed) for s in states}
+        carry, *invariants = (s.view.read(roots[s.resource][s.view.field]) for s in states)
+        columns = tuple(_random((memory.chunk, facts.probe.hidden_size), seed).to(dtype) for seed in (71, 72))
+        for place in rewrite.places:
+            _check_prefix(rewrite.name, memory.update(rewrite, place), carry, columns, tuple(invariants))
+        checked.append(f"prefix causality / {rewrite.name}")
+
+    overlay = declaration.overlay_math
+    if (
+        overlay is None
+        or not overlay.visibility.in_forward
+        or not isinstance(update := overlay.chunk, ChunkUpdate)
+        or update.chunk < 2
+    ):
+        return checked
+    roots = {
+        r: _initial_root(declaration, r, facts.initialization_seed)
+        for r in (overlay.resource, *(resource for resource, _ in overlay.invariants.values()))
+    }
+    for index, target in enumerate(overlay.projections):
+        offset = index * len(overlay.buffers)
+        fields = dict(
+            zip(overlay.buffers, roots[overlay.resource][offset : offset + len(overlay.buffers)], strict=True)
+        )
+        widths = {"input": target.input_size, "target": target.target_size, "embedding": facts.probe.hidden_size}
+        carry, *operands = (overlay.arguments[name] for name in update.arguments)
+        columns = tuple(_random((update.chunk, widths[name]), 71 + i).to(dtype) for i, name in enumerate(operands))
+        shared = {
+            name: views[index].read(roots[resource][views[index].field])
+            for name, (resource, views) in overlay.invariants.items()
+        }
+        invariants = tuple(
+            _random((target.output_size, target.input_size), 80).to(dtype)
+            if overlay.arguments[name] == "weight"
+            else shared[overlay.arguments[name]]
+            for name in update.invariants
+        )
+        _check_prefix(str(overlay.task), update, fields[carry], columns, invariants)
+    return [*checked, f"prefix causality / {overlay.task}"]
+
+
+def _check_close(actual: torch.Tensor, expected: torch.Tensor, message: str, dtype: torch.dtype) -> None:
+    tolerance = 2e-2 if dtype in (torch.bfloat16, torch.float16) else 1e-4
+    try:
+        torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+    except AssertionError as error:
+        raise ContractError((f"{message}: {error}",)) from error
+
+
+def _distinct_slots(weight: torch.Tensor) -> torch.Tensor:
+    if weight.is_floating_point():
+        # Keep the sign and avoid overflow even near the dtype's finite limits.
+        half = weight * 0.5
+        other = torch.where(weight == 0, 0.25, torch.where(half == 0, weight * 2, half))
+        return torch.stack((weight, other))
+    # Integer addition wraps to the dtype minimum at its maximum.
+    other = ~weight if weight.dtype == torch.bool else weight + 1
+    return torch.stack((weight, other))
+
+
+def _check_request_projection(
+    name: str,
+    fn: Callable[..., torch.Tensor],
+    hidden: torch.Tensor,
+    weights: tuple[torch.Tensor, ...],
+    key_fields: tuple[RequestKeyField, ...],
+) -> None:
+    # Each request owns a different slot. A repeated gather fills the unused row of its block.
+    slots = {RequestStateKey.project(identity, key_fields): index for index, identity in enumerate(_IDS[:2])}
+    indices = torch.tensor(tuple(slots.values()))[:, None].expand(-1, len(weights))
+    pools = tuple(_distinct_slots(w) for w in weights)
+    (actual,) = projection_read(
+        hidden[:3],
+        indices,
+        torch.tensor([[0, 1], [2, 2]]),
+        torch.tensor([0, 1, 2, -1]),
+        *pools,
+        operator=ParameterOverlayOperator.CUSTOM,
+        custom_operator=fn,
+    )
+    first = fn(hidden[:2], *(pool[0] for pool in pools))
+    second = fn(hidden[2:3], *(pool[1] for pool in pools))
+    expected = torch.cat((first, second, torch.zeros_like(second)))
+    _check_close(actual, expected, f"[distinct state keys / padding] {name}", hidden.dtype)
+
+
 def _check_custom_projection_operators(
     declaration: TensorDeclaration,
     facts: BackendCompileFacts,
     *,
     device_equivalence: bool = False,
 ) -> None:
-    """Verify row-permutation invariance on CPU and (when requested) CPU/CUDA numerical equivalence."""
-    from pllm.contracts.parameter_overlay import ParameterOverlayOperator
-
+    """Check permutation, row locality and request-block padding, optionally replaying on CUDA."""
     layouts = {layout.resource: layout.layout for layout in declaration.layouts.layouts}
     target_shapes = {target.target: target for target in facts.probe.targets}
-    checked: set[tuple[str, int, int, tuple[tuple[tuple[int, ...], torch.dtype], ...]]] = set()
+    states = {state.resource: state for state in declaration.graph.states}
+    checked: set[tuple[str, str, int, int, tuple[tuple[tuple[int, ...], torch.dtype], ...]]] = set()
     dtype = facts.probe.tensor_dtype.torch
     for binding in declaration.effects.overlay_bindings:
         if binding.operator is not ParameterOverlayOperator.CUSTOM:
@@ -1180,28 +1300,30 @@ def _check_custom_projection_operators(
         shape = target_shapes[binding.target]
         layout = layouts[binding.resource]
         weight_specs = tuple((view.shape, layout.fields[view.field].dtype.torch) for view in binding.fields)
-        key = (binding.operator_id, shape.input_size, shape.output_size, weight_specs)
+        key = (binding.resource, binding.operator_id, shape.input_size, shape.output_size, weight_specs)
         if key in checked:
             continue
         checked.add(key)
         gen = torch.Generator().manual_seed(facts.initialization_seed + len(checked))
         hidden = torch.randn((5, shape.input_size), generator=gen, dtype=dtype) * 0.25
-        weights = tuple(
-            torch.randn(w_shape, generator=gen, dtype=w_dtype) * 0.1
-            if w_dtype.is_floating_point
-            else torch.zeros(w_shape, dtype=w_dtype)
-            for w_shape, w_dtype in weight_specs
-        )
+        root = _initial_root(declaration, binding.resource, facts.initialization_seed)
+        weights = tuple(view.read(root[view.field]) for view in binding.fields)
         out = fn(hidden, *weights)
         perm = torch.tensor([3, 0, 4, 1, 2])
         out_perm = fn(hidden[perm], *weights)
-        tol = (2e-2, 2e-2) if dtype in (torch.bfloat16, torch.float16) else (1e-4, 1e-4)
-        torch.testing.assert_close(out_perm, out[perm], rtol=tol[0], atol=tol[1])
+        name = f"custom projection {binding.target}"
+        _check_close(out_perm, out[perm], f"[row permutation] {name}", dtype)
+        single = torch.cat(tuple(fn(hidden[i : i + 1], *weights) for i in range(len(hidden))))
+        for batch, expected in ((out, single), (fn(hidden[:2], *weights), single[:2])):
+            _check_close(batch, expected, f"[row locality] {name} mixes token rows", dtype)
+        state = states[StateResource(binding.resource)]
+        if state.scope is StateScope.REQUEST:
+            _check_request_projection(name, fn, hidden, weights, state.key_fields)
         if device_equivalence:
             gpu_hidden = hidden.cuda()
             gpu_weights = tuple(w.cuda() for w in weights)
             gpu_out = fn(gpu_hidden, *gpu_weights).cpu()
-            torch.testing.assert_close(gpu_out, out, rtol=tol[0], atol=tol[1])
+            _check_close(gpu_out, out, f"[device equivalence] {name}", dtype)
 
 
 def _check_adaptive(

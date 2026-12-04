@@ -1,5 +1,9 @@
 """PTTS evidence 9/10/12: copy-on-write versions, exact pins, atomic failure and reclamation."""
 
+from contextlib import nullcontext
+from dataclasses import replace
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 import torch
@@ -17,6 +21,44 @@ def _admit(arena, count: int = 2):
         arena.write_field(write, index, F0).fill_(index + 1)
     receipt = arena.publish(write)
     return receipt.after_refs
+
+
+def test_writable_roots_requires_every_field_to_be_private() -> None:
+    arena = page_arena()
+    refs = _admit(arena, 1)
+    pin = arena.pin_exact(refs)
+    before = arena.snapshot(pin, refs[0])
+    partial = arena.prepare_transition(refs, fields=((F0,),))
+    with pytest.raises(ValueError, match="use write_field for partial-field writes"):
+        arena.writable_roots(partial)
+    arena.abort(partial)
+
+    full = arena.prepare_transition(refs)
+    (fields,) = arena.writable_roots(full)
+    for field in fields:
+        field.fill_(7)
+    latest = arena.pin_exact(arena.publish(full).after_refs)
+    for field in arena.snapshot(latest, latest.refs[0]):
+        torch.testing.assert_close(field, torch.full_like(field, 7))
+    for field, expected in zip(arena.snapshot(pin, refs[0]), before, strict=True):
+        torch.testing.assert_close(field, expected)
+    for held in (latest, pin):
+        arena.wait_release(arena.release_pin(held))
+
+
+def test_snapshot_waits_for_the_pin_stream_before_cloning_host_views(monkeypatch: pytest.MonkeyPatch) -> None:
+    arena = page_arena()
+    refs = _admit(arena, 1)
+    pin = arena.pin_exact(refs)
+    value = arena.borrow_field(pin, refs[0], F0)
+    # Make the simulated writer's result visible to the CPU only when the stream completes.
+    stream = Mock(cuda_stream=0)
+    stream.synchronize.side_effect = lambda: value.fill_(9)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    copied = arena.snapshot(replace(pin, stream=stream), refs[0])
+    stream.synchronize.assert_called_once_with()
+    torch.testing.assert_close(copied[0], torch.full_like(value, 9))
+    arena.wait_release(arena.release_pin(pin))
 
 
 def test_copy_on_write_transition_keeps_the_pinned_version_unchanged() -> None:

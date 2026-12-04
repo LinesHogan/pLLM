@@ -614,3 +614,74 @@ def test_host_batch_rejects_reduction_at_declaration(field) -> None:
         ValueError, match="host-batch training returns one scalar and owns its reduction; remove reduction="
     ):
         HostTrainer().build(facts)
+
+
+def test_custom_projection_requires_independent_rows(model_config):
+    def coupled(h, weight):
+        return (h - h.mean(0) if len(h) > 2 else h) + weight
+
+    class CoupledProjection(pllm.Workload):
+        scale = pllm.InstanceState({"w": pllm.Field(())})
+        adapter = pllm.model.Adapter("scale", (pllm.model.Projection("q_proj", 0),), factors=("w",), operator=coupled)
+
+    with pytest.raises(testing.ContractError, match=r"row locality.*q_proj"):
+        testing.check(CoupledProjection(), model_config)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
+def test_request_projection_checks_distinct_slots_and_padding(model_config, dtype):
+    def local(h, weight):
+        return h * weight.sqrt() if weight.is_floating_point() else h + weight
+
+    def initialize(fields, generator):
+        fields["w_0"].fill_(4 if dtype.is_floating_point else 0)
+
+    class RequestProjection(pllm.Workload):
+        scale = pllm.RequestState({"w": pllm.Field((), dtype)}, key_fields=("route",), init=pllm.Computed(initialize))
+        adapter = pllm.model.Adapter("scale", (pllm.model.Projection("q_proj", 0),), factors=("w",), operator=local)
+
+    from pllm.execution.parameter_projection import projection_read
+
+    def misrouted(hidden, slots, *args, **kwargs):
+        return projection_read(hidden, slots.flip((0,)), *args, **kwargs)
+
+    workload = RequestProjection()
+    assert "custom projection operator math / CPU schedules" in testing.check(workload, model_config).passed
+    with (
+        patch("pllm.testing_contracts.projection_read", misrouted),
+        pytest.raises(testing.ContractError, match="distinct state keys / padding"),
+    ):
+        testing.check(workload, model_config)
+
+
+def test_request_projection_with_binary_integer_selector(model_config):
+    def select(h, w):
+        return torch.stack((h, -h)).index_select(0, w.reshape(1)).squeeze(0)
+
+    class BinaryProjection(pllm.Workload):
+        selector = pllm.RequestState({"w": pllm.Field((), torch.int64)}, key_fields=("route",))
+        adapter = pllm.model.Adapter("selector", (pllm.model.Projection("q_proj", 0),), factors=("w",), operator=select)
+
+    assert "custom projection operator math / CPU schedules" in testing.check(BinaryProjection(), model_config).passed
+
+
+def test_immediate_chunk_readouts_require_prefix_causality(model_config):
+    class NoncausalOverlay(pllm.Workload):
+        fast = pllm.RequestState({"w": pllm.Field(lambda inputs, outputs: (outputs, inputs))})
+
+        @pllm.train_in_forward(
+            state="fast", weight="w", targets=(pllm.model.Projection("q_proj", 0),), visibility="exact", chunk=3
+        )
+        def update(self, w=pllm.parameter("fast", "w"), x=pllm.operand("input")):
+            return w, x.sum().expand_as(x)
+
+    class NoncausalResidual(pllm.Workload):
+        fast = pllm.RequestState({"w": (8,)})
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="fast", chunk=4)
+        def mix(self, x, y, w=pllm.parameter("fast", "w")):
+            return torch.cat((x[:1], x[2:3], x[2:])), w + y.sum(0)
+
+    for workload in (NoncausalOverlay(), NoncausalResidual()):
+        with pytest.raises(testing.ContractError, match=r"prefix causality.*future rows"):
+            testing.check(workload, model_config)
