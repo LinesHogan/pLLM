@@ -4,15 +4,15 @@
 
 Ongoing bilingual engineering and debugging notes from building and operating LLM inference systems—written assuming zero familiarity with framework-internal names. Every standalone note follows the same arc: **establish the system big picture and underlying runtime mental model first, show the minimal broken code and its symptom, trace the root cause visually, and distill reusable test probes.**
 
-## 四篇笔记在推理引擎中的层次落点 / Where Each Note Sits in the Stack
+## 五篇笔记在推理引擎中的层次落点 / Where Each Note Sits in the Stack
 
 **中文视图**
 
-![四篇一线排障笔记在推理引擎中的层次落点](../assets/personal-roadmap-zh.svg)
+![五篇一线排障笔记在推理引擎中的层次落点](../assets/personal-roadmap-zh.svg)
 
 **English View**
 
-![Where the Four Debugging Notes Sit Inside an Inference Engine](../assets/personal-roadmap-en.svg)
+![Where the Five Debugging Notes Sit Inside an Inference Engine](../assets/personal-roadmap-en.svg)
 
 ---
 
@@ -30,6 +30,9 @@ Ongoing bilingual engineering and debugging notes from building and operating LL
 4. **[`[多版本状态与连续批处理]` 《连续批处理下的状态生命周期排障：准入快照时机、抢占重算边界与导出维度对齐》](04-mvcc-pins-preemption-and-batch-dedup.md)**  
    *先画出有状态连续批处理引擎一步的四阶段流水线全景，再逐一还原单步测试全绿、并发调度下才暴露的四个边界故障：进场快照早于随批导入锁住旧版本、在线换层后发生 KV 抢占重算篡改历史上下文、融合 `AdamW` 扁平页继承首字段 `int64` 把 `0.5` 截断为零、以及预填充多词展开与按请求去重混用引发形状崩溃。*
 
+5. **[`[编译图与张量并行]` 《给 `All-Reduce` 做一次 Voight-Kampff 测试：三次骗过 `torch.fx` 验证器的错误放行》](05-fx-verifier-and-allreduce-bugs.md)**  
+   *行并行层做完局部矩阵乘后，单卡与分片张量形状同为 `[B, O]`，单靠 `FakeTensor` 形状对比拦不住 `All-Reduce(SUM)` 合并算错。从 `2 + 3 = 5` 的直觉与 16 行可运行 `make_fx` 验证器出发，拆解 `node.all_input_nodes` 去重放行 `z * z`、算子包名字符串匹配漏掉 `floor` 取整除法、以及零工厂出口特例被 `.view(-1).fill_(1.0)` 绕过的根因与修复代码，并给出纯 CPU 双分片差分自检写法。*
+
 ## English Notes (`blog/personal/en/`)
 
 1. **[`[Compiler & Custom Ops]` Why Custom Op Writes Disappear Under `torch.compile`: Debugging PyTorch AOT Functionalization](en/01-aot-functionalization-and-custom-ops.md)**  
@@ -43,3 +46,6 @@ Ongoing bilingual engineering and debugging notes from building and operating LL
 
 4. **[`[MVCC & Continuous Batching]` Debugging State Lifecycles Under Continuous Batching: Admission Pins, Preemption Boundaries, and Export Dimensions](en/04-mvcc-pins-preemption-and-batch-dedup.md)**  
    *Maps one step inside a stateful continuous-batching engine across four stages, then walks through four cross-step bugs: early admission snapshots, KV preemption recomputing old tokens with new weights, `int64`-led `AdamW` pages truncating floats to `0`, and ragged prefill export crashes.*
+
+5. **[`[FX Graphs & Tensor Parallelism]` A Voight-Kampff Test for `All-Reduce`: Three Expressions That Fooled a `torch.fx` Verifier](en/05-fx-verifier-and-allreduce-bugs.md)**  
+   *After local `RowParallelLinear` matmul, 1-GPU and sharded tensors share identical `[B, O]` shapes so shape checks miss broken `All-Reduce(SUM)` merges. Builds a 16-line CPU `make_fx` verifier step by step, then dissects three false approvals (`node.all_input_nodes` deduplicating `z * z`, string-prefix matching on `"div"` admitting floor division, and a `zeros_like` carve-out bypassed by `out.view(-1).fill_(1.0)`) plus a pure-CPU two-shard differential test.*
