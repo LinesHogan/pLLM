@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 370" width="100%" role="img" aria-label="Measured VRAM bars (565x less) and max error curve vs FP64 (6490x finer)">
+  <defs>
+    <style>
+      .big { font: 700 15px "JetBrains Mono", "SF Mono", Menlo, monospace; }
+      .med { font: 700 11.5px "JetBrains Mono", "SF Mono", Menlo, monospace; }
+      .sm  { font: 600 10.5px "JetBrains Mono", "SF Mono", Menlo, monospace; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="920" height="370" rx="10" fill="#0f172a"/>
+  <rect x="18" y="18" width="428" height="334" rx="8" fill="#162033" stroke="#263449" stroke-width="1.4"/>
+  <line x1="72.0" y1="300.0" x2="424.0" y2="300.0" stroke="#263449" stroke-width="1"/>
+  <text x="64.0" y="303.5" text-anchor="end" class="sm" fill="#94a3b8">0.01</text>
+  <line x1="72.0" y1="248.4" x2="424.0" y2="248.4" stroke="#263449" stroke-width="1"/>
+  <text x="64.0" y="251.9" text-anchor="end" class="sm" fill="#94a3b8">0.1</text>
+  <line x1="72.0" y1="196.8" x2="424.0" y2="196.8" stroke="#263449" stroke-width="1"/>
+  <text x="64.0" y="200.3" text-anchor="end" class="sm" fill="#94a3b8">1</text>
+  <line x1="72.0" y1="145.2" x2="424.0" y2="145.2" stroke="#263449" stroke-width="1"/>
+  <text x="64.0" y="148.7" text-anchor="end" class="sm" fill="#94a3b8">10</text>
+  <line x1="72.0" y1="93.6" x2="424.0" y2="93.6" stroke="#263449" stroke-width="1"/>
+  <text x="64.0" y="97.1" text-anchor="end" class="sm" fill="#94a3b8">100</text>
+  <line x1="72.0" y1="42.0" x2="424.0" y2="42.0" stroke="#263449" stroke-width="1"/>
+  <text x="64.0" y="45.5" text-anchor="end" class="sm" fill="#94a3b8">1000</text>
+  <text x="34" y="34" class="sm" fill="#94a3b8">MiB (H=4096)</text>
+  <rect x="94.0" y="165.7" width="28" height="134.3" rx="2" fill="#f87171" opacity="0.85"/>
+  <text x="108.0" y="160.7" text-anchor="middle" class="sm" fill="#fca5a5">4M</text>
+  <rect x="126.0" y="282.3" width="28" height="17.7" rx="2" fill="#4ade80" opacity="0.9"/>
+  <text x="140.0" y="277.3" text-anchor="middle" class="sm" fill="#86efac">0.02M</text>
+  <text x="124.0" y="318.0" text-anchor="middle" class="med" fill="#f8fafc">G=8</text>
+  <rect x="180.0" y="134.7" width="28" height="165.3" rx="2" fill="#f87171" opacity="0.85"/>
+  <text x="194.0" y="129.7" text-anchor="middle" class="sm" fill="#fca5a5">16M</text>
+  <rect x="212.0" y="267.3" width="28" height="32.7" rx="2" fill="#4ade80" opacity="0.9"/>
+  <text x="226.0" y="262.3" text-anchor="middle" class="sm" fill="#86efac">0.04M</text>
+  <text x="210.0" y="318.0" text-anchor="middle" class="med" fill="#f8fafc">G=16</text>
+  <rect x="266.0" y="103.6" width="28" height="196.4" rx="2" fill="#f87171" opacity="0.85"/>
+  <text x="280.0" y="98.6" text-anchor="middle" class="sm" fill="#fca5a5">64M</text>
+  <rect x="298.0" y="243.4" width="28" height="56.6" rx="2" fill="#4ade80" opacity="0.9"/>
+  <text x="312.0" y="238.4" text-anchor="middle" class="sm" fill="#86efac">0.12M</text>
+  <text x="296.0" y="318.0" text-anchor="middle" class="med" fill="#f8fafc">G=32</text>
+  <rect x="352.0" y="72.5" width="28" height="227.5" rx="2" fill="#f87171" opacity="0.85"/>
+  <text x="366.0" y="67.5" text-anchor="middle" class="sm" fill="#fca5a5">256M</text>
+  <rect x="384.0" y="214.5" width="28" height="85.5" rx="2" fill="#4ade80" opacity="0.9"/>
+  <text x="398.0" y="209.5" text-anchor="middle" class="sm" fill="#86efac">0.45M</text>
+  <text x="382.0" y="318.0" text-anchor="middle" class="med" fill="#f8fafc">G=64</text>
+  <rect x="84" y="328" width="12" height="10" rx="2" fill="#f87171"/>
+  <text x="102" y="337" class="sm" fill="#fca5a5">Dense (H×N)</text>
+  <rect x="226" y="328" width="12" height="10" rx="2" fill="#4ade80"/>
+  <text x="244" y="337" class="sm" fill="#86efac">rFFT 1D (565× less)</text>
+  <rect x="462" y="18" width="440" height="334" rx="8" fill="#162033" stroke="#263449" stroke-width="1.4"/>
+  <text x="478" y="34" class="sm" fill="#94a3b8">Max |err| vs FP64 (G=32)</text>
+  <line x1="526.0" y1="300.0" x2="882.0" y2="300.0" stroke="#263449" stroke-width="1"/>
+  <text x="518.0" y="303.5" text-anchor="end" class="sm" fill="#94a3b8">10⁻⁶</text>
+  <line x1="526.0" y1="257.0" x2="882.0" y2="257.0" stroke="#263449" stroke-width="1"/>
+  <text x="518.0" y="260.5" text-anchor="end" class="sm" fill="#94a3b8">10⁻⁵</text>
+  <line x1="526.0" y1="214.0" x2="882.0" y2="214.0" stroke="#263449" stroke-width="1"/>
+  <text x="518.0" y="217.5" text-anchor="end" class="sm" fill="#94a3b8">10⁻⁴</text>
+  <line x1="526.0" y1="171.0" x2="882.0" y2="171.0" stroke="#263449" stroke-width="1"/>
+  <text x="518.0" y="174.5" text-anchor="end" class="sm" fill="#94a3b8">10⁻³</text>
+  <line x1="526.0" y1="128.0" x2="882.0" y2="128.0" stroke="#263449" stroke-width="1"/>
+  <text x="518.0" y="131.5" text-anchor="end" class="sm" fill="#94a3b8">10⁻²</text>
+  <line x1="526.0" y1="85.0" x2="882.0" y2="85.0" stroke="#263449" stroke-width="1"/>
+  <text x="518.0" y="88.5" text-anchor="end" class="sm" fill="#94a3b8">10⁻¹</text>
+  <line x1="526.0" y1="42.0" x2="882.0" y2="42.0" stroke="#263449" stroke-width="1"/>
+  <text x="518.0" y="45.5" text-anchor="end" class="sm" fill="#94a3b8">10⁰</text>
+  <text x="526.0" y="318.0" text-anchor="middle" class="sm" fill="#f8fafc">0</text>
+  <line x1="615.0" y1="42.0" x2="615.0" y2="300.0" stroke="#263449" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="615.0" y="318.0" text-anchor="middle" class="sm" fill="#f8fafc">2048</text>
+  <line x1="704.0" y1="42.0" x2="704.0" y2="300.0" stroke="#facc15" stroke-width="1.2" stroke-dasharray="4,3" opacity="0.75"/>
+  <text x="704.0" y="318.0" text-anchor="middle" class="sm" fill="#f8fafc">N=4096</text>
+  <line x1="793.0" y1="42.0" x2="793.0" y2="300.0" stroke="#263449" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="793.0" y="318.0" text-anchor="middle" class="sm" fill="#f8fafc">6144</text>
+  <line x1="882.0" y1="42.0" x2="882.0" y2="300.0" stroke="#263449" stroke-width="1" stroke-dasharray="3,3"/>
+  <text x="882.0" y="318.0" text-anchor="middle" class="sm" fill="#f8fafc">8192</text>
+  <polyline points="548.2,126.4 592.8,108.9 637.2,101.7 681.8,95.4 726.2,95.1 770.8,87.6 815.2,84.7 859.8,82.7" fill="none" stroke="#f87171" stroke-width="2.6"/>
+  <polyline points="548.2,246.6 592.8,243.9 637.2,242.5 681.8,245.9 726.2,245.9 770.8,242.5 815.2,243.9 859.8,246.6" fill="none" stroke="#4ade80" stroke-width="2.6"/>
+  <circle cx="548.2" cy="126.4" r="4" fill="#f87171" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="592.8" cy="108.9" r="4" fill="#f87171" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="637.2" cy="101.7" r="4" fill="#f87171" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="681.8" cy="95.4" r="4" fill="#f87171" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="726.2" cy="95.1" r="4" fill="#f87171" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="770.8" cy="87.6" r="4" fill="#f87171" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="815.2" cy="84.7" r="4" fill="#f87171" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="859.8" cy="82.7" r="4" fill="#f87171" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="548.2" cy="246.6" r="4" fill="#4ade80" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="592.8" cy="243.9" r="4" fill="#4ade80" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="637.2" cy="242.5" r="4" fill="#4ade80" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="681.8" cy="245.9" r="4" fill="#4ade80" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="726.2" cy="245.9" r="4" fill="#4ade80" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="770.8" cy="242.5" r="4" fill="#4ade80" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="815.2" cy="243.9" r="4" fill="#4ade80" stroke="#0f172a" stroke-width="1.2"/>
+  <circle cx="859.8" cy="246.6" r="4" fill="#4ade80" stroke="#0f172a" stroke-width="1.2"/>
+  <text x="853.8" y="72.7" text-anchor="end" class="sm" fill="#fca5a5">1.13×10⁻¹</text>
+  <text x="853.8" y="236.6" text-anchor="end" class="sm" fill="#86efac">1.75×10⁻⁵</text>
+  <line x1="841.8" y1="92.7" x2="841.8" y2="230.6" stroke="#38bdf8" stroke-width="1.8" stroke-dasharray="3,2"/>
+  <text x="833.8" y="164.6" text-anchor="end" class="big" fill="#38bdf8">6,490×</text>
+  <line x1="530" y1="333" x2="552" y2="333" stroke="#f87171" stroke-width="2.6"/>
+  <text x="558" y="337" class="sm" fill="#fca5a5">Dense FP32</text>
+  <line x1="666" y1="333" x2="688" y2="333" stroke="#4ade80" stroke-width="2.6"/>
+  <text x="694" y="337" class="sm" fill="#86efac">rFFT FP32 (symmetric)</text>
+</svg>

@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 340" width="100%" role="img" aria-label="256 MiB dense matrix vs 0.453 MiB rFFT 1D buffers (565x area ratio)">
+  <defs>
+    <style>
+      .big { font: 700 20px "JetBrains Mono", "SF Mono", Menlo, monospace; }
+      .med { font: 700 13px "JetBrains Mono", "SF Mono", Menlo, monospace; }
+      .sm { font: 600 11px "JetBrains Mono", "SF Mono", Menlo, monospace; }
+    </style>
+    <pattern id="g-red" width="16" height="16" patternUnits="userSpaceOnUse">
+      <rect width="16" height="16" fill="#2a1215"/>
+      <path d="M 16 0 L 0 0 0 16" fill="none" stroke="#7f1d1d" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect x="0" y="0" width="920" height="340" rx="10" fill="#0f172a"/>
+  <!-- Left: 256 MiB Dense Matrix (340 x 260 px) -->
+  <rect x="44" y="40" width="340" height="260" rx="4" fill="url(#g-red)" stroke="#f87171" stroke-width="2.2"/>
+  <text x="214" y="158" text-anchor="middle" class="big" fill="#fca5a5">256.0 MiB</text>
+  <text x="214" y="186" text-anchor="middle" class="med" fill="#f87171">4096 × 16384 · FP32</text>
+  <!-- True-to-scale 0.453 MiB dot (16 x 10 px) in the middle! -->
+  <text x="454" y="156" text-anchor="middle" class="big" fill="#94a3b8">→</text>
+  <text x="454" y="182" text-anchor="middle" class="med" fill="#4ade80">565×</text>
+  <!-- Actual area-to-scale box + zoom lines -->
+  <rect x="524" y="165" width="16" height="10" rx="1.5" fill="#4ade80" stroke="#f8fafc" stroke-width="1"/>
+  <line x1="540" y1="165" x2="606" y2="62" stroke="#4ade80" stroke-width="1.2" stroke-dasharray="4,3"/>
+  <line x1="540" y1="175" x2="606" y2="278" stroke="#4ade80" stroke-width="1.2" stroke-dasharray="4,3"/>
+  <!-- Zoomed 1D vectors (ZERO 2D matrix!) -->
+  <rect x="606" y="62" width="272" height="216" rx="8" fill="#162033" stroke="#4ade80" stroke-width="1.8"/>
+  <rect x="626" y="88" width="232" height="24" rx="4" fill="#1e3a5f" stroke="#38bdf8" stroke-width="1.2"/>
+  <text x="636" y="104" class="sm" fill="#38bdf8">[2N]</text>
+  <text x="848" y="104" text-anchor="end" class="sm" fill="#e2e8f0">0.125 MiB</text>
+  <rect x="626" y="124" width="232" height="24" rx="4" fill="#2e1a47" stroke="#c084fc" stroke-width="1.2"/>
+  <text x="636" y="140" class="sm" fill="#c084fc">rfft [N+1]</text>
+  <text x="848" y="140" text-anchor="end" class="sm" fill="#e2e8f0">0.125 MiB</text>
+  <rect x="626" y="160" width="232" height="24" rx="4" fill="#3b260b" stroke="#fb923c" stroke-width="1.2"/>
+  <text x="636" y="176" class="sm" fill="#fb923c">phase [N+1]</text>
+  <text x="848" y="176" text-anchor="end" class="sm" fill="#e2e8f0">0.188 MiB</text>
+  <rect x="626" y="196" width="232" height="24" rx="4" fill="#0d3324" stroke="#4ade80" stroke-width="1.2"/>
+  <text x="636" y="212" class="sm" fill="#4ade80">fold [H]</text>
+  <text x="848" y="212" text-anchor="end" class="sm" fill="#e2e8f0">0.016 MiB</text>
+  <text x="742" y="254" text-anchor="middle" class="big" fill="#4ade80">0.453 MiB</text>
+</svg>

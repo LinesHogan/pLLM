@@ -1,8 +1,8 @@
 # 技术随笔与机制拆解 / Engineering Essays & Deep Dives
 
-十二篇面向推理系统社区的平权独立文章（中英双语），不设上下级阅读门槛，也不预设读者了解本仓库。其中四篇聚焦行业趋势、系统复盘、状态层抽象与算法—系统协同设计，八篇为单点技术深潜——从反常现象出发，用示意图还原问题建模、算法推导与通用排障思路（另有五篇一线工程与排障手记整理在 [blog/personal/](personal/README.md)）。
+十四篇面向推理系统社区的平权独立文章（中英双语），不设上下级阅读门槛，也不预设读者了解本仓库。其中四篇聚焦行业趋势、系统复盘、状态层抽象与算法—系统协同设计，十篇为单点技术深潜——从反常现象出发，用示意图还原问题建模、算法推导与通用排障思路（另有五篇一线工程与排障手记整理在 [blog/personal/](personal/README.md)）。
 
-Twelve peer-independent articles (in Chinese and English) written for the inference-systems community, assuming zero prior familiarity with this repository. Four pieces examine macro economics, engineering postmortems, unified state architecture, and algorithm-system co-design; eight are focused deep-dives reconstructing problem modeling, derivations, and reusable debugging habits with diagrams (plus five engineering and debugging notes in [blog/personal/](personal/README.md)).
+Fourteen peer-independent articles (in Chinese and English) written for the inference-systems community, assuming zero prior familiarity with this repository. Four pieces examine macro economics, engineering postmortems, unified state architecture, and algorithm-system co-design; ten are focused deep-dives reconstructing problem modeling, derivations, and reusable debugging habits with diagrams (plus five engineering and debugging notes in [blog/personal/](personal/README.md)).
 
 ## 推理引擎解剖路标 / System Anatomy Map
 
@@ -39,6 +39,10 @@ Twelve peer-independent articles (in Chinese and English) written for the infere
    *示范如何用 5 步最小混批探针与单请求 MSE 对账测清 `attn_metadata` 的真实语义；从 CSR 行偏移出发推导图内零同步 `searchsorted` 坐标还原、边界夹紧抽页与 `slot_mapping = -1` 读写控制，并划分与上游三整数路由的职责边界。*
 10. **[`[极客拆解 · 多租户核验]` 《`h - h.mean(dim=0)` 一行错都不报，却会让多租户推理串味：把连续批处理调度变成可测数据》](zh/10-schedule-as-data-verification.md)**  
    *用零字节 `meta` 追踪拦截隐式同步，将连续批处理压缩为静态整数三元组（Schedule-as-Data）；配合分块/抢占不变性、百万加盐蜕变测试与单行 `return None` 抢占注入，两秒内在笔记本 CPU 上抓出跨租户泄密。*
+13. **[`[极客拆解 · 染色与稀疏 IO]` 《把编译器的寄存器染色搬进 GPU 显存池：打穿 FX Graph、O(2N) → O(N+1) 与 Triton 原生稀疏 IO》](zh/13-register-coloring-and-sparse-io.md)**  
+    *用 `torch.fx` 在启动期看清字段存活区间与写范围后，GPU 状态池可退化为编译器寄存器图着色（4B In-Place TTT 状态池从 `5.65 GiB` 减半至 `2.86 GiB`，同预算可并发 `bs=8 @ 234.38 tok/s`），稀疏大表则自动落进冻结 CUDA Graph 内的两级 Triton 稀疏池。*
+14. **[`[极客拆解 · 频域与精度]` 《天哪，显存里根本没有矩阵！——用 10 行 `rfft` 重写视频码流预处理，省显存还更准》](zh/14-no-matrix-in-the-vram-rfft.md)**  
+    *显式物化 `(H, N)` 余弦矩阵不仅多占数百 MiB 显存，还会把 FP32 尾数耗在记录整圈数上；从单位圆视角拆解 `2N` 镜像 `rfft`、半步相移与高频折返，删掉二维矩阵后显存压缩 `565×`，精度反而提升 `2,000×–6,490×`。*
 
 ### 工程与排障笔记 (`blog/personal/`)
 - **[工程与排障笔记目录](personal/README.md)**
@@ -67,6 +71,8 @@ Twelve peer-independent articles (in Chinese and English) written for the infere
 8. **[`[Deep Dive · Attention Layouts]` Why Reading 98% Less History Ran 5x Slower—and Broke on DeepSeek: Rethinking Custom Attention from Memory Layouts](en/08-attention-from-gqa-to-mla.md)**
 9. **[`[Deep Dive · Unpacking Jagged Batches]` Reconstructing Token Coordinates in Flattened Batches: Probing vLLM's `attn_metadata` and Sync-Free On-GPU Parsing](en/09-anatomy-of-attn-metadata.md)**
 10. **[`[Deep Dive · Multi-Tenant Verification]` `h - h.mean(dim=0)` Throws Zero Errors While Leaking Prompts Across Tenants: Turning Batch Schedules into Testable Data](en/10-schedule-as-data-verification.md)**
+13. **[`[Deep Dive · Register Coloring & Sparse IO]` Bringing Compiler Register Coloring to GPU VRAM Pools: Opening Up FX Graphs, O(2N) → O(N+1), and Triton-Native Sparse IO](en/13-register-coloring-and-sparse-io.md)**
+14. **[`[Deep Dive · FFT & Precision]` Oh My God, There's No Matrix in the VRAM! Rewriting Video Byte-Stream Preprocessing in 10 Lines of `rfft`](en/14-no-matrix-in-the-vram-rfft.md)**
 
 ### Engineering & Debugging Notes (`blog/personal/en/`)
 - **[Engineering & Debugging Notes Index](personal/README.md)**
