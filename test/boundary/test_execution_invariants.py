@@ -278,7 +278,7 @@ def test_failed_recapture_requires_a_fresh_graph(monkeypatch, failure):
     step = StepCapture(TaskResourceFact("s", 0, 8), 1, graph=Mock(), key=(1,), resident_bytes=8)
     table = torch.zeros(1)
     refill = Mock(side_effect=RuntimeError("refill") if failure == "refill" else None)
-    with pytest.raises(AssertionError if failure == "budget" else RuntimeError):
+    with pytest.raises(ValueError if failure == "budget" else RuntimeError):
         step.run(Mock(), table, table, (2,), refill)
     assert step.graph is None and step.key == () and step.resident_bytes == 0
     pool = 0
