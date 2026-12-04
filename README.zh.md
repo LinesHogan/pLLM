@@ -1,6 +1,6 @@
 # pLLM: Programmable LLM（可编程大语言模型推理层）
 
-[![Release: v0.5.1](https://img.shields.io/badge/Release-v0.5.1-e62b2b.svg)](https://github.com/LinesHogan/pLLM/releases/tag/v0.5.1)
+[![Release: v0.6.0](https://img.shields.io/badge/Release-v0.6.0-e62b2b.svg)](https://github.com/LinesHogan/pLLM/releases/tag/v0.6.0)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![vLLM 0.27–0.34](https://img.shields.io/badge/vLLM-0.27--0.34-111111.svg)](doc/reference/support-matrix.md)
@@ -13,7 +13,7 @@
 
 所以我们做了 pLLM，核心目标就一句话：**别再为了试个新想法去改 vLLM 源码。** 在 pLLM 里，你只需要用几十行纯 Python（`pllm.Workload`）声明三件事：**读哪一层的内部状态、每个请求维护什么私有状态或优化器、以及在哪里干预前向或采样。**
 
-它的底层就像 vLLM 上的 eBPF：运行前先在 CPU 上花不到 2 秒做静态契约校验，确保多租户状态隔离和抢占安全；然后自动把你的逻辑内联编译进原版未修改的 vLLM CUDA graph 里，独立的在线训练任务还会自动放到旁路 stream 并行重叠。零行引擎修改即可兼容 vLLM `0.27–0.34` 的 15 个主流模型家族——哪怕在 128 并发下给每个请求单独挂一个 MLP 边解码边跑 `AdamW` 在线训练，依然能跑出原版 vLLM **96.3%** 以上的吞吐；128 并发激活引导保持原版 **98.3%** 吞吐（TPOT `22.02 ms` 对 `21.97 ms`）；跑 4B 模型的 Test-Time Training 更是直接解锁并发批处理，达到 **171.56 token/s**（官方 `bs=1` 实现的 **3.13 倍**）。
+它的底层就像 vLLM 上的 eBPF：运行前先在 CPU 上花不到 2 秒做静态契约校验，确保多租户状态隔离和抢占安全；然后自动把你的逻辑内联编译进原版未修改的 vLLM CUDA graph 里，独立的在线训练任务还会自动放到旁路 stream 并行重叠。零行引擎修改即可兼容 vLLM `0.27–0.34` 的 15 个主流模型家族——哪怕在 128 并发下给每个请求单独挂一个 MLP 边解码边跑 `AdamW` 在线训练，依然能跑出原版 vLLM **96.4%** 以上的吞吐；128 并发激活引导保持原版 **98.3%** 吞吐（TPOT `22.02 ms` 对 `21.97 ms`）；跑 4B 模型的 Test-Time Training 更是直接解锁并发批处理，默认 CoW 4 并发达 **185.11 token/s**（**3.38 倍**），开启单页原地覆写后 8 并发达 **234.38 token/s**（官方 `bs=1` 实现的 **4.28 倍**）。
 
 ![pLLM 架构总览](doc/assets/pllm-architecture-zh.svg)
 
@@ -130,7 +130,7 @@ with pllm.make_llm(esamp_cfg, workload=ESampLite()) as llm:
 **实测吞吐开销**：
 - **Qwen2.5-7B-Instruct 上的 ESamp**（单张 RTX 4090，8 条 prompt × 16 个样本，各生成 256 token）：仅开启每请求在线训练时，吞吐达原生 vLLM 的 **97.4%**；同时开启在线训练与采样引导时，达原生 vLLM 的 **96.3%**（详见 [实测记录](doc/reference/measurements.toml) 与 [教程 03](doc/tutorials/03_decode_training.ipynb)）。
 - **Qwen2.5-7B-Instruct 上的激活引导与隐藏状态异步导出到 CPU**（RTX 4090，第 14 层 `ActivationPatch` 加法引导 + `@pllm.export` 逐 token 异步传回宿主机并还原为 CPU 张量，0 丢行）：单请求流式生成时，同时开启激活引导与整层 **3584 维**全宽残差导出的纯 decode **TPOT 为 16.48 ms**，与原生 vLLM（**16.50 ms**，**60.6 token/s**，**100%**）持平；在 **128 并发序列**（8 × 16，全宽导出每步跨 PCIe 传输 896 KiB）下，纯特征导出（64 维 SAE / 全宽 3584 维）吞吐达原生的 **100% / 99.5%**（TPOT **21.90 / 22.06 ms** 对原生 **21.97 ms**），同时叠加激活引导与全宽导出仍达原生的 **98.0%**（**5,604** 对 **5,719 token/s**，TPOT **22.17 ms**，仅多 **0.20 ms**）。
-- **4B In-Place TTT 社区检查点**（[示例 08](doc/examples/08_inplace_ttt.ipynb)，vLLM 0.32.0，CUDA graph 开启，贪心生成 256 token）：仅用约 25 行数学公式声明更新规则，pLLM 自动编译出多请求分页隔离、FP32 残差增量、跨步攒块、CUDA graph 条件块更新与非边界步零拷贝流式读取——单请求、prompt 4096 / 16384 token 时达 **73.02 / 47.97 token/s**，官方硬编码 `bs=1` 的 Hugging Face 实现为 **54.79 / 34.89 token/s**；4 请求并发时 pLLM 合计达 **171.56 token/s**（官方单请求吞吐的 3.13 倍）。
+- **4B In-Place TTT 社区检查点**（[示例 08](doc/examples/08_inplace_ttt.ipynb)，vLLM 0.32.0，CUDA graph 开启，贪心生成 256 token）：仅用约 25 行数学公式声明更新规则，pLLM 自动编译出多请求分页隔离、FP32 残差增量、跨步攒块、CUDA graph 条件块更新与非边界步零拷贝流式读取——单请求、prompt 4096 / 16384 token 时达 **79.45 / 50.07 token/s**，官方硬编码 `bs=1` 的 Hugging Face 实现为 **54.79 / 34.89 token/s**；默认 CoW 4 请求并发达 **185.11 token/s**（**3.38 倍**），开启 `ExecutionOptions(allow_in_place_overwrite=True)` 后状态池显存减半、8 请求并发达 **234.38 token/s**（官方单请求吞吐的 **4.28 倍**）。
 
 ---
 
