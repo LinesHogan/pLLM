@@ -167,6 +167,8 @@ class VllmActivationPatch:
                         and binding.route_resource is not None
                         and binding.route_refresh is DecodeRefresh.STEP
                     ):
+                        # RouteSlotGather.gather sees prefills and decodes in packed_range. Requiring publication
+                        # there would reject prefills, so check only the decode identities here.
                         for identity in identities:
                             self._version(
                                 binding.route_resource,

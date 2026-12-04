@@ -75,6 +75,7 @@ def label_logprobs_backward(
         logits = head_logits(rows, weight, vocab_size, scale)
         upstream = grad[start : start + _BLOCK_ROWS].where(targets != ignore_index, 0)[:, None]
         delta = _wide(logits).softmax(-1).mul_(-upstream)
+        # ignore_index can also be >= vocab_size. Column 0 keeps scatter_add_ in bounds and receives zero upstream.
         delta.scatter_add_(-1, targets.masked_fill(targets == ignore_index, 0)[:, None], upstream)
         blocks.append((delta.to(logits.dtype) * scale) @ weight[:vocab_size])
     return torch.cat(blocks)

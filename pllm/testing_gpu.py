@@ -450,8 +450,10 @@ def check_on_gpu(workload: Workload, config: ModelConfig, *, neutral: Workload |
     payload = encode_workload(workload), None if neutral is None else encode_workload(neutral), config
     environment = {
         **os.environ,
+        # Preserve the parent's worktree import paths when the child starts a fresh interpreter.
         "PYTHONPATH": os.pathsep.join(sys.path),
         "VLLM_BATCH_INVARIANT": "1",
+        # vLLM 0.27.1 cannot reuse compiled graphs across batch-invariant modes.
         "VLLM_CACHE_ROOT": os.path.join(vllm_envs.VLLM_CACHE_ROOT, "batch-invariant"),
     }
     # Keep engine logs on stdout/stderr and pass the result over a dedicated inherited file.
@@ -479,6 +481,7 @@ def check_on_gpu(workload: Workload, config: ModelConfig, *, neutral: Workload |
 
 def _check_in_child() -> None:
     workload, neutral, config = pickle.load(sys.stdin.buffer)
+    # Keep the library alive so its kernel registrations survive throughout the child checks.
     _kernels = enable_batch_invariance()
     try:
         outcome = run_gpu_checks(

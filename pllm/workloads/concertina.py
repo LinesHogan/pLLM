@@ -181,6 +181,7 @@ def _concertina_gated_low_rank_cuda(
     depth = (a_gates.shape[0] - experts * rank) // num_gates
     if step_index.ndim != 0 or step_index.dtype != torch.int64:
         raise ValueError("Concertina step_index must be a scalar int64")
+    # Check bounds asynchronously on device so CUDA graph capture and steady decode avoid a host sync.
     torch.ops.aten._assert_async.msg(
         (step_index >= 0) & (step_index < depth), "Concertina step_index outside fold depth"
     )

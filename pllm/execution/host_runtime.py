@@ -50,6 +50,8 @@ def bind_host(
     )
     plan = compile_page_bundle_plan((graph, layouts), timeline, providers, 1, config.state_page_budget_bytes)
     (anchor,) = (AnchorId(item.ordinal) for item in timeline.anchors if item.symbol == "host.next")
+    # Standalone make_host bypasses vLLM generate() admission. Enforce max_input_rows in prepare_data
+    # before optimizer tasks allocate for the batch.
     maximum = config.max_input_rows
     if maximum is not None:
         prepare = math.math.prepare_data

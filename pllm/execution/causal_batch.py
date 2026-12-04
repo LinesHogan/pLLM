@@ -40,6 +40,8 @@ def _trace_label_workspace(
     return result
 
 
+# These opaque ops' meta kernels expose only their small outputs. Without this hook MemoryTrace misses
+# the [min(rows, 256), vocab] logits scratch.
 for _op in ("pllm::label_logprobs", "pllm::label_logprobs_backward"):
     torch.library.register_torch_dispatch(_op, MemoryTrace, _trace_label_workspace)  # pyright: ignore[reportUnknownMemberType]
 

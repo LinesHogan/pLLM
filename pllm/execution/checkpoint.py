@@ -37,6 +37,8 @@ def resolve_checkpoint_dir(model: str, revision: str | None = None, *, local_onl
             model,
             revision=revision,
             local_files_only=local_only,
+            # vLLM cached only weights and JSON configs, so an unfiltered offline lookup fails on README and extras.
+            # Online preparation downloads the full snapshot.
             allow_patterns=["*.safetensors", "*.json"] if local_only else None,
         )
     )

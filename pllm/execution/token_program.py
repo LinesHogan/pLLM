@@ -243,6 +243,7 @@ def _cell(owner: torch.fx.GraphModule, nodes: list[torch.fx.Node], over: Over, i
         # Module parameters are unpacked by split followed by tuple indexing.
         if node.target is not getitem:
             check_functional_aten(node.target, per_token=over == "token")
+    # make_fx lifts closed-over tensor constants into buffers on owner, which split cells need to resolve get_attr.
     module = torch.fx.GraphModule(owner, graph)
 
     def per_row(_seed: torch.Tensor, *args: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -325,6 +326,8 @@ class TokenProgram:
             return result
 
         shapes = ShapeEnv()
+        # A backed hint of 2 lets tracing silently specialize on rows == 2.
+        # An unbacked SymInt keeps the span program valid across batch sizes.
         with shapes.ignore_fresh_unbacked_symbols():
             rows = shapes.create_unbacked_symint() if over == "span" else tensor.shape[0]
         with FakeTensorMode(shape_env=shapes), fixed_shapes():
@@ -450,6 +453,7 @@ class TokenProgram:
                         elif node.target in (torch.ops.aten.clone.default, torch.ops.aten.detach.default):
                             values[node] = values[node.all_input_nodes[0]]
                         elif node.target == torch.ops.aten.where.self:
+                            # all_input_nodes deduplicates where(cond, x, x) to two nodes, so index 2 would fail.
                             cond, _, alternative = node.args
                             assert isinstance(cond, torch.fx.Node) and isinstance(alternative, torch.fx.Node)
                             values[node] = values[alternative] if values[cond] is False else node.name

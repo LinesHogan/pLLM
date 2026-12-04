@@ -165,6 +165,7 @@ class ProgramWave:
                 for wave in self.custom_forward.captures.values()
                 if wave.adaptive is not None
             )
+            # This wave is still outside the cache during its budget check, so count its adaptive buffers separately.
             if self.adaptive is not None:
                 resident += self.adaptive.resident_bytes
             if resident > self.custom_forward.resident_bytes:
@@ -386,6 +387,7 @@ class VllmCustomForward(CustomForwardPrimitive):
             captured = ProgramWave(self, len(rows), signature)
             captured.stage(rows)
             captured.capture()
+            # Cache only after capture and its budget check succeed so a failed wave cannot be reused.
             self.captures[key] = captured
         else:
             captured.stage(rows)

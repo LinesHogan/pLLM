@@ -109,6 +109,8 @@ def _estimate_ops(
             with FakeTensorMode(), CustomOpTrace() as trace:
                 args = tuple(
                     torch.empty(
+                        # Span-traced TokenProgram cells have an unbacked row axis. int(n) would raise
+                        # GuardOnDataDependentSymNode, so use the admitted row count as its fallback.
                         tuple(optimization_hint(n, fallback=facts.max_admitted_lineages) for n in value.shape),
                         dtype=value.dtype,
                         device=value.device,

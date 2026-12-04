@@ -29,6 +29,8 @@ class DoLaWorkload(pllm.Workload):
         final = logits[:, -1].log_softmax(-1)  # [rows, vocab]
         early = logits[:, :-1].log_softmax(-1)  # [rows, candidates, vocab]
         mature = final.unsqueeze(1)
+        # logaddexp avoids log(0) when probabilities underflow. Masking -inf keeps 0 * (-inf - -inf)
+        # out of the divergence argmax and -inf - -inf out of the returned deltas.
         mixture = torch.logaddexp(mature, early) - math.log(2)
         divergence = (mature.exp() * (mature - mixture).masked_fill(mature == -torch.inf, 0)).sum(-1) + (
             early.exp() * (early - mixture).masked_fill(early == -torch.inf, 0)

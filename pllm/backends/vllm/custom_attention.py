@@ -264,6 +264,7 @@ class AttentionHook:
         try:
             self.owner.apply(self.layer, q, kv, read, output[:count])
         finally:
+            # Break the PagedKV/FlashRead cycle now so it cannot hold KV-cache tensors until cyclic GC.
             read.kv = None
         return output
 

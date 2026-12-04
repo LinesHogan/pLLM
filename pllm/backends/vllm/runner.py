@@ -117,6 +117,8 @@ class WorkloadModelRunner(OverlayGraphRunner):
             facts,
             options,
             causal=partial(CausalTraining, self.decoder),
+            # KV transfer reuses offloaded blocks by token prefix hash, so state- or position-dependent K/V
+            # needs the same check as prefix caching.
             prefix_caching=bool(
                 self.vllm_config.cache_config.enable_prefix_caching or self.vllm_config.kv_transfer_config
             ),
