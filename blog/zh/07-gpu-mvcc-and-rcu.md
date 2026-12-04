@@ -111,3 +111,5 @@ return "reset" if (applied & _rewritten(graph)) or custom or probe.custom_attent
 这套由 Rust 无锁代次账本与 CUDA 事件栅栏驱动的显存 MVCC 引擎，目前支撑着 **[pLLM](https://github.com/LinesHogan/pLLM)**（`pllm`）的全部有状态负载。（附注一条自动精度规则：所有跨块递推累加器与被优化器更新的参数默认强制升为 `float32`——在 32k 词长、64 词分块的递推实测中，`float32` 相对误差仅 $3.7 \times 10^{-4}$，而 `bfloat16` 高达 $1.4 \times 10^{-1}$，相差近三个数量级。）
 
 最后摊开这本多版本账单的物理边界：在 `Qwen2.5-7B`、128 并发下跑秩为 4 的每请求在线训练（`publish_lag=1`，参数 384 页、动量 256 页），整座状态池仅占 **`110 MiB`** 显存，吞吐维持在原生的 **97.4%**；但因为“整字段成页”加上启动期锁死容量上限，如果你塞入每请求 `[2560, 9728]` 的 6 层全秩快权重，4 并发预留 8 份根就会吃掉 **`5.6 GiB`** KV 缓存预算，稀疏改两行也会触发整字段写放大，且外部导入速率快过慢请求排空速率时会主动抛出非阻塞 `WindowBackpressure` 背压异常。把不可变版本请回显存需要付预留池的钱，换来的是两条异步硬件流在微秒级交错下绝不算错一个比特。
+
+> **v0.6.0 更新**：上述两项边界已在 `v0.6.0` 中针对性补齐——稀疏行更新引入了 GPU 原生 `SparseEntryPool` 消除整字段写放大；对于 `reset` 抢占下的稠密块更新状态（如 4B In-Place TTT），新增可选 `ExecutionOptions(allow_in_place_overwrite=True)` 将状态池从 `2N` 压到 `N` 页（`bs=4` 状态池由 `5.65 GiB` 降至 `2.86 GiB`，同样 `5.65 GiB` 即可并发 `bs=8` 达 `234.38 tok/s`，以 abort 时 poison 对应请求替代单步 CoW 回滚）。
