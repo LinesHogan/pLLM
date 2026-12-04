@@ -391,3 +391,29 @@ def test_video_real_frame_math_and_signed_composition():
             execution.snapshot(result.publication.after_refs[0])[0], expected, atol=1e-6, rtol=1e-6
         )
         execution.retire(())
+
+
+@pytest.mark.parametrize("width", [5, 36, 183])
+def test_video_type_ii_dct_matches_fp64_oracle(width):
+    workload = VideoWorkload(grid_size=3)
+    generator = torch.Generator().manual_seed(19)
+    maps = [torch.rand(3, 3, generator=generator) for _ in range(4)]
+    (actual,) = workload.encode(*maps, torch.empty(width))
+    qp, residual, motion, segments = (m.flatten().double() for m in maps)
+    signal = torch.cat((qp / 63, residual.sqrt(), motion / 2**0.5, segments / 3))
+    k = torch.arange(1, width + 1, dtype=torch.float64)
+    positions = torch.arange(len(signal), dtype=torch.float64) + 0.5
+    reference = (k[:, None] * positions * (pi / len(signal))).cos() @ signal
+    torch.testing.assert_close(
+        actual.double(), workload.gain * (reference / len(signal) ** 0.5).tanh(), atol=2e-7, rtol=2e-6
+    )
+
+
+def test_video_encoding_workspace_stays_below_four_mib():
+    from pllm.execution.torch_private import measure
+
+    workload = VideoWorkload(grid_size=32)
+    maps = tuple(torch.ones(32, 32) for _ in range(4))
+    template = torch.empty(4096)
+    usage = measure(lambda: workload.encode(*maps, template))
+    assert 0 < usage.workspace < 4 << 20

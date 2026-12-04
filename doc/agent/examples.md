@@ -11,9 +11,6 @@ Where each kind of example lives:
   the GPU) by `tools/check_docs.py`. Copy these first.
 - **`examples/*.py`**: standalone scripts for one algorithm, with a `__main__` that runs it.
 - **`pllm/workloads/`**: maintained algorithms (importable as `pllm.workloads.<Name>`), tested on GPU.
-  `pllm/workloads/fttt/workload.py` imports one internal helper (`pllm.execution.cuda_stream.upload`); do
-  not copy internal imports, because internals change without notice and skip the checks public
-  declarations get.
 - **`doc/tutorials/*.ipynb` (00–05) and `doc/examples/*.ipynb` (06–13)**: Chinese notebooks with measured outputs, one per algorithm family; the code
   cells are English and show the whole loop (declare, explain, run, measure).
 

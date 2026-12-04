@@ -41,6 +41,7 @@ class PinnedStaging:
 
     def __init__(self, *, capacity: int = 0, slots: int = 0, wait_if_busy: bool = False) -> None:
         self._wait_if_busy = wait_if_busy
+        self._capacity = capacity
         self._bounded = slots > 0
         self._buffers: list[tuple[torch.Tensor, torch.cuda.Event]] = []
         self._buffers.extend(
@@ -50,20 +51,24 @@ class PinnedStaging:
 
     def take(self, size: int) -> npt.NDArray[np.int64]:
         """A zeroed int64 view of pinned host storage, valid until the next `take`."""
-        self._current = next((item for item in self._buffers if item[0].numel() >= size and item[1].query()), None)
-        if self._current is None and self._wait_if_busy and self._bounded:
-            # An admitted model step must make progress even when all its reserved uploads are in flight.
-            self._current = next((item for item in self._buffers if item[0].numel() >= size), None)
-            if self._current is not None:
-                self._current[1].synchronize()
-        if self._current is None:
-            if self._bounded:
+        if self._bounded and size > self._capacity:
+            raise ValueError(f"pinned staging size {size} exceeds reserved capacity {self._capacity}")
+        index = next(
+            (i for i, (host, event) in enumerate(self._buffers) if host.numel() >= size and event.query()), None
+        )
+        if index is None and self._bounded:
+            if not self._wait_if_busy:
                 raise WindowBackpressure("pinned staging is still in flight; retry admission after completion")
+            index = 0
+            self._buffers[index][1].synchronize()
+        if index is None:
             # Idle buffers that are too small are dropped; capacities grow in powers of two.
             self._buffers = [item for item in self._buffers if item[0].numel() >= size or not item[1].query()]
             capacity = 1 << max(size - 1, 0).bit_length()
             self._current = (torch.empty(capacity, dtype=torch.long, pin_memory=True), torch.cuda.Event())
-            self._buffers.append(self._current)
+        else:
+            self._current = self._buffers.pop(index)
+        self._buffers.append(self._current)
         host = self._current[0].numpy()[:size]
         host.fill(0)
         return host

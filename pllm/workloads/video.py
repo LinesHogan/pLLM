@@ -3,6 +3,7 @@
 Features arrive from a producer; the model consumes a local activation state.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from math import isfinite, pi
 
@@ -10,6 +11,8 @@ import torch
 from torch.nn import functional as F
 
 import pllm
+
+_rfft: Callable[[torch.Tensor], torch.Tensor] = torch.fft.rfft  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
 
 FEATURES = ("qp", "residual_energy", "motion_magnitude", "segmentation")
 
@@ -74,10 +77,17 @@ class VideoWorkload(pllm.Workload):
         signal = torch.cat(
             (qp.flatten() / 63, residual.flatten().sqrt(), motion.flatten() / (2**0.5), segmentation.flatten() / 3)
         )
-        positions = torch.arange(signal.numel(), dtype=torch.float32, device=signal.device) + 0.5
-        frequencies = torch.arange(template.numel(), dtype=torch.float32, device=signal.device) + 1
-        basis = torch.cos((pi / signal.numel()) * frequencies[:, None] * positions[None, :])
-        return (self.gain * torch.tanh((basis @ signal) / signal.numel() ** 0.5),)
+        n = signal.numel()
+        spectrum = _rfft(torch.cat((signal, signal.flip(0))))
+        phase = torch.arange(n + 1, dtype=signal.dtype, device=signal.device) * (pi / (2 * n))
+        coefficients = (spectrum.real * phase.cos() + spectrum.imag * phase.sin()) * 0.5
+        # The half-sample cosine changes sign every 2N and under reflection about N.
+        k = torch.arange(1, template.numel() + 1, device=signal.device)
+        r = k % (2 * n)
+        folded = torch.minimum(r, 2 * n - r)
+        negative = ((k // (2 * n)) % 2 == 1) ^ (r > n)
+        projection = coefficients.index_select(0, folded)
+        return (self.gain * torch.tanh(torch.where(negative, -projection, projection) / n**0.5),)
 
 
 def frame_features(frame: torch.Tensor, previous: torch.Tensor, grid_size: int) -> tuple[torch.Tensor, ...]:

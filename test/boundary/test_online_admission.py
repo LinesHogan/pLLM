@@ -325,21 +325,15 @@ def test_weighted_ce_control_uses_model_vocabulary_and_returns_fields() -> None:
 
 
 def test_fanout_copies_fields_before_publication_and_discards_failed_edits() -> None:
-    from contextlib import contextmanager
-
     from pllm.execution.state_feed import FanoutFeed
 
     published = []
     ranks = (Mock(), Mock())
-
-    @contextmanager
-    def writable():
-        fields = {"v": torch.empty(3)}
-        yield fields
-        published.append(fields["v"].clone())
-
     for rank in ranks:
-        rank.publish.side_effect = writable
+        rank.ended = rank.failed = False
+        rank._device = torch.device("cpu")
+        rank.empty_fields.side_effect = lambda: {"v": torch.empty(3)}
+        rank._publish_validated.side_effect = lambda fields: published.append(fields["v"].clone())
     with FanoutFeed(ranks) as feed:
         with feed.publish() as fields:
             fields["v"].fill_(7)

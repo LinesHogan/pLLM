@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from pllm import _core
+from pllm.execution.cuda_stream import upload
 from pllm.execution.ptts.page_events import PageEvents, Slots, record_event, stream_scope
 from pllm.kernels.sparse_entry import sparse_entry_gather, sparse_entry_materialize
 
@@ -451,11 +452,14 @@ class SparseEntryPool:
         assert all(source >= 0 for source, _ in pairs)
         assert len({destination for _, destination in pairs}) == len(pairs)
         stream = self._stream(stream)
-        self.collect_completed(wait=True)
+        self.collect_completed()
+        touched = {slot for pair in pairs for slot in pair}
+        while self._pending_slots(touched):
+            self._flush_one()
         sources, destinations = np.asarray(pairs, dtype=np.int64).T
         inherited = self._host_map[sources]
         with stream_scope(stream):
-            rows_dev, slots_dev = torch.tensor(pairs, device=self.entries.device).unbind(1)
+            rows_dev, slots_dev = upload(pairs, self.entries.device).unbind(1)
             self.entry_map.index_copy_(0, slots_dev, self.entry_map.index_select(0, rows_dev))
         event = self._record(stream)
         self._hold(inherited)

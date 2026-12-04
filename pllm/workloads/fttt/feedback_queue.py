@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import re
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from hashlib import blake2b
+from itertools import islice
+
+import torch
 
 from pllm.host import (
     BarrierState,
@@ -71,11 +75,39 @@ class FTTTFeedbackQueue:
     def lifecycle(self, group_id: str, prompt_index: int) -> FTTTRequestLifecycle:
         return self._lifecycles.get((group_id, prompt_index), FTTTRequestLifecycle())
 
+    def _remember(
+        self, states: dict[tuple[str, int], FTTTRequestLifecycle], key: tuple[str, int], state: FTTTRequestLifecycle
+    ) -> None:
+        states[key] = state
+        if len(states) > self._config.max_lifecycles:
+            oldest = next((key for key, state in states.items() if state.stopped), next(iter(states)))
+            del states[oldest]
+
+    def _project(
+        self, committed: dict[tuple[str, int], FTTTRequestLifecycle], pending: Iterable[FTTTQueuedFeedback]
+    ) -> dict[tuple[str, int], FTTTRequestLifecycle]:
+        """Replay pending decisions over the versions actually published."""
+        projected = dict(committed)
+        for batch in pending:
+            for entry in batch.entries:
+                previous = projected.get(entry.key, FTTTRequestLifecycle())
+                self._remember(
+                    projected, entry.key, replace(entry.next_lifecycle, adapter_version=previous.adapter_version)
+                )
+        return projected
+
     def enqueue(self, batch: CompletionInput) -> bool:
         entries: list[FTTTEntry] = []
         available = self._config.max_queue_size - self._queued_feedback
-        projected_lifecycles = dict(self._projected_lifecycles)
         dropped_feedback = self._dropped_feedback
+        overflow = len(self._queue) >= max(1, self._config.max_queue_size)
+        if overflow:
+            evicted = len(self._queue[0].trained)
+            available += evicted
+            dropped_feedback += evicted
+            projected_lifecycles = self._project(self._lifecycles, islice(self._queue, 1, None))
+        else:
+            projected_lifecycles = dict(self._projected_lifecycles)
         for row, completion in enumerate(batch.completions.entries):
             judged = self._judge.judge(completion)
             feedback_text = judged.feedback_text or ("correct" if judged.is_correct else "Your answer is incorrect.")
@@ -89,10 +121,7 @@ class FTTTFeedbackQueue:
                 judged.skip_reason or (ControlReason.CORRECT_OUTPUT.value if judged.is_correct else ""),
             )
             key = (completion.group_id, completion.identity.prompt_index)
-            previous = projected_lifecycles.get(
-                key,
-                self._lifecycles.get(key, FTTTRequestLifecycle()),
-            )
+            previous = projected_lifecycles.get(key, FTTTRequestLifecycle())
             record = None
             if judged.is_correct:
                 decision = _LifecycleDecision(
@@ -119,7 +148,7 @@ class FTTTFeedbackQueue:
                             False, previous, RetryAction.STOP, ControlReason.FEEDBACK_QUEUE_FULL
                         )
             trained = record is not None
-            projected_lifecycles[key] = decision.next_state
+            self._remember(projected_lifecycles, key, decision.next_state)
             control = RetryControl(
                 completion, decision.action, decision.reason, trained and decision.action is RetryAction.RETRY
             )
@@ -133,7 +162,18 @@ class FTTTFeedbackQueue:
                 decision.reason,
             )
             entries.append(FTTTEntry(row, outcome, control, barrier, decision.next_state, record))
-        queued = FTTTQueuedFeedback(batch, tuple(entries))
+        rows = [entry.row for entry in entries if entry.record is not None]
+        hidden = batch.hidden
+        if rows:
+            indices = torch.tensor(rows, dtype=torch.long, device="cpu", pin_memory=hidden.is_cuda).to(
+                hidden.device, non_blocking=True
+            )
+            hidden = hidden.detach().index_select(0, indices)
+        else:
+            hidden = hidden.new_empty((0, hidden.shape[1]))
+        queued = FTTTQueuedFeedback(hidden, tuple(entries))
+        if overflow:
+            self._queued_feedback -= len(self._queue.popleft().trained)
         self._queue.append(queued)
         self._projected_lifecycles = projected_lifecycles
         self._dropped_feedback = dropped_feedback
@@ -154,13 +194,16 @@ class FTTTFeedbackQueue:
         committed = dict(self._lifecycles)
         for entry in queued.entries:
             current = committed.get(entry.key, FTTTRequestLifecycle())
-            committed[entry.key] = replace(
-                entry.next_lifecycle,
-                adapter_version=version if entry.record is not None else current.adapter_version,
+            self._remember(
+                committed,
+                entry.key,
+                replace(
+                    entry.next_lifecycle,
+                    adapter_version=version if entry.record is not None else current.adapter_version,
+                ),
             )
-        projected = self._projected_lifecycles if self._queue else dict(committed)
+        self._projected_lifecycles = self._project(committed, self._queue)
         self._lifecycles = committed
-        self._projected_lifecycles = projected
 
     def abort(self) -> None:
         """A failed edit step drops the whole queue; lifecycles stay as last committed."""
@@ -180,23 +223,7 @@ class FTTTFeedbackQueue:
                 RetryAction.STOP,
                 ControlReason.INSTANCE_STOPPED,
             )
-        tokens = set(re.findall(r"[a-z0-9_]+", record.feedback_text.lower()))
-        negative = {
-            "incorrect",
-            "wrong",
-            "bad",
-            "fail",
-            "failed",
-            "failure",
-            "mistake",
-            "error",
-        }
-        positive = {"correct", "right", "solved", "passed", "positive"}
-        if (
-            record.reward >= self._config.positive_reward_threshold
-            or bool(tokens & positive)
-            and not bool(tokens & negative)
-        ):
+        if record.reward >= self._config.positive_reward_threshold:
             return _LifecycleDecision(
                 False,
                 replace(current, stopped=True),

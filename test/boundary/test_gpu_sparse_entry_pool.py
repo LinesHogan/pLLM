@@ -702,3 +702,25 @@ def test_sparse_token_program_matches_dense_recurrence_with_packed_chains() -> N
         torch.testing.assert_close(pool.materialize(torch.tensor([2 + lane]))[0], state)
     pool.retire_slots((0, 1, 2, 3), wait=True)
     assert pool.free_entries == pool.entry_capacity
+
+
+def test_copy_slots_waits_only_for_overlapping_pending_writes():
+    pool = SparseEntryPool((2, 1), 0, 4, 8)
+    original = torch.tensor([[1.0], [2.0]])
+    pool.init_dense_slot(0, original)
+    pool.init_dense_slot(2, -original)
+    plan = _prepare_step(pool, [0], [1], 1)
+    ids = torch.tensor([[0]])
+    _scatter(pool, plan, ids, torch.tensor([[[9.0]]]))
+    fence = Mock(query=Mock(return_value=False))
+    with patch.object(pool, "_record", return_value=fence):
+        pool.commit_step(plan, ids, plan.buffers.out_replaced)
+    pool.copy_slots([2], [3])
+    torch.testing.assert_close(pool.materialize(torch.tensor([3]))[0], -original)
+    fence.synchronize.assert_not_called()
+    pool.copy_slots([1], [3])
+    fence.synchronize.assert_called_once()
+    pool.retire_slots([0, 1, 2], wait=True)
+    torch.testing.assert_close(pool.materialize(torch.tensor([3]))[0], torch.tensor([[9.0], [2.0]]))
+    pool.retire_slots([3], wait=True)
+    assert pool.free_entries == 8

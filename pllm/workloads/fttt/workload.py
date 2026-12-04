@@ -15,7 +15,6 @@ import torch
 from torch.nn import functional as F
 
 import pllm
-from pllm.execution.cuda_stream import upload
 from pllm.host import CompletionInput, HostConfig, WeightedRowBatch, make_host
 from pllm.workloads.fttt.feedback_queue import FTTTFeedbackQueue
 from pllm.workloads.fttt.math import feedback_rows
@@ -89,7 +88,7 @@ class FTTTFeedback:
         if queued is None:
             return None
         try:
-            delta, losses = self._train(queued.batch.hidden, queued.trained)
+            delta, losses = self._train(queued.hidden, queued.trained)
             version = self.edit.version
             self.queue.commit(queued, version)
         except BaseException:
@@ -103,14 +102,16 @@ class FTTTFeedback:
         """Step the edit on the failed rows, then apply the updated edit to the same rows."""
         if not trained:
             return hidden.new_empty((0, hidden.shape[1])), ()
-        rows = hidden.index_select(0, upload(tuple(entry.row for entry in trained), hidden.device))
         records = tuple(entry.record for entry in trained if entry.record is not None)
-        feedback = upload(
-            feedback_rows(records, feature_size=self.queue.config.feedback_feature_size), hidden.device, torch.float32
-        )
-        step = self.edit.train(WeightedRowBatch(rows, feedback, torch.ones(len(records), device=hidden.device)))
+        feedback = torch.tensor(
+            feedback_rows(records, feature_size=self.queue.config.feedback_feature_size),
+            dtype=torch.float32,
+            device="cpu",
+            pin_memory=hidden.is_cuda,
+        ).to(hidden.device, non_blocking=True)
+        step = self.edit.train(WeightedRowBatch(hidden, feedback, torch.ones(len(records), device=hidden.device)))
         assert step.loss is not None  # FTTTWorkload.update always returns a loss
-        return edit_rows(rows, feedback, step.parameters["down"], step.parameters["up"]), (step.loss,)
+        return edit_rows(hidden, feedback, step.parameters["down"], step.parameters["up"]), (step.loss,)
 
 
 __all__ = ["FTTTFeedback", "FTTTWorkload", "edit_rows", "edit_targets"]

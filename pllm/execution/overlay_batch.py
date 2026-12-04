@@ -224,7 +224,8 @@ class OverlayBatch:
             return tile
         tile = OverlayTile(self.math, pools, operand, self.states if bounded else count, rows, train, invariants)
         if not tile.batchable:
-            self.tiles[key] = tile
+            if rows in self.capacities():
+                self.tiles[key] = tile
             return tile
         self.batchable = True
         if capture and self.budget is not None:

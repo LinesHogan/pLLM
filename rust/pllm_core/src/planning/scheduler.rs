@@ -68,6 +68,7 @@ fn task_index(graph: &SemanticGraph, symbol: &str) -> usize {
 }
 
 pub(super) struct GraphIndex {
+    dependencies: Vec<(usize, usize, i64)>,
     pub(super) order: Vec<usize>,
     pub(super) windows: Vec<(u32, u32)>,
 }
@@ -175,7 +176,11 @@ fn graph_index(
         }
     }
     windows = propagate(&windows, &dependencies)?;
-    Ok(GraphIndex { order, windows })
+    Ok(GraphIndex {
+        order,
+        windows,
+        dependencies,
+    })
 }
 
 /// Reduced uniform dependence graph: u(t) -> v(t+k) has weight d-k*M.
@@ -232,6 +237,13 @@ struct Solution {
     peak: u64,
 }
 
+#[derive(Clone)]
+struct MemoryPlan {
+    tasks: Vec<PhysicalTask>,
+    peak: u128,
+    bottleneck: Option<u32>,
+}
+
 fn place(
     graph: &SemanticGraph,
     timeline: &Timeline,
@@ -255,13 +267,114 @@ fn place(
         .collect();
     select_lanes(graph, timeline, &index.windows, &mut tasks);
     select_prefetch(graph, &mut tasks);
-    plan_memory(graph, timeline, index, state, &tasks).or_else(|_| {
-        // Memory fallback preserves the selected logical read boundaries.
+    let workspace = task_workspace(graph, timeline);
+    let values = value_uses(graph, index, timeline);
+    let evaluate =
+        |tasks: &[PhysicalTask]| plan_memory(timeline, state, tasks, &workspace, &values);
+    let budget = timeline.execution_peak_budget_bytes.unwrap_or(u64::MAX);
+    let mut plan = evaluate(&tasks);
+    if plan.peak > u128::from(budget) {
+        // Keep the logical read boundary and distance when bringing tasks onto the main lane.
         for task in &mut tasks {
             task.lane = Lane::Main;
         }
-        plan_memory(graph, timeline, index, state, &tasks)
+        plan = evaluate(&tasks);
+        if plan.bottleneck.is_some() {
+            plan = shift_anchors(plan, index, &workspace, &values, evaluate);
+        }
+    }
+    let peak = u64::try_from(plan.peak).map_err(|_| "placement memory envelope overflows u64")?;
+    if peak > budget {
+        return Err(format!(
+            "pLLM execution needs {peak} bytes at its peak but only {budget} fit; lower \
+             max_num_batched_tokens or raise ExecutionOptions.execution_peak_budget_bytes; \
+             reduce device tables or explicitly declare placement=\"host\" for read-only lookup tables"
+        ));
+    }
+    Ok(Solution {
+        tasks: plan.tasks,
+        peak,
     })
+}
+
+fn shift_anchors(
+    mut plan: MemoryPlan,
+    index: &GraphIndex,
+    workspace: &[u64],
+    values: &[ValueUse],
+    evaluate: impl Fn(&[PhysicalTask]) -> MemoryPlan,
+) -> MemoryPlan {
+    let count = plan.tasks.len();
+    let mut rank = vec![0; count];
+    for (position, &id) in index.order.iter().enumerate() {
+        rank[id] = position;
+    }
+    let mut best_seen = plan.clone();
+    // Every successful push advances at least one lower bound by one anchor.
+    while let Some(anchor) = plan.bottleneck {
+        let mut bounds = index.windows.clone();
+        let mut contributions = vec![0_u128; count];
+        let mut anchors = vec![0; count];
+        let min_latest = plan
+            .tasks
+            .iter()
+            .filter(|t| t.read_origin == ReadOrigin::Latest)
+            .map(|t| t.anchor_id)
+            .min();
+        for task in &plan.tasks {
+            let id = task.task_id as usize;
+            anchors[id] = task.anchor_id;
+            bounds[id].0 = task.anchor_id;
+            if task.read_origin == ReadOrigin::Latest {
+                bounds[id].1 -= 1;
+            } else if let Some(latest) = min_latest {
+                if task.anchor_id < latest {
+                    // Post-sample handoff switches to Latest before min_latest; pre-handoff tasks stay before it.
+                    bounds[id].1 = bounds[id].1.min(latest);
+                }
+            }
+            if task.anchor_id == anchor {
+                contributions[id] = workspace[id] as u128;
+            }
+        }
+        for value in values {
+            if anchors[value.producer] <= anchor
+                && (anchors[value.producer] == anchor
+                    || value.exported
+                    || value.users.iter().any(|&id| anchors[id] >= anchor))
+            {
+                contributions[value.producer] += value.bytes as u128;
+            }
+        }
+        let mut best: Option<(MemoryPlan, u128)> = None;
+        for (id, &bytes) in contributions.iter().enumerate() {
+            if (anchors[id] != anchor && bytes == 0) || anchor + 1 >= bounds[id].1 {
+                continue;
+            }
+            let mut pushed = bounds.clone();
+            pushed[id].0 = anchor + 1;
+            let Ok(windows) = propagate(&pushed, &index.dependencies) else {
+                continue;
+            };
+            let mut shifted = plan.tasks.clone();
+            for task in &mut shifted {
+                task.anchor_id = windows[task.task_id as usize].0;
+            }
+            shifted.sort_by_key(|t| (t.anchor_id, rank[t.task_id as usize]));
+            let candidate = evaluate(&shifted);
+            if best.as_ref().is_none_or(|(other, weight)| {
+                candidate.peak < other.peak || candidate.peak == other.peak && bytes > *weight
+            }) {
+                best = Some((candidate, bytes));
+            }
+        }
+        let Some((next, _)) = best else { break };
+        plan = next;
+        if plan.peak < best_seen.peak {
+            best_seen = plan.clone();
+        }
+    }
+    best_seen
 }
 
 fn select_prefetch(graph: &SemanticGraph, tasks: &mut [PhysicalTask]) {
@@ -392,18 +505,16 @@ fn select_lanes(
 /// Size every value, workspace and reservation of the placed tasks, release temporaries after their last
 /// use, and check the peak against the memory budget.
 fn plan_memory(
-    graph: &SemanticGraph,
     timeline: &Timeline,
-    index: &GraphIndex,
     state: Option<&StateRepresentationDecision>,
     tasks: &[PhysicalTask],
-) -> Result<Solution, String> {
+    workspace: &[u64],
+    values: &[ValueUse],
+) -> MemoryPlan {
     let mut positions = vec![0; tasks.len()];
     for (position, task) in tasks.iter().enumerate() {
         positions[task.task_id as usize] = position;
     }
-    let workspace = task_workspace(graph, timeline);
-    let values = value_uses(graph, index, timeline);
     let mut planned = tasks.to_vec();
     for task in &mut planned {
         task.release_values.clear();
@@ -438,29 +549,27 @@ fn plan_memory(
         .map(|f| f.resident_bytes as u128)
         .sum::<u128>()
         + state.map_or(0, |s| s.reserved_bytes as u128);
-    let side = side_workspace(tasks, &values, &positions, &workspace, &live);
+    let side = side_workspace(tasks, values, &positions, workspace, &live);
     let mut peak = 0;
+    let mut bottleneck = None;
     for anchor in 0..timeline.anchors.len() {
         let reserved = timeline.reserved_bytes.get(anchor).copied().unwrap_or(0) as u128 + resident;
-        let bytes = anchor_bytes(anchor, tasks, &values, &positions, &workspace, &live);
-        peak = peak.max(reserved + bytes + side);
+        let bytes = anchor_bytes(anchor, tasks, values, &positions, workspace, &live);
+        let total = reserved + bytes + side;
+        if timeline
+            .execution_peak_budget_bytes
+            .is_some_and(|b| total > b as u128)
+        {
+            bottleneck.get_or_insert(anchor as u32);
+        }
+        peak = peak.max(total);
     }
     peak = peak.max(resident + exported);
-    let peak = u64::try_from(peak).map_err(|_| "placement memory envelope overflows u64")?;
-    if let Some(budget) = timeline
-        .execution_peak_budget_bytes
-        .filter(|&budget| peak > budget)
-    {
-        return Err(format!(
-            "pLLM execution needs {peak} bytes at its peak but only {budget} fit; lower \
-             max_num_batched_tokens or raise ExecutionOptions.execution_peak_budget_bytes; \
-             reduce device tables or explicitly declare placement=\"host\" for read-only lookup tables"
-        ));
-    }
-    Ok(Solution {
+    MemoryPlan {
         tasks: planned,
         peak,
-    })
+        bottleneck,
+    }
 }
 
 /// Each task's workspace from the measured task facts, indexed like `graph.tasks`.
@@ -907,28 +1016,35 @@ mod tests {
                 })).unwrap());
             }
             let mut timeline = decode_timeline(&json!({
-                "capabilities":[], "reserved_bytes":[9,0,0,0],
+                "capabilities":[], "reserved_bytes":[9,9,9,9],
                 "anchors":(0..4).map(|i| json!({"symbol":format!("a{i}"),"ordinal":i})).collect::<Vec<_>>(),
                 "value_resources":(0..3).map(|i| json!({"task":format!("t{i}"),"output":"value","bytes":sizes[i]})).collect::<Vec<_>>(),
                 "task_resources":(0..3).map(|i| json!({"task":format!("t{i}"),"workspace_bytes":scratch[i],"resident_bytes":1})).collect::<Vec<_>>()
             }).to_string()).unwrap();
-            let expected = (0..3)
-                .map(|at| {
-                    12 + scratch[at]
-                        + (0..=at)
-                            .filter(|&u| {
-                                arcs.iter()
-                                    .filter(|&&(from, _)| from == u)
-                                    .map(|&(_, to)| to)
-                                    .chain([u])
-                                    .max()
-                                    .unwrap()
-                                    >= at
-                            })
-                            .map(|u| sizes[u])
-                            .sum::<u64>()
+            // Enumerate all legal anchor assignments, with topological rank breaking ties.
+            let expected = (0..27)
+                .map(|code| [code % 3, code / 3 % 3, code / 9])
+                .filter(|a| arcs.iter().all(|&(u, v)| a[u] <= a[v]))
+                .map(|a| {
+                    let mut order = [0, 1, 2];
+                    order.sort_by_key(|&u| (a[u], u));
+                    let rank = |u| order.iter().position(|&v| v == u).unwrap();
+                    order
+                        .iter()
+                        .map(|&task| {
+                            let live = (0..3).filter(|&u| {
+                                rank(u) <= rank(task)
+                                    && (u == task
+                                        || arcs
+                                            .iter()
+                                            .any(|&(from, to)| from == u && rank(to) >= rank(task)))
+                            });
+                            12 + scratch[task] + live.map(|u| sizes[u]).sum::<u64>()
+                        })
+                        .max()
+                        .unwrap()
                 })
-                .max()
+                .min()
                 .unwrap();
             timeline.execution_peak_budget_bytes = Some(expected);
             assert_eq!(
@@ -938,6 +1054,101 @@ mod tests {
             timeline.execution_peak_budget_bytes = Some(expected - 1);
             assert!(compile(&graph, &timeline, None).is_err());
         }
+    }
+
+    #[test]
+    fn anchor_shift_fallback_avoids_reserved_spike() {
+        let mut graph = graph_fixture();
+        graph.tasks[2].timing.after = "a2".into();
+        graph.tasks[2].inputs = serde_json::from_value(json!([{
+            "name":"v", "source":{"kind":"result","task":"t0","output":"value"}
+        }]))
+        .unwrap();
+        let mut timeline = decode_timeline(&json!({
+            "capabilities":[], "reserved_bytes":[0,16,0,0], "execution_peak_budget_bytes":16,
+            "anchors":(0..4).map(|i| json!({"symbol":format!("a{i}"),"ordinal":i})).collect::<Vec<_>>(),
+            "value_resources":[{"task":"t0","output":"value","bytes":8}]
+        }).to_string()).unwrap();
+        let plan = compile(&graph, &timeline, None).unwrap();
+        assert_eq!(plan.peak_memory_bytes, 16);
+        assert_eq!(
+            plan.tasks
+                .iter()
+                .map(|t| (t.task_id, t.anchor_id))
+                .collect::<Vec<_>>(),
+            vec![(1, 0), (0, 2), (2, 2)]
+        );
+        // A trial can overflow u64 even when the shifted peak fits the declared budget.
+        timeline.reserved_bytes[1] = u64::MAX;
+        timeline.execution_peak_budget_bytes = Some(u64::MAX);
+        assert_eq!(
+            compile(&graph, &timeline, None).unwrap().peak_memory_bytes,
+            u64::MAX
+        );
+        // When no shift fits the budget, report the lowest-peak plan rather than a worse later trial.
+        let mut unresolvable = graph_fixture();
+        unresolvable.tasks[0].timing.before = "a2".into();
+        unresolvable.tasks[1].timing.before = "a1".into();
+        unresolvable.tasks[2].timing.before = "a1".into();
+        let unresolvable_timeline = decode_timeline(&json!({
+            "capabilities":[], "reserved_bytes":[10,15,0,0], "execution_peak_budget_bytes":15,
+            "anchors":(0..4).map(|i| json!({"symbol":format!("a{i}"),"ordinal":i})).collect::<Vec<_>>(),
+            "task_resources":[{"task":"t0","workspace_bytes":10,"resident_bytes":0}]
+        }).to_string()).unwrap();
+        let error = compile(&unresolvable, &unresolvable_timeline, None).unwrap_err();
+        assert!(error.contains("needs 20 bytes"), "{error}");
+    }
+
+    #[test]
+    fn anchor_shift_keeps_boundary_readers_before_latest_handoff() {
+        let mut graph = graph_fixture();
+        graph.states = serde_json::from_value(json!([
+            {"resource": "s", "scope": "request", "key_fields": ["request_id"]}
+        ]))
+        .unwrap();
+        graph.tasks[0].outputs[0].kind = super::OutputKind::Sampler;
+        graph.tasks[0].timing.after = "model.execute".into();
+        graph.tasks[0].timing.before = "sampler.pre_draw".into();
+        graph.tasks[1].timing.after = "sampler.complete".into();
+        graph.tasks[1].timing.before = "request.finish".into();
+        graph.tasks[1].effects =
+            serde_json::from_value(json!([{"resource": "s", "kind": "read"}])).unwrap();
+        graph.tasks[2].timing.after = "token.commit".into();
+        graph.tasks[2].timing.before = "next.prepare".into();
+        graph.tasks[2].effects =
+            serde_json::from_value(json!([{"resource": "s", "kind": "update"}])).unwrap();
+        let timeline = decode_timeline(&json!({
+            "capabilities": ["compute/cuda@1"],
+            "reserved_bytes": [0, 0, 0, 0, 100, 0, 0, 0],
+            "execution_peak_budget_bytes": 100,
+            "visibility": {"policy": "step_lag", "scope": "post_sampler", "equations_digest": "retained-step-inputs@1", "resources": [], "chunk_size": 0, "tail": "transition", "lag": 2},
+            "anchors": [
+                {"symbol": "request.prepare", "ordinal": 0},
+                {"symbol": "model.execute", "ordinal": 1},
+                {"symbol": "state.publish", "ordinal": 2},
+                {"symbol": "sampler.pre_draw", "ordinal": 3},
+                {"symbol": "sampler.complete", "ordinal": 4},
+                {"symbol": "token.commit", "ordinal": 5},
+                {"symbol": "request.finish", "ordinal": 6},
+                {"symbol": "next.prepare", "ordinal": 7}
+            ],
+            "task_resources": [{"task": "t1", "workspace_bytes": 16, "resident_bytes": 0}]
+        }).to_string()).unwrap();
+        let state = super::decode_state(&json!({
+            "reserved_bytes": 0,
+            "plans": [{"resource": "s", "device_kind": "cpu", "layout_id": 0,
+                "max_admitted_lineages": 1, "page_capacities": [4],
+                "reserved_bytes": 0, "capabilities": ["state/exact_versions@1"]}]
+        }).to_string()).unwrap();
+        // Verify t1 gets Boundary (lag=2) and t2 gets Latest at anchor 5 under roomy budget,
+        // and tight budget 100 rejects rather than shifting t1 onto anchor 5 (crossing handoff).
+        let mut roomy = timeline.clone();
+        roomy.execution_peak_budget_bytes = Some(200);
+        let plan = compile(&graph, &roomy, Some(&state)).unwrap();
+        assert_eq!(plan.tasks.iter().find(|t| t.task_id == 1).unwrap().read_origin, super::ReadOrigin::Boundary);
+        assert_eq!(plan.tasks.iter().find(|t| t.task_id == 2).unwrap().read_origin, super::ReadOrigin::Latest);
+        let error = compile(&graph, &timeline, Some(&state)).unwrap_err();
+        assert!(error.contains("needs 116 bytes"), "{error}");
     }
 
     #[test]

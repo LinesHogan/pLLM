@@ -961,3 +961,23 @@ def test_decode_overlay_shares_incomplete_carries_and_borrows_checkpoint_invaria
         execution.retire(ids, wait=True)
     finally:
         overlay.close()
+
+
+def test_gated_delta_rejects_invalid_chunk_and_projection_shapes():
+    from pllm.workloads.gated_delta import GatedDeltaConfig, GatedDeltaWorkload
+
+    target = Projection("q_proj", 0)
+    with pytest.raises(ValueError, match="chunk_size"):
+        GatedDeltaConfig((target,), chunk_size=0)
+    workload = GatedDeltaWorkload(GatedDeltaConfig((target,), head_width=2))
+    weights = workload.fast_weights.fields["weights"]
+    assert weights.size(4, 4) == (2, 2, 2)
+    for shape in [(4, 6), (3, 3)]:
+        with pytest.raises(ValueError, match="square projection divisible"):
+            weights.size(*shape)
+    state, hidden = torch.ones(2, 2, 2), torch.empty(0, 4)
+    updated, output = workload.step(state, hidden)
+    torch.testing.assert_close(updated, state * workload.config.alpha)
+    assert output.shape == hidden.shape
+    with pytest.raises(RuntimeError, match="shape"):
+        workload.step(state, torch.ones(2, 2))

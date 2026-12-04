@@ -7,7 +7,7 @@ from math import isfinite
 
 import torch
 
-from pllm.host import Completion, CompletionInput, RetryAction, RetryControl, RewardOutcome, UpdateBarrier
+from pllm.host import Completion, RetryAction, RetryControl, RewardOutcome, UpdateBarrier
 from pllm.io import StateImport
 
 
@@ -22,6 +22,7 @@ class FTTTConfig:
     edit_scale: float = 1.0
     betas: tuple[float, float] = (0.9, 0.999)
     eps: float = 1e-8
+    max_lifecycles: int = 4096
 
     @property
     def feedback_width(self) -> int:
@@ -32,6 +33,7 @@ class FTTTConfig:
         if (
             self.rank < 1
             or self.feedback_feature_size < 1
+            or self.max_lifecycles < 1
             or self.max_queue_size < 0
             or self.max_retries < 0
             or not isfinite(self.edit_scale)
@@ -39,7 +41,7 @@ class FTTTConfig:
             or not isfinite(self.positive_reward_threshold)
         ):
             raise ValueError(
-                "FTTTConfig needs positive rank/feedback_feature_size, nonnegative max_queue_size/max_retries/edit_scale, and finite thresholds"
+                "FTTTConfig needs positive rank/feedback_feature_size/max_lifecycles, nonnegative max_queue_size/max_retries/edit_scale, and finite thresholds"
             )
 
 
@@ -88,7 +90,7 @@ class FTTTEntry:
 class FTTTQueuedFeedback:
     """One judged completion batch waiting for its edit step."""
 
-    batch: CompletionInput
+    hidden: torch.Tensor
     entries: tuple[FTTTEntry, ...]
 
     @property

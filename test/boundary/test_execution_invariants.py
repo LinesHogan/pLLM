@@ -309,3 +309,112 @@ def test_session_close_unwinds_nested_hooks(failure):
         session.close()
     assert module(torch.tensor(9)).item() == 9
     session.driver.close.assert_called_once()
+
+
+def fanout_ranks(count=2):
+    from pllm.contracts.state_feed import FeedBinding, FeedOrder
+    from pllm.execution.state_feed import FanoutFeed, Feed
+
+    ranks = tuple(Feed.__new__(Feed) for _ in range(count))
+    for rank in ranks:
+        rank.closed = rank.moved = rank.ended = rank.failed = False
+        rank._fields = {"v": LayoutField("v", (1,))}
+        rank._binding = FeedBinding("state", FeedOrder.ORDERED, ("v",))
+        rank._device = torch.device("cpu")
+    return FanoutFeed(ranks)
+
+
+def test_fanout_checks_every_schema_before_forward_publication(monkeypatch):
+    feed = fanout_ranks()
+    calls = []
+    for i, rank in enumerate(feed.feeds):
+        monkeypatch.setattr(rank, "_publish_validated", lambda fields, i=i: calls.append((i, fields["v"].item())))
+    with feed.publish() as fields:
+        fields["v"].fill_(7)
+    assert calls == [(0, 7), (1, 7)]
+    calls.clear()
+    feed.feeds[1]._fields["v"] = LayoutField("v", (2,))
+    with pytest.raises(ValueError):
+        feed.publish(v=torch.ones(1))
+    assert not calls and all(rank.failed for rank in feed.feeds)
+
+
+def test_fanout_materializes_every_copy_before_publishing(monkeypatch):
+    feed = fanout_ranks()
+    calls = []
+    for i, rank in enumerate(feed.feeds):
+        monkeypatch.setattr(rank, "_publish_validated", lambda fields, i=i: calls.append(i))
+    feed.feeds[0]._device = torch.device("meta")
+    with pytest.raises(NotImplementedError):
+        feed.publish(v=torch.ones(1, device="meta"))
+    assert not calls and all(rank.failed for rank in feed.feeds)
+
+
+@pytest.mark.parametrize("method", ["publish", "missing", "end"])
+@pytest.mark.parametrize("closed", [False, True])
+def test_fanout_stops_every_rank_on_closed_or_failing_peer(monkeypatch, method, closed):
+    feed = fanout_ranks(3)
+    calls = []
+
+    def send(i):
+        calls.append(i)
+        if i == 1:
+            raise RuntimeError("peer failure")
+
+    for i, rank in enumerate(feed.feeds):
+        if method == "publish":
+            monkeypatch.setattr(rank, "_publish_validated", lambda fields, i=i: send(i))
+        else:
+            monkeypatch.setattr(rank, "_send", lambda record, i=i: send(i))
+    feed.feeds[1].closed = closed
+    with pytest.raises(RuntimeError, match="closed" if closed else "peer failure"):
+        getattr(feed, method)(**({"v": torch.ones(1)} if method == "publish" else {}))
+    assert calls == ([] if closed else [0, 1])
+    assert all(rank.failed for rank in feed.feeds)
+
+
+@pytest.mark.parametrize("wait", [False, True])
+def test_pinned_staging_capacity_and_fifo(monkeypatch, wait):
+    from pllm.execution.cuda_stream import PinnedStaging
+
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *args, pin_memory, **kw: empty(*args, **kw))
+    monkeypatch.setattr(torch.cuda, "Event", lambda: Mock(query=Mock(return_value=True)))
+    staging = PinnedStaging(capacity=4, slots=3, wait_if_busy=wait)
+    addresses = [buf.data_ptr() for buf, _ in staging._buffers]
+    with pytest.raises(ValueError, match="pinned staging size 5 exceeds reserved capacity 4"):
+        staging.take(5)
+    order = [addresses.index(staging.take(4).ctypes.data) for _ in range(4)]
+    assert order == [0, 1, 2, 0]
+    if wait:
+        oldest = staging._buffers[0][1]
+        for _, event in staging._buffers:
+            event.query.return_value = False
+        assert staging.take(4).ctypes.data == addresses[1]
+        oldest.synchronize.assert_called_once()
+
+
+def test_non_batchable_overlay_tiles_cache_only_declared_capacities():
+    from pllm.contracts.write_contract import WriteContract
+    from pllm.execution.overlay_batch import OverlayBatch
+
+    math = SimpleNamespace(
+        chunk=SimpleNamespace(chunk=2),
+        operator=ParameterOverlayOperator.DENSE_ADD,
+        buffers=("w",),
+        write_contract=WriteContract(),
+    )
+    batch = OverlayBatch(math)
+    pools = (torch.ones(1, 2, 2),)
+
+    def tile(rows):
+        values = torch.ones(rows, 2)
+        operand = SimpleNamespace(hidden=values, desired=values, embedding=values, prompt_end=torch.tensor(False))
+        return batch.tile(0, False, rows, pools, operand, 1, {})
+
+    for rows in batch.capacities():
+        assert tile(rows) is tile(rows)
+    largest = max(batch.capacities())
+    for rows in range(largest + 1, largest + 21):
+        assert not tile(rows).batchable
+    assert len(batch.tiles) == len(batch.capacities())

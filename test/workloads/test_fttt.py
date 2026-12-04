@@ -15,7 +15,14 @@ import torch
 
 from pllm.host import Completion, CompletionBatch, CompletionInput, FinishReason, HostConfig, RetryAction, make_host
 from pllm.testing import RequestIdentity
-from pllm.workloads.fttt import FTTTConfig, FTTTFeedback, FTTTFeedbackQueue, FTTTJudge, FTTTJudgeResult
+from pllm.workloads.fttt import (
+    FTTTConfig,
+    FTTTDefaultJudge,
+    FTTTFeedback,
+    FTTTFeedbackQueue,
+    FTTTJudge,
+    FTTTJudgeResult,
+)
 
 
 class ArithmeticJudge(FTTTJudge):
@@ -196,3 +203,92 @@ def _automatic_retry_uses_original_control_and_quorum() -> None:
     assert votes.calls == [(11, 11, 11), (11, 11, 11)]
     assert len(rounds) == 2 and head.diagnostics().update_count == 2
     head.close()
+
+
+def feedback_batch(*texts, group="group"):
+    completions = tuple(
+        Completion(RequestIdentity(str(i), i, 0), 0, group, (), text, FinishReason.STOP) for i, text in enumerate(texts)
+    )
+    return CompletionInput(
+        CompletionBatch(completions), torch.arange(len(texts) * 4, dtype=torch.float32).reshape(-1, 4)
+    )
+
+
+@pytest.mark.parametrize(
+    "text", ["not correct", "unsolved", "isn't correct", "no success", "not passed", "correctly", "unsuccessful"]
+)
+def test_default_judge_rejects_negation_and_partial_words(text):
+    judge = FTTTDefaultJudge()
+    assert not judge.judge(feedback_batch(text).completions.entries[0]).is_correct
+    assert judge.judge(feedback_batch("Correct!").completions.entries[0]).is_correct
+
+
+def test_corrective_feedback_trains_only_snapshotted_rows():
+    class CorrectiveJudge(ArithmeticJudge):
+        def judge(self, completion):
+            return replace(super().judge(completion), feedback_text="The correct answer is 4")
+
+    config = FTTTConfig(rank=2)
+    queue = FTTTFeedbackQueue(config, CorrectiveJudge())
+    batch = feedback_batch("4", "3", "4", "2")
+    expected = batch.hidden[[1, 3]]
+    assert queue.enqueue(batch)
+    batch.hidden.fill_(-1)
+    queued = queue._queue[0]
+    assert [entry.row for entry in queued.trained] == [1, 3]
+    assert all(entry.control.action is RetryAction.RETRY for entry in queued.trained)
+    torch.testing.assert_close(queued.hidden, expected)
+    assert queued.hidden.untyped_storage().nbytes() == expected.numel() * expected.element_size()
+    service = FTTTFeedback(queue, HostConfig(torch.device("cpu"), hidden_size=4, max_input_rows=2))
+    try:
+        result = service.step()
+        assert result.edit_delta.shape == (2, 4) and result.update_count == 1
+    finally:
+        service.edit.close()
+
+
+@pytest.mark.parametrize("limit", [0, 2])
+def test_feedback_queue_evicts_oldest_batch_and_accounts_for_records(limit):
+    queue = FTTTFeedbackQueue(FTTTConfig(max_queue_size=limit), ArithmeticJudge())
+    for i in range(10):
+        queue.enqueue(feedback_batch("3", group=str(i)))
+        assert len(queue._queue) <= max(1, limit)
+    assert queue.queued_feedback == limit
+    assert queue.dropped_feedback == 10 - limit
+    for i in range(10 - max(1, limit), 10):
+        batch = queue.begin()
+        assert batch.entries[0].key == (str(i), 0)
+        assert batch.hidden.shape == (int(limit > 0), 4)
+    assert queue.begin() is None
+
+
+def test_lifecycle_eviction_prefers_stopped_then_oldest_active():
+    with pytest.raises(ValueError, match="max_lifecycles"):
+        FTTTConfig(max_lifecycles=0)
+    queue = FTTTFeedbackQueue(FTTTConfig(max_lifecycles=2), ArithmeticJudge())
+    for group, text in (("old", "3"), ("stopped", "4"), ("new", "3"), ("newest", "3")):
+        queue.enqueue(feedback_batch(text, group=group))
+        assert len(queue._projected_lifecycles) <= 2
+        queue.commit(queue.begin(), 1)
+        assert queue._lifecycles == queue._projected_lifecycles
+        if group == "new":
+            assert list(queue._lifecycles) == [("old", 0), ("new", 0)]
+    assert list(queue._lifecycles) == [("new", 0), ("newest", 0)]
+
+
+def test_projected_lifecycles_follow_eviction_and_published_version():
+    queue = FTTTFeedbackQueue(FTTTConfig(max_queue_size=2, max_lifecycles=2), ArithmeticJudge())
+    assert not queue.enqueue(feedback_batch("4", group="old"))
+    assert queue.enqueue(feedback_batch("3", group="active"))
+    # Dropping the pending acceptance makes "old" eligible for its first edit again.
+    assert queue.enqueue(feedback_batch("3", group="old"))
+    first = queue.begin()
+    queue.commit(first, 7)
+    assert queue._projected_lifecycles[("active", 0)].adapter_version == 7
+    assert queue.enqueue(feedback_batch("3", group="active"))
+    second = queue.begin()
+    queue.commit(second, 8)
+    last = queue.begin()
+    assert last.entries[0].next_lifecycle.adapter_version == 7
+    queue.commit(last, 9)
+    assert queue.lifecycle("active", 0).retries == 2

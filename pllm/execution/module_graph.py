@@ -11,7 +11,7 @@ def _views(module: torch.nn.Module, flat: torch.Tensor) -> Iterator[tuple[str, t
     # Split joins disjoint gradients once; separate narrows each build and add a full zero-padded gradient.
     views = torch.split(flat, [parameter.numel() for _, parameter in parameters], dim=-1)
     for (name, parameter), view in zip(parameters, views, strict=True):
-        yield name, view.view(*flat.shape[:-1], *parameter.shape)
+        yield name, view.view((*flat.shape[:-1], *parameter.shape))
 
 
 class _Method(torch.nn.Module):

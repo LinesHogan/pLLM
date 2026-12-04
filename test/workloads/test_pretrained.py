@@ -243,3 +243,70 @@ def test_pretrained_uses_model_side_initializer_paths(tmp_path):
             (ref,) = execution.admit(identities)
             torch.testing.assert_close(execution.snapshot(ref)[0].double(), expected)
             execution.retire(identities)
+
+
+class TiedScalars(nn.Module):
+    def __init__(self, dimensions):
+        super().__init__()
+        self.scale = nn.Parameter(torch.rand(()))
+        self.alias = self.scale
+        self.offset = nn.Parameter(torch.rand(()))
+
+    def forward(self, x):
+        return x * self.alias + self.offset
+
+
+def test_from_module_scalar_views_and_tied_pretrained_weights(tmp_path):
+    from pllm.execution.checkpoint import PretrainedFile
+    from pllm.execution.declaration import Dimensions
+    from pllm.execution.module_graph import ModuleCall
+    from pllm.execution.module_state import initial_values, parameter_count, skeleton
+
+    dimensions = Dimensions(2, 0)
+    path = tmp_path / "tied.safetensors"
+    weights = {"scale": torch.tensor(3.0), "alias": torch.tensor(3.0), "offset": torch.tensor(5.0)}
+    save_file(weights, path)
+    flat = initial_values(TiedScalars, dimensions, 7, torch.float32, PretrainedFile.read(str(path), "tied"))
+    assert flat.shape == parameter_count(TiedScalars)(dimensions) == (2,)
+    call = ModuleCall(skeleton(TiedScalars, dimensions), flat, False)
+    torch.testing.assert_close(call(torch.tensor([2.0, 4.0])), torch.tensor([11.0, 17.0]))
+    save_file({**weights, "alias": torch.tensor(9.0)}, path)
+    with pytest.raises(ValueError, match="tied parameters.*alias.*scale"):
+        initial_values(TiedScalars, dimensions, 7, torch.float32, PretrainedFile.read(str(path), "tied"))
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_from_module_isolates_cpu_and_cuda_rng(monkeypatch, initialized):
+    from pllm.execution.declaration import Dimensions
+    from pllm.execution.module_state import initial_values
+
+    generators = [torch.Generator().manual_seed(i) for i in (11, 12)]
+    cuda_before = [g.get_state() for g in generators]
+
+    def require_cuda():
+        assert initialized, "CPU initialization touched CUDA"
+        return len(generators)
+
+    def seed_all(seed):
+        require_cuda()
+        for g in generators:
+            g.manual_seed(seed)
+
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: initialized)
+    monkeypatch.setattr(torch.cuda, "device_count", require_cuda)
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", seed_all)
+    monkeypatch.setattr(torch.cuda, "get_rng_state", lambda device: generators[device].get_state())
+    monkeypatch.setattr(torch.cuda, "set_rng_state", lambda state, device: generators[device].set_state(state))
+
+    def factory(dimensions):
+        if initialized:
+            expected = torch.rand((), generator=torch.Generator().manual_seed(5))
+            for generator in generators:
+                assert torch.equal(torch.rand((), generator=generator), expected)
+        return TiedScalars(dimensions)
+
+    before = torch.get_rng_state()
+    first = initial_values(factory, Dimensions(2, 0), 5, torch.float32)
+    second = initial_values(factory, Dimensions(2, 0), 5, torch.float32)
+    assert torch.equal(first, second) and torch.equal(before, torch.get_rng_state())
+    assert all(torch.equal(state, g.get_state()) for state, g in zip(cuda_before, generators, strict=True))
