@@ -212,6 +212,11 @@ class SiteMemory:
     pending: tuple[FieldView, FieldView, FieldView]
     chunk: int
 
+    @property
+    def views(self) -> tuple[FieldView, ...]:
+        """The carry and pending fields indexed in each request's schedule."""
+        return (self.carry.view, *self.pending)
+
     def invariants(self, rewrite: ResidualRewrite) -> tuple[StateInput, ...]:
         """The instance state the method reads besides its carry, passed to every chunk unchanged."""
         return tuple(source for _, source in rewrite.inputs if isinstance(source, StateInput) and source != self.carry)

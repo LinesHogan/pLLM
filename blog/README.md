@@ -1,8 +1,8 @@
 # 技术随笔与机制拆解 / Engineering Essays & Deep Dives
 
-十二篇面向推理系统社区的平权独立文章（中英双语），不设上下级阅读门槛，也不预设读者了解本仓库。其中四篇聚焦行业趋势、系统复盘、状态层抽象与算法—系统协同设计，八篇为单点技术深潜——从反常现象出发，用示意图还原问题建模、算法推导与通用排障思路（另有四篇围绕动态切层开发过程的排障手记整理在 [blog/personal/](personal/README.md)）。
+十二篇面向推理系统社区的平权独立文章（中英双语），不设上下级阅读门槛，也不预设读者了解本仓库。其中四篇聚焦行业趋势、系统复盘、状态层抽象与算法—系统协同设计，八篇为单点技术深潜——从反常现象出发，用示意图还原问题建模、算法推导与通用排障思路（另有五篇一线工程与排障手记整理在 [blog/personal/](personal/README.md)）。
 
-Twelve peer-independent articles (in Chinese and English) written for the inference-systems community, assuming zero prior familiarity with this repository. Four pieces examine macro economics, engineering postmortems, unified state architecture, and algorithm-system co-design; eight are focused deep-dives reconstructing problem modeling, derivations, and reusable debugging habits with diagrams (plus four debugging notes from the dynamic layer-routing build in [blog/personal/](personal/README.md)).
+Twelve peer-independent articles (in Chinese and English) written for the inference-systems community, assuming zero prior familiarity with this repository. Four pieces examine macro economics, engineering postmortems, unified state architecture, and algorithm-system co-design; eight are focused deep-dives reconstructing problem modeling, derivations, and reusable debugging habits with diagrams (plus five engineering and debugging notes in [blog/personal/](personal/README.md)).
 
 ## 推理引擎解剖路标 / System Anatomy Map
 
@@ -46,6 +46,7 @@ Twelve peer-independent articles (in Chinese and English) written for the infere
   2. **[`[静态图与早退内核]` 《不重录 CUDA Graph 实现动态切层：条件子图、掩码求值与早退 Triton 内核的比较》](personal/02-early-exit-triton-vs-conditional-cudagraph.md)**
   3. **[`[浮点算术与张量并行]` 《融合 Triton 内核与 PyTorch 原生算子的两次舍入差异：FP16 吸收效应与弱类型标量》](personal/03-fp16-bf16-rounding-traps-in-fused-kernels.md)**
   4. **[`[多版本状态与连续批处理]` 《连续批处理下的状态生命周期排障：准入快照时机、抢占重算边界与导出维度对齐》](personal/04-mvcc-pins-preemption-and-batch-dedup.md)**
+  5. **[`[编译图与张量并行]` 《给 `All-Reduce` 做一次 Voight-Kampff 测试：三次骗过 `torch.fx` 验证器的错误放行》](personal/05-fx-verifier-and-allreduce-bugs.md)**
 
 ---
 
@@ -73,3 +74,4 @@ Twelve peer-independent articles (in Chinese and English) written for the infere
   2. **[`[CUDA Graphs & Triton]` Dynamic Layer Switching Without Recapturing CUDA Graphs: Conditional Subgraphs, Masked Evaluation, and Early-Exit Triton Kernels](personal/en/02-early-exit-triton-vs-conditional-cudagraph.md)**
   3. **[`[IEEE 754 & Tensor Parallelism]` Two Rounding Divergences Between Fused Triton Kernels and Eager PyTorch: FP16 Absorption and Weak-Scalar Promotion](personal/en/03-fp16-bf16-rounding-traps-in-fused-kernels.md)**
   4. **[`[MVCC & Continuous Batching]` Debugging State Lifecycles Under Continuous Batching: Admission Pins, Preemption Boundaries, and Export Dimensions](personal/en/04-mvcc-pins-preemption-and-batch-dedup.md)**
+  5. **[`[FX Graphs & Tensor Parallelism]` A Voight-Kampff Test for `All-Reduce`: Three Expressions That Fooled a `torch.fx` Verifier](personal/en/05-fx-verifier-and-allreduce-bugs.md)**

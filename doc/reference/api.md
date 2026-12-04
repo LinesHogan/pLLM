@@ -717,10 +717,11 @@ pllm.scan(step: collections.abc.Callable[..., tuple[torch.Tensor, torch.Tensor]]
 
 Run ``step(carry, *slices, *invariants)`` in chunk order, returning exclusive readouts.
 
-Counted calls advance carry only for complete chunks within the device row count;
-inactive capacity still evaluates its readout. Strict, CPU, partial, aliased and
-differentiable calls preserve source operation order. Step owners and closures
-must be immutable; pass varying tensor values through explicit arguments.
+Counted calls advance carry only for complete chunks within the device row count.
+Inactive capacity still evaluates its readout. Counted steps must be functional
+because masking the returned carry cannot undo in-place changes to the caller's carry tensor.
+Strict, CPU, partial, aliased and differentiable calls preserve source operation order.
+Step owners and closures must be immutable. Pass varying tensors through explicit arguments.
 
 ## 宿主与负载之间的数据：导出、导入与投喂
 
