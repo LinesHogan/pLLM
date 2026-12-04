@@ -16,7 +16,6 @@ from pllm.contracts.parameter_overlay import (
 )
 from pllm.contracts.semantic_graph import AnchorId
 from pllm.execution.ptts.page_bundle import PageBundleArena
-from pllm.execution.ptts.page_bundle_planning import PageBundleProviderFacts
 from pllm.execution.runtime_facts import model_timeline
 from test.backend_facts import assert_finite_resources
 from test.workloads.test_recirculation import FACTS, IDENTITIES, INPUTS, ROWS, VALUE, Decoder
@@ -27,7 +26,6 @@ ROUTE_FACTS = replace(
     FACTS,
     probe=replace(FACTS.probe, capabilities=CAPABILITIES, targets=(ProjectionShape(TARGET, 4, 4),)),
     timeline=model_timeline(torch.device("cpu"), CAPABILITIES),
-    providers=(PageBundleProviderFacts("test.route@1"),),
     state_page_budget_bytes=1 << 20,
 )
 
@@ -78,8 +76,8 @@ class Updating(pllm.Workload):
 
 
 class UpdatingDecoder(Decoder):
-    def layer(self, row, ordinal, positions, hidden, residual, kv="commit"):
-        output, carry = super().layer(row, ordinal, positions, hidden, residual)
+    def layer(self, row, ordinal, positions, hidden, residual, kv="commit", overlay=None):
+        output, carry = super().layer(row, ordinal, positions, hidden, residual, kv, overlay)
         if ordinal == TARGET.layer:
             operand = ProjectionOperands(
                 row.identity,
@@ -91,7 +89,8 @@ class UpdatingDecoder(Decoder):
                 hidden.new_full((), False, dtype=torch.bool),
                 embedding=torch.empty((0, 0)),
             )
-            output = output + self.overlay.run((operand,))[row.identity, TARGET]
+            assert overlay is not None
+            output = output + overlay.run((operand,))[row.identity, TARGET]
         return output, carry
 
 

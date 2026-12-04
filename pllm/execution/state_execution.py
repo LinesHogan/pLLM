@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import TracebackType
 from typing import TYPE_CHECKING, ClassVar, Literal, NoReturn, Protocol, Self
 
@@ -39,8 +39,10 @@ from pllm.contracts.semantic_graph import (
 from pllm.contracts.state_feed import FeedBinding
 from pllm.contracts.state_ref import StateRef
 from pllm.contracts.tensor_layout import LayoutFieldId
+from pllm.contracts.write_contract import CopyAll, CopyOnly, CopyPolicy
 from pllm.execution.admission import WindowBackpressure
 from pllm.execution.cuda_stream import CudaStreamReadiness, DeviceCounters
+from pllm.execution.post_sample import PostSampleOverlap
 from pllm.execution.ptts.page_borrow import BorrowedStateRoot
 from pllm.execution.ptts.page_bundle import (
     FieldNumericHealth,
@@ -54,14 +56,13 @@ from pllm.execution.ptts.page_bundle import (
 from pllm.execution.ptts.request_state import RequestStateDirectory, RequestStateSelection
 from pllm.execution.ptts.slot_pools import SlotPools, Slots
 from pllm.execution.ptts.state_refs import StateRefs
+from pllm.execution.tensor_frame import StepResult, TensorFrame, TensorOutput
 from pllm.execution.torch_private import MemoryUsage
 from pllm.execution.trace import ExecutionTrace, TraceEvent, TraceEventKind
 
 if TYPE_CHECKING:
-    from pllm.execution.post_sample import PostSampleOverlap
+    from pllm.execution.custom_forward import CustomForwardPrimitive, CustomForwardTask
     from pllm.execution.step_input import StepInput
-    from pllm.execution.tensor_declaration import StepResult, TensorOutput
-    from pllm.execution.tensor_frame import TensorFrame
     from pllm.execution.tensor_program import FunctionMath, TensorBatch
 
 ProjectionResiduals = Mapping[tuple[RequestIdentity, Projection], torch.Tensor]
@@ -98,7 +99,7 @@ class _SlotRelease:
             completion = torch.cuda.Event()
             completion.record(self.stream)
         for pools, slots in self.allocations:
-            pools.release(slots, completion)
+            pools.release(slots, completion, self.stream)
 
 
 _PageObligation = _WriteAbort | _PinRelease | _SlotRelease
@@ -229,17 +230,25 @@ class StateTaskContext:
         sources: StateRefs,
         fields: tuple[tuple[LayoutFieldId, ...], ...] | None = None,
         *,
-        copy_fields: tuple[LayoutFieldId, ...] | None = (),
+        copy_fields: CopyPolicy = CopyOnly(()),
+        in_place_fields: tuple[LayoutFieldId, ...] = (),
     ) -> PageWrite:
         """Prepare and retain a private transition, returning its explicit write token."""
         self.check_page_execution()
         authorized = self.current_owned_refs(self.pin.refs)
         assert authorized == sources or (authorized.positions(sources) >= 0).all()
-        token = self.arena.prepare_transition(sources, self.pin.stream, fields=fields, copy_fields=copy_fields)
+        token = self.arena.prepare_transition(
+            sources,
+            self.pin.stream,
+            fields=fields,
+            copy_fields=copy_fields,
+            in_place_fields=in_place_fields,
+            owner_pin=self.pin if in_place_fields else None,
+        )
         self._obligations.append(_WriteAbort(token))
         return token
 
-    def owned_write_slots(self, sources: StateRefs, *, copy_fields: tuple[LayoutFieldId, ...] | None) -> Slots:
+    def owned_write_slots(self, sources: StateRefs, *, copy_fields: CopyPolicy = CopyAll()) -> Slots:
         """Prepare a private transition of `sources` and return its destination slots: a row per source, a column
         per field."""
         write = self.prepare_owned_write(sources, copy_fields=copy_fields)
@@ -353,6 +362,7 @@ class MathBinding:
     tasks: tuple[TaskGraphImplementation, ...]
     feeds: tuple[FeedBinding, ...] = ()
     on_export: Callable[[TraceEvent], None] | None = None
+    custom_forward: CustomForwardTask | None = None
 
     def local_resources(self, plan: PlanBundle) -> tuple[str, ...]:
         """States this process owns; a fed resource is borrowed from its producer."""
@@ -372,6 +382,7 @@ class MathBinding:
             sampler_anchor_id,
             feeds=self.feeds,
             on_export=self.on_export,
+            custom_forward=self.custom_forward,
         )
         return execution
 
@@ -497,8 +508,10 @@ class StateExecution:
         *,
         feeds: tuple[FeedBinding, ...] = (),
         on_export: Callable[[TraceEvent], None] | None = None,
+        custom_forward: CustomForwardTask | None = None,
     ) -> None:
         self.arena, self.directory, self.math = arena, directory, math
+        self._custom_forward = custom_forward
         self.sampler_anchor_id = sampler_anchor_id
         self._anchors: dict[str, int] = {anchor.symbol: anchor.ordinal for anchor in arena.plan.timeline.anchors}
         self.trace = ExecutionTrace(arena.plan.schedule, on_export=on_export)
@@ -509,9 +522,9 @@ class StateExecution:
         assert len(bindings) == len(implementations)
         assert set(bindings) == {task.implementation_id for task in self.plan.tasks}
         # Rust numbers tasks densely, so position i holds the implementation of task i.
-        self._implementations = tuple(
+        self._implementations = [
             bindings[task.implementation_id] for task in sorted(self.plan.tasks, key=lambda task: task.task_id)
-        )
+        ]
         graph = arena.plan.semantic_graph
         self._batch_tasks: dict[str, tuple[PhysicalTask, ...]] = {}
         for schema in HOST_BATCH_SCHEMAS:
@@ -549,8 +562,6 @@ class StateExecution:
 
     def _post_sample_overlap(self) -> PostSampleOverlap | None:
         """Bind the latest-version writer lane and the retained-reader policy."""
-        from pllm.execution.post_sample import PostSampleOverlap  # tensor_frame imports this module
-
         tasks = self.plan.tasks
         if not any(task.read_origin == "latest" for task in tasks):
             return None
@@ -634,13 +645,21 @@ class StateExecution:
         for value in values:
             context.results.pop(self._values[value], None)
 
-    def implementation(self, identity: ImplementationId) -> TaskGraphImplementation:
-        return next(item for item in self._implementations if item.implementation_id == identity)
+    @property
+    def custom_forward(self) -> CustomForwardTask:
+        if self._custom_forward is None:
+            raise ValueError("a custom forward needs its native task binding")
+        return self._custom_forward
 
-    def rebind_implementation(self, implementation: TaskGraphImplementation) -> None:
-        """Install a locally verified lowering while no original invocation is active."""
-        original = self.implementation(implementation.implementation_id)
-        self._implementations = tuple(implementation if item is original else item for item in self._implementations)
+    def bind_custom_forward(self, primitive: CustomForwardPrimitive) -> CustomForwardTask:
+        binding = replace(self.custom_forward, primitive=primitive)
+        task_id = self.arena.plan.scheduled(binding.task.symbol).task_id
+        task = self._implementations[task_id]
+        self._implementations[task_id] = (
+            replace(task, original=binding) if isinstance(task, ConditionalProducerTask) else binding
+        )
+        self._custom_forward = binding
+        return binding
 
     @property
     def device(self) -> torch.device:
@@ -656,7 +675,13 @@ class StateExecution:
         self._require_borrow_live()
         if not self.directory.states:
             return ()
-        receipt = self.directory.admit(identities, stream, self.math.initialize, pin_instances=pin_instances)
+        receipt = self.directory.admit(
+            identities,
+            stream,
+            self.math.initialize,
+            initialized_resources=self.math.initializers.keys(),
+            pin_instances=pin_instances,
+        )
         # One visible ref per unique admitted key, whether created or joined.
         refs = self.latest(identities)
         if receipt is None:
@@ -690,6 +715,8 @@ class StateExecution:
         retain_gradients: bool = True,
     ) -> StateTaskContext:
         """Open a state invocation; token-only consumers can omit returned gradient snapshots."""
+        if self.feeds and held_input is None and self._pending_borrows is None:
+            raise ValueError("missing feed input")
         context = self._open_context(rows, stream, history)
         context.held_input = held_input
         context.retain_gradients = retain_gradients
@@ -728,8 +755,6 @@ class StateExecution:
 
     def run_batch(self, value: StepInput, stream: torch.cuda.Stream | None = None) -> StepResult:
         """Execute only the tasks consuming this host batch, between model steps."""
-        from pllm.execution.tensor_declaration import StepResult
-
         if value.batch is None or not (tasks := self._batch_tasks.get(value.batch.schema)):
             raise ValueError("pass a host batch consumed by this workload")
         if stream is None and self.device.type == "cuda":
@@ -840,7 +865,7 @@ class StateExecution:
         if prefetch:
             context.prefetch_stream = stream
             assert stream is not None
-            stream.wait_stream(torch.cuda.current_stream(self.device))
+            stream.wait_stream(context.pin.stream or torch.cuda.current_stream(self.device))
         elif stream is not None and task.task_id in self._prefetch_consumers and context.prefetch_stream is not None:
             stream.wait_stream(context.prefetch_stream)
         with nullcontext() if stream is None else torch.cuda.stream(stream):
@@ -941,7 +966,7 @@ class StateExecution:
         self._order_sampler(context, context.sampler_stream)
         context.finish_pages(("abort",))
         self.trace.record(TraceEventKind.ABORT, context.invocation_id)
-        self._release(context)
+        self._release(context, committed=False)
 
     def cancel_active(self) -> None:
         for context in tuple(self._active.values()):
@@ -974,7 +999,7 @@ class StateExecution:
         self.cancel_step(context)
         raise exc
 
-    def _release(self, context: StateTaskContext) -> None:
+    def _release(self, context: StateTaskContext, *, committed: bool = True) -> None:
         # Discard aliases before borrowed ACKs and the commit; test_video checks ACK/failure ordering.
         context.value = None
         context.results.clear()
@@ -986,14 +1011,15 @@ class StateExecution:
             root.close()
         context.finish_pages()
         self._active.pop(context.invocation_id)
-        release = next(receipt for receipt in context.releases if receipt.pin is context.pin)
-        self.trace.record(
-            TraceEventKind.COMMITTED,
-            context.invocation_id,
-            pin_id=context.pin.pin_id,
-            release_id=release.release_id,
-            operation_id=None if context.publication is None else context.publication.operation_id,
-        )
+        if committed:
+            release = next(receipt for receipt in context.releases if receipt.pin is context.pin)
+            self.trace.record(
+                TraceEventKind.COMMITTED,
+                context.invocation_id,
+                pin_id=context.pin.pin_id,
+                release_id=release.release_id,
+                operation_id=None if context.publication is None else context.publication.operation_id,
+            )
         if context.publication is not None or context.finished:
             self._loss_count += context.loss_count
             self._update_count += context.update_count

@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from pllm import AdamW
-from pllm.contracts.host_batch import CausalTrainBatch, map_host_batch, validate_host_batch
+from pllm.contracts.host_batch import CausalTrainBatch, HostBatchValidator, map_host_batch
 from pllm.contracts.semantic_graph import HostServiceInputSource
 from pllm.execution.shared_tensor import SharedTensor
 from pllm.execution.step_input import StepInput
@@ -41,15 +41,13 @@ def test_weighted_causal_loss_and_adamw_match_torch() -> None:
         assert isinstance(delivered, CausalTrainBatch)
     for weights in (None, torch.ones(3, 5), torch.ones(3, dtype=torch.int64)):
         with pytest.raises(ValueError, match="weights"):
-            validate_host_batch(
-                replace(batch, weights=weights),
+            HostBatchValidator(
                 plan.semantic_graph,
                 plan.tensor_layout_request,
                 plan.timeline,
-                SharedTensor.describe,
                 hidden_size=3,
                 vocab_size=5,
-            )
+            ).validate(replace(batch, weights=weights))
     parameters = tuple(
         torch.nn.Parameter(value.reshape(2, 3) if index % 2 == 0 else value.reshape(3, 2))
         for index, value in enumerate(execution.snapshot(initial)[0].clone().split(6))

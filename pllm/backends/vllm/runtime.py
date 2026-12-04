@@ -8,7 +8,7 @@ from __future__ import annotations
 import gc
 import logging
 import os
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -56,7 +56,7 @@ from pllm.contracts.feedback import (
     FinishReason,
     RetryAction,
 )
-from pllm.contracts.host_batch import HostBatch, StateImport, map_host_batch, validate_host_batch
+from pllm.contracts.host_batch import HostBatch, HostBatchValidator, StateImport, map_host_batch
 from pllm.contracts.request_identity import RequestIdentity, RequestKeyField
 from pllm.contracts.semantic_graph import TaskId
 from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType, TensorFieldSpec
@@ -71,12 +71,12 @@ from pllm.execution.step_driver import TrainStep
 from pllm.execution.torch_private import (
     blas_workspace_bytes,
     bytecode_hooks,
-    clear_blas_workspaces,
     remove_bytecode_hooks,
 )
 from pllm.execution.trace import TraceSelection, TraceSnapshot
 
 if TYPE_CHECKING:
+    from pllm.execution.workload_lowering import WorkloadContext
     from pllm.workload import Workload
 
 _logger = logging.getLogger(__name__)
@@ -257,19 +257,14 @@ class VllmLlm:
 
     def worker_state(self) -> BackendWorkerState:
         """Read exact diagnostics and state snapshots from the engine workers."""
-        states = [decode_boundary(reply, BackendWorkerState) for reply in self.command(BackendCommand.DIAGNOSTICS)]
-        assert all(state.diagnostics.logical_counts() == states[0].diagnostics.logical_counts() for state in states), (
-            "TP worker logical counters diverged",
-            states,
-        )
-        return states[0]
+        return agreed_worker_state(self.command(BackendCommand.DIAGNOSTICS))
 
     def trace_snapshot(self) -> TraceSnapshot:
         return self.trace_snapshots()[0]
 
     def trace_snapshots(self) -> tuple[TraceSnapshot, ...]:
         """Return every worker's trace in rank order; trace_snapshot selects the output rank."""
-        return tuple(decode_boundary(reply, TraceSnapshot) for reply in self.command(BackendCommand.TRACE))
+        return decode_traces(self.command(BackendCommand.TRACE))
 
     def profile_tasks(self, tasks: tuple[TaskId, ...]) -> None:
         self.command(BackendCommand.PROFILE, encode_boundary(tasks))
@@ -283,6 +278,7 @@ class VllmLlm:
             return
         try:
             if not self._closed and self.backend_attachment is not None:
+                # An empty DETACH keeps closing=False so synchronous shutdown checks that the driver is idle.
                 self.command(BackendCommand.DETACH)
         finally:
             self._shutdown()
@@ -550,17 +546,9 @@ class VllmLlm:
             raise ValueError('routes= needs a request state keyed by "route" and one value per prompt')
         if has_route and routes is None:
             raise ValueError("a route-keyed request state requires per-prompt routes")
-        validate_host_batch(
-            batch,
-            self.attachment.plan.semantic_graph,
-            self.attachment.plan.tensor_layout_request,
-            self.attachment.plan.timeline,
-            SharedTensor.describe,
-            hidden_size=self.hidden_size,
-            vocab_size=self.vocab_size,
-            prompt_count=len(texts),
-            import_fields=self.attachment.spec.import_fields,
-            route_bounds=self.attachment.spec.route_bounds,
+        # backend_attachment can change between calls, so validate against the currently attached plan.
+        HostBatchValidator.for_attachment(self.attachment, vocab_size=self.vocab_size).validate(
+            batch, prompt_count=len(texts)
         )
 
     def resolve_prompt_indices(self, texts: list[str], prompt_indices: tuple[int, ...] | None) -> tuple[int, ...]:
@@ -667,7 +655,6 @@ def free_cuda_garbage() -> None:
     while gc.collect():
         pass
     if torch.cuda.is_initialized():
-        clear_blas_workspaces()
         torch.cuda.empty_cache()
 
 
@@ -747,6 +734,57 @@ def local_runner(llm: LLM, config: ModelConfig) -> WorkloadModelRunner | None:
     return llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
 
 
+def common_engine_kwargs(config: ModelConfig, *, cuda_graphs: bool) -> dict[str, Any]:
+    return dict(
+        model=config.model,
+        revision=config.revision,
+        dtype=config.dtype,
+        tensor_parallel_size=config.tensor_parallel_size,
+        pipeline_parallel_size=config.pipeline_parallel_size,
+        data_parallel_size=config.data_parallel_size,
+        distributed_executor_backend="mp" if config.tensor_parallel_size > 1 else "uni",
+        enforce_eager=not cuda_graphs,
+        max_model_len=config.max_model_len,
+        max_num_seqs=config.max_num_seqs,
+        max_num_batched_tokens=config.max_num_batched_tokens,
+        gpu_memory_utilization=config.gpu_memory_utilization,
+        kv_cache_memory_bytes=config.kv_cache_memory_bytes,
+        seed=config.seed,
+        trust_remote_code=config.trust_remote_code,
+        enable_prefix_caching=config.enable_prefix_caching,
+        enable_chunked_prefill=config.enable_chunked_prefill,
+    )
+
+
+def install_from_probes(replies: Sequence[str], config: ModelConfig, definition: str) -> BackendInstall:
+    probes = [decode_boundary(reply, BackendCompileFacts) for reply in replies]
+    budget = min(probe.state_page_budget_bytes for probe in probes)
+    facts = replace(probes[0], state_page_budget_bytes=budget)
+    assert all(replace(probe, state_page_budget_bytes=budget) == facts for probe in probes), (
+        "TP workers disagree on model or planning facts"
+    )
+    return BackendInstall(facts, config.execution, definition, config.generated_kv)
+
+
+def agreed_worker_state(replies: Sequence[str]) -> BackendWorkerState:
+    states = [decode_boundary(reply, BackendWorkerState) for reply in replies]
+    assert all(state.diagnostics.logical_counts() == states[0].diagnostics.logical_counts() for state in states), (
+        "TP worker logical counters diverged",
+        states,
+    )
+    return states[0]
+
+
+def decode_traces(replies: Sequence[str]) -> tuple[TraceSnapshot, ...]:
+    return tuple(decode_boundary(reply, TraceSnapshot) for reply in replies)
+
+
+def agreed_install_result(replies: Sequence[str]) -> BackendInstalled:
+    installed, *others = (reported_result(reply, BackendInstalled) for reply in replies)
+    assert all(other == installed for other in others), "TP workers planned different workloads"
+    return installed
+
+
 def vllm_engine(
     config: ModelConfig, workload_options: dict[str, Any], environment: dict[str, str], *, cuda_graphs: bool
 ) -> tuple[LLM, tuple[int, ...]]:
@@ -760,23 +798,7 @@ def vllm_engine(
     hooks = bytecode_hooks()
     with engine_environment(config, environment):
         llm = LLM(
-            model=config.model,
-            revision=config.revision,
-            dtype=config.dtype,
-            tensor_parallel_size=config.tensor_parallel_size,
-            pipeline_parallel_size=config.pipeline_parallel_size,
-            data_parallel_size=config.data_parallel_size,
-            distributed_executor_backend="mp" if config.tensor_parallel_size > 1 else "uni",
-            enforce_eager=not cuda_graphs,
-            max_model_len=config.max_model_len,
-            max_num_seqs=config.max_num_seqs,
-            max_num_batched_tokens=config.max_num_batched_tokens,
-            gpu_memory_utilization=config.gpu_memory_utilization,
-            kv_cache_memory_bytes=config.kv_cache_memory_bytes,
-            seed=config.seed,
-            trust_remote_code=config.trust_remote_code,
-            enable_prefix_caching=config.enable_prefix_caching,
-            enable_chunked_prefill=config.enable_chunked_prefill,
+            **common_engine_kwargs(config, cuda_graphs=cuda_graphs),
             kv_transfer_config=None if config.kv_offload is None else config.kv_offload.options(),
             **workload_options,
         )
@@ -788,8 +810,9 @@ def create_vllm_llm(
     config: ModelConfig,
     *,
     definition: str | None = None,
+    context: WorkloadContext,
+    requirements: BackendRequirements,
 ) -> VllmLlm:
-    requirements = workload.backend_requirements()
     eager_reason, engine_options, environment = workload_engine_setup(config, requirements)
     llm, hooks = vllm_engine(config, engine_options, environment, cuda_graphs=not eager_reason)
 
@@ -806,21 +829,14 @@ def create_vllm_llm(
                     encode_boundary(requirements),
                 ),
             )
-            probes = [decode_boundary(reply, BackendCompileFacts) for reply in replies]
-            budget = min(probe.state_page_budget_bytes for probe in probes)
-            facts = replace(probes[0], state_page_budget_bytes=budget)
-            assert all(replace(probe, state_page_budget_bytes=budget) == facts for probe in probes), (
-                "TP workers disagree on model or planning facts"
-            )
-            install = BackendInstall(facts, config.execution, definition or "", config.generated_kv)
+            install = install_from_probes(replies, config, definition or "")
             replies = llm.collective_rpc(
                 "workload_command", timeout=30.0, args=(BackendCommand.INSTALL.value, encode_boundary(install))
             )
-            (installed, *others) = (reported_result(reply, BackendInstalled) for reply in replies)
-            assert all(other == installed for other in others), "TP workers planned different workloads"
+            installed = agreed_install_result(replies)
         else:
             installed = runner.install_workload(
-                workload, probe_backend(requirements, runner), config.execution, config.generated_kv
+                workload, probe_backend(requirements, runner), config.execution, config.generated_kv, context=context
             )
         handle = VllmLlm(
             llm,

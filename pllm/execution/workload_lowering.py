@@ -24,7 +24,7 @@ from pllm.contracts.hidden_locator import (
     resolve_route_layers,
     route_locator_tag,
 )
-from pllm.contracts.host_batch import StateImport, validate_host_batch
+from pllm.contracts.host_batch import HostBatchValidator, StateImport
 from pllm.contracts.member import MemberDeclaration
 from pllm.contracts.parameter_overlay import (
     OverlayRoute,
@@ -55,9 +55,9 @@ from pllm.contracts.tensor_layout import TensorDType
 from pllm.execution.binding_base import Field, layout_field, overlay_fields, routed_overlay_fields
 from pllm.execution.causal_batch import CausalBinder
 from pllm.execution.compile_facts import BackendCompileFacts
-from pllm.execution.declaration import Call, Dimensions, LayoutField, State, When
+from pllm.execution.declaration import Call, Dimensions, LayoutField, Shape, State, When
 from pllm.execution.host_runtime import HostConfig, bind_host
-from pllm.execution.method_effects import TRAINING_INPUTS, Effect, Gradient, Sampler
+from pllm.execution.method_effects import TRAINING_INPUTS, Effect, Gradient, Sampler, Train
 from pllm.execution.method_inputs import (
     Carried,
     Carry,
@@ -70,10 +70,9 @@ from pllm.execution.method_inputs import (
 )
 from pllm.execution.model_effect_binding import declare_activation_patch, declare_custom_forward
 from pllm.execution.model_sites import StateInput, state_inputs
-from pllm.execution.parameter_projection import custom_operator_id
+from pllm.execution.parameter_projection import ProjectionOp
 from pllm.execution.position_state import PositionState
 from pllm.execution.row_task_binding import declare_logits, declare_parameters, declare_tensor, validate_gradients
-from pllm.execution.shared_tensor import SharedTensor
 from pllm.execution.state_execution import MathBinding, StateExecution
 from pllm.execution.state_init import Computed, Fed, Imported, Pretrained, Zeros
 from pllm.execution.step_input import StepInput
@@ -101,6 +100,10 @@ class Operation:
     gradient: Gradient | None
     rows: str
     phase_override: bool = False
+
+    _arguments: tuple[dict[str, InputMarker], dict[str, Carry]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def plain(self) -> bool:
@@ -139,11 +142,14 @@ class Operation:
 
     def arguments(self) -> tuple[dict[str, InputMarker], dict[str, Carry]]:
         """Split carried inputs into their read source and the carried field the update writes."""
+        if self._arguments is not None:
+            return self._arguments
         sources, carries = self.context.arguments(self.function), dict[str, Carry]()
         for key, source in sources.items():
             if isinstance(source, Carried):
                 sources[key], carries[key] = source.source, source.carry
-        return sources, carries
+        self._arguments = sources, carries
+        return self._arguments
 
     def tensor(
         self,
@@ -151,17 +157,21 @@ class Operation:
         carries: dict[str, Carry] | None = None,
         *,
         when: When | None = None,
+        update: State | None = None,
+        outputs: tuple[str, ...] = ("value",),
+        tuple_output: bool = False,
         update_kind: StateEffectKind = StateEffectKind.UPDATE_MAYBE,
         output_kind: SemanticOutputKind = SemanticOutputKind.TEMPORARY,
         result_schema: str = "",
         export: TensorExport | None = None,
         sampler_stage: SamplerStage | None = None,
         sampler_beta: float = 0.0,
+        sampler_order: int = 0,
     ) -> Call:
         """Declare tensor mathematics, derivative domains and memory publication."""
         if arguments is None:
             arguments, carries = self.arguments()
-        context, effect = self.context, self.effect
+        context = self.context
         inputs = {key: source.port(context) for key, source in arguments.items()}
         routed_sources = tuple(
             source for source in arguments.values() if isinstance(source, (RoutedHidden, RoutedLayerLogits))
@@ -178,10 +188,9 @@ class Operation:
                     first_source.resolve().site.value,
                 ),
             )
-        demand = self.gradient or Gradient((), effect.training)
+        demand = self.gradient or Gradient((), update is not None)
         math = demand.contract(self, arguments)
-        update = context.states[effect.state] if effect.training else None
-        writes = {key: carry.declare(effect.state, update) for key, carry in (carries or {}).items()}
+        writes = {key: carry.declare(self.effect.state, update) for key, carry in (carries or {}).items()}
         math = self.selectors(arguments, inputs, math)
         return declare_tensor(
             context.binding,
@@ -193,25 +202,26 @@ class Operation:
             update=update,
             math=math,
             carries=writes,
-            outputs=effect.outputs,
-            tuple_output=effect.tuple_output,
+            outputs=outputs,
+            tuple_output=tuple_output,
             effect=update_kind,
             output_kind=output_kind,
             result_schema=result_schema,
             export=export,
             sampler_stage=sampler_stage,
             sampler_beta=sampler_beta,
+            sampler_order=sampler_order,
         )
 
     @property
     def domains(self) -> dict[str, str]:
         """Selector methods whose inputs contribute to the operation's model requirements."""
-        demand = self.gradient or Gradient((), self.effect.training)
+        demand = self.gradient or Gradient((), isinstance(self.effect, Train))
         return {
             "forward_rows": self.rows,
             "input_gradient_rows": demand.input_rows,
             "parameter_gradient_rows": demand.parameter_rows,
-            "update_rows": self.effect.update_rows,
+            "update_rows": self.effect.update_rows if isinstance(self.effect, Train) else "",
         }
 
     def sources(self) -> dict[str, dict[str, InputMarker]]:
@@ -290,13 +300,23 @@ class WorkloadContext:
             if resource in self.binding.initial_values:
                 self.binding.initial_values[resource](self.binding.dimensions, 0)
             else:
-                layout = next(item.layout for item in self.binding.layouts.layouts if item.resource == resource)
+                layout = self.binding.logical_states[resource]
                 shards = self.binding.field_shards[resource]
                 tensors = tuple(
                     torch.empty(shards[i].shape if i in shards else field.shape, dtype=field.dtype.torch, device="meta")
                     for i, field in enumerate(layout.fields)
                 )
                 self.binding.initializers[resource](tensors, torch.Generator())
+
+    def state_field(self, state: str, name: str, value: Shape | Field) -> LayoutField:
+        """Resolve an authored field outside a projection against this model's dimensions."""
+        dimensions = self.binding.dimensions
+        if isinstance(value, Field):
+            return layout_field(name, value, dimensions, self.field_dtype(state, name, value.dtype))
+        definition = self.state_definitions[state]
+        return LayoutField(
+            name, dimensions.resolve_shape(value), self.field_dtype(state, name, definition.dtype), definition.alignment
+        )
 
     def field_dtype(self, state: str, field: str, dtype: torch.dtype | Literal["auto"]) -> TensorDType:
         """Choose storage once from the declared field role; explicit precision always wins."""
@@ -333,18 +353,22 @@ class WorkloadContext:
     def adapter_bindings(self, delta: ProjectionDelta) -> tuple[ParameterOverlayFieldBinding, ...]:
         """The field views an adapter applies, shared by inference and differentiable model calls."""
         definition = self.state_definitions[delta.state]
-        operator_id = ""
-        if delta.custom_operator is not None:
-            operator_id = custom_operator_id(delta.custom_operator)
-            registered = self.binding.overlay_operators.setdefault(operator_id, delta.custom_operator)
-            if registered != delta.custom_operator:
+        op = ProjectionOp.resolve(delta.operator, delta.custom_operator)
+        if op.custom is not None:
+            existing = self.binding.overlay_operators.setdefault(op.operator_id, op.custom)
+            if existing is not op.custom and not (
+                isinstance(existing, MethodType)
+                and isinstance(op.custom, MethodType)
+                and existing.__self__ is op.custom.__self__
+                and existing.__func__ is op.custom.__func__
+            ):
                 raise ValueError(
-                    f"distinct custom projection operators share operator ID {operator_id}; "
+                    f"distinct custom projection operators share operator ID {op.operator_id}; "
                     "reuse the same callable or give each operator distinct configuration"
                 )
         if delta.route is None:
             return delta.field_bindings(
-                lambda name: self.binding.field_views[delta.state, name], operator_id=operator_id
+                lambda name: self.binding.field_views[delta.state, name], operator_id=op.operator_id
             )
         resolved = self.bind_layer_route(delta.route)
         if delta.refresh == "admission":
@@ -359,7 +383,7 @@ class WorkloadContext:
             lambda name: self.binding.field_views[delta.state, name],
             layer_bank=bool(definition.layers),
             route=OverlayRoute(resolved.resource, route_view, delta.refresh),
-            operator_id=operator_id,
+            operator_id=op.operator_id,
         )
 
     def bind_layer_route(self, route: LayerRouteSelector) -> LayerRouteSelector:
@@ -372,7 +396,7 @@ class WorkloadContext:
             )
         self.parameter(route.resource, route.field)
         view = self.binding.field_views[route.resource, route.field]
-        layout = next(item.layout for item in self.binding.layouts.layouts if item.resource == route.resource)
+        layout = self.binding.logical_states[route.resource]
         spec = layout.fields[view.field]
         if view.shape != () or spec.dtype is not TensorDType.INT64:
             raise ValueError(
@@ -388,7 +412,7 @@ class WorkloadContext:
             raise ValueError(
                 f"{self.prefix or type(self.owner).__name__}: {name!r}: components are independent; to share state, put both methods in one workload"
             )
-        return self.emitted(name)
+        return self.emitted(name) if name else ""
 
     def emitted(self, name: str) -> str:
         """Prefix generated names and export labels, which may themselves contain dots."""
@@ -635,7 +659,11 @@ class WorkloadContext:
             raise ValueError(
                 f"StateImport supplies one imported resource per workload; {', '.join(b.imports)} are imported"
             )
-        results = tuple(dict.fromkeys(source.task for rewrite in b.sites.rewrites for source in rewrite.results))
+        results = tuple(
+            dict.fromkeys(
+                source.task for rewrite in b.sites.rewrites for source in rewrite.results if source.producer is None
+            )
+        )
         if results or not b.graph.tasks and b.graph.model_reads:
             states = tuple(self.states[str(resource)] for resource in b.graph.model_reads)
             b.compute(
@@ -709,10 +737,7 @@ def declare_state(context: WorkloadContext, name: str, definition: InstanceState
         ),
         scope=definition.scope,
         keys=definition.request_keys,
-        carry=tuple(
-            LayoutField(key, shape, context.field_dtype(name, key, definition.dtype), definition.alignment)
-            for key, shape in definition.carry.items()
-        ),
+        carry=tuple(context.state_field(name, key, shape) for key, shape in definition.carry.items()),
     )
     context.parameters.update({(name, field): port for field, port in ports.items()})
     definition.init.declare(context, name, definition)
@@ -738,24 +763,12 @@ def _layout_fields(context: WorkloadContext, name: str, definition: InstanceStat
                 layer_bank=True,
             )
         return tuple(
-            layout_field(
-                f"{key}_{layer}",
-                value,
-                lambda m: (m.hidden_size, m.hidden_size),
-                context.field_dtype(name, f"{key}_{layer}", value.dtype),
-            )
+            context.state_field(name, f"{key}_{layer}", value)
             for layer in definition.layers
             for key, value in definition.field_specs().items()
         )
     if consumer is None:
-        return tuple(
-            layout_field(
-                key, value, lambda m: (m.hidden_size, m.hidden_size), context.field_dtype(name, key, value.dtype)
-            )
-            if isinstance(value, Field)
-            else LayoutField(key, value, context.field_dtype(name, key, definition.dtype), definition.alignment)
-            for key, value in definition.fields.items()
-        )
+        return tuple(context.state_field(name, key, value) for key, value in definition.fields.items())
     if (
         consumer.operator is ParameterOverlayOperator.LOW_RANK_ADD
         and definition.optimizer is not None
@@ -926,6 +939,7 @@ def lower_workload(context: WorkloadContext, b: TensorDeclaration, capabilities:
     for component in context.components:
         component.binding = b
         component.adapters = adapters
+    # Stage 1: logical declarations and complete operation/effect composition.
     context.declare_values()
     ordered = sorted(context.operations, key=lambda operation: not operation.effect.declared_first)
     for operation in ordered:
@@ -957,8 +971,48 @@ def lower_workload(context: WorkloadContext, b: TensorDeclaration, capabilities:
         for capability in ("compute/cuda@1", "transition/full_root@1", "backend/tensor_parallel@1")
     ):
         context.overlap_sampler()
+    # Stage 2: whole-program read/write analysis over logical schemas.
+    from pllm.execution.residual_state_binding import analyze_step_memories, finalize_step_memories
+    from pllm.execution.storage_policy import (
+        analyze_field_accesses,
+        synthesize_physical_layouts,
+        verified_sparse_fields,
+    )
+
+    analyses = analyze_step_memories(b)
+    accesses = analyze_field_accesses(b, analyses)
+    # Stage 3: pure physical synthesis, then execution binding and composition signing.
+    from pllm.execution.sparse_step import SparseStepProgram, lower_sparse_step
+
+    verified = verified_sparse_fields(b, analyses, accesses)
+    layouts, decisions = synthesize_physical_layouts(b.logical_states, accesses, verified_sparse_fields=verified)
+    rejected: set[tuple[str, int]] = set()
+    programs: list[SparseStepProgram | None] = []
+    for analysis in analyses:
+        memory = analysis.rewrite.memory
+        assert memory is not None
+        selected = {
+            name: (str(source.resource), source.view.field)
+            for name, source in memory.fields
+            if decisions[source.resource, source.view.field].resolved_sparse_dim is not None
+        }
+        program = (
+            lower_sparse_step(analysis.sparse_transition, tuple(selected))
+            if selected and analysis.sparse_transition is not None
+            else None
+        )
+        if program is None:
+            rejected.update(selected.values())
+        programs.append(program)
+    if rejected:
+        layouts, decisions = synthesize_physical_layouts(
+            b.logical_states, accesses, verified_sparse_fields=verified - rejected
+        )
+    b.finalize_layouts(layouts, decisions)
+    finalize_step_memories(b, analyses, tuple(programs))
     context.validate_pretrained()
     context.sign_composition()
+    b.finalize_composition()
 
 
 def model_declaration(name: str, facts: BackendCompileFacts, causal: CausalBinder | None) -> TensorDeclaration:
@@ -1025,11 +1079,16 @@ def _model_site_bytes(declaration: TensorDeclaration, facts: BackendCompileFacts
         for source in {source for rewrite in rewrites for source in rewrite.results}
     )
     schedules = sum(
-        ((2 + len(memory.views)) * facts.max_admitted_lineages + rows) * torch.long.itemsize
+        ((2 + 2 * len(memory.fields)) * facts.max_admitted_lineages + rows) * torch.long.itemsize
         for rewrite in rewrites
         if (memory := rewrite.memory) is not None
     )
-    return row_tables + states + earlier + results + schedules
+    sparse_staging = rows * sum(
+        memory.sparse_program.staging_bytes_per_row
+        for rewrite in rewrites
+        if (memory := rewrite.memory) is not None and memory.sparse_program is not None
+    )
+    return row_tables + states + earlier + results + schedules + sparse_staging
 
 
 def reserve_resources(
@@ -1067,27 +1126,27 @@ def bind_host_declaration(
     math = b.function_math(config.device, config.seed)
     prepare = math.prepare_data
 
+    validator = HostBatchValidator(
+        b.graph,
+        b.layouts,
+        timeline,
+        config.hidden_size,
+        target_shape=config.target_shape,
+        import_fields=b.effects.import_fields,
+    )
+
     def checked_prepare(value: StepInput, batch: TensorBatch) -> TensorFrame:
-        validate_host_batch(
-            value.batch,
-            b.graph,
-            b.layouts,
-            timeline,
-            SharedTensor.describe,
-            hidden_size=config.hidden_size,
-            vocab_size=0,
-            target_shape=config.target_shape,
-            prompt_count=len(set(value.import_rows.values())),
-            import_fields=b.effects.import_fields,
-        )
+        validator.validate(value.batch, prompt_count=len(set(value.import_rows.values())))
         return prepare(value, batch)
 
+    implementations, custom_forward = b.bind_all(operations=b.executables(None, ()))
     return bind_host(
         b.graph,
         b.layouts,
         MathBinding(
             replace(math, prepare_data=checked_prepare),
-            b.bind_all(operations=b.executables(None, ())),
+            implementations,
+            custom_forward=custom_forward,
             on_export=on_export,
         ),
         config,

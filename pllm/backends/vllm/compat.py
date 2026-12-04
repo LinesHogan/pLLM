@@ -125,16 +125,7 @@ __all__ = [
 ]
 
 
-if VLLM_027:
-    from vllm.config.model import PROCESSED_LOGPROBS_MODES
-    from vllm.model_executor.layers import batch_invariant
-    from vllm.sequence import IntermediateTensors
-    from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig
-    from vllm.v1.outputs import ModelRunnerOutput
-    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p, flashinfer_sample
-    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+if VLLM_027 or VLLM_028_030 or VLLM_031:
 
     class Worker(VllmWorker):
         """<=0.31 builds its runner inside init_device; >=0.32 asks this factory, which pLLM's worker overrides."""
@@ -145,6 +136,21 @@ if VLLM_027:
 
         def _make_model_runner(self) -> GPUModelRunner:
             return self.model_runner
+
+else:
+    Worker = VllmWorker
+
+
+if VLLM_027:
+    from vllm.config.model import PROCESSED_LOGPROBS_MODES
+    from vllm.model_executor.layers import batch_invariant
+    from vllm.sequence import IntermediateTensors
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p, flashinfer_sample
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 
     class ModelRunner(GPUModelRunner):
         """MRv2 runner normalized to 0.34's initialize_kv_cache / capture_model / execute_model signatures."""
@@ -204,16 +210,6 @@ elif VLLM_028_030:
         from vllm.model_executor.layers import batch_invariant
     else:
         from vllm.model_executor.determinism import batch_invariant
-
-    class Worker(VllmWorker):
-        """<=0.31 builds its runner inside init_device; >=0.32 asks this factory."""
-
-        def init_device(self) -> None:
-            super().init_device()
-            self.model_runner = self._make_model_runner()
-
-        def _make_model_runner(self) -> GPUModelRunner:
-            return self.model_runner
 
     class ModelRunner(GPUModelRunner):
         """MRv2 runner normalizing 0.28..0.30 signatures to the 0.34 interface."""
@@ -287,18 +283,6 @@ else:
     from vllm.model_executor.determinism import batch_invariant
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsContext
-
-    if VLLM_031:
-
-        class Worker(VllmWorker):
-            def init_device(self) -> None:
-                super().init_device()
-                self.model_runner = self._make_model_runner()
-
-            def _make_model_runner(self) -> GPUModelRunner:
-                return self.model_runner
-    else:
-        Worker = VllmWorker
 
     if VLLM_034:
         ModelRunner = GPUModelRunner
@@ -421,31 +405,6 @@ class Sampler(VllmSampler):
                 processed_logits, expanded_idx_mapping, idx_mapping_np, pos, top_k, top_p, use_flashinfer
             )
 
-        def _draw_random(
-            self,
-            processed_logits: torch.Tensor,
-            expanded_idx_mapping: torch.Tensor,
-            idx_mapping_np: np.ndarray,
-            pos: torch.Tensor,
-            top_k: torch.Tensor | None,
-            top_p: torch.Tensor | None,
-            use_fused_sampler: bool,
-            has_topp_only_rows: bool = False,
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            if use_fused_sampler:
-                return flashinfer_sample(processed_logits, top_k, top_p).to(torch.int64), processed_logits
-            processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
-            sampled = gumbel_sample(
-                processed_logits,
-                expanded_idx_mapping,
-                self.sampling_states.temperature.gpu,
-                self.sampling_states.seeds.gpu,
-                pos,
-                apply_temperature=False,
-                use_fp64=self.use_fp64_gumbel,
-            )
-            return sampled, processed_logits
-
     elif VLLM_028_030:
 
         def apply_sampling_params(
@@ -508,64 +467,6 @@ class Sampler(VllmSampler):
                     processed_logits, expanded_idx_mapping, idx_mapping_np, pos, top_k, top_p, use_flashinfer
                 )
 
-            def _draw_random(
-                self,
-                processed_logits: torch.Tensor,
-                expanded_idx_mapping: torch.Tensor,
-                idx_mapping_np: np.ndarray,
-                pos: torch.Tensor,
-                top_k: torch.Tensor | None,
-                top_p: torch.Tensor | None,
-                use_fused_sampler: bool,
-                has_topp_only_rows: bool = False,
-            ) -> tuple[torch.Tensor, torch.Tensor]:
-                if use_fused_sampler:
-                    return flashinfer_sample(processed_logits, top_k, top_p).to(torch.int64), processed_logits
-                processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
-                kwargs = {} if VLLM_MINOR < (0, 29) else {"is_drafting": False}
-                sampled = gumbel_sample(
-                    processed_logits,
-                    expanded_idx_mapping,
-                    self.sampling_states.temperature.gpu,
-                    self.sampling_states.seeds.gpu,
-                    pos,
-                    apply_temperature=False,
-                    use_fp64=self.use_fp64_gumbel,
-                    **kwargs,
-                )
-                return sampled, processed_logits
-
-        else:
-
-            def _sample_random(
-                self,
-                processed_logits: torch.Tensor,
-                expanded_idx_mapping: torch.Tensor,
-                idx_mapping_np: np.ndarray,
-                pos: torch.Tensor,
-                top_k: torch.Tensor | None,
-                top_p: torch.Tensor | None,
-                use_flashinfer: bool,
-            ) -> tuple[torch.Tensor, torch.Tensor]:
-                return self._draw_random(
-                    processed_logits, expanded_idx_mapping, idx_mapping_np, pos, top_k, top_p, use_flashinfer
-                )
-
-            def _draw_random(
-                self,
-                processed_logits: torch.Tensor,
-                expanded_idx_mapping: torch.Tensor,
-                idx_mapping_np: np.ndarray,
-                pos: torch.Tensor,
-                top_k: torch.Tensor | None,
-                top_p: torch.Tensor | None,
-                use_fused_sampler: bool,
-                has_topp_only_rows: bool = False,
-            ) -> tuple[torch.Tensor, torch.Tensor]:
-                return super()._sample_random(
-                    processed_logits, expanded_idx_mapping, idx_mapping_np, pos, top_k, top_p, use_fused_sampler
-                )
-
     else:
 
         def apply_sampling_params(
@@ -602,7 +503,85 @@ class Sampler(VllmSampler):
 
             return self._apply_sampling_filters(logits, expanded_idx_mapping, idx_mapping_np, skip_top_k_top_p)
 
-        if VLLM_033_PLUS:
+    if VLLM_027 or (VLLM_028_030 and VLLM_MINOR < (0, 30)):
+
+        def _draw_random(
+            self,
+            processed_logits: torch.Tensor,
+            expanded_idx_mapping: torch.Tensor,
+            idx_mapping_np: np.ndarray,
+            pos: torch.Tensor,
+            top_k: torch.Tensor | None,
+            top_p: torch.Tensor | None,
+            use_fused_sampler: bool,
+            has_topp_only_rows: bool = False,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            if use_fused_sampler:
+                return flashinfer_sample(processed_logits, top_k, top_p).to(torch.int64), processed_logits
+            processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
+            args = (
+                processed_logits,
+                expanded_idx_mapping,
+                self.sampling_states.temperature.gpu,
+                self.sampling_states.seeds.gpu,
+                pos,
+            )
+            if VLLM_027 or VLLM_MINOR < (0, 29):
+                sampled = gumbel_sample(*args, apply_temperature=False, use_fp64=self.use_fp64_gumbel)
+            else:
+                sampled = gumbel_sample(
+                    *args, apply_temperature=False, use_fp64=self.use_fp64_gumbel, is_drafting=False
+                )
+            return sampled, processed_logits
+
+    elif VLLM_033_PLUS:
+
+        def _sample_random(
+            self,
+            processed_logits: torch.Tensor,
+            expanded_idx_mapping: torch.Tensor,
+            idx_mapping_np: np.ndarray,
+            pos: torch.Tensor,
+            top_k: torch.Tensor | None,
+            top_p: torch.Tensor | None,
+            has_topp_only_rows: bool,
+            use_fused_sampler: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return self._draw_random(
+                processed_logits,
+                expanded_idx_mapping,
+                idx_mapping_np,
+                pos,
+                top_k,
+                top_p,
+                use_fused_sampler,
+                has_topp_only_rows,
+            )
+
+        def _draw_random(
+            self,
+            processed_logits: torch.Tensor,
+            expanded_idx_mapping: torch.Tensor,
+            idx_mapping_np: np.ndarray,
+            pos: torch.Tensor,
+            top_k: torch.Tensor | None,
+            top_p: torch.Tensor | None,
+            use_fused_sampler: bool,
+            has_topp_only_rows: bool = False,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return super()._sample_random(
+                processed_logits,
+                expanded_idx_mapping,
+                idx_mapping_np,
+                pos,
+                top_k,
+                top_p,
+                has_topp_only_rows,
+                use_fused_sampler,
+            )
+
+    else:
+        if VLLM_028_030:
 
             def _sample_random(
                 self,
@@ -612,40 +591,10 @@ class Sampler(VllmSampler):
                 pos: torch.Tensor,
                 top_k: torch.Tensor | None,
                 top_p: torch.Tensor | None,
-                has_topp_only_rows: bool,
-                use_fused_sampler: bool,
+                use_flashinfer: bool,
             ) -> tuple[torch.Tensor, torch.Tensor]:
                 return self._draw_random(
-                    processed_logits,
-                    expanded_idx_mapping,
-                    idx_mapping_np,
-                    pos,
-                    top_k,
-                    top_p,
-                    use_fused_sampler,
-                    has_topp_only_rows,
-                )
-
-            def _draw_random(
-                self,
-                processed_logits: torch.Tensor,
-                expanded_idx_mapping: torch.Tensor,
-                idx_mapping_np: np.ndarray,
-                pos: torch.Tensor,
-                top_k: torch.Tensor | None,
-                top_p: torch.Tensor | None,
-                use_fused_sampler: bool,
-                has_topp_only_rows: bool = False,
-            ) -> tuple[torch.Tensor, torch.Tensor]:
-                return super()._sample_random(
-                    processed_logits,
-                    expanded_idx_mapping,
-                    idx_mapping_np,
-                    pos,
-                    top_k,
-                    top_p,
-                    has_topp_only_rows,
-                    use_fused_sampler,
+                    processed_logits, expanded_idx_mapping, idx_mapping_np, pos, top_k, top_p, use_flashinfer
                 )
 
         else:
@@ -661,35 +610,23 @@ class Sampler(VllmSampler):
                 use_fused_sampler: bool,
             ) -> tuple[torch.Tensor, torch.Tensor]:
                 return self._draw_random(
-                    processed_logits,
-                    expanded_idx_mapping,
-                    idx_mapping_np,
-                    pos,
-                    top_k,
-                    top_p,
-                    use_fused_sampler,
+                    processed_logits, expanded_idx_mapping, idx_mapping_np, pos, top_k, top_p, use_fused_sampler
                 )
 
-            def _draw_random(
-                self,
-                processed_logits: torch.Tensor,
-                expanded_idx_mapping: torch.Tensor,
-                idx_mapping_np: np.ndarray,
-                pos: torch.Tensor,
-                top_k: torch.Tensor | None,
-                top_p: torch.Tensor | None,
-                use_fused_sampler: bool,
-                has_topp_only_rows: bool = False,
-            ) -> tuple[torch.Tensor, torch.Tensor]:
-                return super()._sample_random(
-                    processed_logits,
-                    expanded_idx_mapping,
-                    idx_mapping_np,
-                    pos,
-                    top_k,
-                    top_p,
-                    use_fused_sampler,
-                )
+        def _draw_random(
+            self,
+            processed_logits: torch.Tensor,
+            expanded_idx_mapping: torch.Tensor,
+            idx_mapping_np: np.ndarray,
+            pos: torch.Tensor,
+            top_k: torch.Tensor | None,
+            top_p: torch.Tensor | None,
+            use_fused_sampler: bool,
+            has_topp_only_rows: bool = False,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return super()._sample_random(
+                processed_logits, expanded_idx_mapping, idx_mapping_np, pos, top_k, top_p, use_fused_sampler
+            )
 
 
 _batch_invariant_enabled = False

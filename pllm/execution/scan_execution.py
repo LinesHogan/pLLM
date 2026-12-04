@@ -8,10 +8,96 @@ from torch._higher_order_ops.associative_scan import associative_scan
 
 from pllm.contracts.tensor_policy import ScanForm
 from pllm.execution.scan_analysis import ScanAnalysis, stage
+from pllm.execution.torch_private import (
+    accepted_scan_input,
+    carry_versions,
+    has_positive_stride_overlap,
+    private_scan_aliases,
+    reject_carry_mutation,
+    relative_storage_offsets,
+    tensor_has_overlap,
+    tracks_autograd,
+)
 from pllm.kernels.additive_scan import prefix as additive_prefix
 from pllm.kernels.right_matrix_scan import MatrixPrefixBuffers, launch_prefix as matrix_prefix
 
 Step = Callable[..., tuple[torch.Tensor, torch.Tensor]]
+
+
+def _carry_coordinates(carry: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...] | None]:
+    """Pack one lane's shared coordinates before cloning or masking a speculative carry."""
+    strides = carry.stride()
+    positive_overlap = has_positive_stride_overlap(carry)
+    if 0 in strides:
+        carry = carry[tuple(slice(0, 1) if stride == 0 else slice(None) for stride in strides)]
+    if not positive_overlap:
+        return carry, None
+
+    # Interleaved vmap lanes can have an unfold stride of two (or more).
+    # Compute their common stride with integer operations Dynamo can trace.
+    unit = 0
+    for stride, size in zip(strides, carry.shape, strict=True):
+        if size > 1:
+            while stride:
+                unit, stride = stride, unit % stride
+    layout = tuple(s // unit if size > 1 else 0 for s, size in zip(strides, carry.shape, strict=True))
+    extents = tuple((s, (n - 1) * s) for s, n in zip(layout, carry.shape, strict=True))
+    span = 1 + sum(extent for _, extent in extents)
+    if any(s > 1 + sum(extent for smaller, extent in extents if smaller < s) for s in layout):
+        # Intersecting spans can still address disjoint elements. Never read a
+        # hole in this lane: another batch lane may occupy it.
+        offsets = relative_storage_offsets(carry.shape, layout)
+        if len(offsets) == carry.numel():
+            return carry, None
+        indices = torch.tensor([i if i in offsets else 0 for i in range(span)], device=carry.device)
+        return carry.as_strided((span,), (unit,)).index_select(0, indices), layout
+    return carry.as_strided((span,), (unit,)), layout
+
+
+def _carry_view(values: torch.Tensor, shape: torch.Size, layout: tuple[int, ...] | None) -> torch.Tensor:
+    if layout is None:
+        return values.expand(shape) if values.shape != shape else values
+    return values.as_strided(shape, tuple(s * values.stride(0) for s in layout))
+
+
+def clone_carry(carry: torch.Tensor) -> torch.Tensor:
+    """Snapshot a carry while preserving aliases used by the authored step."""
+    if not tensor_has_overlap(carry) or tracks_autograd(carry):
+        return carry.clone()
+    source, layout = _carry_coordinates(carry)
+    return _carry_view(source.clone(), carry.shape, layout)
+
+
+def private_step(
+    step: Step, carry: torch.Tensor, args: tuple[torch.Tensor, ...], active: torch.Tensor | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run an authored step on private storage, optionally masking its carry update."""
+    overlap = tensor_has_overlap(carry)
+    logical = overlap and tracks_autograd(carry)
+    source, layout = _carry_coordinates(carry) if overlap and not logical else (carry, None)
+    private = source.clone()
+    candidate = _carry_view(private, carry.shape, layout)
+    versions = carry_versions(candidate) if logical else None
+    updated, output = step(candidate, *args)
+    if versions is not None:
+        if carry_versions(candidate) != versions:
+            reject_carry_mutation()
+        if updated is candidate:
+            return carry, output
+    if active is None:
+        return updated, output
+    shared = layout is not None or source.shape != carry.shape
+    if shared and updated.shape == candidate.shape and updated.stride() == candidate.stride():
+        # Mask shared coordinates once so updates through aliases survive into the next chunk.
+        values = (
+            private
+            if updated is candidate
+            else (updated if tracks_autograd(updated) else _carry_coordinates(updated)[0])
+        )
+        if values.shape == source.shape:
+            return _carry_view(torch.where(active, values, source), carry.shape, layout), output
+    del candidate, private
+    return torch.where(active, updated, carry), output
 
 
 def competitive(width: int, chunk: int, window: int, form: ScanForm) -> bool:
@@ -67,12 +153,34 @@ class PreparedScan:
         valid_rows: torch.Tensor | None,
         *,
         tracing: bool = False,
+        preserve_source: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         if self.analysis is None:
             outputs: list[torch.Tensor] = []
+            aliases = (
+                private_scan_aliases(carry, (*over, *invariants)) if valid_rows is not None and len(over[0]) else ()
+            )
             for start in range(0, len(over[0]), self.chunk):
-                updated, output = self.step(carry, *(t[start : start + self.chunk] for t in over), *invariants)
-                carry = updated if valid_rows is None else torch.where(start + self.chunk <= valid_rows, updated, carry)
+                end = start + self.chunk
+                args = (*(t[start:end] for t in over), *invariants)
+                if start == 0 and aliases and valid_rows is not None:
+                    private, rows, fixed = aliases[0], aliases[1 : 1 + len(over)], aliases[1 + len(over) :]
+                    versions = carry_versions(private) if tensor_has_overlap(carry) and tracks_autograd(carry) else None
+                    updated, output = self.step(private, *(t[:end] for t in rows), *fixed)
+                    if versions is not None and carry_versions(private) != versions:
+                        reject_carry_mutation()
+                    active = end <= valid_rows
+                    carry = torch.where(active, updated, carry)
+                    if end < len(over[0]):
+                        over = tuple(accepted_scan_input(active, t, p) for t, p in zip(over, rows, strict=True))
+                        invariants = tuple(
+                            accepted_scan_input(active, t, p) for t, p in zip(invariants, fixed, strict=True)
+                        )
+                elif preserve_source or valid_rows is not None:
+                    active = None if valid_rows is None else end <= valid_rows
+                    carry, output = private_step(self.step, carry, args, active)
+                else:
+                    carry, output = self.step(carry, *args)
                 outputs.append(output)
             return carry, tuple(outputs)
         return self.windows(carry, over, invariants, valid_rows, tracing=tracing)
@@ -125,10 +233,10 @@ class PreparedScan:
         bias = torch.broadcast_to(bias, (self.window, *carry.shape))
         mask = active.reshape(self.window, *(1 for _ in carry.shape))
         if self.analysis.kind == "additive":
+            matrix = carry.view(-1, carry.shape[-1] if carry.ndim else 1)
+            increments = bias.reshape(self.window, *matrix.shape).contiguous()
             if tracing:
                 return carry.new_empty((self.window, *carry.shape)), torch.empty_like(carry)
-            matrix = carry.view(-1, carry.shape[-1] if carry.ndim else 1)
-            increments = bias.reshape(self.window, *matrix.shape)
             states, final = additive_prefix(
                 increments.unsqueeze(0), matrix.unsqueeze(0), active.unsqueeze(0), self.analysis.scale, self.form.value
             )

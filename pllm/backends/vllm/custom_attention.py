@@ -17,10 +17,10 @@ from vllm.distributed.parallel_state import get_dcp_group
 from vllm.model_executor.layers.attention.mla_attention import MLACommonDecodeMetadata, MLACommonMetadata
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2ForCausalLM
 from vllm.v1.attention.backends.flash_attn import FlashAttentionImpl, FlashAttentionMetadata
-from vllm.vllm_flash_attn import flash_attn_varlen_func
 
 from pllm.backends.vllm.architecture import Decoder
 from pllm.backends.vllm.compat import VLLM_027, VLLM_028_030, VLLM_031
+from pllm.backends.vllm.custom_forward_attention import fa2_paged_read, split_fa2_kv_cache
 from pllm.backends.vllm.model_sites import ModelSites
 from pllm.backends.vllm.rswa_attention import rswa_attention
 from pllm.contracts.kv_layout import storage_layout
@@ -79,25 +79,14 @@ class FlashRead:
 
             result = window_attention(self.infer, q, self.kv.key_cache, self.kv.value_cache, output)
         else:
-            out, lse = flash_attn_varlen_func(
-                q=q,
-                out=output,
-                k=self.kv.key_cache,
-                v=self.kv.value_cache,
-                cu_seqlens_q=self.metadata.query_start_loc,
-                max_seqlen_q=self.metadata.max_query_len,
-                seqused_k=self.metadata.seq_lens,
-                max_seqlen_k=self.metadata.max_seq_len,
-                softmax_scale=self.scale,
-                causal=True,
-                alibi_slopes=None,
-                window_size=[window - 1, 0] if window else [-1, -1],
-                block_table=self.metadata.block_table,
-                softcap=0.0,
-                scheduler_metadata=self.metadata.scheduler_metadata,
-                fa_version=2,
-                num_splits=self.metadata.max_num_splits,
-                return_softmax_lse=True,
+            out, lse = fa2_paged_read(
+                q,
+                self.kv.key_cache,
+                self.kv.value_cache,
+                self.metadata,
+                self.scale,
+                output=output,
+                window=window,
             )
             result = out, lse.T
         if self.lse is None:
@@ -246,7 +235,7 @@ class AttentionHook:
             )
         count = metadata.num_actual_tokens
         q = query[:count]
-        keys, values = kv_cache.transpose(1, 2).chunk(2, dim=-1)
+        keys, values = split_fa2_kv_cache(kv_cache)
         read = FlashRead(self.scale, metadata, output[:count], infer)
         layout = storage_layout(self.owner.program.layouts, self.layer)
         kv = PagedKV(

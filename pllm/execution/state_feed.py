@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import base64
 import ctypes
-import io
 import os
-import pickle
 from collections import deque
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
@@ -21,11 +18,12 @@ from typing import Self, overload
 
 import torch
 
-from pllm.contracts.codec import decode_boundary, encode_boundary
+from pllm.contracts.codec import decode_boundary, decode_pickle_b64, encode_boundary, encode_pickle_b64
 from pllm.contracts.compilation import PlanBundle
 from pllm.contracts.packed_rows import PackedSamplerRowBatch
 from pllm.contracts.state_feed import FEED_SLOTS, FeedBinding, FeedOrder
 from pllm.contracts.state_ref import StateRef
+from pllm.contracts.write_contract import CopyOnly
 from pllm.execution.ptts.page_borrow import BorrowedPage, BorrowedStateRoot, receive_field
 from pllm.execution.ptts.page_bundle import PageBundleArena, PageRelease
 from pllm.execution.ptts.state_refs import StateRefs
@@ -184,7 +182,7 @@ class Feed(_FeedWriter):
         self.current_ref: StateRef | None = None
         self._pending: dict[int, PageRelease] = {}
         self._credits = 0
-        self.failed = self._ended = self.closed = self.moved = self._quiescent = False
+        self.failed = self.ended = self.closed = self.moved = self._quiescent = False
 
     def __reduce__(
         self,
@@ -213,13 +211,16 @@ class Feed(_FeedWriter):
             for channel in row:
                 channel.close()
 
-    @contextmanager
-    def _live(self) -> Generator[None]:
-        if self.failed or self.closed or self.moved or self._ended:
+    def _require_live(self) -> None:
+        if self.failed or self.closed or self.moved or self.ended:
             raise RuntimeError(
                 "this feed is closed, handed to another process, ended, or stopped after an earlier error; "
                 "start a new session"
             )
+
+    @contextmanager
+    def _live(self) -> Generator[None]:
+        self._require_live()
         try:
             yield
         except BaseException:
@@ -266,23 +267,24 @@ class Feed(_FeedWriter):
             (self.current_ref,) = publication.after_refs
         return self.arena
 
-    @contextmanager
-    def _writable(self) -> Generator[dict[str, torch.Tensor]]:
-        fields = {
+    def empty_fields(self) -> dict[str, torch.Tensor]:
+        return {
             name: torch.empty(field.shape, dtype=field.dtype.torch, device=self._device)
             for name, field in self._fields.items()
         }
+
+    @contextmanager
+    def _writable(self) -> Generator[dict[str, torch.Tensor]]:
+        fields = self.empty_fields()
         yield fields
         self._publish(fields)
 
-    def _publish(self, fields: dict[str, torch.Tensor]) -> None:
-        """Copy all declared fields, then publish one immutable version; block on capacity."""
-        # A mismatched call is rejected before _live, so it does not fail-stop the feed.
+    def _validate_fields(self, fields: dict[str, torch.Tensor], *, local: bool) -> None:
         if fields.keys() != self._fields.keys() or any(
             fields[name].layout != torch.strided
             or tuple(fields[name].shape) != field.shape
             or fields[name].dtype != field.dtype.torch
-            or fields[name].device != self._device
+            or (local and fields[name].device != self._device)
             for name, field in self._fields.items()
         ):
             raise ValueError(
@@ -297,13 +299,19 @@ class Feed(_FeedWriter):
                 raise ValueError(
                     f"LayerRoute {self._binding.resource}.{field_name}: fed layer {invalid[0]} is not in over={allowed_over} or -1 (disabled)"
                 )
+
+    def _publish(self, fields: dict[str, torch.Tensor]) -> None:
+        self._validate_fields(fields, local=True)
+        self._publish_validated(fields)
+
+    def _publish_validated(self, fields: dict[str, torch.Tensor]) -> None:
         with self._live():
             stream = torch.cuda.current_stream(self._device)
             arena = self._start(stream)
             assert self.current_ref is not None
             slot = self.current_ref.version_id % len(self._channels)
             self._release(slot)
-            write = arena.prepare_transition(StateRefs.of((self.current_ref,)), stream, copy_fields=())
+            write = arena.prepare_transition(StateRefs.of((self.current_ref,)), stream, copy_fields=CopyOnly(()))
             for name, field in self._fields.items():
                 arena.write_field(write, 0, field.field_id).copy_(fields[name])
             publication = arena.publish(write)
@@ -324,11 +332,36 @@ class Feed(_FeedWriter):
 
     def end(self) -> None:
         """End the feed normally; following steps use the declared missing policy."""
-        if self._ended and not self.failed:
+        if self.ended and not self.failed:
             return
         with self._live():
             self._send(FeedRecord(FeedEvent.END))
-            self._ended = True
+            self.ended = True
+
+    @staticmethod
+    @contextmanager
+    def live_ranks(feeds: tuple[Feed, ...], fields: dict[str, torch.Tensor] | None = None) -> Generator[None]:
+        """Preflight a group operation and cancel the group if any rank fails."""
+        try:
+            if fields is not None:
+                for feed in feeds:
+                    feed._validate_fields(fields, local=False)
+            for feed in feeds:
+                feed._require_live()
+            yield
+        except BaseException:
+            for feed in feeds:
+                feed.failed = True
+            raise
+
+    @staticmethod
+    def publish_ranks(feeds: tuple[Feed, ...], fields: dict[str, torch.Tensor]) -> None:
+        # IPC sends cannot roll back. Validate every rank, check liveness and copy to each device before
+        # the first send, then fail all ranks together on error to prevent further tensor-parallel skew.
+        with Feed.live_ranks(feeds, fields):
+            copies = [{name: tensor.to(feed._device) for name, tensor in fields.items()} for feed in feeds]
+            for feed, tensors in zip(feeds, copies, strict=True):
+                feed._publish_validated(tensors)
 
     def _await_shutdown(self) -> None:
         # A broken ACK is not proof of GPU quiescence. Keep the arena until teardown or process death.
@@ -345,7 +378,7 @@ class Feed(_FeedWriter):
         if self.closed or self.moved:
             return
         try:
-            if not self._ended or self.failed:
+            if not self.ended or self.failed:
                 self._control.send_bytes(encode_boundary(FeedRecord(FeedEvent.CANCEL)).encode())
                 self._await_shutdown()
             else:
@@ -376,14 +409,12 @@ class Feed(_FeedWriter):
 
 def encode_feed(feed: Feed) -> str:
     """Transfer the writer's file descriptors through the multiprocessing resource sharer."""
-    buffer = io.BytesIO()
-    ForkingPickler(buffer).dump(feed)
-    return base64.b64encode(buffer.getvalue()).decode("ascii")
+    return encode_pickle_b64(feed, ForkingPickler)
 
 
 def decode_feed(payload: str) -> Feed:
     """Claim the writer exported by one worker."""
-    feed = pickle.loads(base64.b64decode(payload))
+    feed = decode_pickle_b64(payload)
     assert isinstance(feed, Feed)
     return feed
 
@@ -398,31 +429,26 @@ class FanoutFeed(_FeedWriter):
 
     @contextmanager
     def _writable(self) -> Generator[dict[str, torch.Tensor]]:
-        with ExitStack() as stack:
-            first, *others = [stack.enter_context(feed.publish()) for feed in self.feeds]
-            yield first
-            for fields in others:
-                for name, tensor in fields.items():
-                    tensor.copy_(first[name])
+        first = self.feeds[0].empty_fields()
+        yield first
+        self._publish(first)
 
     def _publish(self, fields: dict[str, torch.Tensor]) -> None:
-        with self.publish() as destination:
-            if fields.keys() != destination.keys():
-                raise ValueError("publish one tensor for every declared feed field")
-            for name, tensor in destination.items():
-                if tensor.shape != fields[name].shape or tensor.dtype != fields[name].dtype:
-                    raise ValueError(f"feed field {name} needs shape {tuple(tensor.shape)} and dtype {tensor.dtype}")
-                tensor.copy_(fields[name])
+        Feed.publish_ranks(self.feeds, fields)
 
     def missing(self) -> None:
         """Submit an absent step on every rank."""
-        for feed in self.feeds:
-            feed.missing()
+        with Feed.live_ranks(self.feeds):
+            for feed in self.feeds:
+                feed.missing()
 
     def end(self) -> None:
         """End every rank's input stream."""
-        for feed in self.feeds:
-            feed.end()
+        if all(feed.ended and not feed.failed for feed in self.feeds):
+            return
+        with Feed.live_ranks(self.feeds):
+            for feed in self.feeds:
+                feed.end()
 
     def close(self) -> None:
         """Release the writer on each rank."""

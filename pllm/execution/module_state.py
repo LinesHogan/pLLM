@@ -15,7 +15,7 @@ from torch import nn
 
 from pllm.execution.checkpoint import PretrainedFile
 from pllm.execution.declaration import Dimensions
-from pllm.execution.torch_private import fork_rng, manual_seed
+from pllm.execution.torch_private import cpu_manual_seed, fork_rng, manual_seed
 
 ModuleFactory = Callable[[Dimensions], nn.Module]
 
@@ -43,19 +43,35 @@ def initial_values(
 ) -> torch.Tensor:
     """The module's own initialization (or loaded weights), flattened; one build per bind."""
     if pretrained is None:
-        with fork_rng([]):
-            manual_seed(seed)
+        # torch.manual_seed also seeds CUDA. Keep seeding on CPU until CUDA is initialized so forking
+        # its RNG state does not initialize a device during module setup.
+        devices = list(range(torch.cuda.device_count())) if torch.cuda.is_initialized() else []
+        with fork_rng(devices):
+            (manual_seed if devices else cpu_manual_seed)(seed)
             module = factory(dimensions)
+        parameters = list(module.parameters())
     else:
         module = skeleton(factory, dimensions)
+        # Record tied names while they still share a parameter. assign=True can replace each alias independently.
+        canonical = {id(param): name for name, param in module.named_parameters()}
+        aliases = [
+            (name, canonical[id(param)])
+            for name, param in module.named_parameters(remove_duplicate=False)
+            if name != canonical[id(param)]
+        ]
+        values = pretrained.module_values()
         try:
-            module.load_state_dict(pretrained.module_values(), strict=True, assign=True)
+            module.load_state_dict(values, strict=True, assign=True)
         except RuntimeError as error:
             raise ValueError(
                 f"{pretrained.path} cannot load module state {pretrained.state!r}: {error}; "
                 "save the file with safetensors.torch.save_file(module.state_dict(), path) from the same module class"
             ) from error
-    return torch.cat([p.detach().reshape(-1) for p in module.parameters()]).to(dtype)
+        for alias, name in aliases:
+            if not torch.equal(values[alias], values[name]):
+                raise ValueError(f"{pretrained.path}: tied parameters {alias!r} and {name!r} have different values")
+        parameters = [module.get_parameter(name) for name in canonical.values()]
+    return torch.cat([p.detach().reshape(-1) for p in parameters]).to(dtype)
 
 
 def copy_initial(values: torch.Tensor, root: tuple[torch.Tensor, ...], generator: torch.Generator) -> None:

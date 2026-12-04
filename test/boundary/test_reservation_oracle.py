@@ -31,14 +31,13 @@ from pllm.contracts.request_identity import RequestIdentity
 from pllm.contracts.semantic_graph import AnchorId, HostServiceInputSource, ImplementationId, StateEffectKind
 from pllm.contracts.state_representation import StateDeviceKind
 from pllm.contracts.tensor_layout import StateTensorLayout, TensorLayoutRequest
+from pllm.contracts.write_contract import CopyAll
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.request_state import RequestStateDirectory
 from pllm.execution.state_execution import StateExecution, StateTaskContext
 from pllm.execution.step_driver import StepDriver
 from pllm.execution.step_input import StepInput
-from pllm.execution.tensor_declaration import StepResult
-from pllm.execution.tensor_frame import TensorFrame
-from pllm.execution.tensor_program import InvocationOutput
+from pllm.execution.tensor_frame import InvocationOutput, StepResult, TensorFrame
 from pllm.workloads import ESampConfig, ESampWorkload, OverRIDEConfig, OverRIDEWorkload, TLMConfig, TLMWorkload
 from pllm.workloads.tlm.workload import TLMMode
 from pllm.workloads.video import VideoWorkload
@@ -97,8 +96,17 @@ class PeakArena(PageBundleArena):
         self._sample()
         return token
 
-    def prepare_transition(self, sources, stream=None, *, fields=None, copy_fields=None):
-        token = super().prepare_transition(sources, stream, fields=fields, copy_fields=copy_fields)
+    def prepare_transition(
+        self, sources, stream=None, *, fields=None, copy_fields=CopyAll(), in_place_fields=(), owner_pin=None
+    ):
+        token = super().prepare_transition(
+            sources,
+            stream,
+            fields=fields,
+            copy_fields=copy_fields,
+            in_place_fields=in_place_fields,
+            owner_pin=owner_pin,
+        )
         self._sample()
         return token
 
@@ -106,6 +114,7 @@ class PeakArena(PageBundleArena):
 class StubMath:
     """FunctionMath without tensors: a step's data is its StepInput."""
 
+    initializers = {}
     parameter_overlay = None
     parameter_phases = ()
     model_sites = ()

@@ -157,6 +157,7 @@ API_GROUPS = (
             "model.SharedLayers",
             "train_in_forward",
             "custom_residual",
+            "on_layer",
             "custom_attention",
             "model.PagedKV",
             "custom_forward",
@@ -205,6 +206,7 @@ API_GROUPS = (
         "检查正确性",
         (
             "testing.check",
+            "testing.check_chunk_rule_equivalence",
             "testing.check_on_gpu",
             "testing.check_distribution",
             "testing.CheckResult",

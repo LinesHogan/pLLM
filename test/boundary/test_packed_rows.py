@@ -104,3 +104,63 @@ def test_bulk_labels_links_and_tap_slots_match_retained_replay_and_slot_reuse():
             expected[selected] = slots
             mapped = slots[actual.row_batch.tap_ranks[kind]] if slots.size else np.zeros(len(rows), dtype=np.int64)
             np.testing.assert_array_equal(mapped, expected)
+
+
+def test_zero_token_requests_have_no_sampler_row():
+    import numpy as np
+
+    from pllm import _core
+
+    identities = tuple(RequestIdentity(name, i, i) for i, name in enumerate("abcd"))
+    batch = label_rows(identities, [0, 2, 0, 1], [2] * 4, [0] * 4, 0)
+    rows = batch.row_batch
+    assert batch.packed_indices.tolist() == rows.request_indices.tolist() == [1, 2]
+    assert batch.identities == (identities[1], identities[3])
+    empty = np.empty(0, dtype=np.int64)
+    columns, _, _ = _core.row_plan(
+        rows.columns,
+        np.arange(3),
+        batch.packed_indices,
+        rows.identity_data,
+        rows.identity_offsets,
+        empty,
+        empty,
+        empty,
+        True,
+    )
+    assert columns[0].tolist() == [-1, 0, 1]
+
+
+def test_native_tables_reject_fortran_and_unaligned_buffers():
+    import numpy as np
+
+    from pllm import _core
+
+    empty = np.empty(0, dtype=np.int64)
+    ledger = _core.SlotLedger([3, 3])
+    for field in (0, 1):
+        ledger.allocate(field, 2, empty)
+    for matrix in (
+        np.asfortranarray([[0, 1], [1, 0]], dtype=np.int64),
+        np.ndarray((2, 2), np.int64, buffer=bytearray(33), offset=1),
+    ):
+        with pytest.raises(ValueError):
+            ledger.hold(matrix)
+        with pytest.raises(ValueError):
+            ledger.release(matrix, 0, empty)
+        assert ledger.free_count(0) == ledger.free_count(1) == 1
+    cols = np.zeros((5, 2), dtype=np.int64)
+    slots = np.empty((0, 0), dtype=np.int64)
+    inputs = np.empty((0, 3), dtype=np.int64)
+    host = np.full(12, 7, dtype=np.int64)
+    for output, columns in (
+        (host, np.asfortranarray(cols)),
+        (np.ndarray(12, np.int64, buffer=bytearray(97), offset=1), cols),
+    ):
+        with pytest.raises(ValueError):
+            _core.fill_table(output, columns, slots, empty, slots, inputs, 2, 0)
+    assert (host == 7).all()
+    with pytest.raises(ValueError):
+        _core.row_plan(
+            np.asfortranarray(np.zeros((7, 2), dtype=np.int64)), empty, empty, empty, empty, empty, empty, empty, False
+        )

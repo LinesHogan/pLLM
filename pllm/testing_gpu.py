@@ -7,19 +7,18 @@ import os
 import pickle
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from tempfile import TemporaryFile
 from traceback import format_exc
-from typing import Concatenate, ParamSpec
+from typing import TYPE_CHECKING, Concatenate, ParamSpec
 from unittest.mock import patch
 
 import torch
 import vllm.envs as vllm_envs
 from vllm import SamplingParams
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-from vllm.v1.request import Request
 
 import pllm
 from pllm.backends.vllm.checkpoint import load_options
@@ -33,12 +32,26 @@ from pllm.contracts.hidden_locator import HiddenPhase
 from pllm.contracts.host_batch import CausalTrainBatch, map_host_batch
 from pllm.contracts.semantic_graph import StateEffectKind, StateScope
 from pllm.contracts.tensor_layout import TensorDType
+from pllm.execution.compile_facts import BackendRequirements
+from pllm.execution.method_effects import Export
 from pllm.execution.step_input import StepInput
 from pllm.execution.trace import TraceEventKind, TraceSelection
 from pllm.explanation import explain, explain_facts
-from pllm.testing_contracts import CheckResult, CheckSkip, ContractError, affects_model, check_contracts
-from pllm.workload import Workload
+from pllm.testing_contracts import (
+    CheckResult,
+    CheckSkip,
+    ContractError,
+    affects_model,
+    check_contract_outcome,
+    export_disappearance_failures,
+)
+from pllm.workload import Workload, backend_requirements_of, read_workload
 from pllm.workload_transport import decode_workload, encode_workload
+
+if TYPE_CHECKING:
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.request import Request
+
 
 _Allocation = ParamSpec("_Allocation")
 
@@ -46,11 +59,15 @@ _Allocation = ParamSpec("_Allocation")
 CHECK_PROMPTS = ["Continue the sequence: 1, 2, 3,", "Continue the alphabet: A, B, C,"]
 
 
-def check_probe(workload: Workload, config: ModelConfig, handle: VllmLlm) -> None:
+def check_probe(
+    workload: Workload, config: ModelConfig, handle: VllmLlm, *, requirements: BackendRequirements | None = None
+) -> None:
     """Compare config-only and loaded-model reports through the same pure computation."""
     expected = explain(workload, config)
     runner = handle.runner
-    requirements = workload.backend_requirements()
+    context = read_workload(workload)
+    if requirements is None:
+        requirements = backend_requirements_of(context)
     shape = ModelShape.of_model(
         runner.decoder, requirements.parameter_targets, runner.dtype, requirements.routed_targets
     )
@@ -58,7 +75,9 @@ def check_probe(workload: Workload, config: ModelConfig, handle: VllmLlm) -> Non
     # The installed state already consumed memory; replay planning against its load-time capacity.
     assert handle.compile_facts is not None
     facts = replace(facts, state_page_budget_bytes=handle.compile_facts.state_page_budget_bytes)
-    actual = explain_facts(workload, config, shape, facts, runner.hidden_layouts)
+    actual = explain_facts(
+        workload, config, shape, facts, runner.hidden_layouts, requirements=requirements, context=context
+    )
     failures: list[str] = []
     if expected != actual:
         failures.append("[explain/probe] config and loaded-model costs differ; report a pLLM planning bug")
@@ -112,7 +131,9 @@ class _Run:
     def merged(self, other: _Run) -> _Run:
         return _Run(self.tokens | other.tokens, self.values | other.values)
 
-    def differences(self, other: _Run, contract: str, cause: str) -> list[str]:
+    def differences(
+        self, other: _Run, contract: str, cause: str, *, allow_zero: frozenset[str] = frozenset()
+    ) -> list[str]:
         """Token IDs bitwise; float values within dtype tolerance, since chunking reorders a request's own sums. An
         export row present in one run only is not compared: max_rows drops rows of crowded steps."""
         failures = [
@@ -121,10 +142,16 @@ class _Run:
             for (prompt, sample), tokens in self.tokens.items()
             if tokens != (theirs := other.tokens[prompt, sample])
         ]
+        left, right, both = Counter[str](), Counter[str](), Counter[str]()
         for key in self.values.keys() | other.values.keys():
             prompt, sample, name = key
-            if name.startswith("export ") and not (key in self.values and key in other.values):
-                continue
+            if name.startswith("export "):
+                group = name.removeprefix("export ").rsplit(" @", 1)[0]
+                left[group] += int(key in self.values)
+                right[group] += int(key in other.values)
+                both[group] += int(key in self.values and key in other.values)
+                if key not in self.values or key not in other.values:
+                    continue
             try:
                 assert key in self.values and key in other.values, "missing in one run"
                 torch.testing.assert_close(other.values[key], self.values[key])
@@ -132,6 +159,9 @@ class _Run:
                 failures.append(
                     f"[{contract}] prompt {prompt} sample {sample}, {name}: {str(error).splitlines()[0]}; {cause}"
                 )
+        failures.extend(
+            export_disappearance_failures(left, right, both, variant=contract, cause=cause, allow_zero=allow_zero)
+        )
         return failures
 
 
@@ -334,20 +364,25 @@ _ISOLATION = (
 
 
 def _workload_checks(workload: Workload, config: ModelConfig) -> CheckResult:
-    """Run each key group alone, then all of them batched (reversed, chunked, mixed) and once more with a forced
-    eviction, and compare what every request observed."""
+    """Compare a fresh batched control with solo, evicted and eager trials where the workload permits."""
     passed: list[str] = []
     skipped: list[CheckSkip] = []
     failures: list[str] = []
     report = explain(workload, config)
-    requirements = workload.backend_requirements()
+    context = read_workload(workload)
+    requirements = backend_requirements_of(context)
+    allow_zero = frozenset(
+        op.context.emitted(op.effect.name)
+        for op in context.operations
+        if isinstance(op.effect, Export) and op.effect.every > 16
+    )
     params = SamplingParams(
         n=min(2, requirements.sample_limit or 2), temperature=0.8, seed=17, max_tokens=16, ignore_eos=True
     )
     batched = None
     with pllm.make_llm(config, workload=workload) as handle:
         try:
-            check_probe(workload, config, handle)
+            check_probe(workload, config, handle, requirements=requirements)
             passed.append("explain/probe")
         except ContractError as error:
             failures.extend(error.failures)
@@ -356,48 +391,58 @@ def _workload_checks(workload: Workload, config: ModelConfig) -> CheckResult:
                 raise ContractError(tuple(failures))
             reason = "a fed state's values follow another process's timing; its protocol tests cover it"
             return CheckResult(tuple(passed), (CheckSkip("GPU schedules", reason),))
+        isolation = _isolation_skip(handle.attachment.plan)
+        trains_on_batch = handle.attachment.plan.semantic_graph.trains_on_batch
         handle.select_trace(_TRACE)
         driver = handle.runner.require_session().driver
         driver.check_host_syncs()
+        solo = None
         try:
-            solo = _run(handle, (0,), params).merged(_run(handle, (1,), params)).merged(_run(handle, (2,), params))
+            # Run the batched control before solo requests change handle state so it starts as clean as
+            # the fresh handles used for eviction and eager comparisons.
             batched = _run(handle, _REVERSED, params)
+            if isolation is None:
+                solo = _run(handle, (0,), params).merged(_run(handle, (1,), params)).merged(_run(handle, (2,), params))
             if driver.steady_steps < 8:
                 raise ContractError(("[host syncs] fewer than eight steady decode steps; report a pLLM checker bug",))
             passed.append("host syncs: eight steady decode steps")
         except (RuntimeError, ContractError) as error:
             failures.append(f"[host syncs] {error}; remove host reads/synchronization from the named per-step path")
-            solo = None
-        isolation = _isolation_skip(handle.attachment.plan)
         if isolation is not None:
             skipped.append(CheckSkip("solo vs batched", isolation))
         elif solo is not None and batched is not None:
-            differences = solo.differences(batched, "solo vs batched", _ISOLATION)
+            differences = solo.differences(batched, "solo vs batched", _ISOLATION, allow_zero=allow_zero)
             failures.extend(differences)
             if not differences:
                 passed.append("solo vs batched: reversed, chunked and mixed batches match each key group alone")
-        if report.preemption == "reset" and report.recompute_rejection:
-            skipped.append(CheckSkip("preempted", report.recompute_rejection))
-        elif (
-            any(state.scope == "instance" for state in report.states)
-            and handle.attachment.plan.semantic_graph.trains_on_batch
-        ):
-            skipped.append(CheckSkip("preempted", "instance training needs a caller-provided host batch"))
-        elif batched is not None:
-            try:
-                evicted = _preemption(handle, params)
-                differences = batched.differences(evicted, "preempted", "report a pLLM recompute bug")
-                failures.extend(differences)
-                if not differences:
-                    passed.append("preempted: a forced eviction and recompute match the batched run")
-            except (RuntimeError, ContractError) as error:
-                failures.append(f"[preempted] {error}")
+    if report.preemption == "reset" and report.recompute_rejection:
+        skipped.append(CheckSkip("preempted", report.recompute_rejection))
+    elif isolation is not None:
+        skipped.append(CheckSkip("preempted", isolation))
+    elif any(state.scope == "instance" for state in report.states) and trains_on_batch:
+        skipped.append(CheckSkip("preempted", "instance training needs a caller-provided host batch"))
+    elif batched is not None:
+        try:
+            with pllm.make_llm(config, workload=workload) as preempted_handle:
+                preempted_handle.select_trace(_TRACE)
+                evicted = _preemption(preempted_handle, params)
+            differences = batched.differences(
+                evicted, "preempted", "report a pLLM recompute bug", allow_zero=allow_zero
+            )
+            failures.extend(differences)
+            if not differences:
+                passed.append("preempted: a forced eviction and recompute match the batched run")
+        except (RuntimeError, ContractError) as error:
+            failures.append(f"[preempted] {error}")
     if HiddenPhase.DECODE in requirements.exact_phases and not report.eager_reason and batched is not None:
         try:
             with pllm.make_llm(replace(config, cuda_graphs=False), workload=workload) as eager:
                 eager.select_trace(_TRACE)
                 differences = batched.differences(
-                    _run(eager, _REVERSED, params), "exact decode", "the captured graph differs from eager execution"
+                    _run(eager, _REVERSED, params),
+                    "exact decode",
+                    "the captured graph differs from eager execution",
+                    allow_zero=allow_zero,
                 )
             failures.extend(differences)
             if not differences:
@@ -409,17 +454,25 @@ def _workload_checks(workload: Workload, config: ModelConfig) -> CheckResult:
     return CheckResult(tuple(passed), tuple(skipped))
 
 
+def require_single_gpu_config(config: ModelConfig, caller: str) -> None:
+    if (
+        config.uses_multiprocessing()
+        or max(config.tensor_parallel_size, config.pipeline_parallel_size, config.data_parallel_size) > 1
+    ):
+        raise ValueError(f"{caller} needs multiprocessing=False and all parallel sizes=1")
+
+
 def check_on_gpu(workload: Workload, config: ModelConfig, *, neutral: Workload | None = None) -> CheckResult:
     """Load real engines to check planning, eight steady decode anchors, schedule independence and neutral sampling.
 
-    The reference is the workload itself: three prompts are generated one at a time, then together in reverse
-    order (chunked, prefill mixed with decode), then together again while vLLM's KV allocator fails once so a
+    The reference is the workload itself: three prompts are generated together in reverse order (chunked, prefill
+    mixed with decode), then one at a time. A fresh engine generates them together again while vLLM's KV allocator fails once so a
     request is evicted and recomputed. Every request's token IDs must match bitwise, its exports and terminal
     request state within dtype tolerance (chunking and recompute reorder a request's own sums). Exact-decode
     workloads also compare eager execution with the captured graphs. The check runs in a child process whose
     engines use vLLM's batch-invariant kernels (VLLM_BATCH_INVARIANT=1); a crash there is reported as a failed
     check with the child's output. Instance states written while generating and publish_lag reads make solo and
-    batched runs legitimately differ: that comparison is reported as a skip, as are declared replay rejections.
+    batched runs legitimately differ: the solo and preemption comparisons are skipped, as are declared replay rejections.
     Neutral checks compare greedy and seeded token IDs bitwise when model kernels match vanilla.
     Inductor model hooks can change fusion: those compare teacher-forced full-vocabulary distributions
     on greedy and seeded continuations, with mean/P99 KL <= .001/.01 nats (both directions) and
@@ -429,11 +482,7 @@ def check_on_gpu(workload: Workload, config: ModelConfig, *, neutral: Workload |
     with dtype-default tolerances. The fake decoder excludes model arithmetic from that comparison.
     Needs a CUDA device; multiprocessing and parallel workers are unsupported. The child has a 30-minute timeout.
     """
-    if (
-        config.uses_multiprocessing()
-        or max(config.tensor_parallel_size, config.pipeline_parallel_size, config.data_parallel_size) > 1
-    ):
-        raise ValueError("check_on_gpu needs multiprocessing=False and all parallel sizes=1")
+    require_single_gpu_config(config, "check_on_gpu")
     if config.max_num_seqs < 2 or config.max_model_len < 32:
         raise ValueError("check_on_gpu needs max_num_seqs >= 2 and max_model_len >= 32 for its fixed script")
     if config.kv_cache_memory_bytes is None:
@@ -450,10 +499,9 @@ def check_on_gpu(workload: Workload, config: ModelConfig, *, neutral: Workload |
     payload = encode_workload(workload), None if neutral is None else encode_workload(neutral), config
     environment = {
         **os.environ,
-        # Preserve the parent's worktree import paths when the child starts a fresh interpreter.
         "PYTHONPATH": os.pathsep.join(sys.path),
         "VLLM_BATCH_INVARIANT": "1",
-        # vLLM 0.27.1 cannot reuse compiled graphs across batch-invariant modes.
+        # vLLM 0.27.1 can reuse incompatible cached graphs across ordinary and batch-invariant modes.
         "VLLM_CACHE_ROOT": os.path.join(vllm_envs.VLLM_CACHE_ROOT, "batch-invariant"),
     }
     # Keep engine logs on stdout/stderr and pass the result over a dedicated inherited file.
@@ -481,7 +529,7 @@ def check_on_gpu(workload: Workload, config: ModelConfig, *, neutral: Workload |
 
 def _check_in_child() -> None:
     workload, neutral, config = pickle.load(sys.stdin.buffer)
-    # Keep the library alive so its kernel registrations survive throughout the child checks.
+    # Keep the library alive through the checks because destroying it unregisters its autograd kernels.
     _kernels = enable_batch_invariance()
     try:
         outcome = run_gpu_checks(
@@ -503,16 +551,9 @@ def run_gpu_checks(workload: Workload, config: ModelConfig, neutral: Workload | 
     failures: list[str] = []
     if explain(workload, config).custom_ops:
         try:
-            replay = check_contracts(workload, config, device_equivalence=True)
-            unexecuted = {"CPU schedules", "adaptive decoder"}
-            if (
-                "custom-residual method math / CPU schedules" not in replay.passed
-                and "custom projection operator math / CPU schedules" not in replay.passed
-            ):
-                unexecuted.add("model-site execution")
-            missing = tuple(skip for skip in replay.skipped if skip.property in unexecuted)
-            if missing:
-                skipped.extend(CheckSkip("device equivalence", skip.reason) for skip in missing)
+            outcome = check_contract_outcome(workload, config, device_equivalence=True)
+            if outcome.device_equivalence_skips:
+                skipped.extend(CheckSkip("device equivalence", reason) for reason in outcome.device_equivalence_skips)
             else:
                 passed.append("device equivalence: CPU check script method outputs replayed on CUDA")
         except (AssertionError, RuntimeError, ValueError, TypeError) as error:

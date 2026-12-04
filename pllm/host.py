@@ -38,7 +38,7 @@ from pllm.contracts.host_batch import (
 from pllm.execution.host_runtime import CompletionInput as CompletionInput, HostConfig as HostConfig
 from pllm.execution.step_driver import TrainStep as TrainStep
 from pllm.execution.step_input import StepInput
-from pllm.execution.tensor_declaration import StepResult
+from pllm.execution.tensor_frame import StepResult
 
 if TYPE_CHECKING:
     from pllm.execution.state_execution import StateDiagnostics, StateExecution

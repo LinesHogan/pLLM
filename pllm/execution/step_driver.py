@@ -19,17 +19,16 @@ import torch
 
 from pllm.contracts.backend_attachment import BackendAttachment
 from pllm.contracts.hidden_locator import HiddenPhase
-from pllm.contracts.host_batch import HostBatch, StateImport, WeightedCEBatch, map_host_batch, validate_host_batch
+from pllm.contracts.host_batch import HostBatch, HostBatchValidator, StateImport, WeightedCEBatch, map_host_batch
 from pllm.contracts.packed_rows import PackedPhaseRowBatch, PackedSamplerRowBatch, RowLabeler
 from pllm.contracts.request_identity import RequestIdentity, RequestKeyField, prompt_rows
 from pllm.contracts.sampler import SamplerFeedback
-from pllm.contracts.semantic_graph import HostServiceInputSource, StateScope, TaskId
+from pllm.contracts.semantic_graph import StateScope, TaskId
 from pllm.execution.cuda_stream import CudaStreamReadiness
 from pllm.execution.model_sites import state_inputs
 from pllm.execution.preemption import preemption_policy
 from pllm.execution.ptts.request_state import RequestStateKey
 from pllm.execution.ptts.slot_pools import SlotPools, Slots
-from pllm.execution.shared_tensor import SharedTensor
 from pllm.execution.state_execution import (
     HeldInput,
     ProjectionResiduals,
@@ -41,7 +40,7 @@ from pllm.execution.step_input import StepInput
 
 if TYPE_CHECKING:
     from pllm.contracts.semantic_graph import AnchorId
-    from pllm.execution.tensor_declaration import TensorOutput
+    from pllm.execution.tensor_frame import TensorOutput
     from pllm.execution.tensor_program import FunctionMath
 
 
@@ -117,6 +116,7 @@ class StepDriver:
     ) -> None:
         self.execution = execution
         self.attachment = attachment
+        self._batch_validator = HostBatchValidator.for_attachment(attachment)
         self.open = StepOpen.of(attachment, execution.math)
         self.preemption: Literal["keep", "reset"] = preemption_policy(attachment, execution.math.model_sites)
         self._recompute_rejection = attachment.plan.schedule.recompute_rejection
@@ -188,33 +188,7 @@ class StepDriver:
         return torch.cuda.current_stream(device) if device.type == "cuda" else None
 
     def _validate_batch(self, batch: HostBatch[torch.Tensor], *, prompt_count: int = 0) -> None:
-        plan = self.attachment.plan
-        vocab_size = 0
-        if isinstance(batch, WeightedCEBatch):
-            # The weighted batch preparation task funds [states, rows, vocab] base logits.
-            consumers = {
-                task.symbol
-                for task in plan.semantic_graph.tasks
-                if any(
-                    isinstance(port.source, HostServiceInputSource) and port.source.schema == batch.schema
-                    for port in task.inputs
-                )
-            }
-            vocab_size = next(
-                (fact.input_shapes[1][-1] for fact in plan.timeline.task_resources if fact.task in consumers), 0
-            )
-        validate_host_batch(
-            batch,
-            plan.semantic_graph,
-            plan.tensor_layout_request,
-            plan.timeline,
-            SharedTensor.describe,
-            hidden_size=self.attachment.probe.hidden_size,
-            vocab_size=vocab_size,
-            import_fields=self.attachment.spec.import_fields,
-            route_bounds=self.attachment.spec.route_bounds,
-            prompt_count=prompt_count,
-        )
+        self._batch_validator.validate(batch, prompt_count=prompt_count)
 
     def _run_import(self, update: StateImport[torch.Tensor], identities: tuple[RequestIdentity, ...]) -> None:
         value = StateImport(tuple(tensor.to(self.execution.device) for tensor in update.values))

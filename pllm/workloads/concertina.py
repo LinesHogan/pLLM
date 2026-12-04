@@ -38,7 +38,7 @@ from safetensors.torch import save_file  # pyright: ignore[reportUnknownVariable
 from torch.utils.flop_counter import register_flop_formula  # pyright: ignore[reportUnknownVariableType]
 
 import pllm
-from pllm.execution.checkpoint import SafetensorsIndex, checkpoint_files, resolve_checkpoint_dir
+from pllm.contracts.checkpoint import SafetensorsIndex, checkpoint_files, resolve_checkpoint_dir
 from pllm.model import Projection
 
 AT_FDCWD = -100

@@ -5,25 +5,8 @@ from __future__ import annotations
 from pllm import _core
 from pllm.contracts.codec import decode_boundary, encode_boundary
 from pllm.contracts.semantic_graph import ScheduleDecision, SchedulerTimeline, SemanticGraph
-from pllm.contracts.state_representation import (
-    StateRepresentationDecision,
-    StateRepresentationRequest,
-)
+from pllm.contracts.state_representation import StateRepresentationDecision
 from pllm.contracts.tensor_layout import TensorLayoutDecision, TensorLayoutRequest
-
-
-def compile_state_schedule(
-    graph: SemanticGraph,
-    timeline: SchedulerTimeline,
-    request: StateRepresentationRequest,
-) -> tuple[StateRepresentationDecision, ScheduleDecision]:
-    decision, schedule = _core.compile_state_schedule(
-        encode_boundary(graph), encode_boundary(timeline), encode_boundary(request)
-    )
-    return (
-        decode_boundary(decision, StateRepresentationDecision),
-        decode_boundary(schedule, ScheduleDecision),
-    )
 
 
 def compile_schedule(
@@ -31,12 +14,14 @@ def compile_schedule(
     timeline: SchedulerTimeline,
     *,
     state: StateRepresentationDecision | None = None,
+    state_page_budget_bytes: int = 0,
 ) -> ScheduleDecision:
     return decode_boundary(
         _core.compile_schedule(
             encode_boundary(graph),
             encode_boundary(timeline),
             None if state is None else encode_boundary(state),
+            state_page_budget_bytes,
         ),
         ScheduleDecision,
     )
@@ -47,7 +32,6 @@ def intern_tensor_layouts(request: TensorLayoutRequest) -> TensorLayoutDecision:
 
 
 __all__ = [
-    "compile_state_schedule",
     "intern_tensor_layouts",
     "compile_schedule",
 ]

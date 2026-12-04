@@ -16,6 +16,17 @@ from pllm.backends.vllm.hidden_taps import HiddenTaps
 from pllm.contracts.hidden_locator import HiddenSite, LayerRouteSelector, route_locator_tag
 from pllm.contracts.packed_rows import PackedSamplerRowBatch
 from pllm.execution.cuda_stream import upload
+from pllm.execution.ptts.slot_pools import Slots
+
+
+def _sampled_rows(
+    sampler: dict[int, int], packed: Slots, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    sampled = tuple((index, sampler[row]) for index, row in enumerate(packed.tolist()) if row in sampler)
+    if not sampled:
+        return None
+    kept, positions = zip(*sampled, strict=True)
+    return upload(kept, device), upload(positions, device)
 
 
 class LayerLogits:
@@ -50,9 +61,8 @@ class LayerLogits:
         computed = self.decoder.compute_logits(self.decoder.norms[-1](streams))
         assert computed is not None
         values = computed.view(len(self.streams), len(packed), -1).transpose(0, 1).float()
-        sampled = tuple((index, sampler[row]) for index, row in enumerate(packed.tolist()) if row in sampler)
-        if self.final is not None and sampled:
-            kept, positions = (upload(column, logits.device) for column in zip(*sampled, strict=True))
+        if self.final is not None and (sampled := _sampled_rows(sampler, packed, logits.device)) is not None:
+            kept, positions = sampled
             values[kept, self.final] = logits.index_select(0, positions).float()
         self.taps.write(self.output, packed, values)
 
@@ -68,9 +78,8 @@ class LayerLogits:
         assert computed is not None
         values = computed.float()
         matched_layers = self.taps.matched_layers(res_tap, packed)
-        sampled = tuple((index, sampler[row]) for index, row in enumerate(packed.tolist()) if row in sampler)
-        if self.count - 1 in route.over and sampled:
-            kept, positions = (upload(column, logits.device) for column in zip(*sampled, strict=True))
+        if self.count - 1 in route.over and (sampled := _sampled_rows(sampler, packed, logits.device)) is not None:
+            kept, positions = sampled
             is_final = matched_layers.index_select(0, kept) == (self.count - 1)
             values.index_copy_(
                 0,

@@ -219,7 +219,8 @@ __marimo__/
 
 /outputs/
 /docs/
-/doc/dev/
+/doc/dev/*
+!/doc/dev/internal-primitives.md
 /tools/verification/
 .worktrees/
 .venv*/

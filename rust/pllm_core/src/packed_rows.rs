@@ -4,7 +4,7 @@
 
 use numpy::{
     ndarray::Dimension, Element, IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray,
-    PyReadonlyArray1,
+    PyReadonlyArray1, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -174,7 +174,10 @@ impl RowLabeler {
                 }
             }
             start += count as usize;
-            links.push(start as i64 - 1);
+            // A zero-token request adds no packed rows, so start - 1 would be -1 or the previous request's row.
+            if count > 0 {
+                links.push(start as i64 - 1);
+            }
             if keep && count > 0 {
                 self.frontiers[id as usize] =
                     Some(frontier.max(i64::from(done) + i64::from(count)));
@@ -206,7 +209,7 @@ pub(crate) fn column<'a, T: Element, D: Dimension>(
     array: &'a PyReadonlyArray<'_, T, D>,
 ) -> PyResult<&'a [T]> {
     // rust-numpy 0.23 checks contiguity but does not check pointer alignment before making a slice.
-    if array.data().is_null() || !array.data().is_aligned() {
+    if !array.is_c_contiguous() || array.data().is_null() || !array.data().is_aligned() {
         return Err(PyValueError::new_err(
             "use aligned NumPy columns; numpy.require(values, requirements=['C', 'A']) makes an aligned copy",
         ));

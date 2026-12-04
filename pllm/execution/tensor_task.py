@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from math import prod
 from typing import Literal
 
 import torch
@@ -29,12 +30,13 @@ from pllm.contracts.semantic_graph import (
 )
 from pllm.contracts.state_ref import StateRef
 from pllm.contracts.tensor_layout import LayoutFieldId
+from pllm.contracts.write_contract import IN_PLACE, OVERWRITE, WriteContract
 from pllm.execution.cuda_stream import upload
 from pllm.execution.declaration import Call, State
 from pllm.execution.module_graph import ModuleCall
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.tensor_frame import (
-    LeafRoots,
+    Observation,
     TensorFrame,
     TensorMath,
     TensorPort,
@@ -42,7 +44,7 @@ from pllm.execution.tensor_frame import (
     gradient_rows,
     take_rows,
 )
-from pllm.execution.tensor_program import Observation, TaskOutput, TensorBatch
+from pllm.execution.tensor_program import PooledRoots, TaskOutput, TensorBatch
 from pllm.execution.trace import MAX_SNAPSHOT_BYTES
 
 
@@ -73,8 +75,13 @@ class FieldWriter:
         values = tuple(batch.results[self.source.symbol, name] for name in self.source.outputs)
         if batch.selection.for_resource(self.resource).instance:
             values = tuple(value.unsqueeze(0) for value in values)
+        # This validation needs only the destination shape, device and dtype. Borrowing a
+        # complete root would materialize unrelated sparse fields for each write.
+        target_batch = batch.for_resource(self.resource)
         targets = tuple(
-            view.read(batch.roots[selected[0]][view.field]).unsqueeze(0).expand(len(selected), *view.shape)
+            view.read(target_batch.roots.read_field_slots(view.field)[0], pooled=True)[:1].expand(
+                len(selected), *view.shape
+            )
             for view in self.fields
         )
         return field_values(values, targets, resource=self.resource, validate=validate)
@@ -95,6 +102,17 @@ class FieldWriter:
             rows.identity_indices,
         )
         return tuple(indices.tolist())
+
+
+def field_writer_contract(writer: FieldWriter, shapes: tuple[tuple[int, ...], ...]) -> WriteContract:
+    """A partial view must preserve the rest of its physical field."""
+    partial_fields = {
+        view.field for view in writer.fields if view.offset or prod(view.shape) != prod(shapes[view.field])
+    }
+    fields = dict.fromkeys(view.field for view in writer.fields)
+    return WriteContract(
+        tuple((field, IN_PLACE if field in partial_fields else OVERWRITE) for field in fields), writer.resource
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,7 +195,6 @@ class TensorTask:
     carries: Mapping[str, LayoutFieldId]
     phase: HiddenPhase | None = None
     resource: StateResource = StateResource("")
-    writer: FieldWriter | None = None
     # A write returns a tuple even when it declares only one field.
     tuple_output: bool = False
     export: TensorExport | None = None
@@ -238,13 +255,17 @@ class TensorTask:
     def dependencies(self, tasks: Mapping[TaskSymbol, TensorTask]) -> tuple[TensorTask, ...]:
         """This task's tensor DAG in dependency order, ending with the task itself."""
         ordered: dict[TaskSymbol, TensorTask] = {}
-        for source in self.sources.values():
-            match source:
-                case TaskResultInputSource(task=upstream):
-                    ordered.update((task.symbol, task) for task in tasks[upstream].dependencies(tasks))
-                case _:
-                    pass
-        return (*ordered.values(), self)
+
+        def visit(task: TensorTask) -> None:
+            if task.symbol in ordered:
+                return
+            for source in task.sources.values():
+                if isinstance(source, TaskResultInputSource):
+                    visit(tasks[source.task])
+            ordered[task.symbol] = task
+
+        visit(self)
+        return tuple(ordered.values())
 
     @property
     def domains(self) -> tuple[str, ...]:
@@ -272,8 +293,8 @@ class TensorTask:
         policy = self.policy
         if policy.parameter_gradients:
             leaf = data.table.leaf
-            assert leaf is not None
-            batch = replace(batch, roots=LeafRoots(leaf, batch.roots))
+            assert leaf is not None and isinstance(batch.roots, PooledRoots)
+            batch = replace(batch, roots=replace(batch.roots, pools=(leaf, *batch.roots.pools[1:])))
         domains = self.domains
         inputs = {key: self.ports[key].read(data, batch) for key in domains}
         if any(inputs[key].dtype != torch.bool or inputs[key].shape != (len(data.rows),) for key in domains):

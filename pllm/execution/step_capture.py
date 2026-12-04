@@ -61,7 +61,7 @@ def capture_graph(
         if collecting:
             gc.enable()
     current.wait_stream(stream)
-    return graph, result, cuda_graph_pool_bytes(graph.pool(), device.index or 0)
+    return graph, result, cuda_graph_pool_bytes(graph.pool(), stream.device_index)
 
 
 @dataclass
@@ -87,7 +87,8 @@ class StepCapture:
         """Capture when `key`, the input addresses and shapes the graph bakes in, changes; warmup never writes live
         destinations. The caller has called `order` before refilling the table and buffers."""
         if self.graph is None or self.key != key:
-            # Release the previous pool and its identity before allocating a replacement.
+            # Release the old CUDA graph pool before recapture. Keep resident_bytes at zero until both
+            # capture and refill succeed so the metadata describes a replayable graph.
             self.graph, self.key, self.resident_bytes = None, (), 0
             graph, resident_bytes = self._capture(body, table, destinations, buffers)
             refill()

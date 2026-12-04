@@ -10,6 +10,8 @@ from torch import nn
 
 import pllm
 from pllm import testing
+from pllm.backends.vllm.architecture import sublayer_norms
+from pllm.backends.vllm.model_sites import ModelSites
 from pllm.contracts.packed_rows import label_rows
 from pllm.execution.step_input import StepInput
 from pllm.execution.workload_lowering import reserve_resources
@@ -139,8 +141,6 @@ def oracle(body: Body, workload: FastWeightMemory, tokens: torch.Tensor) -> tupl
 
 @pytest.mark.parametrize("chunk", (1, 2, 3))
 def test_stateful_custom_residual_matches_serial_chunk_oracle(chunk: int) -> None:
-    from pllm.backends.vllm.architecture import sublayer_norms
-    from pllm.backends.vllm.model_sites import ModelSites
 
     torch.manual_seed(0)
     body, workload = Body(), FastWeightMemory(chunk=chunk)
@@ -226,3 +226,129 @@ def test_stateful_residual_declares_independently_of_method_order_and_rejects_im
     ObservedMemory().build(facts)
     with pytest.raises(ValueError, match="written inside the forward.*cannot apply pllm.Imported"):
         ObservedMemory(pllm.Imported()).build(facts)
+
+
+def test_later_stateless_consumer_reads_staged_carry_field():
+
+    class Consumer(pllm.Workload):
+        memory = pllm.RequestState({"a": (WIDTH,), "b": (WIDTH,)}, dtype=torch.float64)
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(self, x, y, a=pllm.parameter("memory", "a"), b=pllm.parameter("memory", "b")):
+            return x + y, {"a": a + 1, "b": b + 2}
+
+        @pllm.custom_residual(site="mlp", layers=(1,))
+        def consume(self, x, y, b=pllm.parameter("memory", "b")):
+            return x + y + b
+
+    body = Body()
+    model = SimpleNamespace(model=body)
+    decoder = SimpleNamespace(model=model, norms=tuple(norm.forward for norm in sublayer_norms(model)))
+    facts = testing.backend_facts(WIDTH, dtype=torch.float64, layer_count=LAYERS, memory_bytes=1 << 20)
+    with testing.compile_execution(Consumer(), facts) as execution:
+        sites = ModelSites(decoder, execution.math.model_sites, None, None, 4, 1, execution.arena)
+        identity = testing.RequestIdentity("reader", 0, 0)
+        execution.admit((identity,))
+        for step in range(2):
+            rows = label_rows((identity,), [1], [1], [step], step)
+            context = execution.start_step(StepInput(rows.row_batch, rows))
+            execution.advance_to(context, "model.execute")
+            sites.prepare(rows.row_batch, context, execution.directory)
+            (source,) = sites.state_inputs
+            torch.testing.assert_close(
+                sites.state_values[source][0], torch.full((WIDTH,), 2.0 * step, dtype=torch.float64)
+            )
+            body(torch.ones(1, WIDTH, dtype=torch.float64))
+            execution.advance_to(context, "next.prepare")
+            execution.finish_step(context)
+        sites.close()
+
+
+def test_layer_results_have_distinct_arguments_and_writable_hook_operands(monkeypatch):
+    from pllm.execution.task_memory import meta_site_arguments
+
+    class Routed(pllm.Workload):
+        @pllm.on_layer(layers=(1, 2), offset=-1)
+        def route(self, x=pllm.residual()):
+            return x + 1
+
+        @pllm.custom_residual(site="mlp", layers=(1, 2))
+        def consume(self, x, y, route=pllm.result("route"), depth=pllm.depth()):
+            return x + y + depth * route
+
+    facts = testing.backend_facts(WIDTH, dtype=torch.float64, layer_count=LAYERS, memory_bytes=1 << 20)
+    owner = Routed()
+    binding = owner.build(facts)
+    arguments = meta_site_arguments(binding, facts)
+    x = torch.ones(1, WIDTH, dtype=torch.float64)
+    for layer in (1, 2):
+        kwargs = {**arguments[("mlp", layer), "consume"], "route": 3 * x}
+        torch.testing.assert_close(owner.consume(x, x, **kwargs), x * (2 + 3 * layer))
+    body = Body()
+    model = SimpleNamespace(model=body)
+    decoder = SimpleNamespace(model=model, norms=tuple(norm.forward for norm in sublayer_norms(model)))
+    with testing.compile_execution(owner, facts) as execution:
+        sites = ModelSites(decoder, execution.math.model_sites, None, None, 4, 1, execution.arena)
+
+        def check(inputs, outputs, reads, writes, hook):
+            assert {id(t) for t in writes}.isdisjoint(id(t) for t in reads)
+            assert all(any(v is t for t in writes) for v in sites.result_values.values())
+
+        monkeypatch.setattr("pllm.backends.vllm.model_sites.model_site", check)
+        sites.count = 1
+        for rewrite in execution.math.model_sites:
+            (source,) = rewrite.results
+            sites.result_values[source][:1].fill_(3)
+            (place,) = rewrite.places
+            torch.testing.assert_close(rewrite.call_write(place, sites, x, x), x * (2 + 3 * place[1]))
+        sites.run_hook(0, [], [])
+        sites.close()
+
+
+def test_sparse_memories_release_earlier_leases_when_later_prepare_fails(monkeypatch):
+
+    class Pair(pllm.Workload):
+        first = pllm.RequestState({"bank": pllm.Field((8, WIDTH), sparse_dim=0)}, dtype=torch.float64)
+        second = pllm.RequestState({"bank": pllm.Field((8, WIDTH), sparse_dim=0)}, dtype=torch.float64)
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="first")
+        def one(self, x, y, bank=pllm.parameter("first", "bank")):
+            return x + y, {"bank": bank.index_copy(0, x[0, :1].long().remainder(8), y)}
+
+        @pllm.custom_residual(site="mlp", layers=(1,), state="second")
+        def two(self, x, y, bank=pllm.parameter("second", "bank")):
+            return x + y, {"bank": bank.index_copy(0, x[0, :1].long().remainder(8), y)}
+
+    facts = testing.backend_facts(WIDTH, dtype=torch.float64, layer_count=LAYERS, memory_bytes=1 << 20)
+    owner = Pair()
+    body = Body()
+    model = SimpleNamespace(model=body)
+    decoder = SimpleNamespace(model=model, norms=tuple(norm.forward for norm in sublayer_norms(model)))
+    with testing.compile_execution(owner, facts) as execution:
+        with monkeypatch.context() as warmup:
+            warmup.setattr(torch.nn.Parameter, "is_cuda", property(lambda _: True))
+            sites = ModelSites(decoder, execution.math.model_sites, None, None, 4, 1, execution.arena)
+        first, second = sites._memories.values()
+        pool = execution.arena.pools[first.memory.carry.resource].sparse_entries[0]
+        identity = testing.RequestIdentity("rollback", 0, 0)
+        execution.admit((identity,))
+        rows = label_rows((identity,), [1], [1], [0], 0)
+        context = execution.start_step(StepInput(rows.row_batch, rows))
+        execution.advance_to(context, "model.execute")
+        free = pool.free_entries
+
+        def fail(*args):
+            assert pool.free_entries < free
+            raise ValueError("later memory prepare failed")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(second, "prepare", fail)
+            with pytest.raises(ValueError, match="later memory"):
+                sites.prepare(rows.row_batch, context, execution.directory)
+        assert pool.free_entries == free
+        sites.prepare(rows.row_batch, context, execution.directory)
+        assert pool.free_entries < free
+        sites.finish_step(abort=True)
+        assert pool.free_entries == free
+        execution.cancel_step(context)
+        sites.close()

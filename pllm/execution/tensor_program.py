@@ -8,19 +8,20 @@ StateExecution runs them.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal, Never, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, overload
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.optim.sgd import sgd
 
 from pllm import _core
 from pllm.contracts.hidden_locator import HiddenPhase
-from pllm.contracts.packed_rows import PackedPhaseRow, PackedRows
+from pllm.contracts.packed_rows import PackedRows
 from pllm.contracts.parameter_overlay import Projection
 from pllm.contracts.request_identity import RequestIdentity
 from pllm.contracts.request_state import RequestStateKey
@@ -28,14 +29,16 @@ from pllm.contracts.sampler import PackedSamplerGuidanceBatch, SamplerFeedback, 
 from pllm.contracts.semantic_graph import ImplementationId, SemanticOutputKind, StateResource, TaskSymbol
 from pllm.contracts.state_ref import StateRef
 from pllm.contracts.tensor_layout import LayoutFieldId
+from pllm.contracts.write_contract import CopyAll, CopyPolicy, DeferCopies, WriteContract
 from pllm.execution.cuda_stream import CudaStreamReadiness, upload
 from pllm.execution.ptts.page_borrow import BorrowedStateRoot, borrowed_root
-from pllm.execution.ptts.page_bundle import PagePin, PagePublication, PageWrite
+from pllm.execution.ptts.page_bundle import DeferredCopies, PagePin, PageWrite, ReuseGuard
 from pllm.execution.ptts.request_state import RequestStateSelection, StateAddress
-from pllm.execution.ptts.slot_pools import Slots
+from pllm.execution.ptts.slot_pools import Slots, TailBounds
 from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.state_execution import ProjectionResiduals, StateTaskContext
 from pllm.execution.step_input import StepInput
+from pllm.execution.tensor_frame import InvocationOutput, Observation, TensorFrame, TensorOutput
 from pllm.execution.torch_private import MemoryTrace, MemoryUsage, measure
 from pllm.execution.trace import TraceEventKind
 from pllm.kernels.adamw import AdamWConfig, AdamWFields, apply_adamw, paged_adamw
@@ -45,8 +48,7 @@ if TYPE_CHECKING:
     from pllm.execution.attention_methods import AttentionProgram
     from pllm.execution.model_sites import ResidualRewrite
     from pllm.execution.overlay_task import OverlayTransition
-    from pllm.execution.tensor_declaration import TensorOutput
-    from pllm.execution.tensor_frame import TensorFrame
+
 
 Roots = tuple[tuple[torch.Tensor, ...], ...]
 ProducedVersions = tuple[tuple[StateResource, Literal["private", "published"]], ...]
@@ -55,8 +57,89 @@ ADAM_FIELDS = ("parameters", "step", "exp_avg", "exp_avg_sq")
 ADAM = len(ADAM_FIELDS)
 
 
-def _unwired(*_args: int | StateResource) -> Never:
-    raise RuntimeError("this mathematical batch has no issued page or resource access")
+class StateRoots(Protocol):
+    """Resource views and physical field slots in selection order."""
+
+    def __len__(self) -> int: ...
+    def __iter__(self) -> Iterator[tuple[torch.Tensor, ...]]: ...
+    @overload
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, ...]: ...
+    @overload
+    def __getitem__(self, index: slice) -> Roots: ...
+    def select(self, indices: Slots) -> StateRoots: ...
+    def slot_matrix(self) -> tuple[str, Slots]: ...
+    def writable_matrix(self) -> npt.NDArray[np.bool_]: ...
+    def field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]: ...
+    def read_field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]: ...
+    def unclaimed_field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]: ...
+    def mixed_field_slots(
+        self, field: int, writable_rows: npt.NDArray[np.bool_], *, materialize: bool = True
+    ) -> tuple[torch.Tensor, tuple[int, ...]]: ...
+    def tail_bounds(self) -> Mapping[int, TailBounds]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PooledRoots(Sequence[tuple[torch.Tensor, ...]]):
+    """Ordinary tensor pools with the same row-to-slot mapping for every field."""
+
+    resource: str = ""
+    pools: tuple[torch.Tensor, ...] = ()
+    indices: tuple[int, ...] | None = None
+    bounds: Mapping[int, TailBounds] = field(default_factory=lambda: dict[int, TailBounds]())
+
+    @property
+    def slots(self) -> range | tuple[int, ...]:
+        return self.indices if self.indices is not None else range(len(self.pools[0]) if self.pools else 0)
+
+    def __len__(self) -> int:
+        return len(self.slots)
+
+    @overload
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, ...]: ...
+    @overload
+    def __getitem__(self, index: slice) -> Roots: ...
+    def __getitem__(self, index: int | slice) -> tuple[torch.Tensor, ...] | Roots:
+        if isinstance(index, slice):
+            return tuple(self[i] for i in range(*index.indices(len(self))))
+        slot = self.slots[index]
+        return tuple(pool[slot] for pool in self.pools)
+
+    def select(self, indices: Slots) -> PooledRoots:
+        slots = self.slots
+        return replace(self, indices=tuple(slots[int(i)] for i in indices))
+
+    def slot_matrix(self) -> tuple[str, Slots]:
+        slots = np.asarray(self.slots, dtype=np.int64)
+        # A broadcast_to view can have zero strides. repeat gives Rust's _core.fill_table a C-contiguous matrix.
+        return self.resource, np.repeat(slots[:, None], len(self.pools), axis=1)
+
+    def writable_matrix(self) -> npt.NDArray[np.bool_]:
+        return np.ones((len(self), len(self.pools)), dtype=np.bool_)
+
+    def field_slots(self, field: int) -> tuple[torch.Tensor, tuple[int, ...]]:
+        return self.pools[field], tuple(self.slots)
+
+    read_field_slots = unclaimed_field_slots = field_slots
+
+    def mixed_field_slots(
+        self, field: int, writable_rows: npt.NDArray[np.bool_], *, materialize: bool = True
+    ) -> tuple[torch.Tensor, tuple[int, ...]]:
+        return self.field_slots(field)
+
+    def tail_bounds(self) -> Mapping[int, TailBounds]:
+        return self.bounds
+
+
+EMPTY_ROOTS = PooledRoots()
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceAccess:
+    selection: RequestStateSelection
+    roots: StateRoots
+    after_refs: Sequence[StateRef]
+    deferred: DeferredCopies | None = None
+    reuse: ReuseGuard | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,33 +147,75 @@ class TensorBatch:
     """Borrowed mathematical operands, never a storage or publication capability."""
 
     selection: RequestStateSelection
-    roots: Sequence[tuple[torch.Tensor, ...]]
+    roots: StateRoots
     after_refs: Sequence[StateRef]
     stream: torch.cuda.Stream | None
     feedback: SamplerFeedback | None = None
     observing: bool = False
-    # Field pool and the slot of every selected state's page, in selection order.
-    field_slots: Callable[[int], tuple[torch.Tensor, tuple[int, ...]]] = _unwired
-    slot_matrix: Callable[[], tuple[str, Slots]] = _unwired
     results: dict[tuple[TaskSymbol, str], torch.Tensor] = field(
         default_factory=lambda: dict[tuple[TaskSymbol, str], torch.Tensor]()
     )
     borrowed_roots: tuple[BorrowedStateRoot, ...] = ()
     local_pin: PagePin | None = None
-    resources: Mapping[StateResource, TensorBatch] = field(default_factory=lambda: dict[StateResource, TensorBatch]())
+    resources: Mapping[StateResource, ResourceAccess] = field(
+        default_factory=lambda: dict[StateResource, ResourceAccess]()
+    )
     retain_gradients: bool = True
+    deferred: DeferredCopies | None = None
+    reuse: ReuseGuard | None = None
+
+    def overlay_field_slots(
+        self,
+        field: int,
+        roots: StateRoots,
+        *,
+        writable: npt.NDArray[np.bool_],
+        tracked: bool,
+    ) -> tuple[torch.Tensor, tuple[int, ...]]:
+        """Resolve just the participating states under their issued access tokens."""
+        # Handle mixed ownership before the shortcuts so read-only rows are validated and writable copies
+        # materialize unless the batch defers them.
+        if writable.any() and not writable.all():
+            return roots.mixed_field_slots(field, writable, materialize=self.deferred is None)
+        if self.deferred is not None or (writable.all() and tracked):
+            return roots.unclaimed_field_slots(field)
+        return roots.mixed_field_slots(field, writable)
+
+    def overlay_tails(self, target: int, width: int) -> dict[int, TailBounds]:
+        """Watermarks in this projection's field order for writes into its physical pages."""
+        start = target * width
+        return {i - start: bounds for i, bounds in self.roots.tail_bounds().items() if start <= i < start + width}
+
+    def overlay_slots(self, field: int, slot: int, writing: bool) -> tuple[int, int]:
+        """Later encounters read the private result of an earlier overwrite."""
+        if self.deferred is None:
+            return slot, slot if writing else -1
+        return self.deferred.slots(self.selection.groups[0].resource, field, slot, writing)
 
     def for_resource(self, resource: StateResource) -> TensorBatch:
         """Use the operation resource without redirecting reads of other states."""
-        return (
-            self
-            if len(self.selection.groups) == 1 and self.selection.groups[0].resource == resource
-            else replace(self.resources[resource], resources=self.resources)
+        if len(self.selection.groups) == 1 and self.selection.groups[0].resource == resource:
+            return self
+        access = self.resources[resource]
+        return replace(
+            self,
+            selection=access.selection,
+            roots=access.roots,
+            after_refs=access.after_refs,
+            deferred=access.deferred,
+            reuse=access.reuse,
         )
 
     def state_free(self) -> TensorBatch:
         """The view of a task that reads no state, whatever the step selected; other states stay reachable."""
-        return replace(self, selection=RequestStateSelection(self.selection.rows, ()), roots=(), after_refs=())
+        return replace(
+            self,
+            selection=RequestStateSelection(self.selection.rows, ()),
+            roots=EMPTY_ROOTS,
+            after_refs=(),
+            deferred=None,
+            reuse=None,
+        )
 
     def parameter_root(self, resource: str) -> tuple[torch.Tensor, ...]:
         borrowed = borrowed_root(self.borrowed_roots, resource)
@@ -100,23 +225,6 @@ class TensorBatch:
         batch = self.for_resource(StateResource(resource))
         assert len(batch.selection.refs) == 1
         return batch.roots[0]
-
-
-@dataclass(frozen=True, slots=True)
-class Observation:
-    name: str
-    value: torch.Tensor
-    row: PackedPhaseRow | None = None
-    ref: StateRef | None = None
-    step_id: int | None = None
-    gradient: bool = False
-    identities: tuple[RequestIdentity, ...] = ()
-    # Each exported row's token position within its request.
-    positions: tuple[int, ...] = ()
-    layers: torch.Tensor | None = None
-    iteration: int = 0
-    export: Literal["drop", "block"] | None = None
-    dropped_rows: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,8 +247,7 @@ class TaskOutput:
 
 
 def autograd_loss(
-    function: Callable[[TensorFrame, Mapping[str, torch.Tensor]], torch.Tensor | None],
-    names: tuple[str, ...],
+    function: Callable[[TensorFrame, tuple[torch.Tensor, ...]], torch.Tensor | None],
     summary: Callable[[TensorFrame], TaskOutput],
 ) -> Callable[[TensorFrame, TensorBatch], TaskOutput]:
     """Compile tensor forward/loss and AOT backward; report and update outside the graph."""
@@ -151,13 +258,11 @@ def autograd_loss(
     def execute(data: TensorFrame, batch: TensorBatch) -> TaskOutput:
         (root,) = batch.roots
         with torch.enable_grad():
-            (name,) = names
-            parameters = {
-                name: root[0].detach().to(torch.promote_types(root[0].dtype, torch.float32)).requires_grad_(True)
-            }
+            leaf = root[0].detach().to(torch.promote_types(root[0].dtype, torch.float32)).requires_grad_(True)
+            fields = (leaf, *(tensor.detach() for tensor in root[1:]))
             sample = root[0]
             call = function if sample.device.type != "cuda" or MemoryTrace.active.get() is not None else compiled
-            loss = call(data, parameters)
+            loss = call(data, fields)
             if loss is None:
                 return TaskOutput()
             output = summary(data)
@@ -167,19 +272,10 @@ def autograd_loss(
                 raise ValueError(
                     "optimizer functions must return a scalar loss with a positive effective row count (or None to skip)"
                 )
-            gradients = torch.autograd.grad(loss, tuple(parameters.values()))
+            gradients = torch.autograd.grad(loss, (leaf,))
         return replace(output, loss=loss.detach(), gradients=gradients)
 
     return execute
-
-
-@dataclass(frozen=True, slots=True)
-class InvocationOutput:
-    selection: RequestStateSelection
-    guidance: tuple[PackedSamplerGuidanceBatch, ...]
-    publication: PagePublication | None
-    loss: torch.Tensor | None = None
-    value: torch.Tensor | None = None
 
 
 def _batch_access(
@@ -214,12 +310,23 @@ def read_batch(
     version: Literal["input", "private", "published"] = "input",
     resource: StateResource = StateResource(""),
     produced: ProducedVersions = (),
+    *,
+    defer_copies: bool = False,
 ) -> TensorBatch:
     """Borrow the invocation's selected version for tensor operations and layer replay: the input version, or the
     pending private write / the publication of `resource` this invocation made. Produced reads are
     selected independently, so a writer can consume another state's new values in the same step."""
     refs, access, owners = _batch_access(context, (*produced, (resource, version)))
     roots = context.arena.lazy_roots(access, owners, refs)
+    deferred = reuse = None
+    for token in access:
+        if isinstance(token, PageWrite) and (token.deferred is not None or token.reuse is not None):
+            if context.arena.access_resource(token) == resource:
+                reuse = token.reuse
+                if defer_copies:
+                    deferred = token.deferred
+                    continue
+            context.arena.materialize(token)
 
     batch = TensorBatch(
         context.selection,
@@ -231,24 +338,23 @@ def read_batch(
         results=context.results,
         borrowed_roots=context.borrowed_roots,
         local_pin=context.pin,
-        field_slots=roots.field_slots,
-        slot_matrix=roots.slot_matrix,
+        deferred=deferred,
+        reuse=reuse,
         retain_gradients=context.retain_gradients or context.trace.observing,
     )
     if len(context.selection.groups) <= 1:
         return batch
-    resources: dict[StateResource, TensorBatch] = {}
+    resources: dict[StateResource, ResourceAccess] = {}
     for group in context.selection.groups:
         selection = context.selection.scoped(group.resource)
         indices = context.selection.refs.positions(selection.refs)
         selected = roots.select(indices)
-        resources[group.resource] = replace(
-            batch,
+        resources[group.resource] = ResourceAccess(
             selection=selection,
             roots=selected,
+            reuse=reuse if group.resource == resource else None,
+            deferred=deferred if group.resource == resource else None,
             after_refs=refs.take(indices),
-            field_slots=selected.field_slots,
-            slot_matrix=selected.slot_matrix,
         )
     return replace(batch, resources=resources)
 
@@ -275,8 +381,10 @@ class FunctionMath:
 
     def initialize(self, roots: Roots, addresses: tuple[StateAddress, ...]) -> None:
         resources = tuple(str(address.resource) for address in addresses)
-        assert len(roots) == len(addresses) and set(resources) <= self.initializers.keys()
+        assert len(roots) == len(addresses)
         for resource in dict.fromkeys(resources):
+            if resource not in self.initializers:
+                continue
             selected = tuple(
                 (root, address.key)
                 for root, address in zip(roots, addresses, strict=True)
@@ -321,7 +429,11 @@ FieldSlots = Callable[[int], tuple[torch.Tensor, tuple[int, ...]]]
 
 @dataclass(frozen=True, slots=True)
 class PoolSGD:
-    """Apply ordinary SGD to private parameter views, shared by batch and region training."""
+    """Apply ordinary SGD to owned parameter views, shared by batch and region training.
+
+    Weighted training reuses these aliases across optimizer steps. Gradient overlays instead pass
+    gathered/cloned working tensors and store their complete results to split-slot destinations.
+    """
 
     lr: float
 
@@ -464,16 +576,6 @@ class MemoryOperation(Protocol):
     def resident(self, capture_bytes: int) -> int: ...
 
 
-def native_body(
-    function: Callable[[TensorFrame, TensorBatch], TaskOutput],
-    data: TensorFrame,
-    batch: TensorBatch,
-    context: StateTaskContext,
-) -> TaskOutput:
-    """Adapt native mathematical functions to the operation's single body interface."""
-    return function(data, batch)
-
-
 def _no_resident(capture_bytes: int) -> int:
     return 0
 
@@ -483,26 +585,32 @@ class TensorOperation:
     """Run one mathematical body and write its declared effects."""
 
     implementation_id: ImplementationId
-    body: Callable[[TensorFrame, TensorBatch, StateTaskContext], TaskOutput]
+    body: Callable[[TensorFrame, TensorBatch, StateTaskContext], TaskOutput] | None
     # The same body for planning: run on meta or example inputs without page writes, so memory is traceable.
     trace_body: Callable[[TensorFrame, TensorBatch], TaskOutput]
-    mode: Literal["read", "transition", "update", "gradient"] = "read"
+    mode: Literal["read", "write", "transition", "update", "gradient"] = "read"
     select: Callable[[TensorFrame, RequestStateSelection], tuple[int, ...]] | None = None
     optimizer: PageUpdate | None = None
     publish: bool = False
     version: Literal["input", "private", "published"] = "input"
     produced: ProducedVersions = ()
-    copy_fields: tuple[LayoutFieldId, ...] | None = None
+    copy_policy: CopyPolicy = CopyAll()
     select_fields: (
         Callable[[TensorFrame, RequestStateSelection, tuple[int, ...]], tuple[tuple[LayoutFieldId, ...], ...]] | None
     ) = None
     capture_resident: Callable[[int], int] = _no_resident
     # The state the operation changes; its body sees that state's selection and roots. Empty for a reader.
     resource: StateResource = StateResource("")
+    write_contract: WriteContract | None = None
+    input_shape_mode: Literal["hidden", "training_first", "training_all"] = "hidden"
 
     def input_shapes(
         self, rows: int, hidden: int, training_shapes: tuple[tuple[int, ...], ...]
     ) -> tuple[tuple[int, ...], ...]:
+        if self.input_shape_mode == "training_first":
+            return (training_shapes[0],)
+        if self.input_shape_mode == "training_all":
+            return training_shapes
         return ((rows, hidden),)
 
     def resident(self, capture_bytes: int) -> int:
@@ -516,7 +624,8 @@ class TensorOperation:
         def run() -> TaskOutput:
             output = self.trace_body(data, batch)
             if self.optimizer is not None and output.gradients:
-                self.apply_gradients(batch.roots, batch.field_slots, batch.roots, output)
+                roots = batch.roots[:]
+                self.apply_gradients(roots, batch.roots.field_slots, roots, output)
             return output
 
         return measure(run)
@@ -538,10 +647,14 @@ class TensorOperation:
 
     def scoped(self, batch: TensorBatch) -> TensorBatch:
         """The roots the body writes, or every readable state for a read-only operation."""
-        return batch.for_resource(self.resource) if self.resource else batch
+        return batch.for_resource(self.resource) if self.resource and self.mode != "write" else batch
 
     def batch(self, context: StateTaskContext, version: Literal["input", "private", "published"]) -> TensorBatch:
-        return self.scoped(read_batch(context, version, self.resource, self.produced))
+        return self.scoped(
+            read_batch(
+                context, version, self.resource, self.produced, defer_copies=isinstance(self.copy_policy, DeferCopies)
+            )
+        )
 
     def execute(self, context: StateTaskContext) -> ProjectionResiduals:
         data, stream = context.data(), context.pin.stream
@@ -551,14 +664,14 @@ class TensorOperation:
             write: PageWrite | None = None
             if self.mode == "transition" and selected:
                 if self.version == "input" or context.pending_write(self.resource) is None:
-                    fields = (
-                        None if self.select_fields is None else self.select_fields(data, context.selection, selected)
-                    )
+                    fields = None if self.select_fields is None else self.select_fields(data, batch.selection, selected)
                     write = context.prepare_owned_write(
-                        batch.selection.refs.take(selected), fields=fields, copy_fields=self.copy_fields
+                        batch.selection.refs.take(selected),
+                        fields=fields,
+                        copy_fields=self.copy_policy,
                     )
                 batch = self.batch(context, "private")
-            output = self.body(data, batch, context)
+            output = self.trace_body(data, batch) if self.body is None else self.body(data, batch, context)
             if output.gradient_indices:
                 assert (
                     output.gradients
@@ -572,7 +685,7 @@ class TensorOperation:
                     and self.optimizer is not None
                     and len(output.gradients) == len(selected)
                 )
-                write = context.prepare_owned_write(batch.selection.refs.take(selected), copy_fields=self.copy_fields)
+                write = context.prepare_owned_write(batch.selection.refs.take(selected), copy_fields=self.copy_policy)
                 roots = context.arena.lazy_roots((write,), np.zeros(len(selected), dtype=np.int64), write.after_refs)
                 self.apply_gradients(roots, roots.field_slots, tuple(batch.roots[index] for index in selected), output)
             if write is None:
@@ -633,21 +746,3 @@ class TensorOperation:
                         gradient=observation.gradient,
                     )
             return output.residuals
-
-
-class BatchOperation(TensorOperation):
-    """A tensor operation whose admitted rows come from the external training batch."""
-
-    def input_shapes(
-        self, rows: int, hidden: int, training_shapes: tuple[tuple[int, ...], ...]
-    ) -> tuple[tuple[int, ...], ...]:
-        return (training_shapes[0],)
-
-
-class BatchPreparation(BatchOperation):
-    """Validate both hidden and logit input capacities before training."""
-
-    def input_shapes(
-        self, rows: int, hidden: int, training_shapes: tuple[tuple[int, ...], ...]
-    ) -> tuple[tuple[int, ...], ...]:
-        return training_shapes

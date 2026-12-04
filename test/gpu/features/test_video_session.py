@@ -128,20 +128,18 @@ def observe_model(workload):
         else:
             original_close(page)
 
-    try:
-        with (
-            patch.object(pllm, "make_llm", make),
-            patch.object(ModelSites, "__init__", install),
-            patch.object(SublayerBoundary, "emit", emit),
-            patch.object(BorrowedStateRoot, "tensors", read),
-            patch.object(BorrowedPage, "close", finish),
-        ):
-            yield
-        assert len(identities) == 1 and steps == [(i, i + 1) for i in range(4)]
-        assert all(phase == "prefill" for phase in phases[0])
-        assert phases[1:] == [("decode",)] * 3
-    finally:
-        assert len(seen) == 4
+    with (
+        patch.object(pllm, "make_llm", make),
+        patch.object(ModelSites, "__init__", install),
+        patch.object(SublayerBoundary, "emit", emit),
+        patch.object(BorrowedStateRoot, "tensors", read),
+        patch.object(BorrowedPage, "close", finish),
+    ):
+        yield
+    assert len(identities) == 1 and steps == [(i, i + 1) for i in range(4)]
+    assert all(phase == "prefill" for phase in phases[0])
+    assert phases[1:] == [("decode",)] * 3
+    assert len(seen) == 4
 
 
 @contextmanager
@@ -152,7 +150,11 @@ def observe_replay(*, versions):
     from pllm.backends.vllm.custom_forward import ProgramWave, VllmCustomForward
     from pllm.backends.vllm.custom_forward_attention import attention_paged_access
 
-    original_make, original_layer, original_patch = pllm.make_llm, ProgramWave.layer, VllmActivationPatch.patch
+    original_make, original_layer, original_patch = (
+        pllm.make_llm,
+        VllmCustomForward.native_layer,
+        VllmActivationPatch.patch,
+    )
     original_run = VllmCustomForward.run
     original_capture, original_replay = ProgramWave.capture, torch.cuda.CUDAGraph.replay
     holder, history, recordings = {}, {}, {}
@@ -172,11 +174,11 @@ def observe_replay(*, versions):
         recordings[item.graph] = item, capturing
         capturing = None
 
-    def layer(wave, ordinal, hidden, residual, kv="commit"):
-        result = original_layer(wave, ordinal, hidden, residual, kv)
+    def layer(owner, positions, ordinal, hidden, residual, kv="commit"):
+        result = original_layer(owner, positions, ordinal, hidden, residual, kv)
         if capturing is not None and torch.cuda.is_current_stream_capturing():
-            if ordinal == len(wave.custom_forward.model.layers) - 1 and capturing["normal"] is None:
-                capturing["normal"] = wave.custom_forward.model.norm(result[0] + result[1]).clone()
+            if ordinal == len(owner.model.layers) - 1 and capturing["normal"] is None:
+                capturing["normal"] = owner.model.norm(result[0] + result[1]).clone()
         return result
 
     def patching(activation, resource, layer, rows):
@@ -218,8 +220,8 @@ def observe_replay(*, versions):
             torch.testing.assert_close(patched, hidden + field.expand_as(hidden).to(hidden.dtype), rtol=0, atol=0)
             calls.append((step.rows.step_id, int(ref.version_id)))
 
-    def run(self, *args):
-        result = original_run(self, *args)
+    def run(self, *args, **kwargs):
+        result = original_run(self, *args, **kwargs)
         if holder and self is holder["primitive"]:
             for view, saved in history.values():
                 torch.testing.assert_close(view, saved, rtol=0, atol=0)
@@ -237,7 +239,7 @@ def observe_replay(*, versions):
 
     with (
         patch.object(pllm, "make_llm", make),
-        patch.object(ProgramWave, "layer", layer),
+        patch.object(VllmCustomForward, "native_layer", layer),
         patch.object(VllmActivationPatch, "patch", patching),
         patch.object(ProgramWave, "capture", capture),
         patch.object(torch.cuda.CUDAGraph, "replay", replay),

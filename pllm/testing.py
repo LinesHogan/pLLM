@@ -18,14 +18,12 @@ when the workload reads it. `hidden_binding` and `final_hidden_binding` name the
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import torch
-from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
-from pllm.backends.vllm import architecture
 from pllm.contracts.backend_attachment import (
     AttachmentGraphMode,
     AttachmentHiddenResource,
@@ -49,6 +47,7 @@ from pllm.contracts.tensor_layout import TensorDType
 from pllm.execution.compile_facts import BackendCompileFacts
 from pllm.execution.cuda_stream import CudaStreamReadiness
 from pllm.execution.ptts.page_bundle_planning import PageBundleProviderFacts
+from pllm.execution.residual_state import check_chunk_rule_equivalence as check_chunk_rule_equivalence
 from pllm.execution.runtime_facts import model_timeline
 from pllm.execution.state_execution import StateExecution
 from pllm.execution.step_input import StepInput
@@ -59,17 +58,28 @@ from pllm.testing_contracts import (
     check as check,
     scheduled_step as scheduled_step,
 )
-from pllm.testing_distribution import (
-    DistanceSummary as DistanceSummary,
-    DistributionResult as DistributionResult,
-    TokenDistance as TokenDistance,
-    check_distribution as check_distribution,
-)
-from pllm.testing_gpu import check_on_gpu as check_on_gpu
 
 if TYPE_CHECKING:
-    from pllm.execution.tensor_declaration import TensorOutput
+    from pllm.execution.tensor_frame import TensorOutput
+    from pllm.testing_distribution import DistanceSummary, DistributionResult, TokenDistance, check_distribution
+    from pllm.testing_gpu import check_on_gpu
     from pllm.workload import Workload
+
+
+def __getattr__(name: str) -> type | Callable[..., CheckResult | DistributionResult]:
+    if name == "check_on_gpu":
+        from pllm.testing_gpu import check_on_gpu
+
+        return check_on_gpu
+    if name in {"DistanceSummary", "DistributionResult", "TokenDistance", "check_distribution"}:
+        from pllm import testing_distribution
+
+        return vars(testing_distribution)[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(globals().keys() | set(__all__))
 
 
 def backend_facts(
@@ -114,7 +124,7 @@ def backend_facts(
             targets=tuple(ProjectionShape(target, *widths) for target, widths in targets.items()),
         ),
         model_timeline(torch.device(device), capabilities),
-        (PageBundleProviderFacts(f"testing.{kind}@1", kind, pages),),
+        PageBundleProviderFacts(kind, pages),
         max_lineages,
         memory_bytes,
         7,
@@ -125,11 +135,15 @@ def backend_facts(
 
 def hidden_binding(layer: int, layer_count: int) -> PackedHiddenResourceBinding:
     """The tap `pllm.hidden(layer)` reads, named as the vLLM runner names it."""
+    from pllm.backends.vllm import architecture
+
     return architecture.hidden_binding(layer, HiddenSite.BLOCK_OUTPUT, layer_count)
 
 
 def final_hidden_binding(layer_count: int) -> PackedHiddenResourceBinding:
     """The tap `pllm.final_hidden()` reads, named as the vLLM runner names it."""
+    from pllm.backends.vllm import architecture
+
     return architecture.hidden_binding(-1, HiddenSite.MODEL_OUTPUT, layer_count)
 
 
@@ -140,7 +154,12 @@ def compile_execution(
 
     Request state is admitted per request with `execution.admit(identities)`.
     """
-    execution = workload.compile_backend(facts, map_host=get_accelerator_view_from_cpu_tensor).execution
+    map_host = None
+    if facts.probe.device_kind is StateDeviceKind.CUDA:
+        from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+        map_host = get_accelerator_view_from_cpu_tensor
+    execution = workload.compile_backend(facts, map_host=map_host).execution
     execution.admit_instances(stream)
     return execution
 
@@ -217,6 +236,7 @@ def run_guided_step(
 
 
 __all__ = [
+    "check_chunk_rule_equivalence",
     "CheckResult",
     "DistanceSummary",
     "DistributionResult",

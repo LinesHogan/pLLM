@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 
 from pllm.host import Completion, ControlReason
@@ -21,10 +22,33 @@ class FTTTJudge(ABC):
 class FTTTDefaultJudge(FTTTJudge):
     def judge(self, completion: Completion) -> FTTTJudgeResult:
         text = completion.text.strip().lower()
-        negative = ("incorrect", "wrong", "failed", "failure", "error")
-        positive = ("correct", "passed", "success", "solved")
-        is_negative = any(marker in text for marker in negative)
-        if any(marker in text for marker in positive) and not is_negative:
+        words = set(re.findall(r"[a-z0-9_']+", text))
+        negative = {
+            "not",
+            "no",
+            "never",
+            "neither",
+            "cannot",
+            "can't",
+            "isn't",
+            "wasn't",
+            "aren't",
+            "doesn't",
+            "don't",
+            "didn't",
+            "won't",
+            "unsolved",
+            "unsuccessful",
+            "fail",
+            "failed",
+            "failure",
+            "incorrect",
+            "wrong",
+            "error",
+            "bad",
+            "mistake",
+        }
+        if words & {"correct", "passed", "success", "solved"} and not words & negative:
             return FTTTJudgeResult(
                 True,
                 1.0,

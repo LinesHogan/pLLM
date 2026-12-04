@@ -19,11 +19,13 @@ from typing import Any, ClassVar, TypeVar
 import torch
 
 from pllm.config import ExecutionOptions
-from pllm.contracts.backend_attachment import BackendAttachment, ModelProbe
+from pllm.contracts.backend_attachment import AttachmentGraphMode, BackendAttachment
 from pllm.contracts.compilation import PlanBundle
+from pllm.contracts.hidden_locator import HiddenPhase
 from pllm.contracts.semantic_graph import AnchorId, SchedulerTimeline, SemanticGraph, TaskId
 from pllm.contracts.tensor_policy import TensorPolicy
 from pllm.contracts.visibility import VisibilitySource
+from pllm.contracts.write_contract import IndexedSparseWrite
 from pllm.execution.backend_attachment import (
     attachment_buffer_bytes,
     bind_backend_attachment,
@@ -39,8 +41,8 @@ from pllm.execution.method_effects import (
     CustomResidual,
     Effect,
     Gradient,
+    OnLayer,
     TrainInForward,
-    Write,
 )
 from pllm.execution.method_inputs import (
     Attention,
@@ -50,11 +52,10 @@ from pllm.execution.method_inputs import (
     Result,
     StateIndex,
     StateVersion,
-    Value,
 )
 from pllm.execution.position_state import PositionState
 from pllm.execution.ptts.page_bundle import PageBundleArena
-from pllm.execution.ptts.page_bundle_planning import compile_page_bundle_plan
+from pllm.execution.ptts.page_bundle_planning import compile_page_bundle_plan, version_capacity
 from pllm.execution.state_execution import MathBinding, StateExecution
 from pllm.execution.state_init import Fed, Imported
 from pllm.execution.task_memory import custom_forward_capture_bytes
@@ -115,10 +116,10 @@ class Workload:
         options: ExecutionOptions,
         *,
         causal: CausalBinder | None = None,
+        context: WorkloadContext | None = None,
         prefix_caching: bool = False,
     ) -> tuple[BackendCompileFacts, TensorDeclaration]:
-        """Measure and fund the declaration on this backend, then declare against the funded facts as workers do;
-        planning and binding reuse both."""
+        """Build the declaration once and select captured tasks using the funded timeline."""
         for path, component in component_workloads(self):
             required = component.required_publish_lag
             if required is not None and required != options.publish_lag:
@@ -126,28 +127,18 @@ class Workload:
                     f"{path or type(component).__name__} requires publish_lag={required}; the engine uses publish_lag={options.publish_lag}; all components must use the engine-wide lag"
                 )
         facts = _apply_options(facts, options)
-        measured = self.build(facts, causal=causal)
+        declaration = self.build(facts, causal=causal, context=context)
         if prefix_caching:
             BackendRequirements.from_model_reads(
-                measured.graph,
-                measured.effects,
-                external_states={*measured.imports, *(feed.resource for feed in measured.feeds)},
-                custom_attention=bool(measured.attention.methods),
+                declaration.graph,
+                declaration.effects,
+                external_states={*declaration.imports, *(feed.resource for feed in declaration.feeds)},
+                custom_attention=bool(declaration.attention.methods),
             ).check_prefix_cache()
-        timeline = _fund_attachment(measured, facts.probe, reserve_resources(measured, facts, options), options)
+        timeline = _fund_attachment(declaration, facts, reserve_resources(declaration, facts, options), options)
         facts = replace(facts, timeline=timeline)
-        declaration = self.funded_declaration(facts, causal=causal)
-        declaration.gather_bytes = measured.gather_bytes
-        return facts, declaration
-
-    def funded_declaration(
-        self, facts: BackendCompileFacts, *, causal: CausalBinder | None = None
-    ) -> TensorDeclaration:
-        """The declaration on funded facts: tensor tasks funded resident memory run as captured CUDA graphs. The
-        driver and every worker process declare here, so their graphs agree."""
-        declaration = self.build(facts, causal=causal)
         declaration.select_capture(facts.timeline.task_resources)
-        return declaration
+        return facts, declaration
 
     def _export_handler(
         self, declaration: TensorDeclaration, graph: SemanticGraph
@@ -180,74 +171,18 @@ class Workload:
         Tensor-parallel execution delivers exports only from the output rank (rank 0).
         """
 
-    def build(self, facts: BackendCompileFacts, *, causal: CausalBinder | None = None) -> TensorDeclaration:
+    def build(
+        self, facts: BackendCompileFacts, *, causal: CausalBinder | None = None, context: WorkloadContext | None = None
+    ) -> TensorDeclaration:
         """Build the graph and tensor tasks against the backend's model dimensions."""
         declaration = model_declaration(type(self).__qualname__, facts, causal)
-        lower_workload(read_workload(self), declaration, facts.timeline.capabilities)
+        lower_workload(read_workload(self) if context is None else context, declaration, facts.timeline.capabilities)
         finish_model_declaration(declaration, facts)
         return declaration
 
     def backend_requirements(self) -> BackendRequirements:
         """Read model dependencies from declarations and markers before dimensions or tensor readers exist."""
-        from pllm.execution.method_inputs import Batch
-
-        context = read_workload(self)
-        definitions = context.state_definitions
-        inputs: dict[str, tuple[InputMarker, ...]] = {}
-        trains_on_batch = False
-        for operation in context.operations:
-            if operation.effect.reads_taps:
-                with operation.context.declaring(operation.name):
-                    sources = operation.sources()
-                if any(isinstance(marker, Batch) for markers in sources.values() for marker in markers.values()):
-                    trains_on_batch = True
-                inputs.update((name, tuple(arguments.values())) for name, arguments in sources.items())
-        writers = {op.effect.state for op in context.operations if op.effect.training or isinstance(op.effect, Write)}
-        has_dynamic_parameter_targets = any(isinstance(op.effect, TrainInForward) for op in context.operations) or any(
-            delta.route is not None
-            or (state := definitions.get(delta.state)) is None
-            or state.scope.value != "instance"
-            or state.optimizer is not None
-            or isinstance(state.init, (Fed, Imported))
-            or delta.state in writers
-            for delta in context.adapters.values()
-        )
-        declared = BackendRequirements(
-            checkpoint_rename=tuple(
-                pair for shared in context.shared_layers.values() for pair in sorted(shared.checkpoint_rename.items())
-            ),
-            checkpoint_exclude=tuple(
-                name for shared in context.shared_layers.values() for name in shared.checkpoint_exclude
-            ),
-            shared_layer_groups=tuple(group for shared in context.shared_layers.values() for group in shared.groups),
-            has_dynamic_parameter_targets=has_dynamic_parameter_targets,
-            parameter_targets=tuple(
-                target for delta in context.adapters.values() if delta.route is None for target in delta.targets
-            ),
-            routed_targets=tuple(
-                (name, delta.route.over)
-                for delta in context.adapters.values()
-                if delta.route is not None
-                for name in delta.target_names
-            ),
-            activation_layers=tuple(
-                layer
-                for patch in context.activations.values()
-                for layer in (patch.route.over if patch.route is not None else patch.layers)
-            ),
-            position_states=context.position_states(),
-            custom_forward=bool(context.custom_forwards),
-            trains_on_batch=trains_on_batch,
-        )
-        return BackendRequirements.combine(
-            (
-                declared,
-                _model_site_requirements(context, inputs),
-                *(state.init.requirements(state) for state in definitions.values()),
-                *(operation.effect.requirements() for operation in context.operations),
-                *(source.requirements() for name in sorted(inputs) for source in inputs[name]),
-            )
-        )
+        return backend_requirements_of(read_workload(self))
 
     def bind_math(
         self,
@@ -261,9 +196,11 @@ class Workload:
         declaration.attention.bind(facts.device)
         operations = declaration.executables(facts, plan.timeline.task_resources, warmup=True, map_host=map_host)
         declaration.require_resident_side_tasks(plan, operations)
+        implementations, custom_forward = declaration.bind_all(plan, model_probe=facts.probe, operations=operations)
         return MathBinding(
             declaration.function_math(facts.device, facts.initialization_seed),
-            declaration.bind_all(plan, model_probe=facts.probe, operations=operations),
+            implementations,
+            custom_forward=custom_forward,
             feeds=declaration.feeds,
             on_export=self._export_handler(declaration, plan.semantic_graph),
         )
@@ -274,9 +211,16 @@ class Workload:
         plan = compile_page_bundle_plan(
             (graph, layouts),
             facts.timeline,
-            facts.providers,
+            facts.provider,
             facts.max_admitted_lineages,
             facts.state_page_budget_bytes,
+            sparse_step_entries=tuple(
+                (resource, field, facts.probe.max_packed_rows * mode.max_writes)
+                for (resource, field), decision in declaration.layout_decisions.items()
+                if decision.resolved_sparse_dim is not None
+                and isinstance(mode := decision.inferred_mode, IndexedSparseWrite)
+                and mode.max_writes is not None
+            ),
         )
         return bind_backend_attachment(
             plan, facts.probe, replace(attachment, guidance_capacity=facts.guidance_capacity)
@@ -318,18 +262,77 @@ class Workload:
     def compile_host(self, config: HostConfig) -> StateExecution:
         """Build, plan and bind the graph without a model (see pllm.host.make_host); training reads host batches."""
         declaration = host_declaration(type(self).__qualname__, config)
-        lower_workload(read_workload(self), declaration)
+        lower_workload(read_workload(self), declaration, config.timeline().capabilities)
         return bind_host_declaration(declaration, config, self._export_handler(declaration, declaration.graph))
 
 
+def backend_requirements_of(context: WorkloadContext) -> BackendRequirements:
+    """Collect backend dependencies from a reflected workload before lowering it."""
+    definitions = context.state_definitions
+    inputs: dict[str, tuple[InputMarker, ...]] = {}
+    for operation in context.operations:
+        if operation.effect.reads_taps:
+            with operation.context.declaring(operation.name):
+                sources = operation.sources()
+            inputs.update((name, tuple(arguments.values())) for name, arguments in sources.items())
+    writers = {state for op in context.operations if (state := op.effect.written_state)}
+    trains_in_forward = any(isinstance(op.effect, TrainInForward) for op in context.operations)
+    has_dynamic_parameter_targets = trains_in_forward or any(
+        delta.route is not None
+        or (state := definitions.get(delta.state)) is None
+        or state.scope.value != "instance"
+        or state.optimizer is not None
+        or isinstance(state.init, (Fed, Imported))
+        or delta.state in writers
+        for delta in context.adapters.values()
+    )
+    declared = BackendRequirements(
+        checkpoint_rename=tuple(
+            pair for shared in context.shared_layers.values() for pair in sorted(shared.checkpoint_rename.items())
+        ),
+        checkpoint_exclude=tuple(
+            name for shared in context.shared_layers.values() for name in shared.checkpoint_exclude
+        ),
+        shared_layer_groups=tuple(group for shared in context.shared_layers.values() for group in shared.groups),
+        has_dynamic_parameter_targets=has_dynamic_parameter_targets,
+        parameter_targets=tuple(
+            target for delta in context.adapters.values() if delta.route is None for target in delta.targets
+        ),
+        routed_targets=tuple(
+            (name, delta.route.over)
+            for delta in context.adapters.values()
+            if delta.route is not None
+            for name in delta.target_names
+        ),
+        activation_layers=tuple(
+            layer
+            for patch in context.activations.values()
+            for layer in (patch.route.over if patch.route is not None else patch.layers)
+        ),
+        position_states=context.position_states(),
+        custom_forward=bool(context.custom_forwards),
+    )
+    return BackendRequirements.combine(
+        (
+            declared,
+            _model_site_requirements(context, inputs, writers, trains_in_forward=trains_in_forward),
+            *(state.init.requirements(state) for state in definitions.values()),
+            *(operation.effect.requirements() for operation in context.operations),
+            *(source.requirements() for name in sorted(inputs) for source in inputs[name]),
+        )
+    )
+
+
 def _model_site_requirements(
-    context: WorkloadContext, inputs: Mapping[str, tuple[InputMarker, ...]]
+    context: WorkloadContext,
+    inputs: Mapping[str, tuple[InputMarker, ...]],
+    writers: set[str],
+    *,
+    trains_in_forward: bool,
 ) -> BackendRequirements:
     """Read the model-site signatures before layer counts and storage layouts are available."""
     reads = {item.state for item in (*context.adapters.values(), *context.activations.values())}
     methods = [name for name, _, _ in context.custom_forwards]
-    writers = {op.effect.state for op in context.operations if op.effect.training or isinstance(op.effect, Write)}
-    value_site = False
     custom_attention = False
     for op in context.operations:
         effect = op.effect
@@ -337,9 +340,10 @@ def _model_site_requirements(
             methods.append(op.name)
             if effect.read:
                 methods.append(effect.read)
-            value_site |= effect.site == "value"
             if effect.state:
                 reads.add(effect.state)
+        elif isinstance(effect, OnLayer):
+            methods.append(op.name)
         elif isinstance(effect, CustomAttention):
             custom_attention = True
             methods.append(op.name)
@@ -358,11 +362,11 @@ def _model_site_requirements(
             if name in reads
         ),
         custom_attention=custom_attention or attention_facts,
-        in_forward=any(isinstance(op.effect, TrainInForward) for op in context.operations),
+        in_forward=trains_in_forward,
         last_tokens=any(patch.last_tokens > 0 for patch in context.activations.values()),
     )
     return BackendRequirements(
-        custom_value_site=value_site or any(isinstance(marker, Value) for marker in markers),
+        custom_value_site=any(marker.requirements().custom_value_site for marker in markers),
         custom_attention_facts=attention_facts,
         prefix_cache_unsafe_reason=reason,
     )
@@ -416,12 +420,41 @@ def _apply_options(facts: BackendCompileFacts, options: ExecutionOptions) -> Bac
     )
 
 
+def _decode_tail_buffer_bytes(
+    declaration: TensorDeclaration, facts: BackendCompileFacts, graph: SemanticGraph, options: ExecutionOptions
+) -> int:
+    """Fund DecodeOverlay's per-page dirty bounds and per-lane generation staging tables."""
+    math, probe = declaration.overlay_math, facts.probe
+    if (
+        math is None
+        or not graph.updates_in_forward
+        or math.custom_forward
+        or HiddenPhase.DECODE not in math.phases
+        or probe.graph_mode is not AttachmentGraphMode.CUDA_GRAPH
+    ):
+        return 0
+    pages = max(
+        version_capacity(facts.max_admitted_lineages, 0, written=True),
+        facts.provider.minimum_pages,
+    )
+    requests = probe.max_packed_rows if probe.causal_domain is None else probe.causal_domain.requests
+    from pllm.execution.overlay_batch import DecodeOverlay
+
+    targets = len(math.targets)
+    return DecodeOverlay.device_buffer_bytes(
+        targets, len(math.buffers), len(math.write_contract.prefix_appends) // targets, pages, requests
+    )
+
+
 def _fund_attachment(
-    declaration: TensorDeclaration, probe: ModelProbe, timeline: SchedulerTimeline, options: ExecutionOptions
+    declaration: TensorDeclaration, facts: BackendCompileFacts, timeline: SchedulerTimeline, options: ExecutionOptions
 ) -> SchedulerTimeline:
     """Reserve the attachment's effect buffers and fund the custom-forward task."""
     graph, layouts, attachment = declaration.finish()
-    buffers = attachment_buffer_bytes(probe, graph, layouts, attachment)
+    probe = facts.probe
+    buffers = attachment_buffer_bytes(probe, graph, layouts, attachment) + _decode_tail_buffer_bytes(
+        declaration, facts, graph, options
+    )
     if buffers:
         timeline = replace(
             timeline,
@@ -557,10 +590,8 @@ def _read_operation(context: WorkloadContext, name: str, member: object) -> None
     if phase is None and marked is None:
         return
     effect = marked or Effect()
-    if (trained := _typed(effect, TrainInForward)) is not None:
-        context.in_forward_states.add(trained.state)
-    if (residual := _typed(effect, CustomResidual)) is not None and residual.state:
-        context.in_forward_states.add(residual.state)
+    if effect.in_forward_state:
+        context.in_forward_states.add(effect.in_forward_state)
     when = phase.value if phase is not None else effect.phase or When.AFTER_SAMPLE
     assert rows is not None
     context.operations.append(Operation(context, name, when, effect, gradient, rows, phase is not None))
@@ -578,25 +609,31 @@ def _declare_result_helpers(context: WorkloadContext) -> None:
         if isinstance(op.effect, CustomResidual) and op.effect.read
     )
     declared = {op.name for op in context.operations}
+    phases: dict[str, set[When]] = {}
     while pending:
         function, phase = pending.pop()
         for parameter in signature(function).parameters.values():
             source = parameter.default
             if not isinstance(source, Result) or source.operation in declared:
                 continue
-            helper = context.method(source.operation)
-            arguments = tuple(parameter.default for parameter in signature(helper).parameters.values())
-            helper_phase = (
-                When.AUTOMATIC
-                if phase is not When.BEFORE_FORWARD
-                and any(isinstance(arg, InputTokens) for arg in arguments)
-                and all(isinstance(arg, (InputTokens, Parameter)) for arg in arguments)
-                else phase
-            )
-            gradient = _typed(vars(helper).get("__pllm_gradient__"), Gradient)
-            context.operations.append(Operation(context, source.operation, helper_phase, Effect(), gradient, ""))
-            declared.add(source.operation)
-            pending.append((helper, phase))
+            required = phases.setdefault(source.operation, set())
+            if phase not in required:
+                required.add(phase)
+                pending.append((context.method(source.operation), phase))
+
+    timeline = (When.BEFORE_FORWARD, When.IN_FORWARD, When.AFTER_FORWARD, When.BEFORE_SAMPLE, When.AFTER_SAMPLE, *When)
+    for name, required in phases.items():
+        phase = next(when for when in timeline if when in required)
+        helper = context.method(name)
+        arguments = tuple(parameter.default for parameter in signature(helper).parameters.values())
+        if (
+            phase is not When.BEFORE_FORWARD
+            and any(isinstance(arg, InputTokens) for arg in arguments)
+            and all(isinstance(arg, (InputTokens, Parameter)) for arg in arguments)
+        ):
+            phase = When.AUTOMATIC
+        gradient = _typed(vars(helper).get("__pllm_gradient__"), Gradient)
+        context.operations.append(Operation(context, name, phase, Effect(), gradient, ""))
 
 
 def _reject_result_cycles(context: WorkloadContext) -> None:
@@ -644,21 +681,14 @@ def _namespace(context: WorkloadContext) -> None:
     context.custom_forwards = [(context.qualify(key), tokens, over) for key, tokens, over in context.custom_forwards]
     for operation in context.operations:
         operation.name = context.qualify(operation.name)
-        operation.rows = context.qualify(operation.rows) if operation.rows else ""
-        effect = operation.effect
-        if is_dataclass(effect):
-            references = {
-                item.name: context.qualify(value)
-                for item in fields(effect)
-                if item.name in ("state", "update_rows", "reset", "read") and (value := vars(effect)[item.name])
-            }
-            operation.effect = replace(effect, **references)
+        operation.rows = context.qualify(operation.rows)
+        operation.effect = operation.effect.qualify(context.qualify)
         if operation.gradient is not None:
             gradient = operation.gradient
             operation.gradient = replace(
                 gradient,
-                input_rows=context.qualify(gradient.input_rows) if gradient.input_rows else "",
-                parameter_rows=context.qualify(gradient.parameter_rows) if gradient.parameter_rows else "",
+                input_rows=context.qualify(gradient.input_rows),
+                parameter_rows=context.qualify(gradient.parameter_rows),
             )
 
 

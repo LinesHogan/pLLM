@@ -49,8 +49,8 @@ def record_steps(handle):
     def external(row):
         return handle.llm.llm_engine.output_processor.request_states[row.identity.request_id].external_req_id
 
-    def staged(wave, rows):
-        stage(wave, rows)
+    def staged(wave, rows, overlay=None):
+        stage(wave, rows, overlay)
         active[:] = rows
         for lane, row in enumerate(rows):
             key = external(row), row.token_offset - 1
@@ -413,8 +413,8 @@ def main():
             torch.testing.assert_close(table[index[0]].view(torch.uint8), before.view(torch.uint8), atol=0, rtol=0)
         return result
 
-    def staged(wave, rows):
-        stage(wave, rows)
+    def staged(wave, rows, overlay=None):
+        stage(wave, rows, overlay)
         active[:] = rows
         roles.add(frozenset(item.phase.value for item in primitive.rows))
         for lane, row in enumerate(rows):

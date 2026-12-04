@@ -3,8 +3,10 @@
 use std::collections::HashMap;
 
 use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray1,
+    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyReadwriteArray1, PyUntypedArrayMethods,
 };
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::packed_rows::{
@@ -330,6 +332,10 @@ fn row_plan<'py>(
     versions: PyReadonlyArray1<'py, i64>,
     instance: bool,
 ) -> PyResult<(Matrix<'py>, Array<'py>, Array<'py>)> {
+    column(&rows)?;
+    if rows.shape()[0] != 7 {
+        return Err(PyValueError::new_err("expected seven packed row columns"));
+    }
     let rows = rows.as_array();
     let (packed, links, words, offsets, requests, states, versions) = (
         column(&packed)?,
@@ -340,6 +346,24 @@ fn row_plan<'py>(
         column(&state_indices)?,
         column(&versions)?,
     );
+    if packed
+        .iter()
+        .chain(links)
+        .any(|&p| p < 0 || p as usize >= rows.shape()[1])
+        || (!instance && !versions.is_empty() && requests.len() != states.len())
+        || offsets.first() != Some(&0)
+        || offsets.last() != Some(&(words.len() as i64))
+        || offsets
+            .windows(2)
+            .any(|w| w[1] < w[0] || w[1] - w[0] <= SAMPLE_INDEX_WORD as i64)
+        || (!instance
+            && !versions.is_empty()
+            && states
+                .iter()
+                .any(|&s| s < 0 || s as usize >= versions.len()))
+    {
+        return Err(PyValueError::new_err("invalid packed row selection"));
+    }
     let (columns, updated, last) = py.allow_threads(|| {
         let sampler: HashMap<_, _> = links
             .iter()
@@ -352,10 +376,15 @@ fn row_plan<'py>(
         for (position, &p) in packed.iter().enumerate() {
             let p = p as usize;
             let request = rows[[IDENTITY, p]];
+            if request < 0 || request as usize >= offsets.len() - 1 {
+                return Err(PyValueError::new_err("invalid packed request index"));
+            }
             let state = if instance || versions.is_empty() {
                 0
             } else {
-                selection[&request]
+                *selection
+                    .get(&request)
+                    .ok_or_else(|| PyValueError::new_err("missing request selection"))?
             };
             for (c, v) in [
                 *sampler.get(&rows[[PACKED, p]]).unwrap_or(&-1),
@@ -375,12 +404,12 @@ fn row_plan<'py>(
             }
             last.insert(state, position as i64);
         }
-        (
+        Ok::<_, PyErr>((
             columns,
             last.keys().copied().collect::<Vec<_>>(),
             last.values().copied().collect::<Vec<_>>(),
-        )
-    });
+        ))
+    })?;
     Ok((
         numpy::ndarray::Array2::from_shape_vec((5, packed.len()), columns)
             .unwrap()
@@ -404,6 +433,26 @@ fn fill_table(
     rows: usize,
     states: usize,
 ) -> PyResult<()> {
+    for matrix in [&columns, &sources, &destinations, &inputs] {
+        column(matrix)?;
+    }
+    if !host.is_c_contiguous()
+        || host.data().is_null()
+        || !host.data().is_aligned()
+        || columns.shape()[0] != 5
+        || columns.shape()[1] > rows
+        || sources.shape()[0] > states
+        || destinations.shape() != [updated.len(), sources.shape()[1]]
+        || inputs.shape()[1] != 3
+        || host.len() != 6 * rows + sources.shape()[1] * (2 * states + 1) + inputs.len()
+        || column(&updated)?
+            .iter()
+            .any(|&i| i < 0 || i as usize >= states)
+    {
+        return Err(PyValueError::new_err(
+            "invalid host table layout or dimensions",
+        ));
+    }
     let columns = columns.as_array();
     let sources = sources.as_array();
     let destinations = destinations.as_array();
@@ -413,10 +462,6 @@ fn fill_table(
     py.allow_threads(|| {
         let count = columns.shape()[1];
         let fields = sources.shape()[1];
-        assert_eq!(
-            host.len(),
-            6 * rows + fields * (2 * states + 1) + inputs.len()
-        );
         host.fill(0);
         host[2 * rows..3 * rows].fill(states as i64);
         for c in 0..5 {

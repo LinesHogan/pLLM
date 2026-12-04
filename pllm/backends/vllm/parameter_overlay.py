@@ -13,7 +13,6 @@ from functools import partial
 
 import numpy as np
 import torch
-from torch._subclasses.fake_tensor import FakeTensorMode
 from vllm.model_executor.layers.linear import LinearBase, QKVParallelLinear, RowParallelLinear
 
 from pllm.backends.vllm import compat
@@ -29,15 +28,20 @@ from pllm.contracts.parameter_overlay import (
 )
 from pllm.contracts.request_identity import RequestIdentity
 from pllm.contracts.semantic_graph import StateResource, StateScope
-from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.execution.cuda_stream import CudaStreamReadiness, PinnedStaging
-from pllm.execution.layer_route import RouteSlotGather, gate_owners_by_layer, gated_dense_add, gated_low_rank_add
-from pllm.execution.overlay_batch import DecodeOverlay
+from pllm.execution.layer_route import (
+    RouteSlotGather,
+    gate_owners_by_layer,
+    gated_dense_add,
+    gated_low_rank_add,
+    resolve_read_slots,
+)
+from pllm.execution.overlay_batch import DecodeOverlay, decode_step_slots
 from pllm.execution.overlay_task import OverlayTransition, ProgramOverlay, ProjectionTask
 from pllm.execution.parameter_projection import (
     ROWS_PER_BLOCK,
+    ProjectionOp,
     is_static_instance,
-    parameter_correction,
     prepare_projection_read,
     prepare_static_projection_read,
     projection_block_rows,
@@ -47,7 +51,6 @@ from pllm.execution.parameter_projection import (
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.request_state import RequestStateDirectory
 from pllm.execution.ptts.slot_pools import Slots
-from pllm.execution.ptts.state_refs import StateRefs
 from pllm.execution.state_execution import StateTaskContext
 from pllm.execution.tensor_frame import UpdateOutput
 from pllm.execution.torch_private import blas_workspace_bytes
@@ -276,20 +279,8 @@ class _StaticProjectionGroup:
     def emit(self, hidden: torch.Tensor, pools: list[torch.Tensor], output: torch.Tensor) -> None:
         for reader, start, end in self.entries:
             weights = tuple(pool[0] for pool in pools[start:end])
-            scale = reader.binding.scale
-            operator = reader.binding.operator
             target = output[:, reader.offset : reader.offset + reader.width]
-            if operator is ParameterOverlayOperator.DENSE_ADD and output.dtype == hidden.dtype:
-                target.addmm_(hidden, weights[0].to(hidden.dtype).transpose(-1, -2), beta=1.0, alpha=scale)
-            elif operator is ParameterOverlayOperator.LOW_RANK_ADD and output.dtype == hidden.dtype:
-                mid = torch.matmul(hidden, weights[0].to(hidden.dtype).transpose(-1, -2))
-                target.addmm_(mid, weights[1].to(hidden.dtype).transpose(-1, -2), beta=1.0, alpha=scale)
-            else:
-                result = parameter_correction(
-                    hidden, weights, operator, batched=False, custom_operator=reader.custom_operator
-                )
-                scaled = result if scale == 1.0 else result * scale
-                target.add_(scaled if scaled.dtype == output.dtype else scaled.to(output.dtype))
+            reader.op.add_into(hidden, weights, target, scale=reader.binding.scale)
 
     def close(self) -> None:
         self.hook.close()
@@ -327,7 +318,7 @@ class ProjectionReader:
         in_program: bool,
         captures_operands: bool = False,
         static_instance: bool = False,
-        custom_operator: Callable[..., torch.Tensor] | None = None,
+        op: ProjectionOp,
         install_hook: bool = True,
         budget_cache: set[_StaticBudgetKey] | None = None,
     ) -> None:
@@ -340,7 +331,7 @@ class ProjectionReader:
         self.pinned, self.in_program, self.embedding = pinned, in_program, embedding
         self.captures_operands = captures_operands
         self.static_instance = static_instance
-        self.custom_operator = custom_operator
+        self.op = op
         self.mlp_input: torch.Tensor | None = None
         self.apply_count = self.updated_apply_count = 0
         # This invocation's exact segments and their consumer: the step's task, or a custom forward's lanes.
@@ -351,7 +342,9 @@ class ProjectionReader:
         self.decode: DecodeOverlay | None = None
         self.programs: dict[int, Callable[..., tuple[torch.Tensor, ...]]] = {}
         ports = (requests if math is not None else rows) if pinned and not static_instance else 0
-        self.pools = [view.read(arena.field_pool(binding.resource, view.field), pooled=True) for view in binding.fields]
+        self.pools = [
+            view.read(arena.pools[binding.resource].dense_pool(view.field), pooled=True) for view in binding.fields
+        ]
         if static_instance:
             self.table = torch.zeros(1 if install_hook else 0, device=embedding.device, dtype=torch.long)
         else:
@@ -407,16 +400,13 @@ class ProjectionReader:
         )
         if cache is not None and key in cache:
             return
-        with torch.inference_mode(False), FakeTensorMode(allow_non_fake_inputs=True):
-            sample_hidden = self.captured.new_empty((self.rows, inputs))
-            sample_weights = tuple(pool[0] for pool in self.pools)
         prepare_static_projection_read(
-            sample_hidden,
-            sample_weights,
-            self.binding.operator,
+            (self.rows, inputs),
+            self.captured.dtype,
+            tuple(pool[0] for pool in self.pools),
+            self.op,
             budget,
             blas_workspace_bytes=blas_workspace_bytes(),
-            custom_operator=self.custom_operator,
         )
         if cache is not None:
             cache.add(key)
@@ -430,18 +420,11 @@ class ProjectionReader:
             else capacities(self.requests if math is not None else self.rows)
         )
         for count in counts:
-            with torch.inference_mode(False), FakeTensorMode(allow_non_fake_inputs=True):
-                examples = (
-                    self.captured.new_empty((count, self.captured.shape[1])),
-                    *self.ports(self.table, count),
-                    *self.pools,
-                )
             self.programs[count] = prepare_projection_read(
-                examples,
-                self.binding.operator,
+                (self.captured[:count], *self.ports(self.table, count), *self.pools),
+                self.op,
                 budget,
                 blas_workspace_bytes=blas_bytes,
-                custom_operator=self.custom_operator,
             )
             self.read(self.captured[:count], self.pools, self.table, count)
 
@@ -581,23 +564,7 @@ class ProjectionReader:
             columns = output[:, self.offset : self.offset + self.width]
             columns.copy_((columns + result * self.binding.scale).to(output.dtype))
             return
-        if self.static_instance:
-            weights = tuple(pool[0] for pool in pools)
-            scale = self.binding.scale
-            operator = self.binding.operator
-            target = output[:, self.offset : self.offset + self.width]
-            if operator is ParameterOverlayOperator.DENSE_ADD and output.dtype == hidden.dtype:
-                target.addmm_(hidden, weights[0].to(hidden.dtype).transpose(-1, -2), beta=1.0, alpha=scale)
-            elif operator is ParameterOverlayOperator.LOW_RANK_ADD and output.dtype == hidden.dtype:
-                mid = torch.matmul(hidden, weights[0].to(hidden.dtype).transpose(-1, -2))
-                target.addmm_(mid, weights[1].to(hidden.dtype).transpose(-1, -2), beta=1.0, alpha=scale)
-            else:
-                result = parameter_correction(
-                    hidden, weights, operator, batched=False, custom_operator=self.custom_operator
-                )
-                scaled = result if scale == 1.0 else result * scale
-                target.add_(scaled if scaled.dtype == output.dtype else scaled.to(output.dtype))
-            return
+        assert not self.static_instance
         if self.binding.route is not None and hidden.is_cuda and hidden.dtype != torch.float64:
             count = (
                 self.rows
@@ -749,7 +716,7 @@ class ParameterOverlay:
             for state in arena.plan.semantic_graph.states
             if state.scope is StateScope.INSTANCE and state.immutable
         )
-        operators = dict(overlay_operators) if overlay_operators is not None else {}
+        operators = overlay_operators or {}
         budget_cache: set[_StaticBudgetKey] = set()
         readers: list[ProjectionReader] = []
         static_by_module: dict[int, tuple[LinearBase, list[ProjectionReader]]] = {}
@@ -761,7 +728,6 @@ class ParameterOverlay:
                 overlay_phases=self.phases,
                 static_instances=static_instances,
             )
-            custom_fn = operators[binding.operator_id] if binding.operator is ParameterOverlayOperator.CUSTOM else None
             reader = ProjectionReader(
                 decoder,
                 binding,
@@ -775,7 +741,7 @@ class ParameterOverlay:
                 in_program=in_program,
                 captures_operands=bool(self.phases),
                 static_instance=static_binding,
-                custom_operator=custom_fn,
+                op=ProjectionOp.from_binding(binding, operators),
                 install_hook=not static_binding,
                 budget_cache=budget_cache,
             )
@@ -799,8 +765,6 @@ class ParameterOverlay:
         self._route_gather = (
             RouteSlotGather(rows, arena.device) if any(binding.route is not None for binding in bindings) else None
         )
-        self._route_buffers: dict[tuple[str, int, bool], torch.Tensor] = {}
-        self._rows_capacity = rows
         self.operand_staging = PinnedStaging()
         self.task: ProjectionTask | None = None
         self.sources: Sequence[PackedPhaseRow] = ()
@@ -824,10 +788,11 @@ class ParameterOverlay:
         batch_invariant = compat.batch_invariant_enabled()
         for reader in self.readers:
             target = math.targets.index(reader.binding.target)
-            pools = tuple(arena.field_pool(str(math.resource), LayoutFieldId(target * width + i)) for i in range(width))
+            storage = arena.pools[str(math.resource)]
+            pools = tuple(storage.dense_pool(i) for i in range(target * width, (target + 1) * width))
             invariants = {
                 name: (
-                    view := views[target].read(arena.field_pool(resource, views[target].field), pooled=True)[0],
+                    view := views[target].read(arena.pools[resource].dense_pool(views[target].field), pooled=True)[0],
                     view if resource in immutable else view.clone(),
                 )[1]
                 for name, (resource, views) in math.invariants.items()
@@ -840,6 +805,7 @@ class ParameterOverlay:
                 requests,
                 arena.plan.timeline.tensor_policy,
                 key_fields,
+                track_tail=partial(arena.track_tail, str(math.resource)),
                 mutable_invariants=mutable,
                 batch_invariant=batch_invariant,
             )
@@ -953,16 +919,17 @@ class ParameterOverlay:
         """Open private pages and stage every decode target before replay starts."""
         assert self.math is not None
         self.task = task
-        prepared, written = task.prepare(self.math)
+        prepared, generations = task.prepare(self.math)
         batch = prepared.for_resource(self.math.resource)
         identities = tuple(dict.fromkeys(rows.identities))
         self.sources = rows.inspect(np.arange(len(identities), dtype=np.int64))
         updated = int((batch.selection.refs.versions[list(batch.selection.state_indices)] > 0).sum())
+        step_slots = decode_step_slots(batch, identities)
         for reader in self.readers:
             assert reader.decode is not None
             reader.apply_count += rows.total_rows
             reader.updated_apply_count += updated
-            reader.decode.prepare(batch, identities, written)
+            reader.decode.prepare(batch, identities, generations, prepared=step_slots)
 
     def prepare_reads(
         self, rows: PackedPhaseRowBatch, context: StateTaskContext, directory: RequestStateDirectory
@@ -974,25 +941,19 @@ class ParameterOverlay:
         self.starts = np.flatnonzero(np.append(True, ordinals[1:] != ordinals[:-1]))
         self.sources = rows.inspect(self.starts)
         self.total_rows = rows.total_rows
-        routed_layers: dict[tuple[str, int, bool], torch.Tensor] = {}
+        routes = (
+            self._route_gather.for_step(rows, context, directory, stream=self.stream)
+            if self._route_gather is not None
+            else None
+        )
+        identities = tuple(row.identity for row in self.sources)
         packed_range = np.arange(rows.total_rows, dtype=np.int64)
         for reader in self._dynamic_readers:
             route = reader.binding.route
             latest = route is not None and route.refresh == "step"
-            versions = context.read_versions(
-                tuple(row.identity for row in self.sources),
-                StateResource(reader.binding.resource),
-                directory,
-                latest=latest,
+            refs, slots = resolve_read_slots(
+                identities, StateResource(reader.binding.resource), context, directory, latest=latest, pin_exact=latest
             )
-            pins = tuple(pin for pin, _ in versions)
-            refs = StateRefs.of(tuple(ref for _, ref in versions))
-            if latest:
-                pin = context.pin_for(refs)
-                pins = (pin,) * len(refs)
-                for row, ref in zip(self.sources, refs, strict=True):
-                    context.injected_refs.setdefault(row.identity, set()).add(ref)
-            _, slots = context.arena.slots(pins, np.arange(len(pins), dtype=np.int64), refs)
             reader.apply_count += rows.total_rows
             reader.updated_apply_count += int(np.diff(np.append(self.starts, rows.total_rows)) @ (refs.versions > 0))
             for value in (*reader.pools, reader.table, reader.captured, reader.desired):
@@ -1001,29 +962,11 @@ class ParameterOverlay:
                 reader.routed_mid.record_stream(self.stream)
             reader.prepare(slots, self.starts, rows.total_rows)
             if route is not None and rows.total_rows > 0:
-                assert self._route_gather is not None and reader.binding.target.layer is not None
-                route_key = (route.resource, int(route.field.field), latest)
-                if route_key not in routed_layers:
-                    if route_key not in self._route_buffers:
-                        self._route_buffers[route_key] = torch.full(
-                            (self._rows_capacity,), -1, dtype=torch.long, device=self.device
-                        )
-                    buf = self._route_buffers[route_key]
-                    buf.record_stream(self.stream)
-                    self._route_gather.gather(
-                        rows,
-                        packed_range,
-                        StateResource(route.resource),
-                        route.field,
-                        context,
-                        directory,
-                        latest=latest,
-                        out=buf,
-                    )
-                    routed_layers[route_key] = buf
+                assert routes is not None and reader.binding.target.layer is not None
+                layers = routes.layers_for(packed_range, StateResource(route.resource), route.field, latest=latest)
                 gate_owners_by_layer(
                     reader.table[-reader.rows :],
-                    routed_layers[route_key],
+                    layers,
                     rows.total_rows,
                     reader.binding.target.layer,
                 )

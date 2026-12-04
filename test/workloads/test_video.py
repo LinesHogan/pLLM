@@ -69,7 +69,7 @@ def binding_case(*, alias=False, write_failure=False, runtime=False, missing=Non
     def write(data, batch):
         if write_failure:
             raise ArithmeticError("writer failed after private allocation")
-        view = inject.view("delta", b.dimensions)
+        view = inject.view("delta")
         view.read(batch.roots[0][view.field]).copy_(batch.results[encoded.symbol, "value"])
         return TaskOutput(changed=(0,), update_count=1)
 
@@ -90,7 +90,7 @@ def binding_case(*, alias=False, write_failure=False, runtime=False, missing=Non
                 ActivationPatchBinding(
                     inject.declaration.resource,
                     i,
-                    (inject.view("delta", b.dimensions),),
+                    (inject.view("delta"),),
                     1,
                     1,
                     ActivationPatchOperator.ADD,
@@ -104,20 +104,27 @@ def binding_case(*, alias=False, write_failure=False, runtime=False, missing=Non
         if missing is not None:
             b.conditional_input(("features",), publication)
         facts = backend_facts(2, pages=3)
+        from pllm.execution.storage_policy import synthesize_physical_layouts
+
+        b.finalize_layouts(*synthesize_physical_layouts(b.logical_states, {}))
         buffers = attachment_buffer_bytes(facts.probe, b.graph, b.layouts, b.effects)
         timeline = replace(timeline, reserved_bytes=(buffers,) * len(timeline.anchors))
-    plan = compile_page_bundle_plan(
-        (b.graph, b.layouts), timeline, (PageBundleProviderFacts("video.binding@1"),), 1, 65536
-    )
+    else:
+        from pllm.execution.storage_policy import synthesize_physical_layouts
+
+        b.finalize_layouts(*synthesize_physical_layouts(b.logical_states, {}))
+    plan = compile_page_bundle_plan((b.graph, b.layouts), timeline, PageBundleProviderFacts(), 1, 65536)
     math = FunctionMath(
         {"inject": lambda roots, keys: None},
         lambda value: value.rows.request_rows,
         lambda value, batch: TensorFrame(value, value.rows.rows),
         lambda data, result: result.publication,
     )
+    implementations, custom_forward = b.bind_all(plan, operations=b.executables(None, ()))
     binding = MathBinding(
         math,
-        b.bind_all(plan, operations=b.executables(None, ())),
+        implementations,
+        custom_forward=custom_forward,
         feeds=(FeedBinding("features", FeedOrder.ORDERED, ("qp", "residual", "mv", "segmentation")),),
     )
     arena = PageBundleArena(plan, owned_resources=("inject",))
@@ -382,3 +389,29 @@ def test_video_real_frame_math_and_signed_composition():
             execution.snapshot(result.publication.after_refs[0])[0], expected, atol=1e-6, rtol=1e-6
         )
         execution.retire(())
+
+
+@pytest.mark.parametrize("width", [5, 36, 183])
+def test_video_type_ii_dct_matches_fp64_oracle(width):
+    workload = VideoWorkload(grid_size=3)
+    generator = torch.Generator().manual_seed(19)
+    maps = [torch.rand(3, 3, generator=generator) for _ in range(4)]
+    (actual,) = workload.encode(*maps, torch.empty(width))
+    qp, residual, motion, segments = (m.flatten().double() for m in maps)
+    signal = torch.cat((qp / 63, residual.sqrt(), motion / 2**0.5, segments / 3))
+    k = torch.arange(1, width + 1, dtype=torch.float64)
+    positions = torch.arange(len(signal), dtype=torch.float64) + 0.5
+    reference = (k[:, None] * positions * (pi / len(signal))).cos() @ signal
+    torch.testing.assert_close(
+        actual.double(), workload.gain * (reference / len(signal) ** 0.5).tanh(), atol=2e-7, rtol=2e-6
+    )
+
+
+def test_video_encoding_workspace_stays_below_four_mib():
+    from pllm.execution.torch_private import measure
+
+    workload = VideoWorkload(grid_size=32)
+    maps = tuple(torch.ones(32, 32) for _ in range(4))
+    template = torch.empty(4096)
+    usage = measure(lambda: workload.encode(*maps, template))
+    assert 0 < usage.workspace < 4 << 20

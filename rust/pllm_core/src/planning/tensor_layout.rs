@@ -39,6 +39,8 @@ pub(crate) struct TensorFieldSpec {
     pub(crate) shape: Vec<u64>,
     pub(crate) dtype: TensorDType,
     alignment_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sparse_dim: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -82,6 +84,11 @@ fn validate_request(request: &TensorLayoutRequest) -> Result<(), String> {
                 "state {:?} declares no tensor fields; give it at least one field",
                 item.resource
             ));
+        }
+        if item.layout.fields.iter().any(|field| {
+            field.sparse_dim.is_some_and(|dim| dim >= field.shape.len())
+        }) {
+            return Err(format!("state {:?}: sparse_dim must name a field axis", item.resource));
         }
         if !(item.layout.fields.iter()).all(|field| field.alignment_bytes.is_power_of_two()) {
             return Err(format!(

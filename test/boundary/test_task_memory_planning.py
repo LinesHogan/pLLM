@@ -16,7 +16,7 @@ def forbidden(*args, **kwargs):
     raise AssertionError("planning must not allocate tensors or initialize CUDA")
 from pllm.execution.torch_private import measure
 from pllm import scan
-from pllm.execution.parameter_projection import prepare_projection_read
+from pllm.execution.parameter_projection import ProjectionOp, prepare_projection_read
 from pllm.contracts.parameter_overlay import ParameterOverlayOperator
 from torch._subclasses.fake_tensor import FakeTensorMode
 from pllm.execution.tensor_program import apply_adamw_or_reserve
@@ -33,7 +33,7 @@ with patch.object(torch.cuda, '_lazy_init', forbidden):
             torch.empty((8,), device="cuda", dtype=torch.int64),
             torch.empty((32, 2, 4, 4), device="cuda"),
         )
-        prepare_projection_read(examples, ParameterOverlayOperator.HEAD_ADD, 128 << 20, blas_workspace_bytes=0)
+        prepare_projection_read(examples, ProjectionOp(ParameterOverlayOperator.HEAD_ADD), 128 << 20, blas_workspace_bytes=0)
 assert not torch.cuda.is_initialized()
 """
     subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True, timeout=45)

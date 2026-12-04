@@ -36,14 +36,8 @@ def projection_input(operands: tuple[ProjectionOperands, ...]) -> StepInput:
     return value
 
 
-def test_inplace_ttt_matches_multitarget_oracle_and_cleans_versions() -> None:
-    _check_headwise_math_and_tail()
-    _check_exact_projection_lifecycle()
-    _check_exact_additive_projection()
-    targets = tuple(Projection("down_proj", layer) for layer in (0, 1))
-    config = DenseUpdateConfig(targets, chunk_size=2, learning_rate=0.3)
-    workload = DenseUpdate(config, dtype=torch.float64)
-    facts = backend_facts(
+def _overlay_facts(targets):
+    return backend_facts(
         3,
         pages=4,
         memory_bytes=4096,
@@ -51,6 +45,35 @@ def test_inplace_ttt_matches_multitarget_oracle_and_cleans_versions() -> None:
         dtype=torch.float64,
         targets={target: (3, 2) for target in targets},
     )
+
+
+def _overlay_inputs():
+    bases = torch.tensor(
+        [[[0.2, -0.3, 0.5], [0.4, 0.1, -0.2]], [[-0.1, 0.6, 0.2], [0.3, -0.4, 0.7]]], dtype=torch.float64
+    )
+    hidden = torch.tensor([[1.0, -0.5, 0.25], [0.2, 0.4, -0.3]], dtype=torch.float64)
+    desired = torch.tensor([[[0.5, -0.25], [0.1, 0.75]], [[0.2, 0.75], [-0.5, 0.4]]], dtype=torch.float64)
+    return bases, hidden, desired
+
+
+def _operand(identity, target, phase, hidden, desired, base, *, prompt_end=False):
+    return ProjectionOperands(
+        identity,
+        target,
+        phase,
+        hidden,
+        desired,
+        base,
+        hidden.new_full((), prompt_end, dtype=torch.bool),
+        embedding=hidden.new_empty((0, 0)),
+    )
+
+
+def test_inplace_ttt_matches_multitarget_oracle_and_cleans_versions() -> None:
+    targets = tuple(Projection("down_proj", layer) for layer in (0, 1))
+    config = DenseUpdateConfig(targets, chunk_size=2, learning_rate=0.3)
+    workload = DenseUpdate(config, dtype=torch.float64)
+    facts = _overlay_facts(targets)
     execution = assert_finite_resources(workload, facts).execution
     visibility = next(
         task.visibility for task in execution.arena.plan.semantic_graph.tasks if task.visibility is not None
@@ -62,24 +85,18 @@ def test_inplace_ttt_matches_multitarget_oracle_and_cleans_versions() -> None:
     assert next(task.visibility for task in declaration.tasks if task.visibility is not None) == visibility
     identities = (RequestIdentity("same", 0, 0), RequestIdentity("same", 0, 1))
     refs = execution.admit(identities)
-    bases = torch.tensor(
-        [[[0.2, -0.3, 0.5], [0.4, 0.1, -0.2]], [[-0.1, 0.6, 0.2], [0.3, -0.4, 0.7]]], dtype=torch.float64
-    )
-    hidden = torch.tensor([[1.0, -0.5, 0.25], [0.2, 0.4, -0.3]], dtype=torch.float64)
-    desired = torch.tensor([[[0.5, -0.25], [0.1, 0.75]], [[0.2, 0.75], [-0.5, 0.4]]], dtype=torch.float64)
+    bases, hidden, desired = _overlay_inputs()
     latest = refs[0]
     # Prefill rows fill a chunk of two; the update publishes once the chunk is complete.
     for row in range(2):
         step = tuple(
-            ProjectionOperands(
+            _operand(
                 identities[0],
                 target,
                 HiddenPhase.PREFILL,
                 hidden[row : row + 1],
                 desired[index, row : row + 1],
                 bases[index],
-                hidden[row : row + 1].new_full((), False, dtype=torch.bool),
-                embedding=torch.empty((0, 0)),
             )
             for index, target in enumerate(targets)
         )
@@ -96,15 +113,13 @@ def test_inplace_ttt_matches_multitarget_oracle_and_cleans_versions() -> None:
     for request_index, identity in enumerate(identities):
         value = projection_input(
             tuple(
-                ProjectionOperands(
+                _operand(
                     identity,
                     target,
                     HiddenPhase.DECODE,
                     hidden[:1],
                     desired[index, :1],
                     bases[index],
-                    hidden[:1].new_full((), False, dtype=torch.bool),
-                    embedding=torch.empty((0, 0)),
                 )
                 for index, target in enumerate(targets)
             )
@@ -125,6 +140,12 @@ def test_inplace_ttt_matches_multitarget_oracle_and_cleans_versions() -> None:
     assert diagnostics.active_states == diagnostics.pending_state_releases == 0
     assert (diagnostics.update_count, diagnostics.trained_rows) == (2, 4)
 
+
+def test_low_rank_overlay_isolates_updates_and_keeps_ineligible_phases():
+    target = Projection("down_proj", 0)
+    bases, hidden, targets = _overlay_inputs()
+    base, desired = bases[0], targets[0]
+
     # A request-scope low-rank overlay shares the same signed binding, pin and isolation rules.
     class LowRankOverlay(pllm.Workload):
         factors = pllm.RequestState(
@@ -138,7 +159,7 @@ def test_inplace_ttt_matches_multitarget_oracle_and_cleans_versions() -> None:
         @pllm.train_in_forward(
             visibility="forward_pinned",
             state="factors",
-            targets=(targets[0],),
+            targets=(target,),
             operator="low_rank",
             factors=("a", "b"),
             scale=0.5,
@@ -160,34 +181,28 @@ def test_inplace_ttt_matches_multitarget_oracle_and_cleans_versions() -> None:
                 output.new_full((), x.shape[0], dtype=torch.int64),
             )
 
-    low_rank = (
-        LowRankOverlay()
-        .compile_backend(replace(facts, probe=replace(facts.probe, targets=facts.probe.targets[:1])))
-        .execution
-    )
+    low_rank = LowRankOverlay().compile_backend(_overlay_facts((target,))).execution
     requests = (RequestIdentity("first", 0, 0), RequestIdentity("second", 0, 0))
     initial = low_rank.admit(requests)
     result = low_rank.step(
         projection_input(
             (
-                ProjectionOperands(
+                _operand(
                     requests[0],
-                    targets[0],
+                    target,
                     HiddenPhase.PREFILL,
                     hidden,
-                    desired[0],
-                    bases[0],
-                    hidden.new_full((), False, dtype=torch.bool),
-                    embedding=torch.empty((0, 0)),
+                    desired,
+                    base,
                 ),
             )
         )
     )
     (updated,) = result.entries
-    torch.testing.assert_close(updated.targets[0].update.output, torch.zeros_like(desired[0]))
+    torch.testing.assert_close(updated.targets[0].update.output, torch.zeros_like(desired))
     down, up = low_rank.snapshot(updated.after_ref)
-    torch.testing.assert_close(down, 0.1 * desired[0].T @ hidden)
-    torch.testing.assert_close(up, 0.2 * desired[0].T @ desired[0])
+    torch.testing.assert_close(down, 0.1 * desired.T @ hidden)
+    torch.testing.assert_close(up, 0.2 * desired.T @ desired)
     assert all(not tensor.any() for tensor in low_rank.snapshot(initial[1]))
     # A phase outside update eligibility leaves its pinned factors unchanged.
     for request_index, identity in enumerate(requests):
@@ -195,15 +210,13 @@ def test_inplace_ttt_matches_multitarget_oracle_and_cleans_versions() -> None:
         before = low_rank.snapshot(ref)
         value = projection_input(
             (
-                ProjectionOperands(
+                _operand(
                     identity,
-                    targets[0],
+                    target,
                     HiddenPhase.DECODE,
                     hidden,
-                    desired[0],
-                    bases[0],
-                    hidden.new_full((), False, dtype=torch.bool),
-                    embedding=torch.empty((0, 0)),
+                    desired,
+                    base,
                 ),
             )
         )
@@ -211,6 +224,10 @@ def test_inplace_ttt_matches_multitarget_oracle_and_cleans_versions() -> None:
         assert not result.entries and low_rank.arena.latest(ref.lineage_id) == ref
         torch.testing.assert_close(low_rank.snapshot(ref), before, rtol=0, atol=0)
     low_rank.retire(requests)
+
+
+def test_imported_overlay_publishes_once_per_request_and_retires_versions():
+    target = Projection("down_proj", 0)
 
     # External factors share the optimizer's publication, isolation and retirement rules.
     # Import validation and publication costs are derived by the framework.
@@ -228,7 +245,7 @@ def test_inplace_ttt_matches_multitarget_oracle_and_cleans_versions() -> None:
         def adapter(self) -> pllm.model.Adapter:
             return pllm.model.Adapter(
                 "factors",
-                (targets[0],),
+                (target,),
                 operator="low_rank",
                 factors=("a", "b"),
                 scale=0.5,
@@ -238,9 +255,7 @@ def test_inplace_ttt_matches_multitarget_oracle_and_cleans_versions() -> None:
         torch.tensor([[0.3, -0.1, 0.2], [0.05, 0.4, -0.6]], dtype=torch.float64),
         torch.tensor([[0.7, -0.2], [0.1, 0.5]], dtype=torch.float64),
     )
-    imported = assert_finite_resources(
-        ImportedOverlay(), replace(facts, probe=replace(facts.probe, targets=facts.probe.targets[:1]))
-    ).execution
+    imported = assert_finite_resources(ImportedOverlay(), _overlay_facts((target,))).execution
     prompts = (RequestIdentity("first", 0, 0), RequestIdentity("second", 1, 0))
     initial = imported.admit(prompts)
     # Each prompt imports its externally produced factors on its own, at its own version.
@@ -269,7 +284,7 @@ def test_inplace_ttt_matches_multitarget_oracle_and_cleans_versions() -> None:
     assert diagnostics.active_states == diagnostics.pending_state_releases == 0
 
 
-def _check_headwise_math_and_tail():
+def test_headwise_math_and_tail():
     """Head residuals, reconstruction and retained tails match independent FP64 math."""
     from pllm.kernels.head_overlay import head_correction
     from pllm.workloads.gated_delta import GatedDeltaConfig, GatedDeltaWorkload
@@ -312,10 +327,8 @@ def _check_headwise_math_and_tail():
     torch.testing.assert_close(head_correction(rows, weights), correction, rtol=0, atol=0)
 
 
-def _check_exact_projection_lifecycle():
+def test_exact_projection_lifecycle():
     """Projection segments isolate requests/targets, retain tails and abort before publication."""
-    from pllm.contracts.semantic_graph import AnchorId
-    from pllm.execution.overlay_task import ProjectionTask
     from pllm.workloads.gated_delta import GatedDeltaConfig, GatedDeltaWorkload
 
     targets = tuple(Projection("q_proj", layer) for layer in (0, 2))
@@ -332,29 +345,22 @@ def _check_exact_projection_lifecycle():
     requests = (RequestIdentity("exact-a", 0, 0), RequestIdentity("exact-b", 0, 1))
     refs = execution.admit(requests)
     states = {(identity, target): (0.0, []) for identity in requests for target in targets}
-    binding = deployment.attachment.plan.scheduled(deployment.attachment.spec.in_forward)
     # First C=0, then one complete chunk, then a non-power-of-two count with a tail.
     for count in (1, 1, 7):
         operands = tuple(
-            ProjectionOperands(
+            _operand(
                 identity,
                 target,
                 HiddenPhase.PREFILL,
                 torch.full((count, 1), float(i + 1)),
                 torch.full((count, 1), float(i + 1)),
                 torch.zeros(1, 1),
-                torch.full((count, 1), float(i + 1)).new_full((), False, dtype=torch.bool),
-                embedding=torch.empty((0, 0)),
             )
             for i, identity in enumerate(requests)
             for target in targets
         )
         value = projection_input(operands)
-        invocation = execution.begin(value.rows.request_rows)
-        execution.execute_anchor(invocation, AnchorId(0))
-        task = ProjectionTask(
-            StepDriver(execution, deployment.attachment), invocation, value.sampler_rows, binding.task_id, targets
-        )
+        invocation, task = _begin_projection_task(deployment, value, targets)
         _check_projection_reads(task, operands, states, refs, count)
         _publish_projection(execution, invocation)
         result = execution.finish_step(invocation)
@@ -365,7 +371,7 @@ def _check_exact_projection_lifecycle():
                 state, tail = states[identity, target]
                 torch.testing.assert_close(fields[index * 3], torch.tensor([[[state]]]))
                 assert fields[index * 3 + 2].item() == len(tail)
-    _check_projection_abort(deployment, value, targets, binding, refs, operands, requests)
+    _check_projection_abort(deployment, value, targets, refs, operands, requests)
     _check_causality_witness(workload, facts, requests, targets)
 
 
@@ -391,30 +397,41 @@ def _check_projection_reads(task, operands, states, refs, count):
         assert all(ref.version_id == before.version_id for ref, before in zip(invocation.pin.refs, refs, strict=True))
 
 
-def _publish_projection(execution, invocation):
+def _begin_projection_task(deployment, value, targets, *, submit=False, stream=None):
+    from pllm.contracts.semantic_graph import AnchorId
+    from pllm.execution.overlay_task import ProjectionTask
+
+    execution = deployment.execution
+    if submit:
+        context = execution.start_step(value, stream)
+        execution.advance_to(context, "request.prepare")
+    else:
+        context = execution.begin(value.rows.request_rows)
+        execution.execute_anchor(context, AnchorId(0))
+    task_id = deployment.attachment.plan.scheduled(deployment.attachment.spec.in_forward).task_id
+    return context, ProjectionTask(
+        StepDriver(execution, deployment.attachment), context, value.sampler_rows, task_id, targets
+    )
+
+
+def _publish_projection(execution, invocation, stream=None):
     """Advance the normal completion anchors after all target segments have issued."""
     from pllm.contracts.semantic_graph import AnchorId
 
     for anchor in execution.arena.plan.timeline.anchors[2:]:
         execution.execute_anchor(invocation, AnchorId(anchor.ordinal))
         if anchor.ordinal == execution.sampler_anchor_id:
-            execution.complete_sampler(invocation)
+            execution.complete_sampler(invocation, stream)
 
 
-def _check_projection_abort(deployment, value, targets, binding, refs, operands, requests):
+def _check_projection_abort(deployment, value, targets, refs, operands, requests):
     """Discard a partial forward without publishing either target's private state."""
-    from pllm.contracts.semantic_graph import AnchorId
-    from pllm.execution.overlay_task import ProjectionTask
 
     execution = deployment.execution
 
     # A completed projection is still private until the forward's publish anchor.
     before = tuple(execution.snapshot(ref) for ref in refs)
-    invocation = execution.begin(value.rows.request_rows)
-    execution.execute_anchor(invocation, AnchorId(0))
-    task = ProjectionTask(
-        StepDriver(execution, deployment.attachment), invocation, value.sampler_rows, binding.task_id, targets
-    )
+    invocation, task = _begin_projection_task(deployment, value, targets)
     task.run(tuple(operand for operand in operands if operand.target == targets[0]))
     assert invocation.writing
     execution.cancel_step(invocation)
@@ -426,46 +443,32 @@ def _check_projection_abort(deployment, value, targets, binding, refs, operands,
 
 def _check_causality_witness(workload, facts, requests, targets):
     """The bound A3 model read observes zero, then the first chunk's update."""
-    from pllm.contracts.semantic_graph import AnchorId
-    from pllm.execution.overlay_task import ProjectionTask
 
     witness = replace(workload, config=replace(workload.config, chunk_size=1))
     deployment = witness.compile_backend(facts)
     execution = deployment.execution
     execution.admit(requests[:1])
     operands = tuple(
-        ProjectionOperands(
+        _operand(
             requests[0],
             target,
             HiddenPhase.PREFILL,
             torch.ones(2, 1),
             torch.ones(2, 1),
             torch.zeros(1, 1),
-            torch.ones(2, 1).new_full((), False, dtype=torch.bool),
-            embedding=torch.empty((0, 0)),
         )
         for target in targets
     )
     value = projection_input(operands)
-    invocation = execution.begin(value.rows.request_rows)
-    execution.execute_anchor(invocation, AnchorId(0))
-    task = ProjectionTask(
-        StepDriver(execution, deployment.attachment),
-        invocation,
-        value.sampler_rows,
-        deployment.attachment.plan.scheduled(deployment.attachment.spec.in_forward).task_id,
-        targets,
-    )
+    invocation, task = _begin_projection_task(deployment, value, targets)
     for output in task.run(operands).values():
         torch.testing.assert_close(output[:, 0], torch.tensor([0.0, 0.1]))
     execution.cancel_step(invocation)
     execution.retire(requests[:1])
 
 
-def _check_exact_additive_projection():
+def test_exact_additive_projection():
     """Dense Exact uses residual arithmetic with distinct target updates and an unfinished chunk."""
-    from pllm.contracts.semantic_graph import AnchorId
-    from pllm.execution.overlay_task import ProjectionTask
 
     targets = tuple(Projection("down_proj", layer) for layer in (0, 1))
     workload = DenseUpdate(DenseUpdateConfig(targets, chunk_size=2, learning_rate=0.01, visibility="exact"))
@@ -482,28 +485,18 @@ def _check_exact_additive_projection():
     execution.admit((identity,))
     hidden = torch.arange(1.0, 8).view(-1, 1)
     operands = tuple(
-        ProjectionOperands(
+        _operand(
             identity,
             target,
             HiddenPhase.PREFILL,
             hidden,
             hidden * (index + 1),
             torch.full((1, 1), 17.0),
-            hidden.new_full((), False, dtype=torch.bool),
-            embedding=torch.empty((0, 0)),
         )
         for index, target in enumerate(targets)
     )
     value = projection_input(operands)
-    invocation = execution.begin(value.rows.request_rows)
-    execution.execute_anchor(invocation, AnchorId(0))
-    task = ProjectionTask(
-        StepDriver(execution, deployment.attachment),
-        invocation,
-        value.sampler_rows,
-        deployment.attachment.plan.scheduled(deployment.attachment.spec.in_forward).task_id,
-        targets,
-    )
+    invocation, task = _begin_projection_task(deployment, value, targets)
     expected_states = []
     for operand in operands:
         delta, outputs = torch.zeros(1, 1), []
@@ -527,15 +520,7 @@ def _check_exact_additive_projection():
         for operand in operands
     )
     value = projection_input(decode)
-    invocation = execution.begin(value.rows.request_rows)
-    execution.execute_anchor(invocation, AnchorId(0))
-    task = ProjectionTask(
-        StepDriver(execution, deployment.attachment),
-        invocation,
-        value.sampler_rows,
-        deployment.attachment.plan.scheduled(deployment.attachment.spec.in_forward).task_id,
-        targets,
-    )
+    invocation, task = _begin_projection_task(deployment, value, targets)
     for operand, state in zip(decode, expected_states, strict=True):
         torch.testing.assert_close(task.run((operand,))[identity, operand.target], hidden[:1] @ state.T)
     assert not invocation.writing
@@ -546,8 +531,6 @@ def _check_exact_additive_projection():
 
 @pytest.mark.parametrize("span", [1, 4, 7])
 def test_prefill_adapters_keep_prompt_chunks_across_scheduler_spans(span):
-    from pllm.contracts.semantic_graph import AnchorId
-    from pllm.execution.overlay_task import ProjectionTask
     from pllm.workloads.prefill_adapters import TARGETS, PrefillAdaptersWorkload
 
     workload = PrefillAdaptersWorkload(chunk_size=3, rank=2, dtype=torch.float64)
@@ -587,29 +570,20 @@ def test_prefill_adapters_keep_prompt_chunks_across_scheduler_spans(span):
     for start in range(0, len(x), span):
         end = min(start + span, len(x))
         operands = tuple(
-            ProjectionOperands(
+            _operand(
                 identity,
                 target,
                 phase,
                 x[start:end],
                 desired[start:end],
                 base,
-                x[start:end].new_full((), end == len(x), dtype=torch.bool),
-                embedding=torch.empty((0, 0)),
+                prompt_end=end == len(x),
             )
             for identity, phase in zip(ids, (HiddenPhase.PREFILL, HiddenPhase.DECODE), strict=True)
             for target in TARGETS
         )
         value = projection_input(operands)
-        invocation = execution.begin(value.rows.request_rows)
-        execution.execute_anchor(invocation, AnchorId(0))
-        task = ProjectionTask(
-            StepDriver(execution, deployed.attachment),
-            invocation,
-            value.sampler_rows,
-            deployed.attachment.plan.scheduled(deployed.attachment.spec.in_forward).task_id,
-            TARGETS,
-        )
+        invocation, task = _begin_projection_task(deployed, value, TARGETS)
         outputs = task.run(operands)
         for index, target in enumerate(TARGETS):
             torch.testing.assert_close(outputs[ids[0], target], expected[index][start:end], rtol=1e-12, atol=1e-12)
@@ -648,15 +622,13 @@ def test_prompt_end_operand_stays_live_during_replay():
         _pending_grad_b=torch.zeros(2, 2, device="cuda"),
         _pending_length=torch.zeros((), dtype=torch.int64, device="cuda"),
     )
-    operand = ProjectionOperands(
+    operand = _operand(
         RequestIdentity("graph", 0, 0),
         TARGETS[0],
         HiddenPhase.PREFILL,
         x,
         x[:, :2],
         base,
-        torch.zeros((), dtype=torch.bool, device="cuda"),
-        embedding=x.new_empty((0, 0)),
     )
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -749,21 +721,17 @@ def paper_oracle(body, x0, convs, projs, track, eta):
 
 def run_paper_schedule(deployed, body, overlay, ids, prompts, expected, track):
     """Check every completed chunk's state and each token's exclusive read across mixed scheduling."""
-    from pllm.execution.overlay_task import ProjectionTask
     from pllm.testing_contracts import scheduled_step
 
     execution = deployed.execution
     refs = tuple(ref for ref in execution.admit(ids) if execution.arena.root(ref).resource == "dense_fast_weights")
-    task_id = deployed.attachment.plan.scheduled(deployed.attachment.spec.in_forward).task_id
     targets = tuple(binding.target for binding in deployed.attachment.spec.overlay_bindings)
     done = [0, 0]
     output_error = state_error = 0.0
     # Request b starts with a longer prompt; request a's first chunk completes in decode.
     for counts in ((3, 5), (2, 1), (1, 1), (1, 1), (1, 1), (1, 0)):
         value = scheduled_step(ids, list(counts), [3, 5], done, {})
-        context = execution.start_step(value)
-        execution.advance_to(context, "request.prepare")
-        task = ProjectionTask(StepDriver(execution, deployed.attachment), context, value.sampler_rows, task_id, targets)
+        context, task = _begin_projection_task(deployed, value, targets, submit=True)
         overlay.prepare(value.rows, context, execution.directory, task)
         result = body(torch.cat(tuple(x[start : start + n] for x, start, n in zip(prompts, done, counts, strict=True))))
         overlay.take_operands()
@@ -787,17 +755,13 @@ def run_paper_schedule(deployed, body, overlay, ids, prompts, expected, track):
     print(f"{track}: output max_abs={output_error:.9g}, state max_abs={state_error:.9g}")
 
 
-@pytest.mark.parametrize("track,scale", (("T1", 1.0), ("T2", 1.0), ("T2", 1e-8), ("T2", 0.0)))
-def test_paper_ttt_matches_fake_decoder_oracle(tmp_path, track, scale):
-    """A paper-formula oracle checks X0 routing, local clipping, tails, visibility and fresh requests."""
-    from types import SimpleNamespace
-
+def _paper_ttt_fixture(tmp_path, track, scale, *, device, seed, prompt_length):
     from safetensors.torch import save_file
 
-    from pllm.backends.vllm.parameter_overlay import ParameterOverlay
+    from pllm.contracts.backend_attachment import AttachmentGraphMode
     from pllm.workloads import InPlaceTTTConfig, InPlaceTTTWorkload
 
-    torch.manual_seed(19)
+    torch.manual_seed(seed)
     body = PaperDecoder()
     convs = tuple(torch.randn(3, 1, 5) * scale for _ in range(2))
     projs = tuple(torch.randn(3, 3) for _ in range(2))
@@ -814,6 +778,7 @@ def test_paper_ttt_matches_fake_decoder_oracle(tmp_path, track, scale):
     facts = replace(
         backend_facts(
             3,
+            device=device,
             memory_bytes=1 << 20,
             max_rows=16,
             layer_count=2,
@@ -821,12 +786,26 @@ def test_paper_ttt_matches_fake_decoder_oracle(tmp_path, track, scale):
         ),
         checkpoint=str(tmp_path),
     )
-    deployed = workload.compile_backend(facts)
+    if device == "cuda":
+        facts = replace(facts, probe=replace(facts.probe, graph_mode=AttachmentGraphMode.CUDA_GRAPH))
+    prompts = tuple(torch.randn(prompt_length, 3) for _ in range(2))
+    expected = tuple(paper_oracle(body, x, convs, projs, track, 3.0) for x in prompts)
+    return workload.compile_backend(facts), body.to(device), tuple(x.to(device) for x in prompts), expected
+
+
+@pytest.mark.parametrize("track,scale", (("T1", 1.0), ("T2", 1.0), ("T2", 1e-8), ("T2", 0.0)))
+def test_paper_ttt_matches_fake_decoder_oracle(tmp_path, track, scale):
+    """A paper-formula oracle checks X0 routing, local clipping, tails, visibility and fresh requests."""
+    from types import SimpleNamespace
+
+    from pllm.backends.vllm.parameter_overlay import ParameterOverlay
+
+    deployed, body, prompts, expected = _paper_ttt_fixture(
+        tmp_path, track, scale, device="cpu", seed=19, prompt_length=9
+    )
     execution = deployed.execution
     execution.admit_instances()
     ids = (RequestIdentity("a", 0, 0), RequestIdentity("b", 1, 0))
-    prompts = (torch.randn(9, 3), torch.randn(9, 3))
-    expected = tuple(paper_oracle(body, x, convs, projs, track, 3.0) for x in prompts)
     decoder = SimpleNamespace(model=SimpleNamespace(model=body), projection=body.projection)
     bindings = deployed.attachment.spec.overlay_bindings
     overlay = ParameterOverlay(decoder, bindings, execution.arena, 16, 2, 0, (), in_forward=True, graphs=False)
@@ -851,46 +830,11 @@ def test_decode_overlay_shares_incomplete_carries_and_borrows_checkpoint_invaria
     """Pinned decode shares unchanged dense carries, borrows checkpoint invariants and updates on completion."""
     from types import SimpleNamespace
 
-    from safetensors.torch import save_file
-
     from pllm.backends.vllm.parameter_overlay import ParameterOverlay
-    from pllm.contracts.backend_attachment import AttachmentGraphMode
-    from pllm.contracts.semantic_graph import AnchorId
-    from pllm.execution.overlay_task import ProjectionTask
     from pllm.testing_contracts import scheduled_step
-    from pllm.workloads import InPlaceTTTConfig, InPlaceTTTWorkload
 
-    torch.manual_seed(23)
-    cpu_body = PaperDecoder()
-    cpu_convs = tuple(torch.randn(3, 1, 5) for _ in range(2))
-    cpu_projs = tuple(torch.randn(3, 3) for _ in range(2))
-    cpu_prompts = (torch.randn(6, 3), torch.randn(6, 3))
-    expected = tuple(paper_oracle(cpu_body, x, cpu_convs, cpu_projs, "T1", 3.0) for x in cpu_prompts)
-    body = cpu_body.cuda()
-    prompts = tuple(x.cuda() for x in cpu_prompts)
-    save_file(
-        {
-            f"model.layers.{i}.mlp.ttt_{name}.weight": tensor
-            for i, pair in enumerate(zip(cpu_convs, cpu_projs, strict=True))
-            for name, tensor in zip(("conv", "proj"), pair, strict=True)
-        },
-        tmp_path / "model.safetensors",
-    )
-    targets = tuple(Projection("down_proj", i) for i in range(2))
-    workload = InPlaceTTTWorkload(InPlaceTTTConfig(targets, 4, 3.0))
-    facts = replace(
-        backend_facts(
-            3,
-            device="cuda",
-            memory_bytes=1 << 20,
-            max_rows=16,
-            layer_count=2,
-            targets={t: (5, 3) for t in targets},
-        ),
-        checkpoint=str(tmp_path),
-    )
-    facts = replace(facts, probe=replace(facts.probe, graph_mode=AttachmentGraphMode.CUDA_GRAPH))
-    deployed = workload.compile_backend(facts)
+    deployed, body, prompts, expected = _paper_ttt_fixture(tmp_path, "T1", 1.0, device="cuda", seed=23, prompt_length=6)
+    targets = tuple(binding.target for binding in deployed.attachment.spec.overlay_bindings)
     execution = deployed.execution
     stream = torch.cuda.current_stream()
     execution.admit_instances(stream)
@@ -915,7 +859,6 @@ def test_decode_overlay_shares_incomplete_carries_and_borrows_checkpoint_invaria
         refs = tuple(
             ref for ref in execution.admit(ids, stream) if execution.arena.root(ref).resource == "dense_fast_weights"
         )
-        task_id = deployed.attachment.plan.scheduled(deployed.attachment.spec.in_forward).task_id
         done = [0, 0]
         with (
             patch("pllm.backends.vllm.parameter_overlay.frozen_weight", side_effect=lambda m: m.weight.detach()),
@@ -928,11 +871,7 @@ def test_decode_overlay_shares_incomplete_carries_and_borrows_checkpoint_invaria
             for counts, completes in (((2, 2), False), ((1, 1), False), ((1, 1), True), ((1, 1), False)):
                 value = scheduled_step(ids, list(counts), [2, 2], done, {})
                 overlay.reserve()
-                context = execution.start_step(value, stream)
-                execution.advance_to(context, "request.prepare")
-                task = ProjectionTask(
-                    StepDriver(execution, deployed.attachment), context, value.sampler_rows, task_id, targets
-                )
+                context, task = _begin_projection_task(deployed, value, targets, submit=True, stream=stream)
                 free_delta_before = execution.arena.pools["dense_fast_weights"].free_count(0)
                 overlay.prepare(value.rows, context, execution.directory, task)
                 if counts == (1, 1) and not completes:
@@ -944,10 +883,7 @@ def test_decode_overlay_shares_incomplete_carries_and_borrows_checkpoint_invaria
                 )
                 overlay.take_operands()
                 overlay.clear()
-                for anchor in execution.arena.plan.timeline.anchors[2:]:
-                    execution.execute_anchor(context, AnchorId(anchor.ordinal))
-                    if anchor.ordinal == execution.sampler_anchor_id:
-                        execution.complete_sampler(context, stream)
+                _publish_projection(execution, context, stream)
                 execution.finish_step(context, stream)
                 for i, (ref, actual) in enumerate(zip(refs, torch.split(result, counts), strict=True)):
                     end = done[i] + counts[i]
@@ -961,3 +897,23 @@ def test_decode_overlay_shares_incomplete_carries_and_borrows_checkpoint_invaria
         execution.retire(ids, wait=True)
     finally:
         overlay.close()
+
+
+def test_gated_delta_rejects_invalid_chunk_and_projection_shapes():
+    from pllm.workloads.gated_delta import GatedDeltaConfig, GatedDeltaWorkload
+
+    target = Projection("q_proj", 0)
+    with pytest.raises(ValueError, match="chunk_size"):
+        GatedDeltaConfig((target,), chunk_size=0)
+    workload = GatedDeltaWorkload(GatedDeltaConfig((target,), head_width=2))
+    weights = workload.fast_weights.fields["weights"]
+    assert weights.size(4, 4) == (2, 2, 2)
+    for shape in [(4, 6), (3, 3)]:
+        with pytest.raises(ValueError, match="square projection divisible"):
+            weights.size(*shape)
+    state, hidden = torch.ones(2, 2, 2), torch.empty(0, 4)
+    updated, output = workload.step(state, hidden)
+    torch.testing.assert_close(updated, state * workload.config.alpha)
+    assert output.shape == hidden.shape
+    with pytest.raises(RuntimeError, match="shape"):
+        workload.step(state, torch.ones(2, 2))

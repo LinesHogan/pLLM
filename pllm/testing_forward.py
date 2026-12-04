@@ -18,21 +18,19 @@ import torch
 from pllm.contracts.hidden_locator import HiddenSite
 from pllm.contracts.kv_layout import storage_layout
 from pllm.contracts.packed_rows import PackedPhaseRow
-from pllm.execution.custom_forward import CustomForwardTask, SerialCustomForward
+from pllm.execution.custom_forward import SerialCustomForward
+from pllm.execution.overlay_task import ProgramOverlay
 from pllm.execution.state_execution import StateExecution
 from pllm.execution.step_input import StepInput
 from pllm.execution.token_program import KV, Segment
+from pllm.execution.token_program_executor import Layer
 
 
 class CheckForward(SerialCustomForward):
     """Run authored token math against a small deterministic stack, with production state reads."""
 
     def __init__(self, execution: StateExecution) -> None:
-        task = execution.arena.plan.semantic_graph.custom_forward_task
-        assert task is not None
-        scheduled = execution.arena.plan.scheduled(task.symbol)
-        binding = CustomForwardTask.from_implementation(execution.implementation(scheduled.implementation_id))
-        execution.rebind_implementation(replace(binding, primitive=self))
+        execution.bind_custom_forward(self)
         self.attention: CheckAttention | None = None
         self._rows: Sequence[PackedPhaseRow] = ()
         self.inputs = torch.empty(0)
@@ -61,6 +59,7 @@ class CheckForward(SerialCustomForward):
         hidden: torch.Tensor,
         residual: torch.Tensor | None,
         kv: KV = "commit",
+        overlay: ProgramOverlay | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.computed_layers.add((row.packed_row_index, ordinal))
         stream = hidden if residual is None else hidden + residual
@@ -69,11 +68,17 @@ class CheckForward(SerialCustomForward):
         return (stream.float() * 0.5 + (ordinal + 1) * 0.01).tanh().to(hidden.dtype), torch.zeros_like(hidden)
 
     def masked_segment(
-        self, row: PackedPhaseRow, positions: torch.Tensor, step: Segment, hidden: torch.Tensor, active: torch.Tensor
+        self,
+        row: PackedPhaseRow,
+        positions: torch.Tensor,
+        layer: Layer,
+        step: Segment,
+        hidden: torch.Tensor,
+        active: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         if not bool(active[0, 0]):
             self.frozen_layers.update((row.packed_row_index, ordinal) for ordinal in range(step.start, step.stop))
-        return super().masked_segment(row, positions, step, hidden, active)
+        return super().masked_segment(row, positions, layer, step, hidden, active)
 
     def visits(self, packed_row_index: int, layer: int, site: HiddenSite) -> bool:
         """Whether this row physically reached `layer` at `site` during the CPU custom forward."""
@@ -266,7 +271,7 @@ def _compare_attention_device(
 ) -> None:
     """Run user kernels on identical CPU/CUDA paged inputs, under sync-debug."""
     from pllm.execution.attention import DenseAttention, LatentAttention
-    from pllm.execution.module_graph import ModuleCall
+    from pllm.testing_kernels import cuda_sync_error, to_cuda_kwargs
 
     read = _CheckRead()
     gpu = replace(
@@ -285,16 +290,11 @@ def _compare_attention_device(
     )
     kernel = LatentAttention if kv.is_latent else DenseAttention
     read.kernel = kernel(gpu, q.shape[-1] ** -0.5, int(kv.seq_lens.max()))
-    arguments = {
-        name: value.to(torch.device("cuda")) if isinstance(value, (torch.Tensor, ModuleCall)) else value
-        for name, value in kwargs.items()
-    }
+    arguments = to_cuda_kwargs(kwargs)
     gpu_q = q.to("cuda")
-    mode = torch.cuda.get_sync_debug_mode()
     try:
-        torch.cuda.set_sync_debug_mode("error")
-        actual = function(gpu_q, gpu, **arguments)
+        with cuda_sync_error():
+            actual = function(gpu_q, gpu, **arguments)
     finally:
-        torch.cuda.set_sync_debug_mode(mode)
         read.kernel = None
     torch.testing.assert_close(actual, expected, check_device=False)

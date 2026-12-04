@@ -4,7 +4,7 @@ Run explicitly with pytest; all new multi-GPU evidence lives in this file. Worke
 callbacks observe final state through vLLM's existing callable collective_rpc.
 """
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 
 import pytest
@@ -45,6 +45,64 @@ class ExportingDummy(DummyWorkload):
         from test.gpu.vllm_tp_smoke import _EXPORTS
 
         _EXPORTS.append(event.invocation_id)
+
+
+@dataclass(frozen=True)
+class StatefulLookaheadResidual(pllm.Workload):
+    """Multi-state custom residual with a prefill chunk rule and lookahead auxiliary producer."""
+
+    scale: float = 1e-3
+    memory = pllm.RequestState({"carry": lambda d: (d.hidden_size,)}, dtype=torch.float32)
+    memory_late = pllm.RequestState({"carry": lambda d: (d.hidden_size,)}, dtype=torch.float32)
+
+    @pllm.on_layer(layers=(4, 8), offset=-2)
+    def route(self, x: torch.Tensor = pllm.residual()) -> torch.Tensor:
+        return x.float().sigmoid()
+
+    @pllm.custom_residual(site="mlp", layers=(4,), state="memory")
+    def early(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        carry: torch.Tensor = pllm.parameter("memory", "carry"),
+        route: torch.Tensor = pllm.result("route"),
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        next_carry = 0.9 * carry + 0.1 * route.squeeze(0)
+        delta = (self.scale * next_carry).to(x.dtype)
+        return x + y + delta, {"carry": next_carry}
+
+    @early.chunk_rule(chunk=4)
+    def early_chunk(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        carry: torch.Tensor = pllm.parameter("memory", "carry"),
+        route: torch.Tensor = pllm.result("route"),
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        current = carry
+        outputs: list[torch.Tensor] = []
+        for idx in range(len(x)):
+            current = 0.9 * current + 0.1 * route[idx]
+            outputs.append(x[idx : idx + 1] + y[idx : idx + 1] + (self.scale * current).to(x.dtype))
+        return torch.cat(outputs), {"carry": current}
+
+    @pllm.custom_residual(site="mlp", layers=(8,), state="memory_late")
+    def late(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        carry: torch.Tensor = pllm.parameter("memory_late", "carry"),
+        route: torch.Tensor = pllm.result("route"),
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        next_carry = 0.95 * carry + 0.05 * route.squeeze(0)
+        delta = (self.scale * next_carry).to(x.dtype)
+        return x + y + delta, {"carry": next_carry}
+
+
+@pytest.fixture(autouse=True)
+def _allow_worker_callbacks(monkeypatch):
+    # Only the test digest callback crosses EngineCore via pickle; production commands remain JSON.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
 
 def _exports(worker):
@@ -162,11 +220,9 @@ def test_j1_admission():
         pllm.explain(PrefillAdaptersWorkload(), config())
 
 
-def test_j1_reward_head(monkeypatch):
+def test_j1_reward_head():
     from pllm.host import WeightedRowBatch
 
-    # Only the test digest callback crosses EngineCore via pickle; production commands remain JSON.
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     settings = replace(
         config(), multiprocessing=True, execution=ExecutionOptions(max_host_training_rows=8, publish_lag=0)
     )
@@ -320,10 +376,13 @@ def _record_routes(worker, forced=()):
     def sampled(*args, **kwargs):
         result = sample(*args, **kwargs)
         natural, logits = result
-        target = forced[len(_SAMPLES)].to(natural.device) if forced else natural
+        target = torch.tensor(forced[len(_SAMPLES)], device=natural.device, dtype=natural.dtype) if forced else natural
+        maximum = logits.amax(-1)
+        natural_score = logits.gather(1, natural.reshape(-1, 1)).flatten()
+        assert torch.equal(natural_score, maximum)
         chosen = logits.gather(1, target.reshape(-1, 1)).flatten()
-        regret = logits.max(-1).values - chosen
-        _SAMPLES.append((natural.cpu(), chosen.cpu(), regret.cpu()))
+        regret = maximum - chosen
+        _SAMPLES.append((natural.cpu().tolist(), chosen.cpu().tolist(), regret.cpu().tolist()))
         _ROUTE.append(natural.cpu())
         # A shared token history distinguishes TP rounding from an autoregressive cascade.
         natural.copy_(target)
@@ -373,13 +432,30 @@ def _route_generation(settings, workload, forced, native):
                 _ROUTE_PROMPTS, SamplingParams(max_tokens=16, temperature=0, ignore_eos=True), use_tqdm=False
             )
             digests = llm.collective_rpc(_route_digest)
-            assert digests[0] and all(item == digests[0] for item in digests)
-            samples = llm.collective_rpc(_route_samples)[0]
+            assert len(digests) == settings.tensor_parallel_size and digests[0]
+            assert all(item == digests[0] for item in digests)
+            ranks = llm.collective_rpc(_route_samples)
+            assert len(ranks) == settings.tensor_parallel_size
+            samples = [_checked_route_samples(rank) for rank in ranks]
+            assert len(output) == len(_ROUTE_PROMPTS) and all(len(row) == 16 for row in tokens(output))
             handle.diagnostics()
             return tokens(output), digests[0], samples
         finally:
             if native:
                 llm.collective_rpc(_native_steps, args=(False,))
+
+
+def _checked_route_samples(samples):
+    assert len(samples) == 16
+    steps = []
+    for natural, chosen, regret in samples:
+        ids = torch.tensor(natural, dtype=torch.int64)
+        scores = torch.tensor(chosen, dtype=torch.float32)
+        regrets = torch.tensor(regret, dtype=torch.float32)
+        assert ids.shape == scores.shape == regrets.shape == (len(_ROUTE_PROMPTS),)
+        assert torch.isfinite(scores).all() and torch.isfinite(regrets).all()
+        steps.append((ids, scores, regrets))
+    return tuple(torch.stack(field) for field in zip(*steps, strict=True))
 
 
 @pytest.mark.parametrize("graphs", [False, "auto"])
@@ -406,16 +482,20 @@ def test_j5_routes(route, graphs):
         )
         if tp == 1:
             reference = observed
-            forced = tuple(sample[0] for sample in samples)
-            reference_scores = tuple(sample[1] for sample in samples)
+            choices, reference_scores, regrets = samples[0]
+            assert torch.count_nonzero(regrets) == 0
+            forced = choices.tolist()
             continue
         assert observed == reference
-        regret = max(float(sample[2].max()) for sample in samples)
-        agreeing = sum(int((sample[0] == target).sum()) for sample, target in zip(samples, forced, strict=True))
-        score_error = max(
-            float((sample[1] - score).abs().max()) for sample, score in zip(samples, reference_scores, strict=True)
-        )
-        assert regret <= tolerance and score_error <= tolerance, (route, graphs, regret, score_error)
+        for natural, scores, regrets in samples:
+            assert scores.shape == reference_scores.shape
+            regret = regrets.max().item()
+            score_error = (scores - reference_scores).abs().max().item()
+            assert regret <= tolerance and score_error <= tolerance, (route, graphs, regret, score_error)
+            for field, first_rank in zip((natural, scores, regrets), samples[0], strict=True):
+                assert torch.equal(field, first_rank)
+        natural, scores, regrets = samples[0]
+        agreeing = (natural == choices).sum().item()
         if repeated is not None:
             assert (observed, digest) == repeated
         repeated = observed, digest
@@ -560,7 +640,7 @@ def m4_reference():
     "kind", ["dense", "low_rank", "dense_train", "low_rank_train", "dense_chunk_train", "dense_sgd_train"]
 )
 @pytest.mark.parametrize("targets", [("down_proj",), ("q_proj", "k_proj", "v_proj", "gate_proj", "up_proj")])
-def test_tp_projection(kind, targets, monkeypatch, m4_reference):
+def test_tp_projection(kind, targets, m4_reference):
     from time import perf_counter
 
     from test.tp_overlays import (
@@ -573,7 +653,6 @@ def test_tp_projection(kind, targets, monkeypatch, m4_reference):
 
     if kind == "dense_sgd_train" and targets == ("down_proj",):
         pytest.skip("a down reconstruction gradient needs the global row output")
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     workload = {
         "dense": ProjectionAdapter(),
         "low_rank": ProjectionAdapter("low_rank"),
@@ -670,5 +749,102 @@ def test_tp_projection(kind, targets, monkeypatch, m4_reference):
         f"logprob max_abs={(observed[1][2] - observed[0][2]).abs().max():.6g}; "
         f"field max_abs={max((a - b).abs().max().item() for x, y in zip(observed[1][1], observed[0][1]) for a, b in zip(x, y)):.6g}; "
         "zero host syncs",
+        flush=True,
+    )
+
+
+def _record_all_carries(worker):
+    from test.gpu.vllm_tp_smoke import _FINAL
+
+    _FINAL.clear()
+    session = worker.workload_runner.require_session()
+    arena = session.deployment.execution.arena
+    retire = arena.retire
+    complete = session.complete_forward
+    expected = {}
+    producers = {source.producer.target_layer: buffer for source, buffer in session.model_sites.result_values.items()}
+    assert producers.keys() == {4, 8}
+
+    def capture_producers():
+        step = session.driver.step
+        if step is None or step.forward_done:
+            return complete()
+        # The stable producer buffers contain this forward's results after graph replay.
+        rows = step.rows.row_batch.rows
+        for layer, resource, retain, add in ((4, "memory", 0.9, 0.1), (8, "memory_late", 0.95, 0.05)):
+            routes = producers[layer][: len(rows)].cpu()
+            for row, route in zip(rows, routes, strict=True):
+                ref = step.context.selection.ref_for(row.identity, resource)
+                key = ref.layout_id, ref.lineage_id
+                carry = expected.get(key)
+                expected[key] = add * route if carry is None else retain * carry + add * route
+        return complete()
+
+    session.complete_forward = capture_producers
+
+    def record(refs):
+        pin = arena.pin_exact(refs, torch.cuda.current_stream(arena.device))
+        try:
+            for ref in sorted(refs, key=lambda item: (item.layout_id, item.lineage_id)):
+                (carry,) = arena.snapshot(pin, ref)
+                oracle = expected.pop((ref.layout_id, ref.lineage_id))
+                assert oracle.abs().max() > 0
+                carry = carry.cpu()
+                torch.testing.assert_close(carry, oracle, atol=1e-6, rtol=1e-6)
+                _FINAL.append((int(ref.layout_id), int(ref.lineage_id), carry.numpy().tobytes()))
+        finally:
+            arena.wait_release(arena.release_pin(pin))
+        return retire(refs)
+
+    arena.retire = record
+
+
+def test_tp_stateful_residual_and_lookahead(m4_reference):
+    workload = StatefulLookaheadResidual()
+    params = _m4_params()
+    observed = []
+    for tp in (1, 2):
+        settings = replace(
+            config(),
+            tensor_parallel_size=tp,
+            multiprocessing=True,
+            execution=ExecutionOptions(cuda_graph_pool_budget_bytes=256 << 20),
+        )
+        with pllm.make_llm(settings, workload=workload) as handle:
+            llm = handle.require_llm()
+            llm.collective_rpc(_record_all_carries)
+            output = handle.generate(PROMPTS, params)
+            carries = llm.collective_rpc(_final)
+            diagnostics = handle.diagnostics()
+            assert diagnostics.active_states == diagnostics.inference_pins == 0
+            assert len(carries) == tp
+            assert all(rank == carries[0] for rank in carries[1:])
+        by_layout: dict[int, dict[int, torch.Tensor]] = {}
+        snapshots = carries[0]
+        keys = {(layout_id, lineage_id) for layout_id, lineage_id, _ in snapshots}
+        assert len(snapshots) == len(keys) == 2 * len(PROMPTS)
+        for layout_id, lineage_id, carry in snapshots:
+            by_layout.setdefault(layout_id, {})[lineage_id] = torch.frombuffer(bytearray(carry), dtype=torch.float32)
+        # Both `memory` and `memory_late` resources must be captured for all prompts.
+        assert len(by_layout) == 2 and all(len(items) == len(PROMPTS) for items in by_layout.values())
+        observed.append((tokens(output), _m4_scores(output), by_layout))
+    assert observed[0][0] == observed[1][0]
+    rounding = max(_m4_rounding_unit(result[1]) for result in observed)
+    error = (observed[1][1] - observed[0][1]).abs()
+    assert error.square().mean().sqrt() <= m4_reference.square().mean().sqrt() + rounding
+    allowance = m4_reference.max().item() + 2 * rounding
+    torch.testing.assert_close(observed[1][1], observed[0][1], rtol=0, atol=allowance)
+    max_carry_diff = 0.0
+    for layout_id in sorted(observed[0][2]):
+        assert set(observed[0][2][layout_id]) == set(observed[1][2][layout_id])
+        for lineage_id in sorted(observed[0][2][layout_id]):
+            c1, c2 = observed[0][2][layout_id][lineage_id], observed[1][2][layout_id][lineage_id]
+            max_carry_diff = max(max_carry_diff, (c1 - c2).abs().max().item())
+            torch.testing.assert_close(c2, c1, rtol=0, atol=5e-2)
+    print(
+        "TP stateful residual + lookahead: forced tokens agree; "
+        f"logprob max_abs={error.max():.6g}, RMS={error.square().mean().sqrt():.6g}; "
+        f"both carries match their producer recurrences ({len(PROMPTS)} requests), TP1/2 max_abs={max_carry_diff:.6g}; "
+        "replicated state bitwise identical across TP ranks",
         flush=True,
     )

@@ -15,11 +15,10 @@ import torch
 from torch.nn import functional as F
 
 import pllm
-from pllm.execution.cuda_stream import upload
 from pllm.host import CompletionInput, HostConfig, WeightedRowBatch, make_host
 from pllm.workloads.fttt.feedback_queue import FTTTFeedbackQueue
 from pllm.workloads.fttt.math import feedback_rows
-from pllm.workloads.fttt.types import FTTTConfig, FTTTQueuedFeedback, FTTTResult
+from pllm.workloads.fttt.types import FTTTConfig, FTTTEntry, FTTTResult
 
 
 def edit_rows(hidden: torch.Tensor, feedback: torch.Tensor, down: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
@@ -89,38 +88,30 @@ class FTTTFeedback:
         if queued is None:
             return None
         try:
-            if queued.selected_rows:
-                delta, losses = self._train(queued)
-            else:
-                delta = queued.batch.hidden.new_empty((0, queued.batch.hidden.shape[1]))
-                losses = ()
+            delta, losses = self._train(queued.hidden, queued.trained)
             version = self.edit.version
             self.queue.commit(queued, version)
         except BaseException:
             self.queue.abort()
             raise
-        return FTTTResult(
-            delta,
-            queued.reward_outcomes,
-            queued.retry_controls,
-            queued.update_barriers,
-            queued.feedback_records,
-            losses,
-            len(losses),
-            version,
-        )
+        return FTTTResult(delta, queued.entries, losses, len(losses), version)
 
-    def _train(self, queued: FTTTQueuedFeedback) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+    def _train(
+        self, hidden: torch.Tensor, trained: tuple[FTTTEntry, ...]
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         """Step the edit on the failed rows, then apply the updated edit to the same rows."""
-        hidden = queued.batch.hidden
-        rows = hidden.index_select(0, upload(queued.selected_rows, hidden.device))
-        records = queued.feedback_records
-        feedback = upload(
-            feedback_rows(records, feature_size=self.queue.config.feedback_feature_size), hidden.device, torch.float32
-        )
-        step = self.edit.train(WeightedRowBatch(rows, feedback, torch.ones(len(records), device=hidden.device)))
+        if not trained:
+            return hidden.new_empty((0, hidden.shape[1])), ()
+        records = tuple(entry.record for entry in trained if entry.record is not None)
+        feedback = torch.tensor(
+            feedback_rows(records, feature_size=self.queue.config.feedback_feature_size),
+            dtype=torch.float32,
+            device="cpu",
+            pin_memory=hidden.is_cuda,
+        ).to(hidden.device, non_blocking=True)
+        step = self.edit.train(WeightedRowBatch(hidden, feedback, torch.ones(len(records), device=hidden.device)))
         assert step.loss is not None  # FTTTWorkload.update always returns a loss
-        return edit_rows(rows, feedback, step.parameters["down"], step.parameters["up"]), (step.loss,)
+        return edit_rows(hidden, feedback, step.parameters["down"], step.parameters["up"]), (step.loss,)
 
 
 __all__ = ["FTTTFeedback", "FTTTWorkload", "edit_rows", "edit_targets"]

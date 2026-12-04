@@ -31,7 +31,7 @@ class TensorDType(StrEnum):
     @property
     def itemsize(self) -> int:
         """Bytes per element."""
-        return torch.empty(0, dtype=self.torch).element_size()
+        return _ITEMSIZE[self]
 
 
 _TORCH_DTYPES = {
@@ -45,6 +45,17 @@ _TORCH_DTYPES = {
     TensorDType.FLOAT64: torch.float64,
 }
 
+_ITEMSIZE = {dtype: native.itemsize for dtype, native in _TORCH_DTYPES.items()}
+
+
+def normalize_sparse_dim(dim: int | None, ndim: int) -> int | None:
+    """Validate an entry axis after resolving the field shape."""
+    if dim is None:
+        return None
+    if type(dim) is not int or not -ndim <= dim < ndim:
+        raise ValueError(f"sparse_dim must be an integer in [-{ndim}, {ndim}); got {dim!r}")
+    return dim % ndim
+
 
 @dataclass(frozen=True, slots=True)
 class TensorFieldSpec:
@@ -52,6 +63,10 @@ class TensorFieldSpec:
     shape: tuple[int, ...]
     dtype: TensorDType
     alignment_bytes: int
+    sparse_dim: int | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "sparse_dim", normalize_sparse_dim(self.sparse_dim, len(self.shape)))
 
 
 @dataclass(frozen=True, slots=True)

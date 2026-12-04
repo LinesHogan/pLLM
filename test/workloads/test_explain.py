@@ -202,6 +202,36 @@ def test_esamp_attribution_and_budget_fallback(model_config, budget):
     assert state_failed.budget_errors
 
 
+def test_explain_reflects_once_per_lowering_and_retries_with_fresh_state(model_config, monkeypatch):
+    import pllm.workload as reflection
+
+    workload = ESampWorkload(ESampConfig(rank=2, intervention_beta=0.5))
+    copies = []
+    lowered = []
+    read_component = reflection._read_component
+    lower = reflection.lower_workload
+
+    def record_read(owner, prefix):
+        context = read_component(owner, prefix)
+        copies.append(context)
+        return context
+
+    def record_lower(context, declaration, capabilities):
+        assert all(context is not previous for previous in lowered)
+        lowered.append(context)
+        return lower(context, declaration, capabilities)
+
+    monkeypatch.setattr(reflection, "_read_component", record_read)
+    monkeypatch.setattr(reflection, "lower_workload", record_lower)
+    assert not pllm.explain(workload, model_config).budget_errors
+    assert len(copies) == len(lowered) == 1 and copies[0] is lowered[0]
+
+    limited = replace(model_config, execution=pllm.ExecutionOptions(cuda_graph_pool_budget_bytes=1))
+    assert pllm.explain(workload, limited).budget_errors
+    assert len(copies) == len(lowered) == 3
+    assert all(context is used for context, used in zip(copies, lowered, strict=True))
+
+
 def test_declared_flop_estimates(model_config):
     report = pllm.explain(
         ESampWorkload(ESampConfig(rank=2, intervention_beta=0.5)),
@@ -356,6 +386,25 @@ def test_storage_precision_follows_declared_role(dtype, model_dtype, model_confi
     }
 
 
+def test_buffered_tensor_carry_rounds_at_publication():
+    declaration = PrecisionRoles(torch.float16).build(
+        testing.backend_facts(8, (testing.hidden_binding(0, 10),), dtype=torch.float16, layer_count=10)
+    )
+    (rewrite,) = declaration.sites.rewrites
+    memory = rewrite.memory
+    assert memory is not None
+    x = torch.full((12, 8), 0.125, dtype=torch.float16)
+    state = {
+        "carry": x.new_full((8,), 2048),
+        "_pending_rows_x": x.new_zeros((3, 8)),
+        "_pending_rows_y": x.new_zeros((3, 8)),
+        "_pending_length": torch.tensor(0),
+    }
+    _, updated = memory.run(rewrite, rewrite.places[0], state, x, x)
+    # Three half-unit increments survive in float32 until the single float16 page write.
+    torch.testing.assert_close(updated["carry"], x.new_full((8,), 2050), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "metadata,reason",
     (
@@ -389,7 +438,12 @@ def test_storage_precision_follows_declared_role(dtype, model_dtype, model_confi
         ),
     ),
 )
-def test_guidance_head_selection(model_config, metadata, reason):
+def test_guidance_head_selection(model_config, metadata, reason, monkeypatch):
+    # Offline method selection models a Marlin-capable worker, including on CPU-only CI.
+    from vllm.platforms import current_platform
+    from vllm.platforms.interface import DeviceCapability
+
+    monkeypatch.setattr(current_platform, "get_device_capability", lambda *args: DeviceCapability(8, 0))
     path = Path(model_config.model) / "config.json"
     path.write_text(json.dumps(json.loads(path.read_text()) | metadata))
     report = pllm.explain(ESampWorkload(ESampConfig(rank=2, intervention_beta=0.5)), model_config)
@@ -489,3 +543,99 @@ def test_tp_projection_admission(model_config):
         with pytest.raises(ValueError, match="sharded fields are projection-local.*tensor_parallel_size=1"):
             pllm.explain(workload, replace(model_config, tensor_parallel_size=2))
     pllm.explain(ExportB(), replace(model_config, tensor_parallel_size=2))
+
+    # Row-parallel chunked readouts must stay linear across ranks before the all-reduce.
+    class NonlinearDownChunk(DenseChunkTraining):
+        @pllm.train_in_forward(
+            state="weights",
+            targets=lambda self: self.targets,
+            weight="value",
+            chunk=3,
+            tokens="all",
+        )
+        def update(
+            self,
+            value: torch.Tensor = pllm.parameter("weights", "value"),
+            inputs: torch.Tensor = pllm.operand("input"),
+            targets: torch.Tensor = pllm.operand("target"),
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            next_value, linear = super().update(value, inputs, targets)
+            return next_value, linear.square()
+
+    down = (pllm.model.Projection("down_proj", 0),)
+    tp = replace(model_config, tensor_parallel_size=2)
+    pllm.explain(DenseChunkTraining(targets=down), tp)
+    with pytest.raises(ValueError, match="not shard-local"):
+        pllm.explain(NonlinearDownChunk(targets=down), tp)
+
+
+@dataclass(frozen=True)
+class ChunkCost(pllm.Workload):
+    fault: str = ""
+    memory = pllm.RequestState({"carry": (8,)})
+
+    @pllm.on_layer(layers=(2,), offset=-1)
+    def aux(self, x=pllm.residual()):
+        return {"bias": x}
+
+    @pllm.custom_residual(site="mlp", layers=(2,), state="memory")
+    def step(self, x, y, state=pllm.parameter("memory", "carry"), route=pllm.result("aux")):
+        return x + y + route["bias"], {"carry": state + 1}
+
+    @step.chunk_rule(chunk=3)
+    def block(self, x, y, state=pllm.parameter("memory", "carry"), route=pllm.result("aux")):
+        from test.workloads.kernel_workloads import add
+
+        bias = route["bias"]
+        value = add(x, y) + (bias[-1:] if self.fault == "future" else bias)
+        return value, {"carry": state + len(x) + int(self.fault == "state")}
+
+
+def test_chunk_only_op_is_traced_at_chunk_width(model_config):
+    (op,) = pllm.explain(ChunkCost(), model_config).custom_ops
+    assert op.name == "kernel_test::add" and op.call_sites == ("step.chunk_rule",)
+    assert op.flops_per_row == 8
+    assert "step padded counted schedule" in testing.check(ChunkCost(), model_config).passed
+
+
+@pytest.mark.parametrize("fault, message", [("future", "prefix causality"), ("state", "terminal field")])
+def test_check_rejects_invalid_chunk_rules(model_config, fault, message):
+    with pytest.raises(AssertionError, match=message):
+        testing.check(ChunkCost(fault), model_config)
+
+
+def test_check_compares_padded_terminal_state(model_config, monkeypatch):
+    from pllm.execution.residual_state_schedule import StepMemorySchedule
+
+    counted = StepMemorySchedule.counted
+
+    def broken(self, *args):
+        state, output = counted(self, *args)
+        state["carry"][1] += 1
+        return state, output
+
+    monkeypatch.setattr(StepMemorySchedule, "counted", broken)
+    with pytest.raises(AssertionError, match="padded counted field carry"):
+        testing.check(ChunkCost(), model_config)
+
+
+def test_check_speculates_false_gated_warmup(model_config, monkeypatch):
+    from pllm.execution import gated_transition
+
+    class Gated(pllm.Workload):
+        memory = pllm.RequestState({"carry": (8,)})
+
+        @pllm.custom_residual(site="mlp", layers=(0,), state="memory")
+        def step(self, x, y, c=pllm.parameter("memory", "carry")):
+            return x + y, {"carry": torch.where(x.sum() > 0, c + 10, c)}
+
+    visited = []
+    copy = gated_transition.copy_pages
+
+    def record(source, destination, sources, destinations):
+        visited.append(destinations.tolist())
+        copy(source, destination, sources, destinations)
+
+    monkeypatch.setattr(gated_transition, "copy_pages", record)
+    assert "step gated warmup" in testing.check(Gated(), model_config).passed
+    assert visited == [[-1], [-1]]

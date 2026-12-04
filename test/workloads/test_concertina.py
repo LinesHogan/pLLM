@@ -13,10 +13,16 @@ from vllm.model_executor.layers.linear import LinearMethodBase, RowParallelLinea
 
 import pllm
 from pllm import testing
+from pllm.backends.vllm import compat
 from pllm.backends.vllm.checkpoint import _is_follower_linear, _tie_linear, load_options, tie_shared_layers
 from pllm.backends.vllm.model_shape import ModelShape, _head_partitions
 from pllm.contracts.parameter_overlay import ParameterOverlayOperator
-from pllm.execution.parameter_projection import parameter_correction, prepare_static_projection_read, projection_read
+from pllm.execution.parameter_projection import (
+    ProjectionOp,
+    parameter_correction,
+    prepare_static_projection_read,
+    projection_read,
+)
 from pllm.host import HostConfig, make_host
 from pllm.model import Projection, SharedLayers
 from pllm.workloads.concertina import (
@@ -137,8 +143,7 @@ def test_concertina_custom_op_matches_reference_and_vmap(experts: int, gates: in
         pool_b,
         pool_gb,
         pool_step,
-        operator=ParameterOverlayOperator.CUSTOM,
-        custom_operator=concertina_gated_low_rank,
+        op=ProjectionOp(ParameterOverlayOperator.CUSTOM, concertina_gated_low_rank),
     )
     torch.testing.assert_close(batched_delta, expected_step1, rtol=1e-12, atol=1e-12)
 
@@ -264,7 +269,9 @@ def test_o_proj_tp_head_boundary(tmp_path: Path) -> None:
         )
 
 
-def test_prepare_concertina_checkpoint_group_sharing_and_fail_closed(tmp_path: Path) -> None:
+def test_prepare_concertina_checkpoint_group_sharing_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """prepare_concertina_checkpoint stores A/B once per group and from_checkpoint fails closed if adapters missing."""
     src = tmp_path / "hf_concertina"
     dst = tmp_path / "pllm_concertina"
@@ -379,8 +386,9 @@ def test_prepare_concertina_checkpoint_group_sharing_and_fail_closed(tmp_path: P
     assert (dst / "config.json").read_bytes() == old_config and Path(cfg.adapter_path).read_bytes() == old_adapter
     assert not list(tmp_path.glob(f".{dst.name}-*"))
 
-    # Custom projection operator fails closed under TP > 1.
-    with pytest.raises(ValueError, match="tensor_parallel_size=1"):
+    # Exercise operator admission even when the installed vLLM rejects every TP workload.
+    monkeypatch.setattr(compat, "VLLM_TP_CAPABLE", True)
+    with pytest.raises(ValueError, match="custom projection operators need tensor_parallel_size=1"):
         pllm.explain(
             workload, pllm.ModelConfig(prepared_dir, max_model_len=128, tensor_parallel_size=2, dtype="bfloat16")
         )
@@ -394,22 +402,22 @@ def test_static_instance_budget_enforcement() -> None:
     gb = torch.randn(2, dtype=torch.bfloat16)
     step = torch.tensor(0, dtype=torch.int64)
     workspace = prepare_static_projection_read(
-        hidden,
+        hidden.shape,
+        hidden.dtype,
         (a_gates, b, gb, step),
-        ParameterOverlayOperator.CUSTOM,
+        ProjectionOp(ParameterOverlayOperator.CUSTOM, concertina_gated_low_rank),
         budget=1 << 20,
         blas_workspace_bytes=0,
-        custom_operator=concertina_gated_low_rank,
     )
     assert workspace > 0
     with pytest.raises(ValueError, match="projection execution budget"):
         prepare_static_projection_read(
-            hidden,
+            hidden.shape,
+            hidden.dtype,
             (a_gates, b, gb, step),
-            ParameterOverlayOperator.CUSTOM,
+            ProjectionOp(ParameterOverlayOperator.CUSTOM, concertina_gated_low_rank),
             budget=workspace - 1,
             blas_workspace_bytes=0,
-            custom_operator=concertina_gated_low_rank,
         )
 
 

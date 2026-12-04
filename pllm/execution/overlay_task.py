@@ -12,6 +12,7 @@ from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, NamedTuple
 
+import numpy as np
 import torch
 
 from pllm.contracts.hidden_locator import HiddenPhase
@@ -20,7 +21,6 @@ from pllm.contracts.parameter_overlay import (
     FieldView,
     ParameterOverlayOperator,
     Projection,
-    ProjectionDelta,
     ProjectionOperands,
     ProjectionShape,
 )
@@ -29,14 +29,24 @@ from pllm.contracts.sampler import PackedSamplerRowBatch
 from pllm.contracts.semantic_graph import StateResource, TaskId, TaskSymbol
 from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.contracts.visibility import VisibilitySource
-from pllm.execution.parameter_projection import parameter_correction
+from pllm.contracts.write_contract import IN_PLACE, OVERWRITE, PREFIX_APPEND, WriteContract
+from pllm.execution.parameter_projection import ProjectionOp
 from pllm.execution.ptts.request_state import RequestStateSelection
+from pllm.execution.ptts.slot_pools import Slots
 from pllm.execution.scan import execute_scan, prepare_scan
 from pllm.execution.scan_analysis import chunk_readout
-from pllm.execution.scan_execution import PreparedScan, Step
+from pllm.execution.scan_execution import PreparedScan, Step, clone_carry, private_step
 from pllm.execution.tensor_frame import OverlayEntry, OverlayTargetResult, TensorFrame, Tensors, UpdateOutput
 from pllm.execution.tensor_program import PoolSGD, TaskOutput, TensorBatch, read_batch
-from pllm.execution.torch_private import MemoryTrace
+from pllm.execution.torch_private import (
+    MemoryTrace,
+    counted_carry_write,
+    memory_overlaps,
+    needs_serial_scan,
+    publish_carry,
+    same_carry_view,
+    scan_storage,
+)
 from pllm.kernels.page_copy import chunk_capacity, prepend_rows
 
 if TYPE_CHECKING:
@@ -45,31 +55,70 @@ if TYPE_CHECKING:
     from pllm.execution.step_driver import StepDriver
 
 
+class ChunkProgress(NamedTuple):
+    """Row counts for a chunked update, kept on the input device."""
+
+    valid: torch.Tensor
+    updates: torch.Tensor
+    trained: torch.Tensor
+    remaining: torch.Tensor
+
+    @property
+    def complete(self) -> torch.Tensor:
+        return self.updates > 0
+
+
+def chunk_progress(previous_length: torch.Tensor, incoming_count: torch.Tensor | int, chunk_size: int) -> ChunkProgress:
+    """Device-resident valid rows, completed chunks, trained rows and leftover tail."""
+    valid = previous_length + incoming_count
+    updates = torch.div(valid, chunk_size, rounding_mode="floor")
+    trained = updates * chunk_size
+    return ChunkProgress(valid, updates, trained, valid - trained)
+
+
 def join_tail(
     tails: tuple[torch.Tensor, ...],
     rows: tuple[torch.Tensor, ...],
     length: torch.Tensor,
+    count: torch.Tensor | int,
     chunk: int,
-) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-    """Return bounded columns and their device-resident valid row count."""
-    return prepend_rows(tails, rows, length, chunk), length + len(rows[0])
+) -> tuple[tuple[torch.Tensor, ...], ChunkProgress]:
+    """Join the bounded columns and count progress using the live incoming rows."""
+    return prepend_rows(tails, rows, length, chunk), chunk_progress(length, count, chunk)
 
 
 def save_tail(
     tails: tuple[torch.Tensor, ...],
     rows: tuple[torch.Tensor, ...],
     length: torch.Tensor,
-    valid: torch.Tensor,
-    trained: torch.Tensor,
+    progress: ChunkProgress,
 ) -> torch.Tensor:
     """Save unfinished valid rows; capacity padding never becomes retained history."""
-    remaining = valid - trained
     for tail, values in zip(tails, rows, strict=True):
         positions = torch.arange(len(tail), device=length.device)
-        selected = values.index_select(0, (positions + trained).clamp_max(len(values) - 1))
-        tail.copy_(selected.masked_fill((positions >= remaining).view(-1, *((1,) * (tail.ndim - 1))), 0))
-    length.copy_(remaining)
-    return remaining
+        selected = values.index_select(0, (positions + progress.trained).clamp_max(len(values) - 1))
+        tail.copy_(selected.masked_fill((positions >= progress.remaining).view(-1, *((1,) * (tail.ndim - 1))), 0))
+    length.copy_(progress.remaining)
+    return progress.remaining
+
+
+def _safe_autograd_input(
+    tensor: torch.Tensor, written_targets: tuple[torch.Tensor, ...], *, carry: bool = False
+) -> torch.Tensor:
+    if not torch.is_grad_enabled():
+        return tensor
+    # A sibling pool slot shares its version counter. Compiled inputs can also
+    # alias through external memory whose address is unavailable during tracing.
+    if (
+        torch.compiler.is_compiling()
+        or tensor.layout != torch.strided
+        or any(
+            scan_storage(tensor) == scan_storage(target) or memory_overlaps(tensor, target)
+            for target in written_targets
+        )
+    ):
+        return clone_carry(tensor) if carry else tensor.clone()
+    return tensor
 
 
 @dataclass(frozen=True)
@@ -81,13 +130,29 @@ class ChunkUpdate:
     arguments: tuple[str, ...]
     invariants: tuple[str, ...] = ()
 
-    def __call__(self, **values: torch.Tensor) -> UpdateOutput:
+    @property
+    def write_contract(self) -> WriteContract:
+        return WriteContract(
+            (
+                (self.arguments[0], OVERWRITE),
+                ("_pending_length", OVERWRITE),
+                *(
+                    (f"_pending_rows_{name}", PREFIX_APPEND("_pending_length", self.chunk))
+                    for name in self.arguments[1:]
+                ),
+            )
+        )
+
+    def __call__(self, private_page: bool = False, /, **values: torch.Tensor) -> UpdateOutput:
         plan = self.prepare(values)
         count = values["_pending_length"].new_full((), len(values[self.arguments[1]]))
-        return self.counted(plan, count, values)
+        return self.counted(plan, count, values, private_page=private_page)
 
     def prepare(self, values: Tensors) -> PreparedScan:
         """Inspect storage and select policy outside the mapped mathematical body."""
+        # The capacity samples below describe joined rows but have no AD history.
+        if torch.compiler.is_compiling() or any(needs_serial_scan(t) for t in values.values()):
+            return PreparedScan(self.step, self.chunk)
         carry, *columns = self.arguments
         over = tuple(
             values[name].new_empty(
@@ -103,42 +168,70 @@ class ChunkUpdate:
             self.chunk,
             tuple(values[name] for name in self.invariants),
             valid_rows=values["_pending_length"],
+            preserve_source=True,
         )
 
-    def counted(self, plan: PreparedScan, count: torch.Tensor, values: Tensors) -> UpdateOutput:
-        """Advance complete chunks only; padded requests and rows contribute no updates."""
+    def counted(
+        self,
+        plan: PreparedScan,
+        count: torch.Tensor,
+        values: Tensors,
+        destinations: Tensors | None = None,
+        *,
+        complete: bool | None = None,
+        private_page: bool = False,
+    ) -> UpdateOutput:
+        """Publish only complete chunks, even when an authored step updates its carry in place."""
         carry, *columns = self.arguments
         rows = tuple(values[name] for name in columns)
         tails = tuple(values[f"_pending_rows_{name}"] for name in columns)
         length = values["_pending_length"]
-        joined, _ = join_tail(tails, rows, length, self.chunk)
-        valid = length + count
+        joined, progress = join_tail(tails, rows, length, count, self.chunk)
         positions = torch.arange(len(rows[0]), device=length.device) + length
-        trained = valid // self.chunk * self.chunk
-        updated, outputs = execute_scan(
-            plan, values[carry], joined, tuple(values[name] for name in self.invariants), trained
-        )
-        values[carry].copy_(updated)
-        remaining = save_tail(tails, joined, length, valid, trained)
+        dest = values if destinations is None else destinations
+        target = dest.get(carry)
+        if (
+            target is not None
+            and not private_page
+            and not counted_carry_write(values[carry], target, progress.trained, complete)
+        ):
+            target = None
+        tail_targets = tuple(dest[f"_pending_rows_{name}"] for name in columns)
+        written_targets = (*tail_targets, dest["_pending_length"]) + (() if target is None else (target,))
+        joined = tuple(_safe_autograd_input(row, written_targets) for row in joined)
+        invariants = tuple(_safe_autograd_input(values[name], written_targets) for name in self.invariants)
+        updated, outputs = execute_scan(plan, values[carry], joined, invariants, progress.trained, preserve_source=True)
+        # A single chunk needs no concatenation. Advanced indexing also supports
+        # nested vmap lanes with symbolic batch sizes on this readout.
+        output = outputs[0][positions] if len(outputs) == 1 else torch.stack(outputs).flatten(0, 1)[positions]
+        if target is not None and not (updated is values[carry] and same_carry_view(updated, target)):
+            publish_carry(target, updated)
+        remaining = save_tail(tail_targets, joined, dest["_pending_length"], progress)
         return UpdateOutput(
-            torch.cat(outputs).index_select(0, positions),
-            trained > 0,
-            trained // self.chunk,
-            trained,
+            output,
+            progress.complete,
+            progress.updates,
+            progress.trained,
             {"tail_rows": remaining},
         )
 
     def readout(self, values: Tensors) -> Callable[..., torch.Tensor] | None:
         """Prepare the chunk's unchanged read arithmetic for eager tails and captured selection."""
         carry, *columns = self.arguments
-        samples = (
+        return self._readout(
             values[carry],
             *(values[f"_pending_rows_{name}"] for name in columns),
             *(values[name] for name in self.invariants),
         )
+
+    def _readout(self, *samples: torch.Tensor) -> Callable[..., torch.Tensor] | None:
+        if torch.compiler.is_compiling() or any(needs_serial_scan(t) for t in samples):
+            return None
         return chunk_readout(self.step, tuple((t.shape, t.stride(), t.dtype, t.device) for t in samples))
 
-    def contiguous(self, values: Tensors, plan: PreparedScan, offset: int) -> UpdateOutput:
+    def contiguous(
+        self, values: Tensors, plan: PreparedScan, offset: int, destinations: Tensors | None = None
+    ) -> UpdateOutput:
         """Use the scheduler's contiguous token frontier without reading a device counter.
 
         Complete chunks run the authored step in order, keeping its GEMM shapes and rounding. The incomplete
@@ -147,40 +240,75 @@ class ChunkUpdate:
         carry, *columns = self.arguments
         pending = offset % self.chunk
         total = pending + len(values[columns[0]])
-        full = total // self.chunk * self.chunk
-        readout = self.readout(values)
+        updates, leftover = divmod(total, self.chunk)
+        full = updates * self.chunk
+        guarded = torch.compiler.is_compiling() or any(needs_serial_scan(values[name]) for name in columns)
+        readout = None if guarded else self.readout(values)
         # A selected (non-serial) scan is specialized for a device-counted capacity shape.
         if readout is None or (full and plan.analysis is not None):
-            return self(**values)
+            count = values["_pending_length"].new_full((), len(values[columns[0]]))
+            return self.counted(self.prepare(values), count, values, destinations, complete=bool(full))
         tails = tuple(values[f"_pending_rows_{name}"] for name in columns)
+        dest = values if destinations is None else destinations
+        tail_targets = tuple(dest[f"_pending_rows_{name}"] for name in columns)
+        reused = tuple(not full and tail is target for tail, target in zip(tails, tail_targets, strict=True))
         rows = tuple(
-            torch.cat((tail[:pending], values[name])) if pending else values[name]
-            for tail, name in zip(tails, columns, strict=True)
+            torch.cat((tail[:pending], values[name])) if pending and not reuse else values[name]
+            for tail, name, reuse in zip(tails, columns, reused, strict=True)
         )
-        invariants = tuple(values[name] for name in self.invariants)
+        target = dest.get(carry)
+        if not full and target is not None and same_carry_view(values[carry], target):
+            target = None
+        length = dest["_pending_length"]
+        written_targets = (*tail_targets, length) + (() if target is None else (target,))
+        invariants = tuple(_safe_autograd_input(values[name], written_targets) for name in self.invariants)
         outputs: list[torch.Tensor] = []
+        updated = values[carry]
         if full:
-            updated, scanned = execute_scan(plan, values[carry], tuple(row[:full] for row in rows), invariants, None)
-            values[carry].copy_(updated)
+            source = _safe_autograd_input(updated, written_targets, carry=True)
+            updated, scanned = execute_scan(
+                plan, source, tuple(_safe_autograd_input(row[:full], written_targets) for row in rows), invariants, None
+            )
+            # Returning a view of the protected input still represents the original carry.
+            result_view = values[carry] if source is not values[carry] and same_carry_view(updated, source) else updated
+            if target is not None and same_carry_view(result_view, target):
+                target = None
             outputs.extend(scanned)
-        length = values["_pending_length"]
         trained = length.new_full((), full)
-        remaining = save_tail(tails, rows, length, length.new_full((), total), trained)
-        if total > full:
-            outputs.append(readout(values[carry], *tails, *invariants)[: total - full])
-        return UpdateOutput(
-            torch.cat(outputs)[pending:], trained > 0, trained // self.chunk, trained, {"tail_rows": remaining}
-        )
+        remaining = length.new_full((), leftover)
+        staged: tuple[torch.Tensor, ...] = ()
+        if leftover:
+            # Stage every column before publication: even distinct NumPy storages can overlap.
+            staged = tuple(torch.zeros_like(tail) for tail in tail_targets)
+            for saved, tail, row, reuse in zip(staged, tail_targets, rows, reused, strict=True):
+                if reuse:
+                    saved[:pending].copy_(tail[:pending])
+                    saved[pending:total].copy_(row)
+                else:
+                    saved[:leftover].copy_(row[full:])
+            readout = self._readout(updated, *staged, *invariants)
+            tail_output = (
+                private_step(self.step, updated, (*staged, *invariants), None)[1]
+                if readout is None
+                else readout(_safe_autograd_input(updated, written_targets, carry=True), *staged, *invariants)
+            )
+            outputs.append(tail_output[:leftover])
+        output = torch.cat(outputs)[pending:]
+        if target is not None:
+            publish_carry(target, updated)
+        if staged:
+            for tail, saved in zip(tail_targets, staged, strict=True):
+                tail.copy_(saved)
+        else:
+            for tail in tail_targets:
+                tail.zero_()
+        length.copy_(remaining)
+        return UpdateOutput(output, trained > 0, length.new_full((), updates), trained, {"tail_rows": remaining})
 
 
-def overlay_apply(effect: ProjectionDelta, hidden: torch.Tensor, values: Tensors) -> torch.Tensor:
-    """Read the declared overlay operator for ordinary and chunk-exclusive projections."""
-    return parameter_correction(
-        hidden,
-        tuple(values[name] for name in effect.applied_fields),
-        effect.operator,
-        custom_operator=effect.custom_operator,
-    )
+def overlay_apply(op: ProjectionOp, fields: tuple[str, ...], hidden: torch.Tensor, values: Tensors) -> torch.Tensor:
+    """Apply the projection to the named state fields in operand order."""
+    return op.apply(hidden, tuple(values[name] for name in fields))
 
 
 def count_updates(results: Sequence[UpdateOutput]) -> torch.Tensor:
@@ -224,10 +352,22 @@ class GradientUpdate:
     gradient: Gradient
     mapped_gradient: Gradient
     optimizer: PoolSGD
-    effect: ProjectionDelta
+    op: ProjectionOp
+    applied_fields: tuple[str, ...]
     chunk: int
     flush: bool
     bindings: Mapping[str, str]
+
+    @property
+    def write_contract(self) -> WriteContract:
+        """Gathered parameters and accumulators are fully stored to separate destination slots."""
+        parameters = tuple(name for name, source in self.bindings.items() if source in self.applied_fields)
+        return WriteContract(
+            tuple(
+                (name, OVERWRITE)
+                for name in (*parameters, *(f"_pending_grad_{p}" for p in parameters), "_pending_length")
+            )
+        )
 
     @property
     def input_name(self) -> str:
@@ -252,8 +392,8 @@ class GradientUpdate:
         indices = torch.arange(self.chunk, device=hidden.device) + start - offset
         valid = (indices >= 0) & (indices < count)
         rows = {name: value.index_select(0, indices.clamp(0, len(hidden) - 1)) for name, value in inputs.items()}
-        state = {source: values[name] for name, source in self.bindings.items() if source in self.effect.applied_fields}
-        return rows, valid, overlay_apply(self.effect, rows[self.input_name], state)
+        state = {source: values[name] for name, source in self.bindings.items() if source in self.applied_fields}
+        return rows, valid, overlay_apply(self.op, self.applied_fields, rows[self.input_name], state)
 
     def apply(self, values: Tensors, gradients: Tensors, valid: torch.Tensor, complete: torch.Tensor) -> None:
         """Accumulate each request's valid rows and apply its own completion mask."""
@@ -273,9 +413,7 @@ class GradientUpdate:
 
     def advance(self, values: Tensors, count: torch.Tensor, *, batched: bool) -> UpdateOutput:
         """Keep per-request accumulation and SGD eager around the compiled loss derivative."""
-        parameters = {
-            name: values[name] for name, source in self.bindings.items() if source in self.effect.applied_fields
-        }
+        parameters = {name: values[name] for name, source in self.bindings.items() if source in self.applied_fields}
         constants = {name: values[name] for name, source in self.bindings.items() if source == "weight"}
         fields = {name: value for name, value in values.items() if name not in constants}
         hidden = fields[self.input_name]
@@ -317,6 +455,57 @@ class GradientUpdate:
         return UpdateOutput(output, updates > 0, updates, trained, {"tail_rows": length.clone()})
 
 
+@dataclass(frozen=True, slots=True)
+class _ChunkStepPlan:
+    all_fields: tuple[LayoutFieldId, ...]
+    row_fields: tuple[tuple[LayoutFieldId, ...], ...] | None
+    in_place_fields: tuple[LayoutFieldId, ...]
+
+    def written_fields(
+        self, resource: StateResource, selection: RequestStateSelection, selected: tuple[int, ...]
+    ) -> tuple[tuple[LayoutFieldId, ...], ...]:
+        if self.row_fields is None:
+            return (self.all_fields,) * len(selected)
+        by_state = dict(zip(selection.for_resource(resource).state_indices, self.row_fields, strict=True))
+        return tuple(by_state[index] for index in selected)
+
+
+def required_chunk_fields(contract: WriteContract) -> tuple[LayoutFieldId, ...]:
+    """Fields that need private destinations even when no chunk completes."""
+    prefixes = contract.prefix_appends
+    tails = {key for field, mode in prefixes for key in (field, mode.length_field)}
+    return tuple(
+        LayoutFieldId(int(field))
+        for field, mode in contract.fields
+        if not prefixes or field in tails or mode.requires_pre_copy
+    )
+
+
+def _analyze_chunk_rows(
+    transition: OverlayTransition, rows: PackedPhaseRowBatch, selection: RequestStateSelection
+) -> _ChunkStepPlan:
+    contract = transition.write_contract
+    fields = tuple(LayoutFieldId(int(field)) for field, _ in contract.fields)
+    prefixes = contract.prefix_appends
+    if not prefixes:
+        return _ChunkStepPlan(fields, None, ())
+
+    prefix_fields = {field for field, _ in prefixes}
+    tails = required_chunk_fields(contract)
+    reusable = prefix_fields.copy()
+    counts = Counter(row.identity for row in rows.rows if row.phase in transition.phases)
+    row_fields: list[tuple[LayoutFieldId, ...]] = []
+    for row in selection.rows:
+        count = counts[row.identity]
+        offset = transition.chunk_offset(row, count)
+        pending = {
+            field for field, mode in prefixes if offset is not None and offset % mode.capacity + count < mode.capacity
+        }
+        row_fields.append(tails if pending == prefix_fields else fields)
+        reusable.intersection_update(pending)
+    return _ChunkStepPlan(fields, tuple(row_fields), tuple(LayoutFieldId(int(f)) for f, _ in prefixes if f in reusable))
+
+
 class ProjectionTask:
     """One invocation's projection segments; private writes remain owned by StateExecution."""
 
@@ -331,14 +520,33 @@ class ProjectionTask:
         self.driver, self.context, self.rows, self.task = driver, context, rows, task
         self.pending = set(targets)
 
-    def prepare(self, math: OverlayTransition) -> tuple[TensorBatch, tuple[tuple[LayoutFieldId, ...], ...]]:
+    def prepare(self, math: OverlayTransition) -> tuple[TensorBatch, Slots | None]:
         """Open the private transition before replay; carries with incomplete chunks stay shared."""
-        selection = self.context.selection.for_resource(math.resource)
-        written = math.row_written_fields(
-            self.rows.row_batch, self.context.selection, tuple(range(len(selection.refs)))
+        selection = self.context.selection.scoped(math.resource)
+        plan = _analyze_chunk_rows(math, self.rows.row_batch, selection)
+        written = plan.written_fields(math.resource, selection, tuple(range(len(selection.refs))))
+        reusable = plan.in_place_fields
+        if reusable:
+            arena = self.context.arena
+            slots, generations = arena.pinned_pages(self.context.pin_for(selection.refs), selection.refs)
+            pools = arena.pools[math.resource]
+            reusable = tuple(
+                LayoutFieldId(int(field))
+                for field, mode in math.write_contract.prefix_appends
+                if field in reusable
+                and all(
+                    pools.is_tail_clean(i, slots[:, i], generations[:, i]) for i in (int(field), int(mode.length_field))
+                )
+            )
+        write = self.context.prepare_owned_write(
+            selection.refs,
+            fields=written,
+            copy_fields=math.write_contract.copy_policy,
+            in_place_fields=reusable,
         )
-        self.context.prepare_owned_write(selection.refs, fields=written, copy_fields=None)
-        return read_batch(self.context, "private", math.resource), written
+        batch = read_batch(self.context, "private", math.resource, defer_copies=True)
+        generations = self.context.arena.write_generations(write, math.resource) if write.deferred is not None else None
+        return batch, generations
 
     def complete(
         self,
@@ -374,7 +582,7 @@ class ProjectionTask:
         )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class OverlayTransition:
     """One overlay task's mathematics: groups operands per target and phase, runs each group and reports the
     residuals, the changed states and device counters.
@@ -400,6 +608,24 @@ class OverlayTransition:
     custom_forward: bool = False
 
     @property
+    def write_contract(self) -> WriteContract:
+        """Lower argument names to physical fields; custom forwards still borrow whole private roots."""
+        if self.chunk is None or self.custom_forward:
+            return WriteContract(
+                tuple((i, IN_PLACE) for i in range(len(self.targets) * len(self.buffers))), resource=self.resource
+            )
+        return WriteContract(
+            tuple(
+                entry
+                for target in range(len(self.targets))
+                for entry in self.chunk.write_contract.remap(
+                    lambda name: target * len(self.buffers) + self.buffers.index(self.arguments[str(name)])
+                ).fields
+            ),
+            resource=self.resource,
+        )
+
+    @property
     def targets(self) -> tuple[Projection, ...]:
         """The model-order targets of this transition's rank-local projections."""
         return tuple(projection.target for projection in self.projections)
@@ -415,7 +641,7 @@ class OverlayTransition:
             for name, (resource, views) in self.invariants.items()
         }
 
-    def __call__(self, data: TensorFrame, batch: TensorBatch) -> TaskOutput:
+    def __call__(self, data: TensorFrame, batch: TensorBatch, context: StateTaskContext | None = None) -> TaskOutput:
         batch = batch.for_resource(self.resource)
         return self._output(data, batch, self._updates(data, batch))
 
@@ -449,7 +675,7 @@ class OverlayTransition:
                     if data.step.overlay_updates:
                         results = tuple(data.step.overlay_updates[o.identity, target] for o in group)
                     elif self.executor is None:
-                        values = self.private_values(target_index, group_indices, batch)
+                        values = self.private_values(target_index, group_indices, batch, writing=train)
                         results = tuple(self.result(o, v) for o, v in zip(group, values, strict=True))
                     else:
                         results = self.executor.run(group, target_index, group_indices, batch)
@@ -495,26 +721,42 @@ class OverlayTransition:
             counters=count_updates(tuple(updates.values())),
         )
 
-    def private_values(self, target: int, indices: tuple[int, ...], batch: TensorBatch) -> tuple[Tensors, ...]:
+    def private_values(
+        self, target: int, indices: tuple[int, ...], batch: TensorBatch, *, writing: bool = False
+    ) -> tuple[Tensors, ...]:
         """Borrow each request's private pages and the target's shared fields.
 
         The task already owns these pages; borrowing their views avoids copying every dense carry twice.
         """
         width = len(self.buffers)
-        fields = tuple(batch.field_slots(target * width + i) for i in range(width))
+        if not indices:
+            return ()
+        selected = batch.roots.select(np.asarray(indices, dtype=np.int64))
+        field_slots = selected.field_slots if writing else selected.read_field_slots
+        fields = tuple(field_slots(target * width + i) for i in range(width))
         invariants = self.invariant_values(target, batch)
+
+        def value(field: int, pool: torch.Tensor, slot: int) -> torch.Tensor:
+            if batch.deferred is None:
+                return pool[slot]
+            source, destination = batch.deferred.slots(self.resource, target * width + field, slot, writing)
+            return pool[destination if writing and destination >= 0 else source]
+
         return tuple(
             {
-                **{name: pool[slots[index]] for name, (pool, slots) in zip(self.buffers, fields, strict=True)},
+                **{
+                    name: value(field, pool, slots[index])
+                    for field, (name, (pool, slots)) in enumerate(zip(self.buffers, fields, strict=True))
+                },
                 **invariants,
             }
-            for index in indices
+            for index in range(len(indices))
         )
 
     def chunk_offset(self, row: PackedPhaseRow, count: int) -> int | None:
         """The contiguous training frontier, when the backend supplied complete row metadata."""
         if (
-            isinstance(self.chunk, ChunkUpdate)
+            self.write_contract.prefix_appends
             and self.visibility.in_forward
             and RequestKeyField.REQUEST_ID in self.keys
             and not self.custom_forward
@@ -531,21 +773,11 @@ class OverlayTransition:
         self, rows: PackedPhaseRowBatch, selection: RequestStateSelection, selected: tuple[int, ...]
     ) -> tuple[tuple[LayoutFieldId, ...], ...]:
         """Share unchanged chunk carries; tails still receive private writable pages."""
-        fields = tuple(LayoutFieldId(i) for i in range(len(self.targets) * len(self.buffers)))
-        if not isinstance(self.chunk, ChunkUpdate):
-            return (fields,) * len(selected)
-        carry = self.buffers.index(self.arguments[self.chunk.arguments[0]])
-        tails = tuple(field for field in fields if field % len(self.buffers) != carry)
-        counts = Counter(row.identity for row in rows.rows if row.phase in self.phases)
-        by_state = dict(zip(selection.for_resource(self.resource).state_indices, selection.rows, strict=True))
-        writes: list[tuple[LayoutFieldId, ...]] = []
-        for index in selected:
-            row = by_state[index]
-            count = counts[row.identity]
-            offset = self.chunk_offset(row, count)
-            complete = offset is None or offset % self.chunk.chunk + count >= self.chunk.chunk
-            writes.append(fields if complete else tails)
-        return tuple(writes)
+        return _analyze_chunk_rows(self, rows, selection).written_fields(self.resource, selection, selected)
+
+    def in_place_fields(self, rows: PackedPhaseRowBatch, selection: RequestStateSelection) -> tuple[LayoutFieldId, ...]:
+        """Reuse tails only when every selected span preserves its incoming prefix on abort."""
+        return _analyze_chunk_rows(self, rows, selection).in_place_fields
 
     def written_fields(
         self, data: TensorFrame, selection: RequestStateSelection, selected: tuple[int, ...]
@@ -582,11 +814,14 @@ class OverlayTransition:
             values, operand.hidden, operand.desired, operand.embedding, operand.base_weight, operand.prompt_end
         )
 
-    def result(self, operand: ProjectionOperands, values: Tensors) -> UpdateOutput:
+    def result(self, operand: ProjectionOperands, values: Tensors, *, private_page: bool = False) -> UpdateOutput:
         """Run one request eagerly."""
         if operand.phase not in self.phases:
             return UpdateOutput.unchanged(self.apply(operand.hidden, values))
-        return self.function(**self.inputs(operand, values))
+        inputs = self.inputs(operand, values)
+        if private_page and isinstance(self.chunk, ChunkUpdate):
+            return self.function(True, **inputs)
+        return self.function(**inputs)
 
     def check(
         self,
@@ -674,8 +909,8 @@ class ProgramOverlay:
         self.entry_fields: tuple[torch.Tensor, ...] = ()
         self.fields: tuple[torch.Tensor, ...] = ()
         self.saved: tuple[torch.Tensor, ...] = ()
-        self.gate = torch.zeros((1, 1), device=batch.roots[0][0].device)
-        self.prompt_end = torch.zeros((), device=batch.roots[0][0].device, dtype=torch.bool)
+        self.gate = torch.zeros((1, 1), device=self.batch.roots[0][0].device)
+        self.prompt_end = torch.zeros((), device=self.batch.roots[0][0].device, dtype=torch.bool)
         self.pending: list[ProjectionOperands] = []
         self.ordinary: list[ProjectionOperands] = []
         self.results: list[OverlayTargetResult] = []
@@ -732,7 +967,7 @@ class ProgramOverlay:
                 embedding=operand.embedding.detach().clone(),
             )
             if not self.in_program and self.math.visibility.in_forward:
-                result = self.math.result(captured, self.values(operand.target, True))
+                result = self.math.result(captured, self.values(operand.target, True), private_page=True)
                 self.results.append(OverlayTargetResult(operand.target, result))
                 output = result.output
             else:
@@ -752,7 +987,7 @@ class ProgramOverlay:
     def apply_updates(self) -> None:
         """Concatenate every encounter at a target before invoking the author's batch math."""
         for operand in join_encounters(self.pending, lambda operand: operand.target):
-            result = self.math.result(operand, self.values(operand.target, True))
+            result = self.math.result(operand, self.values(operand.target, True), private_page=True)
             self.results.append(OverlayTargetResult(operand.target, result))
         if self.pending:
             self.private = True

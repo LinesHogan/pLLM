@@ -4,7 +4,7 @@ import operator
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 import torch
 from torch._ops import OpOverload
@@ -13,7 +13,8 @@ from torch.fx import Graph, GraphModule, Node
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.node import Argument, Target
 
-from pllm.execution.torch_private import disable_current_modes, fx_graph_cse
+from pllm.execution.fx_utils import cut_graph, is_functional_op
+from pllm.execution.torch_private import disable_current_modes, fx_graph_cse, needs_serial_scan
 
 ChunkResult = TypeVar("ChunkResult")
 
@@ -278,6 +279,8 @@ class _Extract:
             if op == torch.ops.aten.div.Tensor:
                 match factor:
                     case float():
+                        if factor == 0.0:
+                            raise Unsupported
                         factor = 1 / factor
                     case _:
                         factor = self.call(torch.ops.aten.reciprocal.default, factor)
@@ -439,25 +442,73 @@ class _Extract:
         return ScanAnalysis(kind, GraphModule(self.source, self.graph), GraphModule(self.source, read), scale=scale)
 
 
-def functional_graph(step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs: Specs) -> GraphModule | None:
+def _capture_needs_serial(captures: tuple[torch.Tensor, ...]) -> bool:
+    # Inference mode hides forward-AD tangents even when a cached graph still captures a dual.
+    with torch.inference_mode(False):
+        return any(value.requires_grad or needs_serial_scan(value) for value in captures)
+
+
+_TEMP_VIEW_MUTATIONS: dict[OpOverload, OpOverload] = {
+    torch.ops.aten.squeeze_.default: torch.ops.aten.squeeze.default,
+    torch.ops.aten.squeeze_.dim: torch.ops.aten.squeeze.dim,
+}
+
+
+def _is_temp_view_mutation(node: Node, input_storages: set[torch.UntypedStorage]) -> bool:
+    """True for PyTorch's internal squeeze_ on a fresh, single-use temporary (e.g., 1D @ 2D matmul)."""
+    target = node.target
+    if not isinstance(target, OpOverload) or target not in _TEMP_VIEW_MUTATIONS or not node.args:
+        return False
+    receiver = node.args[0]
+    if not isinstance(receiver, Node) or receiver.op == "placeholder" or len(receiver.users) != 1:
+        return False
+    meta = receiver.meta.get("val")
+    return isinstance(meta, torch.Tensor) and meta.untyped_storage() not in input_storages
+
+
+def _trace_functional_graph(step: Callable[..., Any], specs: Specs) -> GraphModule | None:
     """Trace shape-only inputs and reject effects before removing unused computations."""
     with disable_current_modes(), torch.inference_mode(False), FakeTensorMode(allow_non_fake_inputs=True):
         samples = tuple(
             torch.empty_strided(shape, stride, dtype=dtype, device=device) for shape, stride, dtype, device in specs
         )
         source = make_fx(lambda *args: step(*args), tracing_mode="fake")(*samples)
-        if any(value.requires_grad for value in (*source.parameters(), *source.buffers())):
-            return None
+        input_storages = {
+            node.meta["val"].untyped_storage()
+            for node in source.graph.nodes
+            if node.op == "placeholder" and isinstance(node.meta.get("val"), torch.Tensor)
+        }
+        rewritten = False
         for node in source.graph.nodes:
-            if node.op == "call_function":
-                target = node.target
-                if target is not operator.getitem and (
-                    not isinstance(target, OpOverload)
-                    or target._schema.is_mutable  # pyright: ignore[reportPrivateUsage]
-                    or torch.Tag.nondeterministic_seeded in target.tags
-                ):  # pyright: ignore[reportPrivateUsage]
-                    return None
+            if node.op != "call_function":
+                continue
+            target = node.target
+            if _is_temp_view_mutation(node, input_storages):
+                assert isinstance(target, OpOverload)
+                node.target = _TEMP_VIEW_MUTATIONS[target]
+                rewritten = True
+                continue
+            if target is not operator.getitem and not is_functional_op(target):
+                return None
+        if rewritten:
+            source.recompile()
         return source
+
+
+_cached_functional_graph = lru_cache(maxsize=128)(_trace_functional_graph)
+
+
+def functional_graph(step: Callable[..., Any], specs: Specs) -> GraphModule | None:
+    """Reuse the structural trace while checking its live captures on every invocation."""
+    try:
+        hash(step)
+    except TypeError:
+        source = _trace_functional_graph(step, specs)
+    else:
+        source = _cached_functional_graph(step, specs)
+    if source is None or _capture_needs_serial((*source.parameters(), *source.buffers())):
+        return None
+    return source
 
 
 def analyze(step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs: Specs) -> ScanAnalysis | None:
@@ -488,14 +539,21 @@ _CHUNK_OPTIONS = {
 
 
 @lru_cache(maxsize=128)
+def _cached_chunk_step(
+    step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs: Specs, numerics: bool
+) -> tuple[Callable[..., tuple[torch.Tensor, torch.Tensor]], tuple[torch.Tensor, ...]]:
+    source = functional_graph(step, specs)
+    if source is None:
+        return step, ()
+    return compile_chunk(source) if numerics else source, (*source.parameters(), *source.buffers())
+
+
 def chunk_step(
     step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs: Specs, numerics: bool
 ) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
     """Compile the functional chunk only when the numerical policy permits transforms."""
-    source = functional_graph(step, specs)
-    if source is None:
-        return step
-    return compile_chunk(source) if numerics else source
+    run, captures = _cached_chunk_step(step, specs, numerics)
+    return step if _capture_needs_serial(captures) else run
 
 
 def readout_graph(step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs: Specs) -> GraphModule | None:
@@ -506,21 +564,27 @@ def readout_graph(step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs:
     output = next(node for node in source.graph.nodes if node.op == "output")
     match output.args[0]:
         case (Node(), Node() as readout):
-            output.args = (readout,)
+            return cut_graph(source, readout)
         case _:
             return None
-    source.graph.eliminate_dead_code()
-    source.recompile()
-    return source
 
 
 @lru_cache(maxsize=128)
+def _cached_chunk_readout(
+    step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs: Specs
+) -> tuple[Callable[..., torch.Tensor] | None, tuple[torch.Tensor, ...]]:
+    source = readout_graph(step, specs)
+    if source is None:
+        return None, ()
+    return prepare_readout(source) if specs[0][3].type == "cuda" else source, (*source.parameters(), *source.buffers())
+
+
 def chunk_readout(
     step: Callable[..., tuple[torch.Tensor, torch.Tensor]], specs: Specs
 ) -> Callable[..., torch.Tensor] | None:
     """Keep the exact readout arithmetic and shapes while dropping unused carry updates."""
-    source = readout_graph(step, specs)
-    return None if source is None else prepare_readout(source) if specs[0][3].type == "cuda" else source
+    run, captures = _cached_chunk_readout(step, specs)
+    return None if _capture_needs_serial(captures) else run
 
 
 @dataclass(frozen=True, slots=True)
@@ -615,7 +679,12 @@ def dense_readout(
         return None
     lhs_val: torch.Tensor = lhs.meta["val"]
     carry_val: torch.Tensor = carry.meta["val"]
-    if lhs_val.ndim != 2 or carry_val.ndim != 2 or carry_val.shape[1] != lhs_val.shape[1]:
+    if (
+        lhs_val.ndim != 2
+        or carry_val.ndim != 2
+        or carry_val.shape[1] != lhs_val.shape[1]
+        or torch.float64 in (lhs_val.dtype, carry_val.dtype)
+    ):
         return None
     cast_input = _transposed_carry(rhs, carry, lhs_val.dtype, visited)
     calls = {node for node in source.graph.nodes if node.op == "call_function"}

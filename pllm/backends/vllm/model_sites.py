@@ -15,9 +15,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import overload
 
 import torch
 from torch import Tensor
+from torch.utils._pytree import tree_leaves, tree_map
 from vllm.model_executor.layers.linear import LinearBase
 
 from pllm.backends.vllm.activation import VllmActivationPatch
@@ -33,8 +35,10 @@ from pllm.backends.vllm.hidden_taps import HiddenTaps, Tap
 from pllm.backends.vllm.site_body import SiteBody, compile_site_method
 from pllm.contracts.hidden_locator import HiddenSite
 from pllm.contracts.packed_rows import PackedPhaseRowBatch
+from pllm.contracts.tensor_layout import TensorLayoutSpec
 from pllm.execution.attention_methods import AttentionProgram
-from pllm.execution.cuda_stream import upload
+from pllm.execution.compile_facts import BackendCompileFacts
+from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.model_sites import (
     EarlierInput,
     PatchInput,
@@ -42,13 +46,15 @@ from pllm.execution.model_sites import (
     ResidualRewrite,
     ResultInput,
     StateInput,
+    TensorTree,
     position,
     state_inputs,
 )
 from pllm.execution.ptts.page_bundle import PageBundleArena
 from pllm.execution.ptts.request_state import RequestStateDirectory
-from pllm.execution.site_memory import SiteMemorySchedule
+from pllm.execution.residual_state_schedule import StepMemorySchedule
 from pllm.execution.state_execution import StateTaskContext
+from pllm.execution.tensor_declaration import TensorDeclaration
 
 Forward = Callable[..., Tensor | tuple[Tensor, ...]] | Callable[[Tensor], LinearOutput]
 
@@ -98,6 +104,19 @@ def _prefetch_events(sources: tuple[ResultInput, ...], arena: PageBundleArena) -
     return events
 
 
+@overload
+def _meta_norm(x: Tensor, residual: None = None) -> Tensor: ...
+@overload
+def _meta_norm(x: Tensor, residual: Tensor) -> tuple[Tensor, Tensor]: ...
+def _meta_norm(x: Tensor, residual: Tensor | None = None) -> Tensor | tuple[Tensor, Tensor]:
+    """Expose the native norm's ports while counting only added hook operations."""
+    return x if residual is None else (x, residual)
+
+
+def _identity(value: Tensor) -> Tensor:
+    return value
+
+
 class ModelSites:
     """One session's installed rewrites, the step's copies of the states they read and the earlier values of the
     forward they read. Every copy lives in a stable buffer, so custom-forward graph replays see the step's values."""
@@ -116,41 +135,102 @@ class ModelSites:
         attention_program: AttentionProgram | None = None,
     ) -> None:
         weight = decoder.model.model.norm.weight
-        owners = {place: rewrite for rewrite in rewrites for place in rewrite.places}
-        earlier = {source for rewrite in rewrites for source in rewrite.earlier}
-        self.streams, self.hidden = max((rewrite.streams for rewrite in rewrites), default=1), weight.shape[0]
         self.post_attn_norm = post_attention_norm_name(type(decoder.model).__name__)
-        self.taps = taps
+        self.taps, self._activation = taps, activation
+        layouts = {resource: pool.layout for resource, pool in arena.pools.items()}
+        self._init_buffers(rewrites, weight, rows, requests, layouts, arena, attention_program)
+        self._bind_hooks(
+            rewrites,
+            weight,
+            tuple(zip(sublayer_norms(decoder.model), decoder.norms, strict=True)),
+            lambda layer: decoder.value_rows(layer),
+            numerics=arena.plan.timeline.tensor_policy.allow_numerical_transforms and weight.is_cuda,
+            graphs=graphs,
+        )
+        if graphs:
+            _SITES[self._requests_of.data_ptr()] = self
+
+    @classmethod
+    def for_meta(cls, binding: TensorDeclaration, facts: BackendCompileFacts) -> ModelSites:
+        """Bind decode hooks to shape-only residual, value and state ports for explain."""
+        sites = cls.__new__(cls)
+        sites.taps, sites._activation = None, None
+        probe, rows = facts.probe, facts.max_admitted_lineages
+        weight = torch.empty(probe.hidden_size, device="meta", dtype=probe.tensor_dtype.torch)
+        rewrites = tuple(binding.sites.rewrites)
+        layouts = {item.resource: item.layout for item in binding.layouts.layouts}
+        sites._init_buffers(rewrites, weight, rows, rows, layouts, None, None)
+        sites._bind_hooks(
+            rewrites,
+            weight,
+            ((None, _meta_norm),) * (2 * facts.layer_count + 1),
+            lambda layer: (None, 0, probe.kv_heads * probe.head_dim, probe.head_dim),
+        )
+        return sites
+
+    def _init_buffers(
+        self,
+        rewrites: tuple[ResidualRewrite, ...],
+        weight: Tensor,
+        rows: int,
+        requests: int,
+        layouts: dict[str, TensorLayoutSpec],
+        arena: PageBundleArena | None,
+        attention_program: AttentionProgram | None,
+    ) -> None:
+        self.streams, self.hidden = max((rewrite.streams for rewrite in rewrites), default=1), weight.shape[0]
         self.active: Tensor | None = None
         # The packed rows of the layer call a custom forward is running (on the device and the host); None while
         # vLLM runs the whole step.
         self.rows: Tensor | None = None
-        self._activation = activation
-        self.count = 0  # rows of the current hook call (vLLM may pad the step's rows)
+        self.count = 1  # bind each hook at one row before vLLM supplies its packed step
         self._requests_of = torch.zeros(rows, dtype=torch.long, device=weight.device)
         self.wave_inverse = torch.full((rows,), -1, dtype=torch.long, device=weight.device)
         self.state_inputs = state_inputs(rewrites, attention_program)
-        self._memories = {
-            rewrite.name: SiteMemorySchedule(rewrite, arena, requests, rows)
-            for rewrite in rewrites
-            if rewrite.memory is not None
-        }
+        self._request_staging = (
+            PinnedStaging(capacity=rows, slots=3 if weight.is_cuda else 0, wait_if_busy=True)
+            if any(source.request for source in self.state_inputs)
+            else None
+        )
+        self._memories: dict[tuple[str, Place], StepMemorySchedule] = {}
+        for rewrite in rewrites:
+            memory = rewrite.memory
+            if memory is not None:
+                self._memories[rewrite.name, rewrite.places[0]] = (
+                    StepMemorySchedule(rewrite, arena, requests, rows)
+                    if arena is not None
+                    else StepMemorySchedule.for_meta(rewrite, layouts[memory.carry.resource], rows)
+                )
         self._result_sources = tuple(dict.fromkeys(source for rewrite in rewrites for source in rewrite.results))
-        self.result_values = {
-            source: torch.zeros((rows, *source.shape), device=weight.device, dtype=source.dtype)
-            for source in self._result_sources
-        }
-        self._prefetch = _prefetch_events(self._result_sources, arena)
+        self.result_values = {source: source.allocate(rows, weight.device) for source in self._result_sources}
+        self._prefetch = _prefetch_events(self._result_sources, arena) if arena is not None else {}
         self.state_values: dict[StateInput, Tensor] = {}
         for source in self.state_inputs:
-            field = source.view.read(arena.field_pool(source.resource, source.view.field), pooled=True)[0]
             leading = (requests,) if source.request else ()
-            self.state_values[source] = field.new_zeros((*leading, *field.shape))
+            self.state_values[source] = torch.zeros(
+                (*leading, *source.view.shape),
+                device=arena.pools[source.resource].device if arena is not None else weight.device,
+                dtype=layouts[source.resource].fields[source.view.field].dtype.torch,
+            )
         self.hooks: list[SublayerBoundary | ValueProjection] = []
         self._installed: list[tuple[torch.nn.Module, Forward]] = []
         self._ends: dict[int, SublayerBoundary] = {}
+
+    def _bind_hooks(
+        self,
+        rewrites: tuple[ResidualRewrite, ...],
+        weight: Tensor,
+        norms: tuple[tuple[torch.nn.Module | None, NormForward], ...],
+        value_rows: Callable[[int], tuple[LinearBase | None, int, int, int]],
+        *,
+        numerics: bool = False,
+        graphs: bool = False,
+    ) -> None:
+        owners = {place: rewrite for rewrite in rewrites for place in rewrite.places}
+        earlier = {source for rewrite in rewrites for source in rewrite.earlier}
+        rows = len(self._requests_of)
         values = {
-            layer: decoder.value_rows(layer)
+            layer: value_rows(layer)
             for layer in sorted(
                 {place[1] for place in owners if place[0] == "value"}
                 | {source.layer for source in earlier if source.kind == "value"}
@@ -166,46 +246,46 @@ class ModelSites:
             )
             for source in earlier
         }
-        self.count = 1
-        numerics = arena.plan.timeline.tensor_policy.allow_numerical_transforms and weight.is_cuda
         methods = {
-            (rewrite.name, read): compile_site_method(rewrite, read=read)
+            (rewrite.places[0], rewrite.name, read): compile_site_method(rewrite, read=read)
             for rewrite in rewrites
             if numerics and rewrite.memory is None
             for read in ((False, True) if rewrite.read is not None else (False,))
         }
-        self._install_boundaries(decoder, owners, earlier, methods, graphs=graphs)
-        for layer, value_rows in values.items():
-            self._install_value(layer, value_rows, owners, earlier, methods, weight, graphs=graphs)
+        self._install_boundaries(norms, weight, owners, earlier, methods, graphs=graphs)
+        for layer, projection in values.items():
+            self._install_value(layer, projection, owners, earlier, methods, weight, graphs=graphs)
         if numerics:
             sample = weight.new_zeros((1, self.hidden))
             for rewrite in rewrites:
-                if rewrite.memory is not None:
+                if rewrite.memory is not None and rewrite.memory.buffered:
                     self.remember(rewrite, sample, sample)
-        if graphs:
-            _SITES[self._requests_of.data_ptr()] = self
 
     def _install_boundaries(
         self,
-        decoder: Decoder,
+        norms: tuple[tuple[torch.nn.Module | None, NormForward], ...],
+        weight: Tensor,
         owners: dict[Place, ResidualRewrite],
         earlier: set[EarlierInput],
-        methods: dict[tuple[str, bool], Callable[..., None]],
+        methods: dict[tuple[Place, str, bool], Callable[..., None]],
         *,
         graphs: bool,
     ) -> None:
         """Hook each norm between sublayers that completes, reads, keeps or taps something."""
-        count, weight = len(decoder.model.model.layers), decoder.model.model.norm.weight
-        for index, (norm, kernel) in enumerate(zip(sublayer_norms(decoder.model), decoder.norms, strict=True)):
+        count = len(norms) // 2
+        for index, (norm, kernel) in enumerate(norms):
             layer, attention = divmod(index, 2)
             before: Place | None = ("attention", layer) if attention else ("mlp", layer - 1) if layer else None
             after: Place | None = None if layer == count else ("mlp", layer) if attention else ("attention", layer)
             reader = owners.get(after) if after is not None else None
-            path = (
-                "model.norm"
-                if layer == count
-                else f"model.layers.{layer}.{self.post_attn_norm if attention else 'input_layernorm'}"
-            )
+            taps: tuple[Tap | None, Tap | None] = (None, None)
+            if self.taps is not None:
+                path = (
+                    "model.norm"
+                    if layer == count
+                    else f"model.layers.{layer}.{self.post_attn_norm if attention else 'input_layernorm'}"
+                )
+                taps = self.taps.taps.get((path, 0)), self.taps.taps.get((path, 1))
             boundary = SublayerBoundary(
                 self,
                 kernel,
@@ -219,7 +299,7 @@ class ModelSites:
                     for source in earlier
                     if source.kind != "value" and before is not None and source.position == position(before)
                 ),
-                (None, None) if self.taps is None else (self.taps.taps.get((path, 0)), self.taps.taps.get((path, 1))),
+                taps,
             )
             boundary.bind(weight, methods)
             if before is not None and before[0] == "mlp":
@@ -233,16 +313,17 @@ class ModelSites:
                 or self.streams > 1
             ):
                 boundary.index = len(self.hooks)
-                self._install(norm, boundary.graph_forward if graphs else boundary)
+                if norm is not None:
+                    self._install(norm, boundary.graph_forward if graphs else boundary)
                 self.hooks.append(boundary)
 
     def _install_value(
         self,
         layer: int,
-        value_rows: tuple[LinearBase, int, int, int],
+        value_rows: tuple[LinearBase | None, int, int, int],
         owners: dict[Place, ResidualRewrite],
         earlier: set[EarlierInput],
-        methods: dict[tuple[str, bool], Callable[..., None]],
+        methods: dict[tuple[Place, str, bool], Callable[..., None]],
         weight: Tensor,
         *,
         graphs: bool,
@@ -252,7 +333,7 @@ class ModelSites:
         keeps = EarlierInput("value", layer)
         hook = ValueProjection(
             self,
-            module.forward,
+            module.forward if module is not None else _identity,
             layer,
             owners.get(("value", layer)),
             keeps if keeps in earlier else None,
@@ -264,7 +345,8 @@ class ModelSites:
         if hook.owner is None and hook.keeps is None:
             return
         hook.index = len(self.hooks)
-        self._install(module, hook.graph_forward if graphs else hook)
+        if module is not None:
+            self._install(module, hook.graph_forward if graphs else hook)
         self.hooks.append(hook)
 
     @property
@@ -274,15 +356,45 @@ class ModelSites:
 
     def run_hook(self, hook: int, inputs: list[Tensor], outputs: list[Tensor]) -> None:
         """Keep orchestration opaque to Dynamo; declare only scratch and private pools writable."""
-        reads = [self._requests_of, self.wave_inverse, *self.state_values.values(), *self.result_values.values()]
-        writes = [*self.earlier_values.values()]
+        reads = [
+            self._requests_of,
+            self.wave_inverse,
+            *self.state_values.values(),
+            *(
+                t
+                for s in self._result_sources
+                if s.producer is None
+                for t in tree_leaves(self.result_values[s])
+                if isinstance(t, Tensor)
+            ),
+        ]
+        writes = [
+            *self.earlier_values.values(),
+            *(
+                t
+                for s in self._result_sources
+                if s.producer is not None
+                for t in tree_leaves(self.result_values[s])
+                if isinstance(t, Tensor)
+            ),
+        ]
         if self._activation is not None:
             reads.extend(self._activation.read_buffers)
             writes.extend(self._activation.write_buffers)
         for memory in self._memories.values():
             reads.extend((memory.table, memory.rows))
-            writes.extend(memory.pools)
-        model_site(inputs, outputs, reads, writes, hook)
+            reads.extend(memory.sparse_reads)
+            writes.extend(memory.sparse_writes)
+            changed = memory.memory.written_fields
+            sparse_dims = dict(memory.memory.sparse_dims)
+            for name, pool in zip(
+                (n for n, _ in memory.memory.fields if n not in sparse_dims),
+                memory.pools,
+                strict=True,
+            ):
+                (writes if name in changed else reads).append(pool)
+        written_ids = {id(t) for t in writes}
+        model_site(inputs, outputs, [t for t in reads if id(t) not in written_ids], writes, hook)
 
     def _install(self, module: torch.nn.Module, hook: Forward) -> None:
         self._installed.append((module, module.forward))
@@ -297,19 +409,24 @@ class ModelSites:
         if not self.needs_step:
             return
         for source in self._result_sources:
+            if source.producer is not None:
+                continue
             value = context.results[source.task, "value"]
+            target = self.result_values[source]
+            assert isinstance(target, Tensor)
             if source in self._prefetch:
                 assert context.prefetch_stream is not None
                 with torch.cuda.stream(context.prefetch_stream):
-                    self.result_values[source][: len(value)].copy_(value)
+                    target[: len(value)].copy_(value)
                     self._prefetch[source].record(context.prefetch_stream)
             else:
-                self.result_values[source][: len(value)].copy_(value)
+                target[: len(value)].copy_(value)
         requests = tuple(dict.fromkeys(row.identity for row in rows.rows))
         # Each packed row's index into `requests`, the order request state is staged in below.
-        index = {identity: position for position, identity in enumerate(requests)}
-        positions = tuple(index[row.identity] for row in rows.rows)
-        self._requests_of[: len(positions)].copy_(upload(positions, self._requests_of.device))
+        if self._request_staging is not None:
+            positions = {identity: index for index, identity in enumerate(requests)}
+            with self._request_staging.fill(self._requests_of) as host:
+                host[: rows.total_rows] = tuple(positions[row.identity] for row in rows.rows)
         for source in self.state_inputs:
             versions = (
                 context.read_versions(requests, source.resource, directory)
@@ -319,13 +436,25 @@ class ModelSites:
             for index, (pin, ref) in enumerate(versions):
                 field = source.view.read(context.arena.borrow_field(pin, ref, source.view.field))
                 (self.state_values[source][index] if source.request else self.state_values[source]).copy_(field)
+        try:
+            for memory in self._memories.values():
+                memory.prepare(rows, context)
+        except Exception:
+            self.finish_step(abort=True)
+            raise
+
+    def finish_step(self, *, abort: bool = False) -> None:
+        """Reconcile sparse entry leases before the driver publishes or discards its pages."""
         for memory in self._memories.values():
-            memory.prepare(rows, context)
+            memory.finish_step(abort=abort)
 
     def remember(self, rewrite: ResidualRewrite, stream: Tensor, branch: Tensor) -> Tensor:
         """Advance private PTTS memory through device-counted request buckets."""
-        memory = self._memories[rewrite.name]
-        invariants = tuple(self.state(source) for source in memory.memory.invariants(rewrite))
+        memory = self._memories[rewrite.name, rewrite.places[0]]
+        invariants: tuple[TensorTree, ...] = (
+            *(self.state(source) for source in memory.memory.invariants(rewrite)),
+            *(self.result(source) for source in rewrite.results),
+        )
         return memory(stream, branch, invariants)
 
     def current_rows(self, values: Tensor) -> Tensor:
@@ -336,19 +465,23 @@ class ModelSites:
         staged = self.state_values[source]
         return staged.index_select(0, self.current_rows(self._requests_of)) if source.request else staged
 
-    def result(self, source: ResultInput) -> Tensor:
+    def result(self, source: ResultInput) -> TensorTree:
         if source in self._prefetch:
             torch.cuda.current_stream().wait_event(self._prefetch[source])
-        return self.current_rows(self.result_values[source])
+        return tree_map(self.current_rows, self.result_values[source])
 
     def earlier(self, source: EarlierInput) -> Tensor:
         return self.current_rows(self.earlier_values[source])
 
     def patch(self, source: PatchInput, layer: int) -> Callable[[Tensor], Tensor]:
+        if self._activation is None and self._requests_of.is_meta:
+            return _identity  # Activation math is counted by its tensor task.
         assert self._activation is not None
         return self._activation.patch(source.resource, layer, self.rows)
 
     def patch_into(self, source: PatchInput, layer: int, target: Tensor) -> None:
+        if self._activation is None and self._requests_of.is_meta:
+            return
         assert self._activation is not None
         self._activation.patch_into(source.resource, layer, self.rows, target)
 
@@ -366,6 +499,15 @@ class ModelSites:
     def keep(self, source: EarlierInput, values: Tensor) -> None:
         """Copy the current rows' value at an earlier place for methods later in this forward."""
         self.store_rows(self.earlier_values[source], values)
+
+    def produce(self, place: Place | None) -> None:
+        """Evaluate auxiliary results after the source residual has been retained."""
+        if place is None or place[0] != "mlp":
+            return
+        for source in self._result_sources:
+            producer = source.producer
+            if producer is not None and producer.source_layer == place[1]:
+                tree_map(self.store_rows, self.result_values[source], producer.call(self))
 
     def frozen(self, start: int, stop: int, hidden: Tensor) -> None:
         """Seed skipped layers' readouts with the frozen stream before computed rows overwrite them."""
@@ -391,7 +533,8 @@ class ModelSites:
         for module, forward in reversed(self._installed):
             module.forward = forward
         self._installed.clear()
-        _SITES.pop(self._requests_of.data_ptr(), None)
+        if not self._requests_of.is_meta:
+            _SITES.pop(self._requests_of.data_ptr(), None)
 
 
 @dataclass
@@ -414,7 +557,7 @@ class SublayerBoundary:
     read: SiteBody | None = None
     collapse: SiteBody | None = None
 
-    def bind(self, weight: Tensor, methods: dict[tuple[str, bool], Callable[..., None]]) -> None:
+    def bind(self, weight: Tensor, methods: dict[tuple[Place, str, bool], Callable[..., None]]) -> None:
         """Bind the same authored bodies for execution and shape-only cost tracing."""
         if self.owner is not None and self.owner.memory is None:
             assert self.before is not None
@@ -423,7 +566,11 @@ class SublayerBoundary:
             )
             branch = weight.new_empty((1, self.sites.hidden))
             self.write = SiteBody(
-                self.owner, self.before, self.sites, (sample, branch), compiled=methods.get((self.owner.name, False))
+                self.owner,
+                self.before,
+                self.sites,
+                (sample, branch),
+                compiled=methods.get((self.owner.places[0], self.owner.name, False)),
             )
             if self.write.identity:
                 self.owner = None
@@ -437,7 +584,7 @@ class SublayerBoundary:
                 self.after,
                 self.sites,
                 (sample,),
-                compiled=methods.get((self.reader.name, True)),
+                compiled=methods.get((self.reader.places[0], self.reader.name, True)),
                 read=True,
             )
         if self.final is not None:
@@ -446,7 +593,7 @@ class SublayerBoundary:
                 self.final.places[0],
                 self.sites,
                 (sample,),
-                compiled=methods.get((self.final.name, False)),
+                compiled=methods.get((self.final.places[0], self.final.name, False)),
             )
 
     def graph_forward(self, branch: Tensor, stream: Tensor | None = None) -> Tensor | tuple[Tensor, Tensor]:
@@ -503,6 +650,8 @@ class SublayerBoundary:
                 self._normalize(normed, torch.zeros_like(normed))
         for source in self.keeps:
             self.sites.keep(source, residual)
+        if self.before is not None:
+            self.sites.produce(self.before)
 
     def _normalize(self, branch: Tensor, stream: Tensor) -> None:
         normed, residual = self.norm(branch, stream)
@@ -579,6 +728,7 @@ class SublayerBoundary:
         """Publish a completed stream even when a slice ends before the next norm runs."""
         for source in self.keeps:
             self.sites.keep(source, stream)
+        self.sites.produce(self.before)
         residual = self.taps[1]
         if residual is not None:
             residual.copy(stream)
@@ -606,7 +756,7 @@ class ValueProjection:
     index: int = 0
     write: SiteBody | None = None
 
-    def bind(self, weight: Tensor, methods: dict[tuple[str, bool], Callable[..., None]]) -> None:
+    def bind(self, weight: Tensor, methods: dict[tuple[Place, str, bool], Callable[..., None]]) -> None:
         """Bind a value rewrite, omitting shape-independent identity methods."""
         if self.owner is not None:
             sample = weight.new_empty((1, self.width // self.head_dim, self.head_dim))
@@ -615,7 +765,7 @@ class ValueProjection:
                 ("value", self.layer),
                 self.sites,
                 (sample,),
-                compiled=methods.get((self.owner.name, False)),
+                compiled=methods.get((self.owner.places[0], self.owner.name, False)),
             )
             if self.write.identity:
                 self.owner = None

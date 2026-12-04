@@ -22,8 +22,8 @@ class GatedDeltaConfig:
     visibility: Literal["forward_pinned", "exact"] = "exact"
 
     def __post_init__(self) -> None:
-        if self.head_width < 1 or not 0 < self.alpha <= 1 or not 0 < self.beta < 2:
-            raise ValueError("Gated delta needs a positive head_width, 0 < alpha <= 1 and 0 < beta < 2")
+        if self.head_width < 1 or self.chunk_size < 1 or not 0 < self.alpha <= 1 or not 0 < self.beta < 2:
+            raise ValueError("Gated delta needs positive head_width and chunk_size, 0 < alpha <= 1 and 0 < beta < 2")
 
 
 @dataclass(frozen=True)
@@ -32,20 +32,18 @@ class GatedDeltaWorkload(pllm.Workload):
 
     config: GatedDeltaConfig
 
+    def _weight_shape(self, in_features: int, out_features: int) -> tuple[int, int, int]:
+        width = self.config.head_width
+        if in_features != out_features or in_features % width:
+            raise ValueError(
+                f"Gated delta needs a square projection divisible by head_width={width}, got {in_features}x{out_features}"
+            )
+        return in_features // width, width, width
+
     @property
     def fast_weights(self) -> pllm.RequestState:
         """Declare fp32 head weights for each request."""
-        return pllm.RequestState(
-            {
-                "weights": pllm.Field(
-                    lambda in_features, out_features: (
-                        in_features // self.config.head_width,
-                        self.config.head_width,
-                        self.config.head_width,
-                    ),
-                ),
-            },
-        )
+        return pllm.RequestState({"weights": pllm.Field(self._weight_shape)})
 
     def targets(self) -> tuple[pllm.model.Projection, ...]:
         return self.config.targets
@@ -74,7 +72,7 @@ class GatedDeltaWorkload(pllm.Workload):
         hidden: torch.Tensor = pllm.operand("input"),
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """One gated MSE update; read each chunk using its incoming state."""
-        inputs = hidden.to(state.dtype).reshape(-1, *state.shape[:2])
+        inputs = hidden.to(state.dtype).reshape(hidden.shape[0], *state.shape[:2])
         keys = F.normalize(inputs, dim=-1)
         values, keys = inputs.transpose(0, 1), keys.transpose(0, 1)
         decayed = state * self.config.alpha
@@ -82,4 +80,4 @@ class GatedDeltaWorkload(pllm.Workload):
         # Averaging over the chunk's rows keeps alpha*(I - beta*mean(k kᵀ)) contractive for 0 < beta < 2.
         updated = decayed - self.config.beta / self.config.chunk_size * torch.bmm(error.transpose(1, 2), keys)
         output = torch.bmm(values, state.transpose(1, 2)).transpose(0, 1)
-        return updated, output.reshape(-1, hidden.shape[1])
+        return updated, output.reshape(hidden.shape[0], hidden.shape[1])

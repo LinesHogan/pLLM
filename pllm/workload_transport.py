@@ -9,11 +9,9 @@ defines `__reduce__` to rebuild itself there.
 """
 
 import dataclasses
-import io
 import pickle
 import sys
 import types
-from base64 import b64decode, b64encode
 from collections.abc import Iterable, Mapping
 from typing import Any, cast
 
@@ -21,6 +19,7 @@ import cloudpickle
 import torch
 import triton
 
+from pllm.contracts.codec import decode_pickle_b64, encode_pickle_b64
 from pllm.execution.torch_private import (
     CustomOpDef,
     custom_op,
@@ -46,9 +45,7 @@ class _Pickler(cloudpickle.Pickler):
 def encode_workload(workload: Workload) -> str:
     """Serialize the workload for another process."""
     try:
-        buffer = io.BytesIO()
-        _Pickler(buffer).dump(workload)
-        return b64encode(buffer.getvalue()).decode("ascii")
+        return encode_pickle_b64(workload, _Pickler)
     except (pickle.PicklingError, AttributeError, TypeError) as exc:
         raise ValueError(
             f"other processes receive the workload by pickling ({exc}); hold plain values, tensors and functions "
@@ -113,7 +110,7 @@ def _unname_detached_globals(root: Workload) -> None:
 
 def decode_workload(payload: str) -> Workload:
     """Rebuild the sender's workload."""
-    workload = pickle.loads(b64decode(payload))
+    workload = decode_pickle_b64(payload)
     assert isinstance(workload, Workload)
     _unname_detached_globals(workload)
     return workload

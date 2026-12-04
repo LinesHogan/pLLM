@@ -30,7 +30,6 @@ from pllm.contracts.parameter_overlay import (
 from pllm.contracts.request_identity import RequestKeyField
 from pllm.contracts.semantic_graph import (
     HiddenInputSource,
-    MathContract,
     PackedRowsInputSource,
     SemanticEffect,
     SemanticInput,
@@ -49,6 +48,7 @@ from pllm.execution.custom_forward import CUSTOM_FORWARD_IMPLEMENTATION
 from pllm.execution.declaration import Call, State, When, native
 from pllm.execution.model_sites import PatchInput, ResidualRewrite, StateInput, activation_write
 from pllm.execution.overlay_task import ChunkUpdate, GradientUpdate, OverlayTransition, overlay_apply
+from pllm.execution.parameter_projection import ProjectionOp
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.tensor_frame import (
     TensorFrame,
@@ -56,7 +56,7 @@ from pllm.execution.tensor_frame import (
     UpdateOutput,
 )
 from pllm.execution.tensor_program import TaskOutput, TensorBatch
-from pllm.execution.tensor_task import FieldWriter, TensorTask
+from pllm.execution.tensor_task import FieldWriter
 from pllm.execution.token_program import ApplyUpdates, Cell, Over, Segment, TokenProgram, Tokens, TokenTensor
 
 if TYPE_CHECKING:
@@ -99,6 +99,8 @@ def declare_parameter_overlay(
     )
     targets = effect.targets
     b.overlay_targets = targets
+    # Pending rows remain reader-visible: exact snapshots include their full contents.
+    # Excluding them from reader pins would break retained-version snapshots.
     state = b.state(
         effect.state,
         layout,
@@ -114,7 +116,7 @@ def declare_parameter_overlay(
 
         b.initializers[str(state.declaration.resource)] = init
 
-    apply = partial(overlay_apply, effect)
+    apply = partial(overlay_apply, ProjectionOp.resolve(effect.operator, effect.custom_operator), effect.applied_fields)
 
     def select(data: TensorFrame, selection: RequestStateSelection) -> tuple[int, ...]:
         active = (
@@ -166,6 +168,9 @@ def declare_parameter_overlay(
         effect=StateEffectKind.TRANSITION_MAYBE,
         when=When.IN_FORWARD,
         function=math,
+        trace_body=math.trace,
+        version="private" if visibility == "exact" else "input",
+        select_fields=math.written_fields if visibility == "exact" else None,
         select=select,
         implementations=(
             native(identity + ":cpu", "compute/cpu@1", "transition/full_root@1"),
@@ -173,11 +178,6 @@ def declare_parameter_overlay(
         ),
     )
     _bind_visibility(b, transition, source)
-    b.operations[transition.symbol] = replace(b.operations[transition.symbol], trace_body=math.trace)
-    if visibility == "exact":
-        b.operations[transition.symbol] = replace(
-            b.operations[transition.symbol], version="private", select_fields=math.written_fields
-        )
     b.publish(
         transition,
         state,
@@ -192,14 +192,14 @@ def declare_parameter_overlay(
         ),
     )
     views = effect.field_bindings(
-        lambda name: state.view(name, b.dimensions),
+        state.view,
         reads_weight="weight" in arguments.values(),
         reads_embedding="embedding" in arguments.values(),
     )
     b.overlay(views, transition, phases=phases)
 
 
-def declare_site_memory(b: TensorDeclaration, name: str, state: State) -> None:
+def declare_site_memory(b: TensorDeclaration, name: str, state: State) -> TaskSymbol:
     """A stateful custom residual's transition: before the forward it copies each request's memory into a private
     write, which the method's hook advances chunk by chunk; the publication makes it visible after the forward."""
     transition = b.compute(
@@ -213,6 +213,7 @@ def declare_site_memory(b: TensorDeclaration, name: str, state: State) -> None:
         implementations=(native(f"site.memory:{name}@1", "transition/full_root@1"),),
     )
     b.publish(transition, state)
+    return transition.symbol
 
 
 def _open_memory(data: TensorFrame, batch: TensorBatch) -> TaskOutput:
@@ -238,14 +239,8 @@ def write_result(b: TensorDeclaration, source: Call, state: State, fields: tuple
         implementations=(native(f"tensor.write:{source.symbol}@1", "transition/full_root@1"),),
     )
 
-    _write_task(b, update, writer)
+    b.writers[update.symbol] = writer
     return update
-
-
-def _write_task(b: TensorDeclaration, update: Call, writer: FieldWriter) -> None:
-    b.tensor_tasks[update.symbol] = TensorTask(
-        update.symbol, lambda: (), {}, {}, MathContract(), (), {}, writer.phase, writer.resource, writer
-    )
 
 
 def import_update(b: TensorDeclaration, state: State, identity: str) -> Call:
@@ -260,7 +255,7 @@ def import_update(b: TensorDeclaration, state: State, identity: str) -> Call:
         when=When.BEFORE_FORWARD,
         implementations=(native(identity, "transition/full_root@1"),),
     )
-    _write_task(b, update, writer)
+    b.writers[update.symbol] = writer
     return update
 
 
@@ -347,7 +342,7 @@ def _check_activation_fields(
         allowed = (b.dimensions.dtype,)
     if not valid:
         raise ValueError(f"activation fields {names} must be shaped {rule} for {operator}; got {shapes}")
-    (layout,) = (entry.layout for entry in b.layouts.layouts if entry.resource == state.declaration.resource)
+    layout = b.logical_states[state.declaration.resource]
     for name, view in zip(names, views, strict=True):
         if layout.fields[view.field].dtype not in allowed:
             raise ValueError(
@@ -458,6 +453,13 @@ def _check_adaptive(b: TensorDeclaration, programs: tuple[tuple[Tokens, TokenPro
                     )
                 if any(source.kind == "value" and step.start <= source.layer < step.stop for source in rewrite.earlier):
                     raise ValueError(f"{rewrite.name} reads a layer tokens skip; read layers below {step.start}")
+                if any(
+                    result.producer is not None and step.start <= result.producer.source_layer < step.stop
+                    for result in rewrite.results
+                ):
+                    raise ValueError(
+                        f"{rewrite.name} consumes an @on_layer producer on layers tokens skip; move it below {step.start}"
+                    )
         committed = {
             layer
             for step in program.steps
@@ -547,7 +549,7 @@ def _trace_programs(
     """Trace each @pllm.custom_forward method into a token program over the model's layers."""
     probe = b.probe
     assert probe is not None and probe.causal_domain is not None
-    layouts = {entry.resource: entry.layout for entry in b.layouts.layouts}
+    layouts = b.logical_states
     tensor = TokenTensor(
         (1, probe.hidden_size),
         probe.tensor_dtype.torch,

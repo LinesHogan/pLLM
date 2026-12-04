@@ -10,13 +10,12 @@ import torch
 from torch.nn import functional as F
 
 from pllm.config import ExecutionOptions
-from pllm.contracts.host_batch import validate_host_batch
+from pllm.contracts.host_batch import HostBatchValidator
 from pllm.contracts.parameter_overlay import Projection, ProjectionShape
 from pllm.contracts.semantic_graph import TaskResourceFact, TaskSymbol
 from pllm.contracts.tensor_layout import TensorDType
 from pllm.execution.causal_batch import LMHead
 from pllm.execution.compile_facts import BackendCompileFacts
-from pllm.execution.shared_tensor import SharedTensor
 from pllm.execution.step_input import StepInput
 from pllm.execution.workload_lowering import reserve_resources
 from pllm.host import CausalTrainBatch
@@ -161,15 +160,13 @@ def test_tlm_matches_objective_online_offline_graph_and_qv_publication() -> None
         (initial,) = execution.admit(())
         tokens = torch.zeros((2, 3), dtype=torch.int64)
         with pytest.raises(ValueError):  # Larger than the planned input shape.
-            validate_host_batch(
-                CausalTrainBatch(tokens, tokens),
+            HostBatchValidator(
                 execution.arena.plan.semantic_graph,
                 execution.arena.plan.tensor_layout_request,
                 execution.arena.plan.timeline,
-                SharedTensor.describe,
                 hidden_size=0,
                 vocab_size=0,
-            )
+            ).validate(CausalTrainBatch(tokens, tokens))
         anchors = {
             execution.arena.plan.semantic_graph.tasks[task.task_id].symbol: task.anchor_id
             for task in execution.arena.plan.schedule.tasks

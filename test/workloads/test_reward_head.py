@@ -37,6 +37,7 @@ def test_reward_head_matches_reward_update_retry_and_control_quorum(
 ) -> None:
     assert boxed_label(r"old \boxed{0}, final \boxed{ \frac{ A }{ b } }") == r"\frac{a}{b}"
     assert boxed_label(r"\boxed{unfinished") == ""
+    assert boxed_label(r"\boxed{old}, then \fbox{ \boxed{2} } and finally \fbox{3}") == "3"
     assert boxed_label(r"\fbox{ TWO Words }") == "twowords"
     completions = CompletionBatch(
         tuple(

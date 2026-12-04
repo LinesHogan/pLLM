@@ -5,7 +5,7 @@ lowers them."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
 from inspect import Parameter as SignatureParameter, signature
@@ -17,8 +17,6 @@ from pllm.contracts.hidden_locator import HiddenPhase, HiddenSite, LayerRouteSel
 from pllm.contracts.semantic_graph import HiddenInputSource, StateScope, TaskResultInputSource, TaskSymbol
 from pllm.contracts.tensor_layout import LayoutFieldId
 from pllm.execution.attention_methods import AttentionFact, Fact
-from pllm.execution.binding_base import Field
-from pllm.execution.causal_batch import CausalModel, CausalPort, TrainingBatch
 from pllm.execution.compile_facts import BackendRequirements
 from pllm.execution.declaration import State, When
 from pllm.execution.model_sites import DepthInput, EarlierInput, ResultInput, SiteInput, StateInput
@@ -28,7 +26,6 @@ from pllm.execution.row_task_binding import parameter_rows, sampled_token_port, 
 from pllm.execution.state_init import FromModule
 from pllm.execution.tensor_frame import (
     TensorPort,
-    Tensors,
     UpdateOutput,
     feedback_port,
     hidden_port,
@@ -41,7 +38,6 @@ from pllm.execution.tensor_frame import (
 
 if TYPE_CHECKING:
     from pllm.execution.workload_lowering import WorkloadContext
-    from pllm.usage import InstanceState
 
 
 class InputMarker:
@@ -59,15 +55,6 @@ class InputMarker:
 
     def port(self, context: WorkloadContext) -> TensorPort:
         raise TypeError(f"unsupported tensor source: {type(self).__name__}")
-
-    def training_port(self, context: WorkloadContext, schema: str) -> CausalPort:
-        raise ValueError("causal training inputs must name Batch, Parameter or causal_model ports")
-
-    def in_forward_binding(self, state: str, fields: Mapping[str, Field]) -> str:
-        raise TypeError("@pllm.train_in_forward inputs are pllm.operand(...) or pllm.parameter fields of its own state")
-
-    def batch(self, state: str, definition: InstanceState) -> tuple[str, str]:
-        raise ValueError("batch training inputs must name its batch tensors or own parameters")
 
     def site_input(self, context: WorkloadContext) -> SiteInput:
         raise TypeError(
@@ -208,22 +195,6 @@ class Batch(InputMarker):
     def requirements(self) -> BackendRequirements:
         return BackendRequirements(trains_on_batch=True)
 
-    def training_port(self, context: WorkloadContext, schema: str) -> CausalPort:
-        return CausalPort(
-            context.binding.input("training", self.field, schema),
-            self.training_value,
-        )
-
-    def training_value(self, batch: TrainingBatch, parameters: Tensors) -> torch.Tensor | None:
-        """Hand training math floating inputs in at least FP32, retaining integer IDs and absent masks."""
-        value = batch.tensor(self.field)
-        if value is None or not value.is_floating_point():
-            return value
-        return value.to(torch.promote_types(value.dtype, torch.float32))
-
-    def batch(self, state: str, definition: InstanceState) -> tuple[str, str]:
-        return "batch", self.field
-
 
 @dataclass(frozen=True)
 class Parameter(InputMarker):
@@ -234,26 +205,9 @@ class Parameter(InputMarker):
     def bind(self, context: WorkloadContext) -> Parameter:
         return replace(self, state=context.qualify(self.state))
 
-    def training_port(self, context: WorkloadContext, schema: str) -> CausalPort:
-        context.parameter(self.state, self.field)
-        view = context.binding.field_views[self.state, self.field]
-        return CausalPort(
-            context.states[self.state].read(), lambda batch, parameters: view.read(parameters["parameters"])
-        )
-
     def port(self, context: WorkloadContext) -> TensorPort:
         parameter = context.parameter(self.state, self.field)
         return parameter_rows(parameter) if self.per_row else parameter
-
-    def in_forward_binding(self, state: str, fields: Mapping[str, Field]) -> str:
-        if self.state == state and self.field in fields:
-            return self.field
-        return super().in_forward_binding(state, fields)
-
-    def batch(self, state: str, definition: InstanceState) -> tuple[str, str]:
-        if self.state != state or self.field not in definition.fields or self.per_row:
-            return super().batch(state, definition)
-        return "parameter", self.field
 
     def site_input(self, context: WorkloadContext) -> StateInput:
         context.parameter(self.state, self.field)
@@ -275,25 +229,6 @@ class CausalModelInput(InputMarker):
 
     def requirements(self) -> BackendRequirements:
         return BackendRequirements(causal_training=True)
-
-    def training_port(self, context: WorkloadContext, schema: str) -> CausalPort:
-        adapter = context.adapters.get(self.name)
-        if adapter is None:
-            raise ValueError(f"pllm.causal_model({self.name!r}) must name a pllm.model.Adapter of the workload")
-        if adapter.route is not None:
-            raise ValueError(
-                f"pllm.causal_model({self.name!r}) does not support dynamically routed LayerRoute.adapter; "
-                "use a static pllm.model.Adapter for differentiable causal_model training"
-            )
-        state = context.states[adapter.state]
-        bindings = context.adapter_bindings(adapter)
-        forward = None if context.binding.causal is None else context.binding.causal(bindings)
-        return CausalPort(
-            state.read(),
-            lambda batch, parameters: CausalModel(
-                forward, tuple(view.read(parameters["parameters"]) for binding in bindings for view in binding.fields)
-            ),
-        )
 
 
 @dataclass(frozen=True)
@@ -362,6 +297,11 @@ class StateVersion(InputMarker):
 
 
 @dataclass(frozen=True)
+class CurrentResidual(InputMarker):
+    """The source layer's stream, resolved only inside @pllm.on_layer."""
+
+
+@dataclass(frozen=True)
 class Result(InputMarker):
     operation: str
 
@@ -400,6 +340,9 @@ class Depth(InputMarker):
 @dataclass(frozen=True)
 class Value(InputMarker):
     layer: int
+
+    def requirements(self) -> BackendRequirements:
+        return BackendRequirements(custom_value_site=True)
 
     def site_input(self, context: WorkloadContext) -> SiteInput:
         return EarlierInput("value", self.layer % context.binding.dimensions.layer_count)

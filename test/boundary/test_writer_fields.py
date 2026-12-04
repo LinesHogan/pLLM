@@ -1,5 +1,7 @@
 """Planning keeps older versions only for the fields their readers pin; tracing checks the declared writer fields."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
@@ -12,7 +14,7 @@ from pllm.contracts.semantic_graph import StateEffectKind
 from pllm.execution.task_memory import example, task_example
 from pllm.testing_contracts import contract_facts
 from pllm.workloads import ESampConfig, ESampWorkload, OverRIDEConfig, OverRIDEWorkload, TLMConfig, TLMWorkload
-from pllm.workloads.state_producers import DecodeFactorsWorkload, seed_factors
+from pllm.workloads.state_producers import DecodeFactorsWorkload, PromptFactorsWorkload, seed_factors
 
 
 class InstanceDecodeFactors(DecodeFactorsWorkload):
@@ -67,6 +69,7 @@ def test_only_a_state_writer_reads_its_writer_fields(workload):
     writer_fields = {(str(state.resource), field) for state in binding.graph.states for field in state.writer_fields}
     assert writer_fields
     data, batch = example(binding, facts, ExecutionOptions())
+    assert set(batch.resources) == {state.resource for state in binding.graph.states}
     fields = {
         StorageWeakRef(tensor.untyped_storage()): (str(resource), index)
         for resource, scoped in batch.resources.items()
@@ -77,11 +80,24 @@ def test_only_a_state_writer_reads_its_writer_fields(workload):
         for task in binding.graph.tasks
     }
     for symbol, operation in binding.executables(facts, ()).items():
-        task = binding.tensor_tasks.get(symbol)
         with FieldReads(fields) as trace:
-            operation.trace_body(task_example(data, None if task is None else task.phase), operation.scoped(batch))
+            operation.trace_body(task_example(data, binding.task_phase(symbol)), operation.scoped(batch))
         others = {(resource, field) for resource, field in trace.reads if resource not in writes[symbol]}
         assert not others & writer_fields
     bound = {str(item.resource) for item in (*binding.effects.overlay_bindings, *binding.effects.activation_bindings)}
     hooks = {(resource, int(view.field)) for (resource, _), view in binding.field_views.items() if resource in bound}
     assert not hooks & writer_fields
+
+
+def test_field_writer_is_funded_and_bound_for_cuda_graph_capture():
+    workload = PromptFactorsWorkload()
+    _, facts = contract_facts(workload, ModelConfig("Qwen/Qwen2.5-0.5B-Instruct"))
+    timeline = replace(facts.timeline, capabilities=(*facts.timeline.capabilities, "compute/cuda_graph@1"))
+    facts, binding = workload.specialize(replace(facts, timeline=timeline), ExecutionOptions())
+    (symbol,) = binding.writers
+    budget = next(fact for fact in facts.timeline.task_resources if fact.task == symbol)
+    assert budget.resident_bytes > 0
+    task = next(task for task in binding.graph.tasks if task.symbol == symbol)
+    assert "compute/cuda_graph@1" in task.implementations[0].required_capabilities
+    operation = binding.executables(facts, facts.timeline.task_resources)[symbol]
+    assert operation.resident(budget.resident_bytes) == budget.resident_bytes

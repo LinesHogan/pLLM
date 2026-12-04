@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import replace
+from functools import partial
 
 import numpy as np
 import torch
@@ -27,7 +27,7 @@ from pllm.backends.vllm.position_state import PositionCacheLayer, PositionCacheP
 from pllm.contracts.packed_rows import PackedPhaseRow, PackedPhaseRowBatch
 from pllm.contracts.semantic_graph import AnchorId, SemanticTask, TokenProgramEffect
 from pllm.execution.cuda_stream import PinnedStaging, upload
-from pllm.execution.custom_forward import CustomForwardPrimitive, CustomForwardTask
+from pllm.execution.custom_forward import CustomForwardPrimitive
 from pllm.execution.model_sites import StateInput
 from pllm.execution.overlay_task import ProgramOperand, ProgramOverlay
 from pllm.execution.paged_access import validate_paged_rows
@@ -36,9 +36,19 @@ from pllm.execution.step_capture import capture_graph
 from pllm.execution.step_driver import StepDriver
 from pllm.execution.tensor_frame import OverlayTargetResult
 from pllm.execution.token_program import KV, Save, Segment, TokenProgram
-from pllm.execution.token_program_executor import Stream, add, execute_token_program, ordinary_pass
+from pllm.execution.token_program_executor import Adaptive, Stream, add, execute_token_program, ordinary_pass
 
-Signature = tuple[bool, tuple[bool, ...], bool]
+Signature = tuple[bool, tuple[bool, ...], bool, bool]
+OverlayRecord = tuple[tuple[OverlayTargetResult, ...], tuple[ProgramOperand, ...]]
+
+
+def _collect_row_overlays(
+    overlay: ProgramOverlay | None, row_overlays: Sequence[ProgramOverlay], records: Iterable[OverlayRecord]
+) -> None:
+    for row_overlay, (results, pending) in zip(row_overlays, records, strict=True):
+        assert overlay is not None
+        row_overlay.collect(results, pending)
+        overlay.ordinary.extend(row_overlay.ordinary)
 
 
 class ProgramWave:
@@ -62,11 +72,11 @@ class ProgramWave:
         self.row_overlays: tuple[ProgramOverlay, ...] = ()
         self.graph: torch.cuda.CUDAGraph | None = None
         self.output = self.observation = self.seed
-        self.results: tuple[tuple[tuple[OverlayTargetResult, ...], tuple[ProgramOperand, ...]], ...] = ()
+        self.results: tuple[OverlayRecord, ...] = ()
         lanes = torch.arange(width, device=tensor.device)
         self.lanes = tuple(lanes[i : i + 1] for i in range(width))
 
-    def stage(self, rows: Sequence[PackedPhaseRow]) -> None:
+    def stage(self, rows: Sequence[PackedPhaseRow], overlay: ProgramOverlay | None = None) -> None:
         """Queue complete wave input copies without reading any device scalar."""
         owner = self.custom_forward
         assert owner.hidden is not None and owner.positions is not None
@@ -82,60 +92,38 @@ class ProgramWave:
         bindings = self.attention.bind(get_forward_context(), owner.attentions, owner.positions + 1)
         self.attention.refresh(bindings, packed, requests)
         self.position.stage(get_forward_context(), packed, requests, self.positions, generated)
-        if owner.overlay is not None:
-            parent = owner.overlay
+        if overlay is not None:
             if not self.row_overlays:
                 self.row_overlays = tuple(
-                    ProgramOverlay(parent.math, parent.batch, parent.entry, parent.data) for _ in rows
+                    ProgramOverlay(overlay.math, overlay.batch, overlay.entry, overlay.data) for _ in rows
                 )
             for row_overlay, row in zip(self.row_overlays, rows, strict=True):
-                row_overlay.batch, row_overlay.entry, row_overlay.data = parent.batch, parent.entry, parent.data
+                row_overlay.batch, row_overlay.entry, row_overlay.data = overlay.batch, overlay.entry, overlay.data
                 row_overlay.ordinary = []
                 row_overlay.stage(row.packed_row_index, self.signature[0])
             assert owner.projections is not None
             owner.projections.prepare_wave(rows, self.row_overlays, self.lanes)
-
-    def layer(
-        self, ordinal: int, hidden: torch.Tensor, residual: torch.Tensor | None, kv: KV = "commit"
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Call the intact native layer; custom residuals (activation patches among them) apply at its norms."""
-        with attention_mode(self.custom_forward.attentions[ordinal], self.positions, kv):
-            hidden, residual = self.custom_forward.model.layers[ordinal](self.positions, hidden, residual)
-        assert residual is not None
-        return hidden, residual
 
     def body(self) -> torch.Tensor:
         """All program boundaries, including gate changes and state stores, are captured."""
         for row_overlay in self.row_overlays:
             row_overlay.reset()
         generated, *entries = self.position.entry(())
-        with self.custom_forward.sites_rows(self.indices[0]) as stream:
-            if self.signature[0]:
-                hidden, saved = execute_token_program(
-                    self.custom_forward.program["decode" if self.signature[2] else "prefill"],
-                    self.seed,
-                    self.positions,
-                    generated,
-                    tuple(entries),
-                    self.layer,
-                    self.apply_updates,
-                    stream,
-                    self.adaptive,
-                    parameters=self.custom_forward.parameters,
-                )
-            else:
-                count = self.custom_forward.effect.layer_count
-                hidden, saved = ordinary_pass(self.seed, count, self.layer, stream), tuple(entries)
-            self.position.exit(saved)
-            self.observation = hidden
-            self.results = tuple(
-                (tuple(row_overlay.results), row_overlay.operands()) for row_overlay in self.row_overlays
-            )
-            return self.custom_forward.model.norm(hidden)
-
-    def apply_updates(self) -> None:
-        for row_overlay in self.row_overlays:
-            row_overlay.apply_updates()
+        owner = self.custom_forward
+        program = owner.program["decode" if self.signature[2] else "prefill"] if self.signature[0] else None
+        output, self.observation, saved = owner.run_native_program(
+            program,
+            self.seed,
+            self.positions,
+            self.indices[0],
+            generated,
+            tuple(entries),
+            self.row_overlays,
+            self.adaptive,
+        )
+        self.position.exit(saved)
+        self.results = tuple((tuple(row.results), row.operands()) for row in self.row_overlays)
+        return output
 
     def capture(self) -> None:
         """Restore writable KV and PositionState pages after every cold execution."""
@@ -198,8 +186,7 @@ class VllmCustomForward(CustomForwardPrimitive):
         self.driver, self.anchor, self.activation, self.projections = driver, anchor, activation, projections
         self.sites = sites
         execution = driver.execution
-        implementation = execution.arena.plan.scheduled(task.symbol)
-        binding = CustomForwardTask.from_implementation(execution.implementation(implementation.implementation_id))
+        binding = execution.custom_forward
         self.program, self.domain = binding.program, binding.domain
         self.resident_bytes = next(
             fact.resident_bytes for fact in execution.arena.plan.timeline.task_resources if fact.task == task.symbol
@@ -226,7 +213,7 @@ class VllmCustomForward(CustomForwardPrimitive):
         self.parameters: dict[StateInput, torch.Tensor] = {}
         self.identity: tuple[int, ...] = ()
         self.stream: torch.cuda.Stream | None = None
-        execution.rebind_implementation(replace(binding, primitive=self))
+        execution.bind_custom_forward(self)
         self.model.forward = self.forward
 
     @property
@@ -307,6 +294,7 @@ class VllmCustomForward(CustomForwardPrimitive):
         effect: TokenProgramEffect,
         observe: Callable[[int, torch.Tensor], None],
         parameters: Mapping[StateInput, torch.Tensor],
+        overlay: ProgramOverlay | None = None,
     ) -> None:
         assert self.hidden is not None and self.positions is not None
         stream = torch.cuda.current_stream(self.hidden.device)
@@ -335,9 +323,7 @@ class VllmCustomForward(CustomForwardPrimitive):
         records = tuple(self.rows)  # inspect each packed row once; indexing self.rows builds a record per access
         ordinary = tuple(
             (effect.rows != "all" and row.role.value != effect.rows)
-            or (
-                row.role.value == "prefill" and program[row.role.value].prompt_pass_is_identity and self.overlay is None
-            )
+            or (row.role.value == "prefill" and program[row.role.value].prompt_pass_is_identity and overlay is None)
             for row in records
         )
         requests = [
@@ -361,39 +347,88 @@ class VllmCustomForward(CustomForwardPrimitive):
                         effect.rows == "all" or row.role.value == effect.rows,
                         () if self.activation is None else self.activation.presence(row.packed_row_index),
                         row.role.value == "decode",
+                        # ProgramWave.body captures per-row overlay updates, so overlay presence changes the graph.
+                        overlay is not None,
                     )
                     groups.setdefault(signature, []).append(row)
             for selected_program, span in spans.items():
-                self.span(tuple(span), selected_program)
+                self.span(tuple(span), selected_program, overlay)
             for signature, rows in groups.items():
                 selected = tuple(rows)
-                captured = self._stage_wave(selected, signature)
+                captured = self._stage_wave(selected, signature, overlay)
                 assert captured.graph is not None
                 captured.graph.replay()
                 self.output.index_copy_(0, captured.indices[0], captured.output)
                 self.observations.index_copy_(0, captured.indices[0], captured.observation)
-                for row_overlay, (results, pending) in zip(captured.row_overlays, captured.results, strict=True):
-                    row_overlay.collect(results, pending)
-                    assert self.overlay is not None
-                    self.overlay.ordinary.extend(row_overlay.ordinary)
+                _collect_row_overlays(overlay, captured.row_overlays, captured.results)
         for row in records:
             if effect.rows == "all" or row.role.value == effect.rows:
                 observe(row.packed_row_index, self.observations[row.packed_row_index : row.packed_row_index + 1])
 
-    def _stage_wave(self, rows: Sequence[PackedPhaseRow], signature: Signature) -> ProgramWave:
+    def _stage_wave(
+        self, rows: Sequence[PackedPhaseRow], signature: Signature, overlay: ProgramOverlay | None
+    ) -> ProgramWave:
         key = len(rows), signature
         captured = self.captures.get(key)
         if captured is None:
             captured = ProgramWave(self, len(rows), signature)
-            captured.stage(rows)
+            captured.stage(rows, overlay)
             captured.capture()
             # Cache only after capture and its budget check succeed so a failed wave cannot be reused.
             self.captures[key] = captured
         else:
-            captured.stage(rows)
+            captured.stage(rows, overlay)
         return captured
 
-    def span(self, rows: Sequence[PackedPhaseRow], program: TokenProgram | None = None) -> None:
+    def native_layer(
+        self, positions: torch.Tensor, ordinal: int, hidden: torch.Tensor, residual: torch.Tensor | None, kv: KV
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with attention_mode(self.attentions[ordinal], positions, kv):
+            hidden, residual = self.model.layers[ordinal](positions, hidden, residual)
+        assert residual is not None
+        return hidden, residual
+
+    def run_native_program(
+        self,
+        program: TokenProgram | None,
+        seed: torch.Tensor,
+        positions: torch.Tensor,
+        packed: torch.Tensor,
+        generated: torch.Tensor | None,
+        entries: tuple[torch.Tensor, ...],
+        row_overlays: Sequence[ProgramOverlay],
+        adaptive: Adaptive | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...]]:
+        """Return normalized output, the observed residual stream and updated position entries."""
+        layer = partial(self.native_layer, positions)
+
+        def apply_updates() -> None:
+            for row_overlay in row_overlays:
+                row_overlay.apply_updates()
+
+        with self.sites_rows(packed) as stream:
+            if program is None:
+                hidden, saved = ordinary_pass(seed, self.effect.layer_count, layer, stream), entries
+            else:
+                assert generated is not None
+                hidden, saved = execute_token_program(
+                    program,
+                    seed,
+                    positions,
+                    generated,
+                    entries,
+                    layer,
+                    apply_updates,
+                    stream,
+                    adaptive,
+                    parameters=self.parameters,
+                )
+            # The final layer's custom_residual reads sites.rows and wave_inverse during norm, inside this scope.
+            return self.model.norm(hidden), hidden, saved
+
+    def span(
+        self, rows: Sequence[PackedPhaseRow], program: TokenProgram | None = None, overlay: ProgramOverlay | None = None
+    ) -> None:
         """One native varlen pass, committing the last touched position of every page."""
         assert self.hidden is not None and self.positions is not None and self.output is not None
         context = get_forward_context()
@@ -409,9 +444,10 @@ class VllmCustomForward(CustomForwardPrimitive):
         if rows != self.rows:
             context = span_context(context, self.attentions, groups, packed, requests, starts)
         row_overlays: tuple[ProgramOverlay, ...] = ()
-        if self.overlay is not None:
-            parent = self.overlay
-            row_overlays = tuple(ProgramOverlay(parent.math, parent.batch, parent.entry, parent.data) for _ in groups)
+        if overlay is not None:
+            row_overlays = tuple(
+                ProgramOverlay(overlay.math, overlay.batch, overlay.entry, overlay.data) for _ in groups
+            )
             for row_overlay, group in zip(row_overlays, groups, strict=True):
                 row_overlay.stage(group[0].packed_row_index, program is not None)
                 row_overlay.reset()
@@ -423,45 +459,21 @@ class VllmCustomForward(CustomForwardPrimitive):
             )
         positions = self.positions.index_select(0, packed)
 
-        def layer(
-            ordinal: int, hidden: torch.Tensor, residual: torch.Tensor | None, kv: KV
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            with attention_mode(self.attentions[ordinal], positions, kv):
-                hidden, residual = self.model.layers[ordinal](positions, hidden, residual)
-            assert residual is not None
-            return hidden, residual
-
-        def apply_updates() -> None:
-            for row_overlay in row_overlays:
-                row_overlay.apply_updates()
-
         seed = self.hidden.index_select(0, packed)
-        saved: tuple[torch.Tensor, ...] = ()
-        with (
-            override_forward_context(context),
-            self.sites_rows(packed) as stream,
-        ):
-            if program is None:
-                hidden = ordinary_pass(seed, self.effect.layer_count, layer, stream)
-            else:
-                hidden, saved = execute_token_program(
-                    program,
-                    seed,
-                    positions,
-                    upload(tuple(row.role.value == "decode" for row in rows), seed.device, torch.bool).reshape(-1, 1),
-                    tuple(torch.empty_like(seed) for _ in program.entries),
-                    layer,
-                    apply_updates,
-                    stream,
-                    parameters=self.parameters,
-                )
-            self.output.index_copy_(0, packed, self.model.norm(hidden))
+        generated = (
+            upload(tuple(row.role.value == "decode" for row in rows), seed.device, torch.bool).reshape(-1, 1)
+            if program is not None
+            else None
+        )
+        entries = tuple(torch.empty_like(seed) for _ in program.entries) if program is not None else ()
+        with override_forward_context(context):
+            output, hidden, saved = self.run_native_program(
+                program, seed, positions, packed, generated, entries, row_overlays
+            )
+            self.output.index_copy_(0, packed, output)
             assert self.observations is not None
             self.observations.index_copy_(0, packed, hidden)
-        for row_overlay in row_overlays:
-            row_overlay.collect(tuple(row_overlay.results), row_overlay.operands())
-            assert self.overlay is not None
-            self.overlay.ordinary.extend(row_overlay.ordinary)
+        _collect_row_overlays(overlay, row_overlays, ((tuple(row.results), row.operands()) for row in row_overlays))
         self.save_span(
             rows,
             groups,

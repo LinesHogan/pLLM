@@ -16,11 +16,15 @@ from pllm.contracts.sampler import SamplerStage
 from pllm.contracts.semantic_graph import (
     HiddenInputSource,
     StateEffectKind,
+    StateResource,
     StateScope,
     StateSelectionInputSource,
     TaskSymbol,
 )
+from pllm.contracts.write_contract import CopyAll, CopyOnly, DeferCopies
 from pllm.execution.compile_facts import BackendCompileFacts
+from pllm.execution.model_sites import ResultInput
+from pllm.execution.parameter_projection import ProjectionOp
 from pllm.execution.task_memory import example, meta_site_arguments, producers_first, task_example
 from pllm.execution.tensor_declaration import TensorDeclaration
 from pllm.execution.tensor_program import TensorBatch, TensorOperation
@@ -33,7 +37,6 @@ from pllm.execution.torch_private import (
     custom_op,
     tensor_node_metadata,
 )
-from pllm.kernels.page_copy import copy_pages
 
 
 @dataclass(frozen=True)
@@ -79,7 +82,13 @@ def _estimate_ops(
     """Add model-site math that task tracing leaves to the native model driver."""
     kwargs = meta_site_arguments(binding, facts)
     for rewrite in binding.sites.rewrites:
-        rows = facts.max_admitted_lineages if rewrite.memory is None else rewrite.memory.chunk
+        rows = (
+            facts.max_admitted_lineages
+            if rewrite.memory is None
+            else 1
+            if not rewrite.memory.buffered
+            else rewrite.memory.chunk
+        )
         x = torch.empty((rows, facts.probe.hidden_size), dtype=facts.probe.tensor_dtype.torch, device="meta")
         stream = x if rewrite.streams == 1 else x.unsqueeze(1).expand(-1, rewrite.streams, -1)
         for name, function, args in (
@@ -88,8 +97,23 @@ def _estimate_ops(
         ):
             if function is not None:
                 with CustomOpTrace() as trace:
-                    function(*args, **kwargs[name])
+                    function(*args, **kwargs[rewrite.places[0], name])
                 _append_calls(calls, trace, name, rows)
+        memory = rewrite.memory
+        if memory is not None and memory.rule is not None:
+            chunk = x.new_empty((memory.chunk, *x.shape[1:]))
+            chunk_stream = chunk if rewrite.streams == 1 else chunk.unsqueeze(1).expand(-1, rewrite.streams, -1)
+            arguments = dict(kwargs[rewrite.places[0], rewrite.name])
+            arguments.update(
+                {
+                    name: source.allocate(memory.chunk, "meta")
+                    for name, source in rewrite.inputs
+                    if isinstance(source, ResultInput)
+                }
+            )
+            with CustomOpTrace() as trace:
+                memory.rule(chunk_stream, chunk, **arguments)
+            _append_calls(calls, trace, f"{rewrite.name}.chunk_rule", memory.chunk)
     from pllm.execution.attention_methods import TraceRead, attention_example
 
     model_kernels: dict[str, int] = {}
@@ -142,7 +166,7 @@ def _estimate_ops(
         for overlay in binding.effects.overlay_bindings:
             if overlay.operator is not ParameterOverlayOperator.CUSTOM:
                 continue
-            fn = binding.overlay_operators[overlay.operator_id]
+            op = ProjectionOp.from_binding(overlay, binding.overlay_operators)
             shape = target_shapes[overlay.target]
             layout = layouts[overlay.resource]
             with FakeTensorMode(), CustomOpTrace() as trace, KernelCountMode() as kernels:
@@ -151,7 +175,7 @@ def _estimate_ops(
                     torch.empty(view.shape, dtype=layout.fields[view.field].dtype.torch, device="meta")
                     for view in overlay.fields
                 )
-                fn(hidden, *weights)
+                op.apply(hidden, weights)
             _append_calls(calls, trace, f"Adapter [{overlay.target.name}]", rows)
             adapter_member = next(
                 (name for name, decl in binding.members.items() if decl.effect == "Adapter"),
@@ -185,6 +209,54 @@ class CostEstimate:
     label: str = (
         "estimate: matmuls, logical bytes and source kernels per decode step; ignores cache reuse and task-body fusion"
     )
+
+    # Payload copied before the body, counted once (one read plus one write per byte).
+    # Separate from logical body traffic above; deferred publication copies are not included.
+    pre_copy_bytes_estimate: int = 0
+    avoided_pre_copy_bytes_estimate: int = 0
+
+
+def _pre_copy_bytes(
+    binding: TensorDeclaration, facts: BackendCompileFacts, symbol: TaskSymbol, operation: TensorOperation
+) -> tuple[int, int]:
+    """Bound preservation traffic from actual field shapes, excluding allocator padding.
+
+    Counts assume every admitted request writes on this decode step. Deferred copies
+    can still occur at publication; zero here is not a claim of zero total traffic.
+    """
+    if binding.task_phase(symbol) is HiddenPhase.PREFILL:
+        return 0, 0
+    if operation.mode == "read":
+        return 0, 0
+    declaration = next(task for task in binding.graph.tasks if task.symbol == symbol)
+    resources = {
+        effect.resource
+        for effect in declaration.effects
+        if effect.kind not in (StateEffectKind.READ, StateEffectKind.PUBLISH)
+    }
+    if operation.write_contract is not None and operation.write_contract.resource:
+        resources.add(StateResource(operation.write_contract.resource))
+    if operation.resource:
+        resources.add(operation.resource)
+    scopes = {str(state.resource): state.scope for state in binding.graph.states}
+    copies = operation.copy_policy
+    total = copied = 0
+    for item in binding.layouts.layouts:
+        if item.resource not in resources:
+            continue
+        roots = facts.max_admitted_lineages if scopes[item.resource] is StateScope.REQUEST else 1
+        for field in item.layout.fields:
+            if (
+                operation.mode == "write"
+                and operation.write_contract is not None
+                and not any(key == field.field_id for key, _ in operation.write_contract.fields)
+            ):
+                continue
+            size = roots * prod(field.shape) * field.dtype.itemsize
+            total += size
+            if isinstance(copies, CopyAll) or isinstance(copies, CopyOnly) and field.field_id in copies.fields:
+                copied += size
+    return copied, total - copied
 
 
 def _traffic(binding: TensorDeclaration, facts: BackendCompileFacts, symbol: TaskSymbol) -> tuple[int, int]:
@@ -224,17 +296,15 @@ def _traffic(binding: TensorDeclaration, facts: BackendCompileFacts, symbol: Tas
 
 
 def _copy_kernels(operation: TensorOperation, batch: TensorBatch) -> int:
-    if operation.mode == "read" or operation.copy_fields == ():
+    """Count eager COW pre-copies only; deferred inheritance is paid when an unclaimed page is read/published."""
+    copies = operation.copy_policy
+    if operation.mode == "read" or copies in (CopyOnly(()), DeferCopies()):
         return 0
     batch = operation.scoped(batch)
-    with KernelCountMode() as counter:
-        for field in range(len(batch.roots[0]) if batch.roots else 0):
-            if operation.copy_fields is not None and field not in operation.copy_fields:
-                continue
-            pool, slots = batch.field_slots(field)
-            indices = torch.empty(len(slots), dtype=torch.long, device="meta")
-            copy_pages(pool, pool, indices, indices)
-    return counter.count
+    if operation.write_contract is not None and operation.write_contract.resource:
+        batch = batch.for_resource(StateResource(operation.write_contract.resource))
+    width = len(batch.roots[0]) if batch.roots else 0
+    return sum(0 <= field < width for field in set(copies.fields)) if isinstance(copies, CopyOnly) else width
 
 
 def _sampler_kernels(
@@ -328,10 +398,12 @@ def estimate_tasks(
             binding.graph.trains_on_batch
             and data.step.batch is None
             and task is None
+            and symbol not in binding.writers
             and symbol not in binding.publications
         ):
             continue  # A missing host batch bypasses its body; zero would misreport untraced model math.
-        data = task_example(data, None if task is None else task.phase)
+        phase = binding.task_phase(symbol)
+        data = task_example(data, phase)
         with FlopCounterMode(display=False) as counter, CustomOpTrace() as trace, KernelCountMode() as kernels:
             operation.memory(data, batch)
         _append_calls(calls, trace, str(symbol), facts.max_admitted_lineages)
@@ -391,6 +463,9 @@ def estimate_tasks(
                     * padded_vocab_size
                 )
                 projected_routes.update(routed_logit_sources)
+        pre_copy, avoided_pre_copy = (
+            _pre_copy_bytes(binding, facts, symbol, operation) if isinstance(operation, TensorOperation) else (0, 0)
+        )
         estimates[symbol] = CostEstimate(
             facts.max_admitted_lineages,
             sum(
@@ -405,13 +480,15 @@ def estimate_tasks(
             or any(binding.members[name].effect == "train" for name in binding.task_members.get(symbol, ()))
             else 0,
             sampler,
-            0 if task is not None and task.phase is HiddenPhase.PREFILL else kernels.count,
+            0 if phase is HiddenPhase.PREFILL else kernels.count,
             0
-            if task is not None and task.phase is HiddenPhase.PREFILL
+            if phase is HiddenPhase.PREFILL
             else (
                 (0 if symbol not in executables else _copy_kernels(executables[symbol], batch))
                 + _sampler_kernels(binding, facts, symbol, batch, projected_layers, padded_vocab_size, copies_logits)
             ),
+            pre_copy_bytes_estimate=pre_copy,
+            avoided_pre_copy_bytes_estimate=avoided_pre_copy,
         )
     ops, model_kernels = _estimate_ops(binding, facts, calls)
     return estimates, ops, model_kernels

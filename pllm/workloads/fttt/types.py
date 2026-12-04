@@ -7,34 +7,8 @@ from math import isfinite
 
 import torch
 
-from pllm.host import Completion, CompletionInput, RetryAction, RetryControl, RewardOutcome, UpdateBarrier
+from pllm.host import Completion, RetryAction, RetryControl, RewardOutcome, UpdateBarrier
 from pllm.io import StateImport
-
-
-@dataclass(frozen=True, slots=True)
-class FTTTResult:
-    edit_delta: torch.Tensor
-    reward_outcomes: tuple[RewardOutcome, ...]
-    retry_controls: tuple[RetryControl, ...]
-    update_barriers: tuple[UpdateBarrier, ...]
-    feedback_records: tuple[FTTTFeedbackRecord, ...]
-    losses: tuple[torch.Tensor, ...]
-    update_count: int
-    state_version: int
-
-    def state_update(self) -> StateImport[torch.Tensor]:
-        """Return one row per retried prompt in feedback order, using its first retrying sample."""
-        retrying = {
-            control.completion.identity.request_id
-            for control in self.retry_controls
-            if control.action is RetryAction.RETRY
-        }
-        rows: dict[int, torch.Tensor] = {}
-        for record, delta in zip(self.feedback_records, self.edit_delta, strict=True):
-            if record.completion.identity.request_id in retrying:
-                rows.setdefault(record.completion.identity.prompt_index, delta)
-        values = torch.stack(tuple(rows.values())) if rows else self.edit_delta[:0]
-        return StateImport((values,))
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +22,7 @@ class FTTTConfig:
     edit_scale: float = 1.0
     betas: tuple[float, float] = (0.9, 0.999)
     eps: float = 1e-8
+    max_lifecycles: int = 4096
 
     @property
     def feedback_width(self) -> int:
@@ -58,6 +33,7 @@ class FTTTConfig:
         if (
             self.rank < 1
             or self.feedback_feature_size < 1
+            or self.max_lifecycles < 1
             or self.max_queue_size < 0
             or self.max_retries < 0
             or not isfinite(self.edit_scale)
@@ -65,7 +41,7 @@ class FTTTConfig:
             or not isfinite(self.positive_reward_threshold)
         ):
             raise ValueError(
-                "FTTTConfig needs positive rank/feedback_feature_size, nonnegative max_queue_size/max_retries/edit_scale, and finite thresholds"
+                "FTTTConfig needs positive rank/feedback_feature_size/max_lifecycles, nonnegative max_queue_size/max_retries/edit_scale, and finite thresholds"
             )
 
 
@@ -96,23 +72,65 @@ class FTTTRequestLifecycle:
 
 
 @dataclass(frozen=True, slots=True)
-class FTTTLifecycleTransition:
-    key: tuple[str, int]
-    next: FTTTRequestLifecycle
-    trained: bool
+class FTTTEntry:
+    row: int
+    outcome: RewardOutcome
+    control: RetryControl
+    barrier: UpdateBarrier
+    next_lifecycle: FTTTRequestLifecycle
+    record: FTTTFeedbackRecord | None = None
+
+    @property
+    def key(self) -> tuple[str, int]:
+        completion = self.outcome.completion
+        return completion.group_id, completion.identity.prompt_index
 
 
 @dataclass(frozen=True, slots=True)
 class FTTTQueuedFeedback:
-    """One judged completion batch waiting for its edit step: the rows to train and their retry decisions."""
+    """One judged completion batch waiting for its edit step."""
 
-    batch: CompletionInput
-    selected_rows: tuple[int, ...]
-    reward_outcomes: tuple[RewardOutcome, ...]
-    retry_controls: tuple[RetryControl, ...]
-    update_barriers: tuple[UpdateBarrier, ...]
-    feedback_records: tuple[FTTTFeedbackRecord, ...]
-    transitions: tuple[FTTTLifecycleTransition, ...]
+    hidden: torch.Tensor
+    entries: tuple[FTTTEntry, ...]
+
+    @property
+    def trained(self) -> tuple[FTTTEntry, ...]:
+        return tuple(entry for entry in self.entries if entry.record is not None)
+
+
+@dataclass(frozen=True, slots=True)
+class FTTTResult:
+    edit_delta: torch.Tensor
+    entries: tuple[FTTTEntry, ...]
+    losses: tuple[torch.Tensor, ...]
+    update_count: int
+    state_version: int
+
+    @property
+    def reward_outcomes(self) -> tuple[RewardOutcome, ...]:
+        return tuple(entry.outcome for entry in self.entries)
+
+    @property
+    def retry_controls(self) -> tuple[RetryControl, ...]:
+        return tuple(entry.control for entry in self.entries)
+
+    @property
+    def update_barriers(self) -> tuple[UpdateBarrier, ...]:
+        return tuple(entry.barrier for entry in self.entries)
+
+    @property
+    def feedback_records(self) -> tuple[FTTTFeedbackRecord, ...]:
+        return tuple(entry.record for entry in self.entries if entry.record is not None)
+
+    def state_update(self) -> StateImport[torch.Tensor]:
+        """Return one row per retried prompt in feedback order, using its first retrying sample."""
+        trained = (entry for entry in self.entries if entry.record is not None)
+        rows: dict[int, torch.Tensor] = {}
+        for entry, delta in zip(trained, self.edit_delta, strict=True):
+            if entry.control.action is RetryAction.RETRY:
+                rows.setdefault(entry.outcome.completion.identity.prompt_index, delta)
+        values = torch.stack(tuple(rows.values())) if rows else self.edit_delta[:0]
+        return StateImport((values,))
 
 
 __all__ = [
@@ -121,5 +139,5 @@ __all__ = [
     "FTTTQueuedFeedback",
     "FTTTRequestLifecycle",
     "FTTTJudgeResult",
-    "FTTTLifecycleTransition",
+    "FTTTEntry",
 ]

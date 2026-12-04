@@ -9,16 +9,17 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, NamedTuple, overload
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import numpy as np
 import torch
 
 from pllm import _core
 from pllm.contracts.hidden_locator import HiddenPhase, route_locator_tag
-from pllm.contracts.packed_rows import PackedRows
+from pllm.contracts.packed_rows import PackedPhaseRow, PackedRows
 from pllm.contracts.parameter_overlay import Projection
 from pllm.contracts.request_identity import RequestIdentity
+from pllm.contracts.sampler import PackedSamplerGuidanceBatch
 from pllm.contracts.semantic_graph import (
     HiddenInputSource,
     InputTokensInputSource,
@@ -31,19 +32,21 @@ from pllm.contracts.semantic_graph import (
 from pllm.contracts.state_ref import StateRef
 from pllm.execution.cuda_stream import upload
 from pllm.execution.module_graph import ModuleCall
+from pllm.execution.ptts.page_bundle import PagePublication
+from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.ptts.slot_pools import Slots
 from pllm.execution.ptts.state_refs import StateRefs
-from pllm.execution.tensor_program import Observation, TensorBatch
 from pllm.execution.torch_private import register_gradient_hook
 
 if TYPE_CHECKING:
     from pllm.execution.row_task_binding import WeightedBatch
     from pllm.execution.step_input import StepInput
+    from pllm.execution.tensor_program import TensorBatch
 
 
 Tensors = Mapping[str, torch.Tensor]
 TensorMath = Callable[..., torch.Tensor | tuple[torch.Tensor, ...]]
-TensorReader = Callable[["TensorFrame", TensorBatch], torch.Tensor]
+TensorReader = Callable[["TensorFrame", "TensorBatch"], torch.Tensor]
 
 
 def field_values(
@@ -127,6 +130,70 @@ class OverlayEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class Observation:
+    name: str
+    value: torch.Tensor
+    row: PackedPhaseRow | None = None
+    ref: StateRef | None = None
+    step_id: int | None = None
+    gradient: bool = False
+    identities: tuple[RequestIdentity, ...] = ()
+    # Each exported row's token position within its request.
+    positions: tuple[int, ...] = ()
+    layers: torch.Tensor | None = None
+    iteration: int = 0
+    export: Literal["drop", "block"] | None = None
+    dropped_rows: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationOutput:
+    selection: RequestStateSelection
+    guidance: tuple[PackedSamplerGuidanceBatch, ...]
+    publication: PagePublication | None
+    loss: torch.Tensor | None = None
+    value: torch.Tensor | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StepResult:
+    value: torch.Tensor | None
+    invocation: InvocationOutput
+    entries: tuple[OverlayEntry, ...] = ()
+    input_gradients: Mapping[tuple[str, str], torch.Tensor] = field(
+        default_factory=lambda: dict[tuple[str, str], torch.Tensor]()
+    )
+    parameter_gradient_fields: Mapping[StateRef, tuple[torch.Tensor, ...]] = field(
+        default_factory=lambda: dict[StateRef, tuple[torch.Tensor, ...]]()
+    )
+
+    metrics: Mapping[str, torch.Tensor] = field(default_factory=lambda: dict[str, torch.Tensor]())
+    # A host training step's state after its update, by field name: owned copies on the step's stream. Empty for
+    # engine steps.
+    parameters: Mapping[str, torch.Tensor] = field(default_factory=lambda: dict[str, torch.Tensor]())
+
+    @property
+    def parameter_gradients(self) -> Mapping[StateRef, torch.Tensor]:
+        """Explicit flat inspection; execution retains the original gradient fields."""
+        return {ref: flat_gradient(values) for ref, values in self.parameter_gradient_fields.items()}
+
+    @property
+    def loss(self) -> torch.Tensor | None:
+        return self.invocation.loss
+
+    @property
+    def guidance(self) -> tuple[PackedSamplerGuidanceBatch, ...]:
+        return self.invocation.guidance
+
+    @property
+    def publication(self) -> PagePublication | None:
+        return self.invocation.publication
+
+
+TensorOutput = StepResult | torch.Tensor | None
+
+
+@dataclass(frozen=True, slots=True)
 class TensorPort:
     """A graph input, its tensor reader and the value handed to the declared method."""
 
@@ -177,7 +244,7 @@ class RowPlan:
             selection.refs.versions,
             selection.instance if selection.groups else False,
         )
-        sources = batch.slot_matrix()[1] if batch.roots else np.empty((0, 0), dtype=np.int64)
+        sources = batch.roots.slot_matrix()[1] if batch.roots else np.empty((0, 0), dtype=np.int64)
         return cls(columns, sources, updated, last)
 
     @property
@@ -206,50 +273,6 @@ def row_plan(data: "TensorFrame", batch: TensorBatch) -> RowPlan:
     if data.plan is None:
         data.plan = RowPlan.build(data, batch)
     return data.plan
-
-
-class FieldRoots(Sequence[tuple[torch.Tensor, ...]]):
-    """Lazy per-state views of gathered fields; request ports usually need no root views."""
-
-    def __init__(self, fields: tuple[torch.Tensor, ...]) -> None:
-        self.fields = fields
-
-    def __len__(self) -> int:
-        return len(self.fields[0]) if self.fields else 0
-
-    @overload
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, ...]: ...
-
-    @overload
-    def __getitem__(self, index: slice) -> tuple[tuple[torch.Tensor, ...], ...]: ...
-
-    def __getitem__(self, index: int | slice) -> tuple[torch.Tensor, ...] | tuple[tuple[torch.Tensor, ...], ...]:
-        if isinstance(index, slice):
-            return tuple(self[i] for i in range(*index.indices(len(self))))
-        return tuple(value[index] for value in self.fields)
-
-
-class LeafRoots(Sequence[tuple[torch.Tensor, ...]]):
-    """State roots whose first field reads the differentiable leaf; other fields are borrowed lazily."""
-
-    __slots__ = ("_leaf", "_roots")
-
-    def __init__(self, leaf: torch.Tensor, roots: Sequence[tuple[torch.Tensor, ...]]) -> None:
-        self._leaf, self._roots = leaf, roots
-
-    def __len__(self) -> int:
-        return len(self._roots)
-
-    @overload
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, ...]: ...
-
-    @overload
-    def __getitem__(self, index: slice) -> tuple[tuple[torch.Tensor, ...], ...]: ...
-
-    def __getitem__(self, index: int | slice) -> tuple[torch.Tensor, ...] | tuple[tuple[torch.Tensor, ...], ...]:
-        if isinstance(index, slice):
-            return tuple(self[i] for i in range(*index.indices(len(self))))
-        return (self._leaf[index], *self._roots[index][1:])
 
 
 class ParameterGradients(MutableMapping[StateRef, tuple[torch.Tensor, ...]]):

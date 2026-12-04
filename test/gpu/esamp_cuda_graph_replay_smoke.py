@@ -67,7 +67,7 @@ def mean_capture(publish_lag: int = 0) -> None:
     plan = compile_page_bundle_plan(
         (declaration.graph, declaration.layouts),
         facts.timeline,
-        facts.providers,
+        facts.provider,
         1,
         facts.state_page_budget_bytes,
     )

@@ -2,6 +2,7 @@
   "typeCheckingMode": "strict",
   "include": [
     "pllm",
+    "pllm_trainkit",
     "tools/benchmark_esamp.py",
     "tools/benchmark_lora.py",
     "tools/benchmark_steer_capture.py",

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Reject runtime imports against the reviewed package dependency direction.
-
-Top-level public modules and TYPE_CHECKING bodies are exempt. Function-local
-imports follow the same rules as module imports; there is no migration baseline.
+"""Check serving import layers and the standalone training toolkit firewall.
+Serving facades and TYPE_CHECKING bodies are exempt; trainkit has no exemptions.
+Read pllm_trainkit/overlay.py next for the standalone package's projection API.
 """
 
 from __future__ import annotations
 
 import ast
+import sys
 from importlib.util import resolve_name
 from pathlib import Path
 
@@ -21,7 +21,7 @@ RULES: dict[str, frozenset[str]] = {
     "execution": frozenset({"config", "contracts", "kernels"}),
     "kernels": frozenset({"contracts"}),
     # Workloads may also use the public grouped API modules (pllm.host, pllm.model, pllm.io).
-    "workloads": frozenset({"config", "contracts", "execution", "kernels", "host", "model", "io"}),
+    "workloads": frozenset({"config", "contracts", "kernels", "host", "model", "io"}),
     "backends": frozenset({"config", "contracts", "execution"}),
 }
 
@@ -78,8 +78,35 @@ def _scan_file(path: Path) -> list[str]:
     return violations
 
 
+def scan_trainkit_file(path: Path, root: Path) -> list[str]:
+    """Check every import, including package facades and TYPE_CHECKING bodies."""
+    relative = path.relative_to(root)
+    package = ".".join(("pllm_trainkit", *relative.parent.parts))
+    allowed = sys.stdlib_module_names | {"torch", "pllm_trainkit"}
+    violations: list[str] = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
+        match node:
+            case ast.Import(names=names):
+                targets = [alias.name for alias in names]
+            case ast.ImportFrom(module=module, level=level, names=names):
+                try:
+                    target = resolve_name("." * level + (module or ""), package)
+                except ImportError:
+                    violations.append(f"{path}:{node.lineno}: relative import escapes pllm_trainkit")
+                    continue
+                targets = [target, *(f"{target}.{alias.name}" for alias in names)]
+            case _:
+                continue
+        for target in targets:
+            if target.split(".")[0] not in allowed or target.startswith("torch._inductor"):
+                violations.append(f"{path}:{node.lineno}: trainkit cannot import {target}")
+    return violations
+
+
 def main() -> int:
     violations = [violation for path in sorted(PKG_ROOT.rglob("*.py")) for violation in _scan_file(path)]
+    trainkit = REPO_ROOT / "pllm_trainkit"
+    violations.extend(v for path in sorted(trainkit.rglob("*.py")) for v in scan_trainkit_file(path, trainkit))
     print("\n".join(violations) if violations else "OK import layers: zero runtime violations")
     return int(bool(violations))
 

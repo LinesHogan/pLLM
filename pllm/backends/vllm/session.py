@@ -308,6 +308,8 @@ class VllmSession:
             value = self.hidden_taps.publish(value, self._hidden_resources)
             holds = self.hidden_taps.holds()
         self.driver.after_forward(value, torch.cuda.current_stream(self.deployment.execution.device), holds)
+        if self.model_sites is not None:
+            self.model_sites.finish_step()
         self._finish_effects()
 
     def _finish_effects(self) -> None:
@@ -317,7 +319,7 @@ class VllmSession:
                 effect.clear()
 
     def _close_effects(self) -> None:
-        for effect in (self._attention, self.parameter_overlay, self.model_sites, self.custom_forward):
+        for effect in (self.custom_forward, self._attention, self.model_sites, self.parameter_overlay):
             if effect is not None:
                 effect.close()
 
@@ -390,6 +392,8 @@ class VllmSession:
 
     @torch.inference_mode(False)
     def abort_active(self) -> None:
+        if self.model_sites is not None:
+            self.model_sites.finish_step(abort=True)
         if self._sampler is not None:
             self._sampler.abort_guidance()
         self._finish_effects()
@@ -414,6 +418,8 @@ class VllmSession:
             self.abort_active()
             self.retire_all(wait=True)
             self.driver.release()
-            self._close_effects()
         finally:
-            self.driver.close()
+            try:
+                self._close_effects()
+            finally:
+                self.driver.close()

@@ -184,7 +184,6 @@ def test_publish_rejects_invalid_user_fields_without_allocating_pages():
     feed = receiver.take("source")
     try:
         for values in (
-            {},
             {"other": torch.ones(2, device="cuda")},
             {"value": torch.ones(3, device="cuda")},
             {"value": torch.ones(2, dtype=torch.float64, device="cuda")},
@@ -199,6 +198,20 @@ def test_publish_rejects_invalid_user_fields_without_allocating_pages():
     finally:
         execution.retire((), wait=True)
         receiver.close()
+
+    # Publishing only a subset of declared fields also rejects before allocating pages.
+    two_execution, two_receiver = setup_feed(TwoFieldFeed())
+    two_feed = two_receiver.take("source")
+    try:
+        with pytest.raises(ValueError):
+            two_feed.publish(value=torch.ones(2, device="cuda"))
+        assert two_feed.arena is None and not two_feed.failed
+        two_feed.end()
+        assert isinstance(two_receiver(step_rows(0), torch.cuda.current_stream()), ReadonlyStepEnd)
+        two_feed.close()
+    finally:
+        two_execution.retire((), wait=True)
+        two_receiver.close()
 
 
 def bad_ack_producer(feed, probe):

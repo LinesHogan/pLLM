@@ -20,10 +20,8 @@ from pllm.contracts.semantic_graph import (
 from pllm.contracts.state_representation import StateDeviceKind
 from pllm.contracts.tensor_layout import TensorDType
 from pllm.execution.compile_facts import BackendCompileFacts
-from pllm.execution.custom_forward import (
-    CustomForwardTask,
-    SerialCustomForward,
-)
+from pllm.execution.custom_forward import SerialCustomForward
+from pllm.execution.ptts.page_bundle_planning import PageBundleProviderFacts
 from pllm.execution.runtime_facts import model_timeline
 from pllm.execution.step_input import StepInput
 from pllm.testing import RequestIdentity
@@ -42,7 +40,13 @@ PROBE = ModelProbe(
     causal_domain=CausalModelDomain(2, 3, 3),
 )
 FACTS = BackendCompileFacts(
-    PROBE, model_timeline(torch.device("cpu"), ("model/custom_forward@1",)), (), 2, 0, 0, layer_count=3
+    PROBE,
+    model_timeline(torch.device("cpu"), ("model/custom_forward@1",)),
+    PageBundleProviderFacts(),
+    2,
+    0,
+    0,
+    layer_count=3,
 )
 WORKLOAD = RecirculationWorkload(alpha=0.7, ramp_tokens=2)
 IDENTITIES = (RequestIdentity("prefill", 0, 0), RequestIdentity("decode", 1, 0))
@@ -62,19 +66,13 @@ class Decoder(SerialCustomForward):
         self.calls = []
 
     def bind(self, execution):
-        task = next(
-            task
-            for task in execution.arena.plan.schedule.tasks
-            if execution.arena.plan.semantic_graph.tasks[task.task_id].custom_forward is not None
-        )
-        binding = CustomForwardTask.from_implementation(execution.implementation(task.implementation_id))
-        execution.rebind_implementation(replace(binding, primitive=self))
+        execution.bind_custom_forward(self)
 
     @property
     def rows(self):
         return self.batch.rows
 
-    def layer(self, row, ordinal, positions, hidden, residual, kv="commit"):
+    def layer(self, row, ordinal, positions, hidden, residual, kv="commit", overlay=None):
         # A read-only final normalization can legally move after replay.
         # Observe the second call to a source layer, not normalization's
         # position in the reference program.

@@ -17,7 +17,14 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from pllm.contracts.tensor_policy import ScanForm, TensorPolicy
 from pllm.execution.scan_analysis import Specs, analyze
 from pllm.execution.scan_execution import PreparedScan, Step, associative_prefix, competitive
-from pllm.execution.torch_private import MemoryTrace, blas_workspace_bytes, disable_current_modes, measure
+from pllm.execution.torch_private import (
+    MemoryTrace,
+    blas_workspace_bytes,
+    disable_current_modes,
+    measure,
+    needs_serial_scan,
+    scan_storage,
+)
 
 R = TypeVar("R")
 P = ParamSpec("P")
@@ -79,11 +86,21 @@ class ScanContext:
         return run
 
     @lru_cache(maxsize=128)
-    def _template(self, step: Step, specs: Specs, invariants: int, chunk: int, counted: bool) -> "ScanTemplate":
-        return ScanTemplate(self, step, specs, invariants, chunk, counted)
+    def _template(
+        self, step: Step, specs: Specs, invariants: int, chunk: int, counted: bool, preserve_source: bool
+    ) -> "ScanTemplate":
+        return ScanTemplate(self, step, specs, invariants, chunk, counted, preserve_source)
 
     def specialize(
-        self, step: Step, specs: Specs, invariants: int, chunk: int, count: int, counted: bool = False
+        self,
+        step: Step,
+        specs: Specs,
+        invariants: int,
+        chunk: int,
+        count: int,
+        counted: bool = False,
+        *,
+        preserve_source: bool = False,
     ) -> PreparedScan:
         """Reuse tracing and preparation across a bounded bucket of actual chunk counts."""
         tracing = specs[0][3].type == "meta"
@@ -91,22 +108,29 @@ class ScanContext:
             (shape, stride, dtype, self.device if device.type == "meta" else device)
             for shape, stride, dtype, device in specs
         )
-        return self._template(step, layouts, invariants, chunk, counted).for_count(count, tracing=tracing)
+        template = self._template(step, layouts, invariants, chunk, counted, preserve_source)
+        if self.payload_bytes is not None and (trace := MemoryTrace.active.get()) is not None:
+            template.tighten_budget(self.payload_bytes - trace.live)
+        return template.for_count(count, tracing=tracing)
 
 
 class ScanTemplate:
     """Cold shape analysis and one selected plan per count bucket; no carry storage."""
 
     def __init__(
-        self, context: ScanContext, step: Step, specs: Specs, invariants: int, chunk: int, counted: bool
+        self,
+        context: ScanContext,
+        step: Step,
+        specs: Specs,
+        invariants: int,
+        chunk: int,
+        counted: bool,
+        preserve_source: bool,
     ) -> None:
         self.context, self.step, self.specs = context, step, specs
         self.invariants, self.chunk, self.counted = invariants, chunk, counted
+        self.preserve_source = preserve_source
         self.budget = context.payload_bytes
-        trace = MemoryTrace.active.get()
-        if self.budget is not None and trace is not None:
-            # Caller preprocessing shares the task's workspace ceiling.
-            self.budget -= trace.live
         self.maximum = (context.max_rows + chunk - 1) // chunk + 1
         sequences = specs[1 + invariants : -1] if counted else specs[1 + invariants :]
         # A prefix would replicate a carry larger than the rows it serves.
@@ -119,6 +143,12 @@ class ScanTemplate:
         )
         self.candidates: dict[int, tuple[PreparedScan, ...]] = {}
         self.plans: dict[int, PreparedScan] = {}
+
+    def tighten_budget(self, available_bytes: int) -> None:
+        if self.budget is not None and available_bytes < self.budget:
+            self.budget = available_bytes
+            self.candidates.clear()
+            self.plans.clear()
 
     def samples(
         self, count: int
@@ -162,7 +192,7 @@ class ScanTemplate:
                     carry, over, invariants, _ = args
                     packed = tuple(t.new_empty((choice.window, self.chunk, *t.shape[1:])) for t in over)
                     choice = replace(choice, analysis=choice.analysis.batched((carry, *packed, *invariants), len(over)))
-                usage = measure(lambda: choice(*args, tracing=True))
+                usage = measure(lambda: choice(*args, tracing=True, preserve_source=self.preserve_source))
                 workspace = usage.workspace + scratch
                 if choice.analysis is not None and choice.analysis.kind == "diagonal":
                     # Pointwise HOP composition has two products and an addition per
@@ -230,17 +260,17 @@ class ScanTemplate:
     ) -> float:
         """Warm CUDA replay timing includes source execution as a real candidate."""
         for _ in range(3):
-            plan(*args)
+            plan(*args, preserve_source=self.preserve_source)
         torch.cuda.synchronize()
         if not self.context.replay:
             started = perf_counter()
             for _ in range(3):
-                plan(*args)
+                plan(*args, preserve_source=self.preserve_source)
                 torch.cuda.synchronize()
             return (perf_counter() - started) * 1000 / 3
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            result = plan(*args)
+            result = plan(*args, preserve_source=self.preserve_source)
         for _ in range(3):
             graph.replay()
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
@@ -279,8 +309,8 @@ def scan(
         valid_rows.shape != () or valid_rows.dtype != torch.int64 or valid_rows.device != carry.device
     ):
         raise ValueError("scan valid_rows needs an int64 scalar on the carry device")
-    prepared = prepare_scan(step, carry, over, chunk, invariants, valid_rows)
-    return execute_scan(prepared, carry, over, invariants, valid_rows)
+    prepared = prepare_scan(step, carry, over, chunk, invariants, valid_rows, preserve_source=valid_rows is not None)
+    return execute_scan(prepared, carry, over, invariants, valid_rows, preserve_source=valid_rows is not None)
 
 
 def execute_scan(
@@ -289,15 +319,19 @@ def execute_scan(
     over: tuple[torch.Tensor, ...],
     invariants: tuple[torch.Tensor, ...],
     valid_rows: torch.Tensor | None,
+    *,
+    preserve_source: bool = False,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
     """Execute a selected plan, funding opaque workspace at the prepared input frontier."""
     if carry.is_meta:
         MemoryTrace.reserve(prepared.workspace)
-        state, outputs = PreparedScan(prepared.step, prepared.chunk)(carry, over, invariants, valid_rows)
+        state, outputs = PreparedScan(prepared.step, prepared.chunk)(
+            carry, over, invariants, valid_rows, preserve_source=preserve_source
+        )
         if prepared.analysis is not None:
             return state.clone(), tuple(output.clone() for output in outputs)
         return state, outputs
-    return prepared(carry, over, invariants, valid_rows)
+    return prepared(carry, over, invariants, valid_rows, preserve_source=preserve_source)
 
 
 def prepare_scan(
@@ -307,17 +341,25 @@ def prepare_scan(
     chunk: int,
     invariants: tuple[torch.Tensor, ...] = (),
     valid_rows: torch.Tensor | None = None,
+    *,
+    preserve_source: bool = False,
 ) -> PreparedScan:
     """Select the scan using ordinary tensors before entering vmap or CUDA capture."""
-    context = ScanContext.active.get() or _context(TensorPolicy(), over[0].shape[0], carry.device)
     source = PreparedScan(step, chunk)
+    # Cold CUDA plan selection runs outside compiled tensor math.
+    if torch.compiler.is_compiling():
+        return source
+    context = ScanContext.active.get() or _context(TensorPolicy(), over[0].shape[0], carry.device)
+    inputs = (carry, *over, *invariants)
     if (
         context.device.type == "cuda"
         and len(over[0])
         and len(over[0]) % chunk == 0
+        and all(t.layout == torch.strided and not t.is_nested for t in inputs)
         and carry.is_contiguous()
-        and not (torch.is_grad_enabled() and any(t.requires_grad for t in (carry, *over, *invariants)))
-        and len({t.untyped_storage() for t in (carry, *over, *invariants)}) == 1 + len(over) + len(invariants)
+        and (valid_rows is None or not needs_serial_scan(valid_rows))
+        and not any(needs_serial_scan(t) for t in inputs)
+        and len({scan_storage(t) for t in inputs}) == 1 + len(over) + len(invariants)
     ):
         samples = (carry, *invariants, *(t[:chunk] for t in over), *((valid_rows,) if valid_rows is not None else ()))
         return context.specialize(
@@ -327,5 +369,6 @@ def prepare_scan(
             chunk,
             len(over[0]) // chunk,
             valid_rows is not None,
+            preserve_source=preserve_source,
         )
     return source

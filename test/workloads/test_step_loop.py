@@ -9,16 +9,7 @@ import pllm
 from pllm.config import ExecutionOptions
 from pllm.execution.position_state import PositionBuffers
 from pllm.execution.token_program import Layers, TokenProgram, TokenTensor
-from pllm.workloads.step_loop import StepLoopWorkload
 from test.workloads.test_recirculation import FACTS, IDENTITIES, VALUE, Decoder, run_step
-
-
-def test_step_loop_signing_and_provider_agreement():
-    workload = StepLoopWorkload()
-    schema = workload.backend_requirements().position_states
-    facts = replace(FACTS, probe=replace(FACTS.probe, position_states=schema))
-    deployment = workload.compile_backend(facts, ExecutionOptions())
-    assert deployment.attachment.plan.semantic_graph.tasks[0].custom_forward.position_states == schema
 
 
 @pytest.mark.parametrize("case", ("name", "offset", "shape", "dtype"))

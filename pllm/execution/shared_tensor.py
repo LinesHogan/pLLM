@@ -13,7 +13,8 @@ from tempfile import TemporaryFile
 
 import torch
 
-from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType, TensorFieldSpec
+from pllm.contracts.host_batch import describe_host_tensor
+from pllm.contracts.tensor_layout import TensorFieldSpec
 from pllm.execution.torch_private import cuda_device_uuid, open_cuda_storage, share_cuda_storage
 
 
@@ -173,10 +174,7 @@ class SharedTensor:
 
     @staticmethod
     def describe(tensor: torch.Tensor) -> TensorFieldSpec:
-        dtype = next((dtype for dtype in TensorDType if dtype.torch == tensor.dtype), None)
-        if dtype is None or tensor.layout != torch.strided or tensor.device.type not in ("cpu", "cuda"):
-            raise ValueError("host batch tensors must be strided CPU or CUDA tensors of a supported dtype")
-        return TensorFieldSpec(LayoutFieldId(0), tuple(tensor.shape), dtype, tensor.element_size())
+        return describe_host_tensor(tensor)
 
     def map(self, peer_pid: int, stream: torch.cuda.Stream | None = None) -> torch.Tensor:
         if self.process_id != peer_pid or peer_pid < 1:

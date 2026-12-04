@@ -41,17 +41,21 @@ from pllm.backends.vllm.control import (
     unwrap_feeds,
 )
 from pllm.backends.vllm.prefix_cache import CachePolicy, OnlineRequest, read_online
-from pllm.backends.vllm.runner import BackendInstall, BackendInstalled, BackendWorkerState
 from pllm.backends.vllm.runtime import (
     WORKER_CLASS,
     BackendCommand,
+    agreed_install_result,
+    agreed_worker_state,
+    common_engine_kwargs,
+    decode_traces,
     engine_environment,
     free_cuda_garbage,
+    install_from_probes,
     workload_engine_setup,
 )
 from pllm.config import ModelConfig
 from pllm.contracts.backend_attachment import BackendAttachment
-from pllm.contracts.codec import decode_boundary, encode_boundary
+from pllm.contracts.codec import encode_boundary
 from pllm.contracts.feedback import Completion, CompletionBatch, FinishReason
 from pllm.contracts.host_batch import HostBatch, StateImport
 from pllm.contracts.request_identity import RequestIdentity, RequestKeyField
@@ -291,20 +295,13 @@ class AsyncVllmLlm:
                 timeout=30.0,
                 args=(BackendCommand.PROBE.value, encode_boundary(self._requirements)),
             )
-            probes = [decode_boundary(reply, BackendCompileFacts) for reply in replies]
-            budget = min(probe.state_page_budget_bytes for probe in probes)
-            facts = replace(probes[0], state_page_budget_bytes=budget)
-            assert all(replace(probe, state_page_budget_bytes=budget) == facts for probe in probes), (
-                "TP workers disagree on model or planning facts"
-            )
-            install = BackendInstall(facts, self._config.execution, self._definition, self._config.generated_kv)
+            install = install_from_probes(replies, self._config, self._definition)
             replies = await self.engine.collective_rpc(
                 "workload_command",
                 timeout=30.0,
                 args=(BackendCommand.INSTALL.value, encode_boundary(install)),
             )
-            installed, *others = (reported_result(reply, BackendInstalled) for reply in replies)
-            assert all(other == installed for other in others), "TP workers planned different workloads"
+            installed = agreed_install_result(replies)
             self.backend_attachment = installed.attachment
             self.compile_facts = installed.facts
             self.cache_policy = installed.cache_policy
@@ -462,17 +459,12 @@ class AsyncVllmLlm:
 
     async def diagnostics(self) -> StateDiagnostics:
         """Read exact workload health and vLLM KV capacity from workers."""
-        replies = await self.command(BackendCommand.DIAGNOSTICS)
-        states = [decode_boundary(reply, BackendWorkerState) for reply in replies]
-        assert all(state.diagnostics.logical_counts() == states[0].diagnostics.logical_counts() for state in states), (
-            "TP worker logical counters diverged",
-            states,
-        )
-        return replace(states[0].diagnostics, eager_reason=self._eager_reason)
+        state = agreed_worker_state(await self.command(BackendCommand.DIAGNOSTICS))
+        return replace(state.diagnostics, eager_reason=self._eager_reason)
 
     async def trace_snapshots(self) -> tuple[TraceSnapshot, ...]:
         """Return every worker's trace in rank order."""
-        return tuple(decode_boundary(reply, TraceSnapshot) for reply in await self.command(BackendCommand.TRACE))
+        return decode_traces(await self.command(BackendCommand.TRACE))
 
     async def trace_snapshot(self) -> TraceSnapshot:
         return (await self.trace_snapshots())[0]
@@ -490,6 +482,7 @@ class AsyncVllmLlm:
         self._closed = True
         try:
             if self._started and self.backend_attachment is not None:
+                # Async shutdown can have requests in flight. closing=True lets the worker drain them on detach.
                 await self.engine.collective_rpc(
                     "workload_command", timeout=30.0, args=(BackendCommand.DETACH.value, encode_boundary(True))
                 )
@@ -518,23 +511,7 @@ def _async_engine_args(
         )
     )
     return AsyncEngineArgs(
-        model=config.model,
-        revision=config.revision,
-        dtype=config.dtype,
-        tensor_parallel_size=config.tensor_parallel_size,
-        pipeline_parallel_size=config.pipeline_parallel_size,
-        data_parallel_size=config.data_parallel_size,
-        distributed_executor_backend="mp" if config.tensor_parallel_size > 1 else "uni",
-        enforce_eager=not cuda_graphs,
-        max_model_len=config.max_model_len,
-        max_num_seqs=config.max_num_seqs,
-        max_num_batched_tokens=config.max_num_batched_tokens,
-        gpu_memory_utilization=config.gpu_memory_utilization,
-        kv_cache_memory_bytes=config.kv_cache_memory_bytes,
-        seed=config.seed,
-        trust_remote_code=config.trust_remote_code,
-        enable_prefix_caching=config.enable_prefix_caching,
-        enable_chunked_prefill=config.enable_chunked_prefill,
+        **common_engine_kwargs(config, cuda_graphs=cuda_graphs),
         kv_transfer_config=kv_transfer,
         **engine_options,
     )

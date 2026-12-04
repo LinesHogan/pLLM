@@ -126,8 +126,6 @@ def main() -> int:
             raise RuntimeError("public make_llm did not select canonical runtime")
     try:
         outputs = handle.generate(["The sky is"], SamplingParams(max_tokens=3, temperature=0.0, n=1, ignore_eos=True))
-        plan = handle.attachment.plan.schedule
-        assert sum("cuda_graph" in task.implementation_id for task in plan.tasks) == 3
         diagnostics = handle.diagnostics()
         if (
             not outputs[0].outputs[0].text

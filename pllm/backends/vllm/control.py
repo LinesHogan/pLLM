@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import io
-import pickle
-from base64 import b64decode, b64encode
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from math import prod
 from traceback import format_exception
 from typing import TypeVar
 
 import torch
 from vllm import SamplingParams
 
+from pllm.contracts.codec import decode_pickle_b64, decode_tensor_b64, encode_pickle_b64, encode_tensor_b64
 from pllm.contracts.host_batch import HostBatch, StateImport, map_host_batch
 from pllm.contracts.tensor_layout import TensorDType
 from pllm.execution.shared_tensor import SharedTensor
@@ -39,12 +37,12 @@ def reported_call(call: Callable[[], T]) -> str:
     except Exception as error:
         error.add_note("EngineCore worker traceback:\n" + "".join(format_exception(error)))
         result = error
-    return b64encode(pickle.dumps(result)).decode("ascii")
+    return encode_pickle_b64(result)
 
 
 def reported_result(reply: str, expected: type[T]) -> T:
     """Unwrap a trusted worker reply, preserving the type of a reported failure."""
-    result = pickle.loads(b64decode(reply))
+    result = decode_pickle_b64(reply)
     if isinstance(result, Exception):
         raise result
     assert isinstance(result, expected)
@@ -62,17 +60,11 @@ class CpuTensor:
     @classmethod
     def of(cls, tensor: torch.Tensor) -> CpuTensor:
         spec = SharedTensor.describe(tensor)
-        raw = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
-        return cls(spec.dtype, spec.shape, b64encode(raw).decode("ascii"))
+        return cls(spec.dtype, spec.shape, encode_tensor_b64(tensor))
 
     def tensor(self) -> torch.Tensor:
         """Reconstruct writable CPU storage from the wire representation."""
-        raw = bytearray(b64decode(self.data, validate=True))
-        if any(size < 0 for size in self.shape) or len(raw) != prod(self.shape) * self.dtype.itemsize:
-            raise ValueError("control tensor byte count differs from its declared shape")
-        if not raw:
-            return torch.empty(self.shape, dtype=self.dtype.torch)
-        return torch.frombuffer(raw, dtype=self.dtype.torch).reshape(self.shape)
+        return decode_tensor_b64(self.data, self.shape, self.dtype.torch)
 
 
 @dataclass(frozen=True, slots=True)

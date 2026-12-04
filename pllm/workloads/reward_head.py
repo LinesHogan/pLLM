@@ -26,9 +26,7 @@ from pllm.host import (
 
 
 def boxed_label(text: str) -> str:
-    start = text.rfind("\\boxed")
-    if start < 0:
-        start = text.rfind("\\fbox")
+    start = max(text.rfind("\\boxed"), text.rfind("\\fbox"))
     left = text.find("{", start) if start >= 0 else -1
     if left < 0:
         return ""
@@ -37,7 +35,7 @@ def boxed_label(text: str) -> str:
         depth += (text[index] == "{") - (text[index] == "}")
         if depth == 0:
             answer = text[left + 1 : index]
-            nested = re.findall(r"\\boxed\s*\{([^{}]*)\}", answer)
+            nested = re.findall(r"\\(?:boxed|fbox)\s*\{([^{}]*)\}", answer)
             return re.sub(r"\s+", "", (nested[-1] if nested else answer).lower())
     return ""
 

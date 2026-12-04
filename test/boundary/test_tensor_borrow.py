@@ -8,7 +8,7 @@ from pllm.contracts.tensor_borrow import BorrowedResource
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.tensor_borrow import ReadonlyTensorCell, ReadonlyTensorView, validate_readonly_views
 from pllm.execution.tensor_frame import TensorFrame, result_port
-from pllm.execution.tensor_program import TensorBatch
+from pllm.execution.tensor_program import EMPTY_ROOTS, TensorBatch
 from pllm.testing import step_input
 
 
@@ -51,7 +51,7 @@ def test_task_results_live_until_cuda_readers_finish():
         ready.record()
     batch = TensorBatch(
         RequestStateSelection(step.rows.rows, ()),
-        (),
+        EMPTY_ROOTS,
         (),
         consumer,
         results={(source.task, source.output): value},

@@ -18,7 +18,7 @@ from pllm.contracts.compilation import PlanBundle
 from pllm.contracts.state_ref import StateRef
 from pllm.contracts.tensor_borrow import BorrowedResource
 from pllm.contracts.tensor_layout import LayoutFieldId
-from pllm.execution.ptts.page_bundle_planning import page_stride_bytes
+from pllm.execution.ptts.page_bundle_planning import dense_slab_geometry
 from pllm.execution.ptts.slot_pools import PageSlot
 from pllm.execution.shared_tensor import CudaIpcStorage
 from pllm.execution.tensor_borrow import ReadonlyTensorCell, ReadonlyTensorView, validate_readonly_views
@@ -81,13 +81,11 @@ def receive_field(
     )
     assert stream is not None
     spec = entry.layout.fields[descriptor.field_id]
-    size = spec.dtype.itemsize
-    stride = page_stride_bytes(spec) // size
-    alignment = max(spec.alignment_bytes // size, 1)
+    _, _, elements = dense_slab_geometry(spec, provider.page_capacities[descriptor.field_id])
     storage = descriptor.cuda_storage
     tensor = (
         storage.map(
-            (provider.page_capacities[descriptor.field_id] * stride + alignment - 1) * size,
+            elements * spec.dtype.itemsize,
             spec.dtype.torch,
             descriptor.storage_offset,
             spec.shape,

@@ -467,8 +467,9 @@ when `max_model_len` is well above `window + max_num_batched_tokens`.
 
 | Name | Meaning |
 | --- | --- |
-| `@pllm.custom_residual(*, site, layers=None, read="", streams=1, state="", chunk=None)` | Own the residual update at `site` of `layers` (default every layer). `site="attention"` / `"mlp"` / `"both"`: `f(x, y, ...) -> stream` replaces `x + y` (x: the stream before the sublayer, y: its branch output); `"value"`: maps a full-attention layer's value rows `[rows, kv_heads, head_dim]`; `"final"`: maps the stream entering the final norm. `streams=n` carries `[rows, n, hidden]` streams (hyper-connections) until a `"final"` method collapses them. With `state=` (a one-field `RequestState`) and `chunk=`, the method is a stateful sublayer returning `(stream, next carry)`. |
-| `pllm.depth()` | Inside a `custom_residual` method: the layer it runs at, a Python int (`2 * layer`, plus 1 for the MLP, with `site="both"`). |
+| `@pllm.custom_residual(*, site, layers=None, read="", streams=1, state="", chunk=None)` | Own the residual update at `site` of `layers` (default every layer). `site="attention"` / `"mlp"` / `"both"`: `f(x, y, ...) -> stream` replaces `x + y` (x: the stream before the sublayer, y: its branch output); `"value"`: maps a full-attention layer's value rows `[rows, kv_heads, head_dim]`; `"final"`: maps the stream entering the final norm. `streams=n` carries `[rows, n, hidden]` streams (hyper-connections) until a `"final"` method collapses them. With `state=` (a nonempty `RequestState` without an optimizer) at one site, return `(stream, next_state)` per token and optionally attach `@method.chunk_rule(chunk=K)` for full prefill chunks (or pass `chunk=` directly for a legacy one-field chunked carry). |
+| `@pllm.on_layer(*, layers, offset)` | Compute a pure auxiliary tensor or pytree after layer `target + offset` (`offset < 0`, source layer `>= 0`) for each `target` in `layers`, reading `pllm.residual()`, instance state and `pllm.depth()`. Consumed at `target` via `pllm.result(method_name)`. |
+| `pllm.depth()` | Inside a `custom_residual` or `on_layer` method: the layer it runs at, a Python int (`2 * layer`, plus 1 for the MLP, with `site="both"`). |
 | `pllm.value(layer)` | Inside a `custom_residual` method: the value rows layer `layer` computed for the same token in this forward. |
 
 The site tensors come first, without defaults; later inputs may be `pllm.parameter`, `pllm.module`,
@@ -690,6 +691,7 @@ requests fit, per TP rank).
 | --- | --- |
 | `pllm.explain(workload, config)` | Plan on CPU from `config.json` without weights or CUDA: per method its timing anchor, CUDA stream lane and graph capture; why the forward is eager; state bytes; peak memory pLLM reserves; host syncs in your math; timing settings. `str()` prints a table; `dataclasses.asdict()` gives JSON-ready data (`eager_reason`, `members`, `states`, `peak_memory_bytes`, `budget_errors`, `exports`, ...). `flops_per_token_estimate` is the base forward's dense projection and LM-head FLOPs per token plus every task's matmul and projection FLOPs per row (attention over the KV history excluded; `None` when the base is unknown). |
 | `pllm.testing.check(workload, config, *, neutral=None)` | Run fixed three-request schedules on CPU through the real planner and executor: row permutation, request isolation, mixed prefill/decode, chunked prompts, preemption replay, publish_lag versions, and with `neutral=` that the disabled workload adds exactly zero. Returns a `CheckResult`; raises `ContractError`. |
+| `pllm.testing.check_chunk_rule_equivalence(step, step_chunk, x, y, *, state, inputs=None, rtol=1e-5, atol=1e-6)` | Verify on CPU that calling a stateful residual's single-token `step` K times matches one `step_chunk` call on the same outputs and every terminal state field. |
 | `pllm.testing.check_on_gpu(workload, config, *, neutral=None)` | Load real engines in a child process with batch-invariant kernels: planning, eight steady decode steps, each prompt alone versus all batched, forced KV eviction and recompute, and with `neutral=` greedy and seeded sampling bitwise equal to the plain model. Needs `multiprocessing=False`, `max_num_seqs >= 2`, `max_model_len >= 32`. |
 | `pllm.testing.check_distribution(workload, config, *, prompts=None, tokens=16, temperature=0, max_mean_kl=None, max_p99_kl=None, worst=5)` | Teacher-force the plain model's continuation through the workload with matching graph/compile settings. Full-vocabulary FP32 KL in both directions and TV; thresholds bound both KL directions. Returns numbers and pass/fail; no thresholds measures only. |
 | `pllm.testing.DistributionResult` | `kl_plain_to_workload`, `kl_workload_to_plain`, `tv`, `token_count`, `run_seconds`, `elapsed_seconds`, `passed`, `failures`. |
@@ -790,8 +792,10 @@ pllm.custom_forward(*, tokens: 'Tokens' = 'all', over: 'Over' = 'token') -> 'Cal
     Replace the forward of the selected tokens with this method's program over model layer slices and tensor math.
 pllm.cfg(path: 'str') -> 'Any'
     Refer to a workload attribute or dotted path in a decorator or marker setting.
-pllm.custom_residual(*, site: 'Site', layers: 'tuple[int, ...] | Callable[[Any], tuple[int, ...]] | None' = None, read: 'str' = '', streams: 'int | Callable[[Any], int]' = 1, state: 'str' = '', chunk: 'int | Callable[[Any], int] | None' = None) -> 'Callable[[F], F]'
+pllm.custom_residual(*, site: 'Site', layers: 'tuple[int, ...] | Callable[[Any], tuple[int, ...]] | None' = None, read: 'str' = '', streams: 'int | Callable[[Any], int]' = 1, state: 'str', chunk: 'int | Callable[[Any], int] | None' = None) -> 'Callable[[Callable[P, R]], StatefulResidual[P, R]]'
     Own the residual update at `site` of `layers` (default: every layer) with this method.
+pllm.on_layer(*, layers: 'tuple[int, ...] | Callable[[Any], tuple[int, ...]]', offset: 'int | Callable[[Any], int]') -> 'Callable[[F], F]'
+    Compute a pure auxiliary result after layer target + offset for each target in layers.
 pllm.custom_attention(*, layers: 'tuple[int, ...] | Callable[[Any], tuple[int, ...]] | None' = None, keep: 'Keep' = 'all', window: 'int | Callable[[Any], int]' = 0, source: 'int | Callable[[Any], int]' = 0, sink: 'bool | Callable[[Any], bool]' = False) -> 'Callable[[F], F]'
     Replace dense FlashAttention reads, retaining native projections and KV writes.
 pllm.attention(layer: 'int', fact: 'Fact') -> 'Any'
@@ -827,8 +831,8 @@ pllm.train_in_forward(*, state: 'str', targets: 'tuple[Projection, ...] | Callab
     Train a request state inside the forward and add its residual at each target projection.
 pllm.hidden(layer: 'int | Callable[[Any], int]' = 0, *, tokens: "Literal['decode', 'prefill', 'all']" = 'decode') -> 'Any'
     The MLP output before the residual add in decoder layer `layer` (negative from the end).
-pllm.residual(layer: 'int | Callable[[Any], int]', *, after: "Literal['layer', 'attention']" = 'layer', tokens: "Literal['decode', 'prefill', 'all']" = 'decode') -> 'Any'
-    The residual stream after decoder layer `layer` (negative from the end): the embedding plus every earlier sublayer's output, which the next sublayer normalizes. This is what steering vectors, sparse autoencoders and the logit lens read; pllm.hidden(layer) is only the layer's MLP output before it is added to this stream. after="attention" reads the stream between the layer's attention and its MLP. Rows are chosen by `tokens` as in pllm.hidden.
+pllm.residual(layer: 'int | Callable[[Any], int] | None' = None, *, after: "Literal['layer', 'attention']" = 'layer', tokens: "Literal['decode', 'prefill', 'all']" = 'decode') -> 'Any'
+    The residual stream after decoder layer `layer` (negative from the end): the embedding plus every earlier sublayer's output, which the next sublayer normalizes. This is what steering vectors, sparse autoencoders and the logit lens read; pllm.hidden(layer) is only the layer's MLP output before it is added to this stream. after="attention" reads the stream between the layer's attention and its MLP. Rows are chosen by `tokens` as in pllm.hidden. Inside @pllm.on_layer, omit layer to read the source layer's stream for every scheduled token.
 pllm.layer_logits(layers: 'tuple[int, ...] | Callable[[Any], tuple[int, ...]]') -> 'Any'
     The model's final norm and LM head applied to the residual stream after each of `layers` (negative from the end), as float32 [rows, len(layers), vocab]: the logit lens. The last layer's logits are the model's own. One row for each token the sampler draws: a prompt's last token and every decode token.
 pllm.final_hidden(*, tokens: "Literal['decode', 'prefill', 'all']" = 'decode') -> 'Any'
@@ -883,7 +887,7 @@ pllm.AdamW(lr: 'float', betas: 'tuple[float, float]' = (0.9, 0.999), eps: 'float
 pllm.SGD(lr: 'float')
 pllm.Dimensions(hidden_size: 'int', vocab_size: 'int', targets: 'tuple[ProjectionShape, ...]' = (), dtype: 'TensorDType' = <TensorDType.FLOAT32: 'float32'>, layer_count: 'int' = 0, tensor_parallel_size: 'int' = 1)
     Global model widths for workload declarations, and the probed shape of every projection the workload's adapters and @pllm.train_in_forward target.
-pllm.Field(shape: 'tuple[int, ...] | Callable[[int, int], tuple[int, ...]]', dtype: "torch.dtype | Literal['auto']" = 'auto')
+pllm.Field(shape: 'tuple[int, ...] | Callable[[int, int], tuple[int, ...]]', dtype: "torch.dtype | Literal['auto']" = 'auto', sparse_dim: 'int | None' = None, dense: 'bool' = False)
     A state field with an explicit dtype, or a shape computed from a projection's (in_features, out_features); a field read by an adapter gets one copy per target projection. Without a dtype it takes its state's dtype=; with neither, storage follows the declared role: accumulators use FP32, other fields use model precision.
 pllm.UpdateOutput(output: 'torch.Tensor', changed: 'torch.Tensor', update_count: 'torch.Tensor', trained_rows: 'torch.Tensor', metrics: 'Mapping[str, torch.Tensor]' = <factory>)
     What a training or overlay method returns: its output and 0-d device counters.
@@ -964,6 +968,8 @@ pllm.io.load_tensor_fields(path: 'Path', fields: 'tuple[str, ...]') -> 'tuple[to
 ### pllm.testing
 
 ```text
+pllm.testing.check_chunk_rule_equivalence(step: 'Callable[..., StepResult]', step_chunk: 'Callable[..., StepResult]', x: 'torch.Tensor', y: 'torch.Tensor', *, state: 'Mapping[str, torch.Tensor]', inputs: 'Mapping[str, Any] | None' = None, rtol: 'float' = 1e-05, atol: 'float' = 1e-06) -> 'None'
+    Compare K token calls with one chunk call on CPU, including every terminal field.
 pllm.testing.CheckResult(passed: 'tuple[str, ...]', skipped: 'tuple[CheckSkip, ...]')
     Verified properties and explicit skips; dataclasses.asdict produces JSON-ready data.
 pllm.testing.DistanceSummary(mean: 'float', p99: 'float', max: 'float', worst: 'tuple[TokenDistance, ...]')

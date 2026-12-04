@@ -275,7 +275,7 @@ class RowLabeler:
             step_id,
             columns,
             tuple(self.identities[ids]),
-            links[scheduled != 0],
+            links,
             tuple(selected),
             tuple(ranks),
             words,

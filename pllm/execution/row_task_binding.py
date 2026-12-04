@@ -34,12 +34,14 @@ from pllm.contracts.semantic_graph import (
     TaskResultInputSource,
     TaskSymbol,
 )
-from pllm.contracts.tensor_layout import LayoutFieldId
+from pllm.contracts.tensor_layout import LayoutFieldId, TensorDType
+from pllm.contracts.write_contract import CopyOnly
 from pllm.execution.binding_base import SGD
-from pllm.execution.declaration import Call, Dimensions, LayoutField, Shape, State, When, native
+from pllm.execution.declaration import Call, Dimensions, LayoutField, State, When, native
 from pllm.execution.ptts.page_borrow import borrowed_root
 from pllm.execution.ptts.request_state import RequestStateSelection
 from pllm.execution.tensor_frame import (
+    Observation,
     TensorFrame,
     TensorMath,
     TensorPort,
@@ -47,9 +49,6 @@ from pllm.execution.tensor_frame import (
     feedback_port,
 )
 from pllm.execution.tensor_program import (
-    BatchOperation,
-    BatchPreparation,
-    Observation,
     PoolSGD,
     TaskOutput,
     TensorBatch,
@@ -209,15 +208,24 @@ def declare_parameters(
     Without AdamW the fields are the layout directly: readable, importable, updated only by their effects. AdamW
     packs them into one flat parameters field that its optimizer fields mirror.
     """
+    if optimizer is not None:
+        for field in fields:
+            field.require_dense_parameter(name)
     shapes = {field.name: field.shape for field in fields}
     if isinstance(optimizer, AdamWConfig):
-        first = fields[0]
-        dtype = first.dtype(b.dimensions) if callable(first.dtype) else first.dtype
+        dtypes = [field.dtype.torch for field in fields]
+        promoted = dtypes[0]
+        for dtype in dtypes[1:]:
+            promoted = torch.promote_types(promoted, dtype)
 
-        def size(model: Dimensions) -> tuple[int]:
-            return (sum(prod(shape(model) if callable(shape) else shape) for shape in shapes.values()),)
-
-        fields = (LayoutField("parameters", size, dtype, first.alignment),)
+        fields = (
+            LayoutField(
+                "parameters",
+                (sum(prod(shape) for shape in shapes.values()),),
+                TensorDType(str(promoted).removeprefix("torch.")),
+                max(field.alignment for field in fields),
+            ),
+        )
     state = b.state(
         name,
         fields,
@@ -226,32 +234,25 @@ def declare_parameters(
         keys=keys if scope is StateScope.REQUEST else (),
         carry=carry,
     )
-    return state, parameter_ports(
-        b, state, shapes, initialize=initialize, carry={field.name: field.shape for field in carry}
-    )
+    return state, parameter_ports(b, state, shapes, initialize=initialize)
 
 
 def parameter_ports(
     b: TensorDeclaration,
     state: State,
-    shapes: Mapping[str, Shape],
+    shapes: Mapping[str, tuple[int, ...]],
     *,
     initialize: Callable[[Tensors, torch.Generator], None] | None = None,
-    carry: Mapping[str, Shape] = {},
 ) -> dict[str, TensorPort]:
     """Bind named views of an allocated state without creating another root."""
-    dimensions = b.dimensions
-    raw = state.optimizer is None
-    sizes = tuple(shape(dimensions) if callable(shape) else shape for shape in shapes.values())
     views: dict[str, FieldView] = {}
-    offset = 0
-    for index, (key, shape) in enumerate(zip(shapes, sizes, strict=True)):
-        views[key] = FieldView(LayoutFieldId(index if raw else 0), 0 if raw else offset, shape)
-        offset += prod(shape)
-    # Carried fields follow the parameter (or AdamW) fields.
-    base = len(state.fields) - len(carry)
-    for index, (key, shape) in enumerate(carry.items()):
-        views[key] = FieldView(LayoutFieldId(base + index), 0, shape(dimensions) if callable(shape) else shape)
+    if state.optimizer is not None:
+        offset = 0
+        for key, shape in shapes.items():
+            views[key] = FieldView(LayoutFieldId(0), offset, shape)
+            offset += prod(shape)
+    for field in state.carry_fields:
+        views[field.name] = FieldView(field.field_id, 0, field.shape)
     b.field_views.update({(str(state.declaration.resource), key): view for key, view in views.items()})
 
     if initialize is not None:
@@ -318,7 +319,7 @@ def declare_weighted_train(
         outputs=("batch",),
         when=When.BEFORE_SAMPLE,
         function=prepare_function,
-        operation_type=BatchPreparation,
+        input_shape_mode="training_all",
         implementations=(native(f"{name}:weighted_batch:prepare@1"),),
     )
 
@@ -349,7 +350,7 @@ def declare_weighted_train(
                     if losses.requires_grad
                     else tuple(torch.zeros_like(parameter) for parameter in parameters.values())
                 )
-                application.update((tuple(parameters.values()),), batch.field_slots, gradients)
+                application.update((tuple(parameters.values()),), batch.roots.field_slots, gradients)
                 return losses.detach(), gradients
 
             losses, gradients = step()
@@ -357,7 +358,7 @@ def declare_weighted_train(
                 losses, gradients = step()
         return weighted_training_output(weighted, data, batch, losses, gradients, fields, steps)
 
-    transition = b.compute(
+    return b.compute(
         name,
         inputs={"state": state.read(), "batch": TaskResultInputSource(prepared.symbol, "batch")},
         outputs=("publication",),
@@ -372,14 +373,13 @@ def declare_weighted_train(
             update_rows="state",
         ),
         function=execute,
-        operation_type=BatchOperation,
+        mode="transition",
+        copy_policy=CopyOnly(()),
+        publish=True,
+        input_shape_mode="training_first",
         select=lambda data, selection: () if data.weighted is None else data.weighted.selected,
         implementations=(native(identity),),
     )
-    b.operations[transition.symbol] = replace(
-        b.operations[transition.symbol], mode="transition", copy_fields=(), publish=True
-    )
-    return transition
 
 
 def parameter_rows(port: TensorPort) -> TensorPort:
@@ -433,6 +433,7 @@ def declare_tensor(
     export: TensorExport | None = None,
     sampler_stage: SamplerStage | None = None,
     sampler_beta: float = 0.0,
+    sampler_order: int = 0,
     gated: Mapping[str, TensorPort] = {},
 ) -> Call:
     """Declare a tensor task with its final inputs, effects and output adapter. A rows= selector passes the inputs
@@ -466,6 +467,7 @@ def declare_tensor(
         export=export,
         sampler_stage=sampler_stage,
         sampler_beta=sampler_beta,
+        sampler_order=sampler_order,
         training=update,
     )
     return b.compute(

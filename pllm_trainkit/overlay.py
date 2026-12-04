@@ -1,0 +1,126 @@
+"""Reversible linear projection wrappers with explicit, immutable bindings."""
+
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import TypeAlias, cast
+
+import torch
+from torch import Tensor, nn
+
+from pllm_trainkit._attachment import attach_slots
+
+OverlayFunction: TypeAlias = Callable[[Tensor, Tensor, Tensor | None, Mapping[str, Tensor]], Tensor]
+
+
+@dataclass(frozen=True)
+class DenseDelta:
+    delta: Tensor
+
+
+@dataclass(frozen=True)
+class LowRankAdapter:
+    a: Tensor
+    b: Tensor
+    scale: float = 1.0
+
+
+@dataclass(frozen=True, init=False)
+class CustomOverlay:
+    """Return the complete projection through a callable or Function subclass."""
+
+    fn: OverlayFunction
+    state: Mapping[str, Tensor]
+    is_function_class: bool
+
+    def __init__(
+        self, fn: OverlayFunction | type[torch.autograd.Function], state: Mapping[str, Tensor] = MappingProxyType({})
+    ) -> None:
+        object.__setattr__(self, "state", MappingProxyType(dict(state)))
+        if isinstance(fn, type) and issubclass(fn, torch.autograd.Function):
+            object.__setattr__(self, "fn", fn.apply)  # pyright: ignore[reportUnknownMemberType]
+            object.__setattr__(self, "is_function_class", True)
+        else:
+            object.__setattr__(self, "fn", fn)
+            object.__setattr__(self, "is_function_class", False)
+
+
+OverlayMode: TypeAlias = DenseDelta | LowRankAdapter | CustomOverlay
+
+
+def _project(x: Tensor, matrix: Tensor) -> Tensor:
+    match matrix.ndim:
+        case 2:
+            return x @ matrix
+        case 3:
+            if x.ndim < 2 or x.shape[0] != matrix.shape[0]:
+                raise ValueError("Per-example matrices require x shaped (batch, ..., features) with matching batch")
+            return torch.einsum("b...i,bio->b...o", x, matrix)
+        case _:
+            raise ValueError("Overlay matrices must have rank 2 (shared) or 3 (per-example)")
+
+
+class ProjectionOverlay(nn.Module):
+    """Wrap a linear with a fixed binding; safe to capture directly for replay.
+
+    Fast tensors remain caller-owned: move them explicitly with the input. Compile
+    or checkpoint this wrapper directly when replay must outlive attach_overlay.
+    """
+
+    def __init__(self, base: nn.Linear, overlay: OverlayMode) -> None:
+        super().__init__()
+        self.base = base
+        self.overlay = overlay
+        self.custom_projection = overlay.fn if isinstance(overlay, CustomOverlay) else None
+
+    def forward(self, x: Tensor) -> Tensor:
+        match self.overlay:
+            case DenseDelta(delta):
+                if delta.ndim not in (2, 3):
+                    raise ValueError("delta must have rank 2 (shared) or 3 (per-example)")
+                if delta.shape[-2:] != self.base.weight.shape:
+                    raise ValueError("delta trailing dimensions must match the base weight")
+                return cast(Tensor, self.base(x)) + _project(x, delta.transpose(-1, -2))
+            case LowRankAdapter(a, b, scale):
+                if a.ndim not in (2, 3) or b.ndim not in (2, 3):
+                    raise ValueError("Adapter matrices must have rank 2 or 3")
+                if (a.shape[-1], b.shape[-2]) != (self.base.in_features, self.base.out_features):
+                    raise ValueError("Adapter input/output features must match the base projection")
+                if a.shape[-2] != b.shape[-1]:
+                    raise ValueError("Adapter inner ranks must match")
+                return cast(Tensor, self.base(x)) + scale * _project(
+                    _project(x, a.transpose(-1, -2)), b.transpose(-1, -2)
+                )
+            case CustomOverlay(state=state, is_function_class=is_function_class):
+                if is_function_class and any(value.requires_grad for value in state.values()):
+                    raise ValueError(
+                        "CustomOverlay(FunctionSubclass) cannot propagate gradients to tensors inside "
+                        "CustomOverlay.state because autograd.Function.apply treats dicts as non-tensors; "
+                        "wrap it in a callable unpacking state tensors as positional .apply(...) arguments instead"
+                    )
+                assert self.custom_projection is not None
+                return self.custom_projection(x, self.base.weight, self.base.bias, dict(state))
+
+
+def attach_overlay(
+    model: nn.Module,
+    overlay: OverlayMode,
+    *,
+    names: tuple[str, ...] = (),
+    predicate: Callable[[str, nn.Linear], bool] | None = None,
+) -> AbstractContextManager[nn.Module]:
+    """Select exact paths or leaf names, or a predicate; restore even on failure.
+
+    Structural attachment needs exclusive access to this model. Keep this scope
+    around backward when checkpointing a callable that looks modules up on model.
+    Separate ProjectionOverlay instances provide concurrent explicit bindings.
+    """
+    return attach_slots(
+        model,
+        nn.Linear,
+        names,
+        predicate,
+        lambda base: ProjectionOverlay(base, overlay),
+        "No linear projections matched",
+    )

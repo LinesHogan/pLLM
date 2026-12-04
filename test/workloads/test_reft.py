@@ -222,6 +222,8 @@ def test_mixed_route_requires_publication_only_for_selected_decode(decode_publis
     from pllm.contracts.backend_attachment import ActivationPatchBinding
     from pllm.contracts.parameter_overlay import FieldView
     from pllm.contracts.state_ref import StateRef
+    from pllm.execution import layer_route
+    from pllm.execution.ptts.state_refs import StateRefs
 
     ids = (RequestIdentity("prefill", 0, 0), RequestIdentity("decode", 1, 0))
     rows = label_rows(ids, [1, 1], [4, 4], [0, 4], 0).row_batch
@@ -232,10 +234,10 @@ def test_mixed_route_requires_publication_only_for_selected_decode(decode_publis
     arena.field_pool.side_effect = lambda resource, _: (
         torch.ones(2, dtype=torch.long) if resource == "route" else torch.ones(2, 2)
     )
-    arena.slots.side_effect = lambda pins, indices, refs: (None, np.zeros((len(refs), 1), dtype=np.int64))
+    arena.slot_matrix.side_effect = lambda pin, refs: (None, np.zeros((len(refs), 1), dtype=np.int64))
     ctx = Mock(arena=arena, held_input=None, injected_refs={})
     old = StateRef(1, 1, 0)
-    ctx.selection.for_resource.return_value.refs = (old,)
+    ctx.selection.for_resource.return_value.refs = StateRefs.of((old,))
 
     def read_versions(identities, resource, directory, *, latest):
         return tuple(
@@ -243,7 +245,7 @@ def test_mixed_route_requires_publication_only_for_selected_decode(decode_publis
         )
 
     ctx.read_versions.side_effect = read_versions
-    monkeypatch.setattr(activation, "requires_step_publish", lambda *args, **kwargs: True)
+    monkeypatch.setattr(layer_route, "requires_step_publish", lambda *args, **kwargs: True)
     patches = activation.VllmActivationPatch((base, replace(base, layer=1, decode=DecodeWindow.ALL)), 2, arena)
     if decode_published:
         patches.prepare(rows, ctx, SimpleNamespace())

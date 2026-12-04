@@ -5,7 +5,7 @@ Request state is touched only by the thread that owns the arena and has no lock;
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -16,7 +16,7 @@ import torch
 
 from pllm import _core
 from pllm.contracts.packed_rows import PackedRows, identity_words
-from pllm.contracts.request_identity import RequestIdentity, RequestKeyField
+from pllm.contracts.request_identity import RequestIdentity, RequestKeyField, key_field_mask
 from pllm.contracts.request_state import RequestStateKey
 from pllm.contracts.semantic_graph import SemanticState, StateResource, StateScope
 from pllm.contracts.state_ref import LineageId, StateRef
@@ -125,14 +125,8 @@ class RequestStateDirectory:
         self._lineages: dict[StateAddress, LineageId] = {}
         self._identity_holds: dict[tuple[StateResource, RequestIdentity], StateAddress] = {}
         self._inference_pins: dict[RequestIdentity, PagePin] = {}
-        fields = {
-            RequestKeyField.REQUEST_ID: 1,
-            RequestKeyField.PROMPT_INDEX: 2,
-            RequestKeyField.SAMPLE_INDEX: 4,
-            RequestKeyField.ROUTE: 8,
-        }
         self._projection = _core.ResourceProjection(
-            np.array([sum(fields[field] for field in state.key_fields) for state in states], dtype=np.int64)
+            np.array([key_field_mask(state.key_fields) for state in states], dtype=np.int64)
         )
         self._keys: list[dict[int, RequestStateKey | None]] = [{} for _ in states]
 
@@ -200,6 +194,7 @@ class RequestStateDirectory:
         stream: torch.cuda.Stream | None,
         initialize: Callable[[tuple[tuple[torch.Tensor, ...], ...], tuple[StateAddress, ...]], None],
         *,
+        initialized_resources: Collection[str] | None = None,
         pin_instances: bool = True,
     ) -> PagePublication | None:
         """Initialize and publish new lineages, then install their holders and optional inference pins."""
@@ -230,7 +225,14 @@ class RequestStateDirectory:
                 pins.append((identity, self.arena.pin_exact(instances, stream)))
             if write is not None:
                 with nullcontext() if stream is None else torch.cuda.stream(stream):
-                    initialize(self.arena.writable_roots(write, initialize=True), new)
+                    indices = [
+                        i
+                        for i, key in enumerate(new)
+                        if initialized_resources is None or key.resource in initialized_resources
+                    ]
+                    if indices:
+                        roots = self.arena.writable_roots(write, initialize=True, refs=write.after_refs.take(indices))
+                        initialize(roots, tuple(new[i] for i in indices))
                 lineages = dict(self._lineages)
                 for key, ref in zip(new, write.after_refs, strict=True):
                     lineages[key] = ref.lineage_id
