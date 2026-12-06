@@ -2,9 +2,9 @@
 
 > **TL;DR**: VRAM walls in stateful serving engines are often not a hardware shortage. They happen when the runtime treats user code as an opaque black box and reserves worst-case shadow memory for every request. Once startup `torch.fx` tracing exposes each state field's live range and write footprint, GPU memory allocation reduces to a familiar compiler problem: register graph coloring. Dead pages no longer need double-buffered shadows, and sparse tables that touch two rows per step no longer pay for full-tensor copies.
 
-After wiring a single-stream (`bs = 1`) Test-Time Training algorithm into a continuous-batching engine and seeing throughput triple, the next step seems straightforward: keep increasing `batch_size` and let throughput scale with it.
+In standard LLM serving, model weights are frozen and read-only; Test-Time Training (TTT) instead attaches private parameters (**fast weights**) to each request and updates them on the fly as context arrives. After wiring a single-stream (`bs = 1`) TTT algorithm into a continuous-batching engine and seeing throughput triple, the next step seems straightforward: keep increasing `batch_size` and let throughput scale with it.
 
-Unfortunately, once you run 4B In-Place TTT at 4,096- or 16,384-token contexts on a single GPU, the first bottleneck is not compute. It is the extra set of shadow pages sitting in the state pool.
+Unfortunately, once you run 4B In-Place TTT at 4,096- or 16,384-token contexts on a single GPU, the first bottleneck is not compute. It is the extra set of shadow pages reserved for **Copy-on-Write (CoW—cloning a fresh page before writing so the old page stays untouched)**.
 
 Below is the to-scale HBM breakdown on a single 24 GiB RTX 4090 across three configurations:
 
@@ -54,7 +54,7 @@ The issue is not that CoW is overly cautious. The issue is that the runtime lack
 
 `torch.fx.Graph` works in a direct way. At startup, it constructs zero-byte `FakeTensor` objects on CPU (shape and dtype metadata only, no GPU allocation), executes `step()` once, and records every operator and data edge.
 
-Standard PyTorch hooks observe only module boundaries. `make_fx` unrolls Python loops and helper wrappers into a flat Static Single Assignment (SSA) graph. Each node is defined once and records both its inputs (`args`) and its downstream consumers (`users`).
+Standard PyTorch hooks observe only module boundaries. `make_fx` unrolls Python loops and helper wrappers into a flat **Static Single Assignment (SSA)** graph. "Single assignment" simply means never reusing a variable name for a new value (rewriting `x = x + 1; x = x * 2` as `x1 = x0 + 1; x2 = x1 * 2`): because every node is assigned once, its inputs (`args`) and downstream readers (`users`) are unambiguous.
 
 ### 2.1 Clean code: building the graph and classifying fields
 
@@ -82,9 +82,16 @@ The engine now knows exactly how every field is written. The next question is ho
 
 ## 3. Register Graph Coloring in the State Pool
 
-Compilers settled the underlying allocation rule forty years ago (Chaitin, 1981): hundreds of variables do not require hundreds of physical registers. In an interference graph, two variables need separate slots only when their live ranges overlap. Once the old value is no longer read, the new value can reuse its slot.
+Compilers settled the underlying allocation rule forty years ago (Chaitin, 1981): hundreds of variables do not require hundreds of physical registers. The span from when a value is written to the last moment anyone reads it is its **live range**. Connect any two variables whose live ranges overlap in time (an **interference graph**), and only connected variables need separate slots; if the old value dies before the new one is written, they can share one physical slot.
 
-Compressing a state pool from $O(2N)$ to $O(N+1)$ removes the unnecessary interference edge that assumes old and new versions stay live together. Moving this into a multi-tenant serving engine breaks down into three concrete questions.
+Compare the negative and positive cases side by side:
+
+![Live-range positive vs negative comparison: overlapping lifetimes under lag > 0 require 2 physical slots, whereas disjoint lifetimes fold v1 directly into v0's slot](../assets/13-color-0-liverange.gif)
+
+- **Left (Negative example — overlapping lifetimes)**: When a lagged reader (`lag > 0`) or side stream still reads `v0` while the main step writes `v1`, both versions are alive simultaneously and must occupy 2 slots (`2N`).
+- **Right (Positive example — disjoint lifetimes)**: Once the forward op finishes reading `v0` and no other reader holds it, `v0` dies immediately, allowing `v1` to reuse `Slot 0` (`1×N`).
+
+Compressing a state pool from $O(2N)$ to $O(N+1)$ removes the blanket assumption that old and new versions always overlap. Moving this into a multi-tenant serving engine breaks down into three concrete questions.
 
 ### 3.1 How dropping shadow pages doubles batch size
 

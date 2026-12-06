@@ -1,8 +1,22 @@
 # Oh My God, There's No Matrix in the VRAM! Rewriting Video Byte-Stream Preprocessing in 10 Lines of `rfft`
 
-> **TL;DR**: Translating a mathematical definition straight into a matrix multiply is a common "definition-as-algorithm" trap. Materializing an $(H, N)$ cosine basis in video byte-stream preprocessing uses hundreds of MiB of temporary VRAM and spends most of FP32's 23 mantissa bits counting full revolutions, pushing max error to $10^{-1}$. Using the cosine basis's even symmetry and frequency folding on the unit circle lets us delete the 2D matrix entirely. Ten lines of 1D `rfft` cut VRAM by 565× and improve accuracy by three orders of magnitude.
+> **TL;DR**: Many vision-language models decode compressed video bitstreams into bulky RGB frames before slicing them back into patches, even though deterministic decompression introduces zero new information. Feeding codec block statistics straight into a model's hidden layer is the natural co-design path—yet translating its cosine projection formula literally into an $(H, N)$ matrix multiply burns hundreds of MiB of VRAM and spends most of FP32's significant digits counting full turns, pushing error to $10^{-1}$. Unpacking the cosine basis on the unit circle lets 10 lines of 1D `rfft` delete the matrix entirely, cutting memory by 565× while improving accuracy by three orders of magnitude.
 
-In a Video Byte-Stream Native Model, the front end extracts four $G \times G$ block-statistics maps directly from the compressed bitstream: quantization parameter `qp`, `residual_energy`, `motion_magnitude`, and `segmentation`. It flattens them into a real 1D signal $x$ of length $N = 4 G^2$ and projects $x$ into hidden dimension $H$ with a fixed Type-II cosine basis:
+If you step back and look at how most multimodal video models (VLMs) ingest video today, the first stage is surprisingly roundabout. You start with an H.264 or HEVC bitstream that already contains motion vectors, block partitions, and prediction residuals—and then decode it into uncompressed RGB frames tens of times larger in memory, only to chop those RGB pixels back into patches so a neural network can rediscover what moved and where the edges were.
+
+By basic information theory, deterministically decompressing a bitstream into RGB pixels **introduces zero new information**. Motion structure, texture complexity, and residual energy were already sitting explicitly in the codec's macroblock metadata. Why not skip RGB reconstruction and let the model read the bitstream structure directly?
+
+To teach how to build that kind of hardware-decoder (**NVDEC**) co-designed model on pLLM, we included a compact reference workload (`VideoWorkload`). Although the workload itself is pedagogical, the input pattern it demonstrates applies across a broad family of native video-stream architectures: **extract variable-resolution block maps from the bitstream, project them into a fixed-width vector of size $H$, and inject that vector into the neural network's hidden state for downstream reasoning.** Optimizing that projection step is therefore useful well beyond a single toy model.
+
+---
+
+## 0. Where the Problem Starts: Four Textbook Lines, Two Unpleasant Numbers
+
+In `VideoWorkload`, the front end reads four $G \times G$ block-statistics maps per frame: quantization parameter `qp`, `residual_energy`, `motion_magnitude`, and `segmentation`, flattening them into a 1D real array `signal` of length $N = 4 G^2$.
+
+Here we hit an immediate shape mismatch: video resolution varies (changing $G = 8$ to $G = 64$ changes $N$ from $256$ to $16{,}384$), whereas the language model's hidden width $H$ (say, `4096`) is fixed. You cannot wire a fixed `nn.Linear(N, H)` layer to an input whose length changes with resolution.
+
+The classic parameter-free solution is to project `signal` onto $H$ smooth **cosine waves** (the Type-II Discrete Cosine Transform, or DCT-II—the same math used inside JPEG and H.264), capturing everything from coarse layout ($k = 1$) to fine local detail ($k = H$). Written straight from the textbook definition, it takes four lines of PyTorch:
 
 ```python
 positions = torch.arange(n, dtype=torch.float32, device=device) + 0.5
@@ -11,100 +25,131 @@ basis = torch.cos((pi / n) * frequencies[:, None] * positions[None, :])
 delta = gain * torch.tanh((basis @ signal) / n**0.5)
 ```
 
-Written straight from the formula, these four lines look harmless. Unfortunately, once you scale the grid to $G = 64$ ($N = 16,384$) and set $H = 4,096$, two numbers stand out:
+Clean as it looks, scaling the grid to $G = 64$ ($N = 16{,}384$) and $H = 4{,}096$ turns up two rough numbers:
 
-1. Temporary per-step VRAM reaches **`256.0 MiB`** (`512.0 MiB` at $H = 8,192$).
-2. Checked against a `float64` reference, this literal FP32 implementation has a max absolute error of **`0.146`**.
+1. Temporary per-step VRAM hits **`256.0 MiB`** (`512.0 MiB` at $H = 8{,}192$), all spent holding the $(H, N)$ `basis` matrix.
+2. Checked against a double-precision `float64` reference, this literal `float32` code has a max absolute error of **`0.146`**.
 
-Replace those four lines with 10 lines of 1D `torch.fft.rfft`, then compare their actual VRAM footprints side by side:
+Now replace those four lines with 10 lines of 1D `torch.fft.rfft`, and compare their real memory footprints:
 
 ![To-scale area comparison: 256 MiB dense cosine matrix versus 0.453 MiB 1D rFFT workspace](../assets/14-no-matrix-fig0.svg)
 
-The result is counterintuitive. Max error against `float64` drops from `0.146` to `5.14 × 10⁻⁵` (**2,837× more accurate**). Meanwhile, the `256.0 MiB` red block disappears, leaving only the `0.453 MiB` green dot on the right—the $(H, N)$ cosine matrix is never materialized in VRAM.
+Max error against `float64` drops from `0.146` to `5.14 × 10⁻⁵` (**2,837× more accurate**). At the same time, the `256.0 MiB` red block is gone, leaving only the `0.453 MiB` green speck on the right—the $(H, N)$ cosine matrix never existed in VRAM at all.
 
-Watching the car move down the road as usual and looking over to find an empty driver's seat makes it hard not to recall that bystander in _Watch Dogs 2_: _"Oh my god, there's no driver in the car!"_
+Watching the car cruise down the road as usual and glancing over to see nobody in the driver's seat brings back that bystander line from _Watch Dogs 2_: _"Oh my god, there's no driver in the car!"_
 
-To understand both pieces—how the matrix disappears and why deleting it improves precision by three orders of magnitude—we do not need a wall of trig identities. Borrowing 3Blue1Brown's unit-circle picture, we can take it one small step at a time, starting from a plain 1D wave.
+How did the matrix disappear, and why did deleting it make `float32` three thousand times more accurate? Assuming zero background in signal processing or FFTs, we can build every term and step visually in the spirit of 3Blue1Brown, pairing positive and negative examples along the way.
 
 ---
 
-## 1. From a 1D Wave to the Unit Circle: Why `rfft` Computes Only Half
+## 1. Forget the Formula First: What Does Multiplying by Cosine Actually Do?
 
-We start with `rfft` itself: what does it compute, and why does it skip half of the spectrum?
+Fourier and cosine transforms often feel opaque because textbooks start with summation symbols before explaining the physical question: **when you multiply a signal `x` point-by-point with a cosine wave and add up the results (`basis @ signal`), what are you actually measuring?**
 
-### 1.1 Wrapping a 1D wave around the circle to catch a frequency
+### 1.1 Pointwise multiply-and-sum is just a pattern-matching ruler
 
-Look at the short animation below. We begin with a plain real curve $x[j] \in \mathbb{R}$ containing a 2-cycle cosine component. Following 3Blue1Brown's visual picture, we wind the curve around the complex unit circle at frequency $k$ (each sample's height sets its radius) and take its center of mass (COM), which is the complex coefficient $X[k]$:
+Suppose our signal `x` (the solid cyan wave) goes up and down **2 times** across the frame. To test whether `x` contains a wave of speed $k$, we multiply `x` point-by-point against a test cosine wave (dashed gold) and sum all the products. Compare the negative and positive cases side by side:
 
-![1D real signal wrapping onto the unit circle and sweeping k to resonance at k=2.00](../assets/14-rfft-1-wind.gif)
+![Pointwise multiply-and-sum contrast: on the left, mismatched test wave k=1 produces positive and negative bars that cancel to 0; on the right, matched test wave k=2 produces all positive bars summing to +6](../assets/14-rfft-0-dot.gif)
 
-When $k$ does not match a frequency in the signal (such as $k = 1$), the points spread around the origin and the COM stays near zero. Sweep $k$ to **`2.00`**, and the peaks align on one side so the COM vector extends outward in green.
+- **Left (Negative example — testing with a 1-cycle wave `k = 1`)**: Where the two waves have the same sign, the product is green (positive); where they have opposite signs, the product is red (negative). Half green and half red cancel out to **`+0.00`**.
+- **Right (Positive example — testing with a 2-cycle wave `k = 2`)**: Peaks hit positive peaks (`(+) × (+) = +`), and troughs hit negative troughs (**`(-) × (-) = +` as well**). Every bar is green, adding up to **`+6.00`**.
 
-### 1.2 Winding `+k` vs. `-k` is just a vertical flip
+Whenever signal-processing papers talk about **"detecting frequency component $k$,"** this single sum is all they mean: multiply by a test wave of speed $k$; mismatched speeds cancel toward zero, while matching speeds add up.
 
-Now compare winding the same real signal clockwise (`+k`, left) against counter-clockwise (`-k`, right):
+### 1.2 Why wrap onto a circle—and what are "center of mass" and "resonance"?
 
-![Comparing +k clockwise and -k counter-clockwise winding of a real signal shows exact vertical mirror symmetry across Re](../assets/14-rfft-2-mirror.gif)
+Testing with a single fixed cosine wave has one blind spot: if the wave inside the signal shifts slightly left or right (turning a cosine into a sine), multiplying by $\cos$ alone misses it. Fourier's fix is to **wrap the 1D signal around a 2D circle** (horizontal = $\cos$, vertical = $\sin$), where $k$ is simply **how many laps** the full signal winds around the circle.
 
-Because every sample $x[j]$ is real, reversing the winding direction flips the drawing vertically across the horizontal real axis `Re`: **the green real part `Re` is identical, and the red imaginary part `Im` changes sign**. Because the second half $X[M - k]$ is just the complex conjugate $\overline{X[k]}$ of the first half, `torch.fft.rfft` stops halfway and outputs only the first $M/2 + 1$ bins.
+Then we take the **average $(x, y)$ position** of all points on that wound curve—just like hanging weights around a wooden wheel and finding its **balance point** (often called the **center of mass**). Compare the mismatched and matched cases side by side:
 
-So far, however, we still have a complex DFT with both `Re` and `Im`. Our video front end wants a purely real Type-II cosine sum with a half-integer offset $(j + 0.5)$:
+![Wrapping a 2-peak signal onto a circle: at k=1 (1 lap) the two peaks land on opposite sides and cancel at 0; at k=2 (2 laps) both peaks stack on the right and pull the balance point outward](../assets/14-rfft-1-wind.gif)
+
+Follow the two gold wave crests (`Peak 1` and `Peak 2`) from the start of the clip:
+
+- **Left (Negative example — `k = 1`, winding 1 lap)**: `Peak 1` lands on the far right ($0^\circ$), while halfway through the array `Peak 2` lands on the far left ($180^\circ$). They pull in opposite directions, leaving the balance point stuck at `(-0.00, 0.00)`.
+- **Right (Positive example — `k = 2`, winding 2 laps)**: `Peak 1` lands on the right; halfway through the array we finish one full lap, so `Peak 2` **lands on the exact same right side**. With every crest pulling the same way, the balance point shifts out to `(+0.17, 0.00)`.
+
+That off-center pull when the winding count $k$ matches a wave inside the signal is all **"resonance"** means. And a **"complex Fourier coefficient $X[k]$"** is simply that 2D balance coordinate `(horizontal Re, vertical Im)` stored as one pair of numbers.
+
+### 1.3 Clockwise vs. counter-clockwise is a vertical flip, so `rfft` skips half
+
+Because every sample height $x[j]$ is an ordinary real number, what happens if we wind clockwise (`+k`) versus counter-clockwise (`-k`)?
+
+![Comparing clockwise +k and counter-clockwise -k winding: the two circles are exact vertical mirrors with identical horizontal Re and negated vertical Im](../assets/14-rfft-2-mirror.gif)
+
+Reversing the winding direction just flips the drawing top-to-bottom across the horizontal axis: **the green horizontal coordinate `Re` is identical, and the red vertical coordinate `Im` flips sign** (textbooks call `(x, +y)` and `(x, -y)` **complex conjugates**). Once you compute the first half of the frequencies, the second half contains zero new numbers—so `torch.fft.rfft` skips the second half entirely.
+
+Why is it called a *Fast* Fourier Transform? A direct matrix multiply recomputes sums of $N$ terms from scratch for every row ($O(N^2)$ work), whereas FFT reuses partial sums of even- and odd-indexed elements across frequencies in a binary tournament tree (the Cooley-Tukey butterfly), cutting work to $O(N \log N)$.
+
+Still, `rfft` gives us both horizontal `Re` and vertical `Im` at integer grid angles, whereas our video layer wants **only horizontal cosines** (`Im = 0`) at **half-integer sample positions $(j + 0.5)$**:
 
 $$C[k] = \sum_{j=0}^{N-1} x[j]\, \cos\!\left(\frac{\pi k (j + 0.5)}{N}\right)$$
 
-How do we cancel `Im` cleanly and produce that $(j + 0.5)$ offset at the same time? That is the next step.
+How do we cancel the vertical `Im` coordinate to zero and land on $(j + 0.5)$ at the same time? That brings us to Section 2.
 
 ---
 
-## 2. Mirroring Plus a Half-Step Rotation: Exact DCT-II from `rfft`
+## 2. Canceling the Vertical Part: Why `[x, x]` Breaks, `[x, flip(x)]` Tilts, and One Rotation Fixes Both
 
-To cancel `Im`, the natural idea is pairing: concatenate $x$ with its reversed copy `x.flip(0)` into a length-$2N$ symmetric sequence `[x, flip(x)]`, giving every point on the lower semicircle a mirror twin above it.
+To make upward and downward pulls cancel on the circle, the natural idea is to double the array to length $2N$, pairing every sample on the bottom half with an equal twin on the top half. **How you order that second half** makes all the difference.
 
-### 2.1 Mirroring alone leaves a half-step tilt
+### 2.1 Why reverse into `flip(x)`—and why is it still tilted by half a step?
 
-If you pass `[x, flip(x)]` straight into `rfft`, `Im` is **still not zero**. Watch the `Im` bar on the right:
+The first thing people try is repeating `[x, x]`; the right move is reversing the second copy into a mirror `[x, flip(x)]`. Watch the animation below test both side by side in sequence:
 
-![Unbalanced x0..x3 gives Im=-0.73; appending orange flip(x) makes the circle symmetric yet tilted by +pi/2N so Im remains non-zero](../assets/14-dct-1-tilt.gif)
+![First shows naive repeat x,x placing twins 180 degrees apart and wiping out odd k=1 to zero; then shows mirror x,flip(x) pairing top and bottom along an axis tilted by +pi/2N](../assets/14-dct-1-tilt.gif)
 
-With only `x0..x3`, all points sit on the lower half and `Im` is `-0.73`. Adding the orange mirror points `x'0..x'3` completes the circle, yet `Im` still reads `+0.10`. The dashed gold line shows why: `x0` sits at $0^\circ$ while its mirror twin `x'0` sits at $+45^\circ$ ($\frac{2\pi}{2N}$), tilting the symmetry axis by half a sample step, $+\frac{\pi}{2N}$.
+- **First half (Negative example — naive repeat `[x, x]`)**: Every red copy lands $180^\circ$ directly opposite its blue original. At odd frequencies like $k = 1$, they pull directly against each other and **wipe out our horizontal signal `horiz (Re)` to `0.00`** along with `Im`.
+- **Second half (Mirror `[x, flip(x)]`)**: Reversing the second half puts blue `x0..x3` below and orange `x'0..x'3` above. Yet look at the `vert (Im)` bar on the right: it still sits at `+0.10` instead of zero. The dashed gold symmetry line shows why: `x0` sits at $0^\circ$ while its twin `x'0` sits at $+45^\circ$ ($\frac{2\pi}{2N}$), leaving the symmetry axis **tilted upward by half a step, $+\frac{\pi}{2N}$**.
 
-### 2.2 Rotating clockwise by $-\frac{\pi}{2N}$ produces $(j + 0.5)$ directly
+### 2.2 Rotating clockwise by $-\frac{\pi}{2N}$ gives $(j + 0.5)$ for free
 
-Once you see the $+\frac{\pi}{2N}$ tilt, the fix is one complex multiplication by $e^{-i\phi_k}$ ($\phi_k = \frac{\pi k}{2N}$) to rotate the circle clockwise onto the real axis:
+Once you see that $+\frac{\pi k}{2N}$ tilt, the fix is to rotate the 2D balance coordinate clockwise by $\phi_k = \frac{\pi k}{2N}$ to level the axis onto the horizontal line:
 
-![Rotating clockwise by -pi/2N aligns the symmetry axis onto Re, cancels Im to 0.000, and lands every pair at exact half-integer DCT-II angles](../assets/14-dct-2-snap.gif)
+![Rotating clockwise by -pi/2N levels the symmetry axis onto horizontal Re, vertically aligns every twin pair so Im cancels to 0.000, and lands every sample on half-integer angles](../assets/14-dct-2-snap.gif)
 
-As the symmetry axis aligns with the green horizontal real axis, each blue point lands at $-\frac{\pi k (j + 0.5)}{N}$ and each orange twin lands at $+\frac{\pi k (j + 0.5)}{N}$. The $(j + 0.5)$ half-integer offset in the DCT-II formula comes directly from straightening that half-step tilt. Four vertical green lines pair the twins, their imaginary parts cancel to `0.000`, and dividing the doubled real projection by 2 gives $C[k]$ exactly:
+As the gold dashed axis levels onto the green horizontal line, two things happen together:
+
+1. Every blue and orange twin stacks vertically (the four green dotted lines), canceling `vert (Im)` to **`0.000`**.
+2. Every point shifts back by half a step from integer grid positions $j$ onto $\pm\frac{\pi k (j + 0.5)}{N}$—**showing that the $(j + 0.5)$ offset in DCT-II is simply the geometric result of straightening a half-step mirror tilt.**
+
+Taking the horizontal component of `(Re, Im)` rotated clockwise by $\phi_k$ and dividing by 2 (for the two copies of `x`) is standard 2D rotation:
 
 $$C[k] = \frac{1}{2}\left(\operatorname{Re}(X[k])\cos\frac{\pi k}{2N} + \operatorname{Im}(X[k])\sin\frac{\pi k}{2N}\right)$$
 
-Notice one quiet detail before moving on: because `rfft` outputs only $k \in [0, N]$, every angle $\phi_k = \frac{\pi k}{2N}$ passed to `cos` and `sin` stays inside Quadrant I, $[0, \frac{\pi}{2}]$. We will come back to that in Section 4.
+Note one quiet bonus: because `rfft` only emits $k \in [0, N]$, every rotation angle $\phi_k = \frac{\pi k}{2N}$ stays **under $90^\circ$ (inside Quadrant I, $[0, \frac{\pi}{2}]$)**. Section 4 shows why that saves our numerical precision.
 
-First, though, there is a practical gap: we only have coefficients for $k \in [0, N]$. When the spatial grid is small ($G = 8 \Rightarrow N = 256$) and hidden width is $H = 4,096$, where do the frequencies above $N$ come from? Do we have to zero-pad up to $2H$ and run a much larger FFT?
+First, though, what happens when the block grid is small ($G = 8 \Rightarrow N = 256$) while the model's hidden width is $H = 4{,}096$? Where do frequencies $k = 257 \dots 4{,}096$ come from without zero-padding the array to 16× its size?
 
 ---
 
-## 3. When $H > N$: High-Frequency Folding on Half-Integer Samples
+## 3. When $H > N$: Why Fast Waves Fold onto Slow Waves (Positive vs. Negative Check)
 
-No zero-padding is needed. Because the samples sit at half-integers `0.5, 1.5, ..., N - 0.5`, every frequency above $N$ folds back onto `[0, N]` with an exact sign. Using $N = 6$ and base wave $k = 2$, we check the `[0, 4N]` ruler in two halves.
+No zero-padding is needed: every frequency above $N$ is already sitting inside our `[0, N]` table up to a sign flip.
 
-### 3.1 Crossing $N$: exact sign-inverted reflection
+That sounds suspicious at first: **a fast wave oscillating 10 times ($k = 10$) and a slow wave oscillating 2 times ($k = 2$) look completely different as curves—how could one replace the other?**
 
-Start at the base wave `k = 2` (`+C[2]`) and sweep past $N = 6$ to `k = 2N - 2 = 10`:
+### 3.1 Positive vs. negative check: they match *only* on half-integers
 
-![Sweeping from base wave k=2 past N to k=10 inverts all 6 half-integer sample points onto red dashed -C2](../assets/14-fold-1-first.gif)
+The catch is that our discrete signal **only evaluates the wave at the half-integers `0.5, 1.5, ..., N - 0.5`**; whatever a continuous curve does *between* those points never enters the sum. Using $N = 6$, the animation below compares `k = 10` against `-C[2]` first **on the half-integer grid (`j + 0.5`, positive)** and then **off the grid (`j + 0.18`, negative)**:
 
-At `k = 10`, even though the cyan continuous wave oscillates rapidly, all 6 gold sample points invert top-to-bottom compared with the faint grey `+C[2]` wave and land directly on the red dashed `-C[2]` curve. That unlocks the red `[N, 2N]` (`−`) band, folding `10` back to `2`.
+![Positive vs negative folding check: at half-integers j+0.5, fast wave k=10 hits exact -C2 at all 6 samples; shifted off-grid to j+0.18, the two waves immediately diverge](../assets/14-fold-1-first.gif)
 
-### 3.2 Crossing $2N$: a second sign flip completes the $4N$ period
+- **Positive (`✓ HALF-GRID` at `j + 0.5`)**: Even though the cyan `k = 10` curve wiggles rapidly in between, at all 6 gold half-integer sample points it lands **dead-on** the dashed `-C[2]` curve (`diff = 0`).
+- **Negative (`✕ OFF-GRID` at `j + 0.18`)**: Nudge the sample positions off half-integers to `j + 0.18`, and the cyan dots and red `✕` marks immediately split apart.
 
-Now continue past $2N = 12$ from `k = 2N + 2 = 14` to `k = 4N - 2 = 22`:
+Because our dot product touches *only* `j + 0.5`, frequency `2N - r` is indistinguishable from `-C[r]`.
 
-![Sweeping from k=14 to k=22 shows adding 2N flips sign once and reflecting in 3N..4N cancels both flips back to +C2](../assets/14-fold-2-period.gif)
+### 3.2 Crossing $2N$: completing the $4N$ sign cycle and the 10-line code
 
-One line of arithmetic explains both bands: adding $2N$ to $k$ increases the phase at every half-integer by $\frac{\pi}{N} \cdot 2N \cdot (j + 0.5) = 2\pi j + \pi$, which drops full turns and flips sign by $\pi$. Thus `k = 14` lands on `-C[2]`; at `k = 22`, crossing $2N$ flips the sign once and reflecting past $N$ flips it again, returning all 6 gold points to green `+C[2]`. Across `[0, 4N]`, the sign pattern repeats cleanly as `+`, `−`, `−`, `+`.
+What happens past $2N = 12$, across `[2N, 4N]`? Watch `k` sweep from `14` to `22`:
 
-Writing those three sections in PyTorch takes 10 lines of 1D ops—static shapes, no 2D matrix, and CUDA-Graph ready:
+![Sweeping k from 14 to 22: adding 2N flips the sign once to -C2, while reflecting inside 3N..4N flips twice back to +C2](../assets/14-fold-2-period.gif)
+
+Adding $2N$ to $k$ advances the angle at every half-integer $(j + 0.5)$ by $\frac{\pi}{N} \cdot 2N \cdot (j + 0.5) = 2\pi j + \pi$: full turns $2\pi j$ do nothing, and the extra $\pi$ ($180^\circ$) flips the cosine's sign once. So `[2N, 3N]` gives `-C[r]`, while `[3N, 4N]` flips once for crossing $2N$ and a second time for reflecting past $N$—canceling back to `+C[r]`.
+
+Putting Sections 1–3 together yields all 10 lines of `VideoWorkload.encode`—pure 1D tensors, static shapes, no 2D matrix, CUDA-Graph ready:
 
 ```python
 n = signal.numel()
@@ -120,47 +165,52 @@ projection = coefficients.index_select(0, folded)
 delta = gain * torch.tanh(torch.where(negative, -projection, projection) / n**0.5)
 ```
 
-That answers our first question: why the $(H, N)$ matrix disappears and VRAM shrinks by 565×. That still leaves the second mystery from the opening: **given the exact same math, why did deleting the matrix also improve FP32 accuracy by 3,000×?**
+That settles why VRAM drops 565×. Now for the second puzzle from Section 0: **if both snippets compute the exact same mathematical formula, why did deleting the matrix make `float32` three thousand times more accurate?**
 
 ---
 
-## 4. Why Deleting the Matrix Improves Accuracy by 3,000×
+## 4. Why Deleting the Matrix Is 3,000× More Accurate: The Significant-Digit Budget
 
-Single-precision `float32` provides only 23 mantissa bits. The direct formula `cos((pi/N) * k * (j + 0.5)) @ signal` feeds large raw radian angles straight into `cos()`.
+You do not need IEEE-754 bit layouts to see why `0.146` happened—a **calculator with only 7 significant digits** shows the whole mechanism.
 
-### 4.1 Low frequencies look fine; mid frequencies begin losing bits
+Suppose your calculator has 7 digit slots to store "how many laps the needle spun around the circle" before calling `cos()`. Whole laps do nothing to `cos()` (`0.25` laps and `10000.25` laps stop at the exact same spot); **only the fractional part after the decimal point matters**:
 
-Compare `k = 1` and `k = 256` on the two dials and the 23-bit mantissa bars underneath:
+- For `0.1234567` laps, all 7 digits describe where on the circle the needle lands.
+- For `12345.67` laps, the first 5 digits are spent recording `12345` useless full spins, leaving only **2 digits (`.67`)** for the actual angle—turning a fine protractor into a coarse ruler that jumps in steps of `0.01` laps.
 
-![At k=1 both sides keep 23/23 bits; at k=256 direct cos spends 9 bits counting 128 full turns, leaving 14/23 bits](../assets/14-ulp-1-low-mid.gif)
+In `float32`, every number has **23 binary significant-digit slots** (called **mantissa bits**), and the step size between two adjacent representable numbers at a given scale is called **1 ULP** (*Unit in the Last Place*).
 
-At `k = 1` (`0.5 turns`), both sides keep `23/23 bit` and the needle moves smoothly—which is why small unit tests rarely reveal the precision loss in direct `cos`. At `k = 256` (`128 turns`), the left dial spends `9b turns` in red just storing whole revolutions, leaving `14/23 bit` for the real fractional angle and bringing discrete ticks into view.
+### 4.1 Low frequencies look fine; mid frequencies begin losing slots
 
-### 4.2 At realistic width `k = 8192`, only 8 bits remain
+Writing `cos((pi/N) * k * (j + 0.5))` feeds raw, unreduced angles straight into `float32`. Compare `k = 1` and `k = 256`:
 
-Scale up to `k = 8192` ($j = 4095$), and the raw angle reaches $\theta \approx 25{,}733\text{ rad} \in [2^{14}, 2^{15})$. The spacing between adjacent `float32` numbers (1 ULP) degrades to:
+![At k=1 both dials keep all 23 mantissa bits; at k=256 (128 turns) direct cos loses 9 bits to full turns, leaving 14 bits](../assets/14-ulp-1-low-mid.gif)
+
+- **`k = 1` (`0.5 turns`)**: Both sides keep all `23/23 bit`, which is why a tiny `N = 16` unit test never catches any error in direct `cos`.
+- **`k = 256` (`128 turns`)**: Recording 128 whole spins eats `9b turns` in red on the left, leaving `14/23 bit` for the fractional angle and bringing discrete ticks into view.
+
+### 4.2 At realistic width `k = 8192`: only 8 bits remain, and the needle jumps
+
+At `k = 8192` ($j = 4095$), the raw angle reaches $\theta \approx 25{,}733\text{ rad}$ (**4,095 full turns**, inside $[2^{14}, 2^{15})$). Fifteen of the 23 binary slots go to counting whole turns, degrading the tick spacing (1 ULP) to:
 
 $$\text{ULP}(25{,}733) = 2^{14 - 23} = 2^{-9} \approx 0.00195\text{ rad} \approx 0.11^\circ$$
 
-Watch the contrast between both sides at `k = 8192`:
+Watch both dials at `k = 8192`:
 
-![At k=8192 with 4095 turns, direct cos wastes 15 bits leaving 8/23 bits and coarse needle jumps, while rfft stays at 23/23 bits in Quadrant I](../assets/14-ulp-2-high.gif)
+![At k=8192 (4095 turns), direct cos wastes 15 bits leaving 8 bits and coarse needle jumps, while rfft stays in Quadrant I with all 23 bits](../assets/14-ulp-2-high.gif)
 
-Fifteen red bits go solely to counting four thousand full spins, leaving only `8/23 bit` for the real phase angle so the needle jumps across coarse ticks. Summing $N = 4,096$ terms carrying $\sim 10^{-3}$ phase noise scales by $\sqrt{4096} = 64$, giving $0.002 \times 64 / \sqrt{2} \approx 0.09$—matching the measured `0.113` below.
+With only `8/23 bit` left on the left dial, the red needle visibly jumps between coarse ticks. Adding up $N = 4{,}096$ noisy terms scales random error by $\sqrt{4096} = 64$, giving $0.002 \times 64 / \sqrt{2} \approx 0.09$—right next to our measured `0.113`.
 
-On the right, `rfft` keeps its precision for three reasons:
+On the right, `rfft` avoids both sources of drift:
 
-- Every explicit `phase` angle remains in Quadrant I $[0, \frac{\pi}{2}]$ (`0 turns`), keeping all `23/23 bit` active for the real angle.
-- Frequencies above $N$ fold via exact integer modulo with zero angle error.
-- Cooley-Tukey's $\log_2(2N)$ pairwise butterfly tree yields $O(\log N \cdot \varepsilon)$ summation error instead of $O(N\varepsilon)$ linear accumulation.
-
-Together, these effects open a three-order-of-magnitude gap. Let's check the measured numbers across grid sizes and provide a 20-line script to reproduce them.
+- **Zero bits wasted on full turns**: Every explicit `phase` angle stays below $90^\circ$ (`0 turns`, all `23/23 bit` active), and high frequencies strip full turns using exact integer modulo `k % (2 * n)` *before* touching floating point.
+- **Pairwise tree summation**: Matrix multiplication adds $N$ numbers sequentially into one running total ($O(N)$ rounding growth), whereas FFT's butterfly tree adds numbers in balanced pairs across $\log_2(2N)$ levels ($O(\log N)$ rounding growth).
 
 ---
 
 ## 5. Measurements and a 20-Line Repro Script
 
-Comparing both native `float32` implementations against `float64` reference values gives the full table:
+Comparing native `float32` implementations against `float64` reference values across grid sizes confirms both savings:
 
 ![Measured log-scale VRAM bars and G=32 full-spectrum FP64 error curves](../assets/14-no-matrix-fig5.svg)
 
@@ -171,7 +221,7 @@ Comparing both native `float32` implementations against `float64` reference valu
 | `32` | `4,096` | `4096` | `6.83 × 10⁻²` | **`3.18 × 10⁻⁵`** | **2,148×** | `64.0 MiB` | `0.125 MiB` | **512×** |
 | `64` | `16,384` | `4096` | `1.46 × 10⁻¹` | **`5.14 × 10⁻⁵`** | **2,837×** | `256.0 MiB` | `0.453 MiB` | **565×** |
 
-The green curve on the right is mirror-symmetric across `N = 4096` (`1.746 × 10⁻⁵` in both `k ∈ [1..1024]` and `k ∈ [7169..8192]`), matching Section 3's integer folding, and reaches **6,490×** lower error in the highest frequency band. The 20-line script below reproduces these numbers directly:
+Notice how the green curve on the right is symmetric across `N = 4096` (`1.746 × 10⁻⁵` in both `k ∈ [1..1024]` and `k ∈ [7169..8192]`), matching Section 3's integer folding and reaching **6,490×** lower error at the top end. Paste these 20 standalone lines into Python to verify:
 
 ```python
 import math, torch
@@ -199,13 +249,13 @@ print("dense max err:", (dense32.double() - ref64).abs().max().item())
 print("rfft  max err:", (rfft32.double() - ref64).abs().max().item())
 ```
 
-Bringing the front end from $O(HN)$ VRAM down to $O(N + H)$ memory and $O(N \log N)$ compute lets a video byte-stream model feed real-time frame features straight into vanilla vLLM's static graphs. Often, making a kernel both smaller and more accurate does not require a heavier optimization—just stepping back to look at the underlying geometry and deleting the matrix that did not need to exist.
+Returning to where we started: skipping redundant RGB decompression so a model can read codec bitstreams directly is all about not paying for work that adds zero information. Materializing a several-hundred-megabyte cosine matrix at the injection boundary—and losing two-thirds of your `float32` precision along the way—would undo half the point. Stepping back to look at the unit circle deletes the matrix that never needed to exist, keeping the bitstream path lean from decoder to hidden state.
 
 ---
 
 ### Codebase Map
 
-Corresponding video byte-stream implementation in [LinesHogan/pLLM](https://github.com/LinesHogan/pLLM) (`v0.6.0`):
+Corresponding reference implementation in [LinesHogan/pLLM](https://github.com/LinesHogan/pLLM) (`v0.6.0`):
 
-- **Mirrored `2N`-point `rfft` projection & block-feature extraction**: `pllm/workloads/video.py` (`VideoWorkload.encode`, `frame_features`)
+- **Mirrored `2N`-point `rfft` projection & bitstream block-feature example**: `pllm/workloads/video.py` (`VideoWorkload.encode`, `frame_features`)
 - **Streaming video session tests**: `test/gpu/features/test_video_session.py`
