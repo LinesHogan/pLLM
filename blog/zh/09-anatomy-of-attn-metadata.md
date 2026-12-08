@@ -1,65 +1,90 @@
-# 连续批处理的行坐标还原：探针实测 vLLM `attn_metadata` 与图内无同步反解
+# Continuous Batching 下的行坐标还原：实测 vLLM `attn_metadata` 与图内零同步反解
 
-> **TL;DR**：现代连续批处理与分块预填充把多个变长请求拼成一张二维扁平张量 `[num_tokens, hidden]`，在开启静态图时还会在尾部补入空行。想在模型内部还原每一行对应的请求下标与序列位置，单靠阅读静态源码容易踩进跨后端字段语义分叉的误区。本文先展示如何用 15 行运行时探针与单请求均方误差（MSE）对账，在 5 个推理步内测清 `attn_metadata` 的真实布局；再从稀疏矩阵行偏移（CSR）与算子边界条件出发，推导在 CUDA Graph 内零同步原地反解坐标、安全抽取物理页与控制缓存写入的方法；最后对比说明何时应在 GPU 图内原地解析，何时应退回上游 CPU 用三个标量整数解决跨层状态路由。
+> **TL;DR**：在 `continuous batching` 下，引擎把所有活跃请求压成一维张量 `[N_pad, H]`。进入模型层后，每一行都丢失了请求 ID 与序列位置。若在层内调 `.item()` 或 `.tolist()` 找坐标，D2H 同步会直接打断 CUDA Graph 捕获。把 `query_start_loc` 当作 CSR 偏移数组，`searchsorted` 加右边界夹紧即可在 GPU 内零同步反解 `(req_idx, token_pos)`。尾部空行由 `slot_mapping = -1` 统一屏蔽。至于提示词完结与抢占重算，GPU 元数据本就不存这些信息，应留在降级前的 CPU 侧用三个整数解决。
 
-在单请求脚本里编写模型层逻辑时，激活张量的形状是规整的三维 `[batch_size, seq_len, hidden_size]`，请求下标与序列位置直接对应前两个维度。
+在静态填充脚本里，激活张量是规整的三维数组 `[Batch Size, seq_len, hidden_size]`。第 0 维是请求，第 1 维是序列位置，坐标一目了然。
 
-进入开启了连续批处理（Continuous Batching）与分块预填充（Chunked Prefill）的生产级 vLLM 引擎后，为了不让短请求等待长提示词，调度器在每一步为各活跃请求分配不同数量的待算词，首尾相接拼成二维张量 `[num_tokens, hidden_size]` 送入模型；为了对齐预先录制的静态图尺寸，张量末尾还可能补上若干空行：
+进入生产级 vLLM 引擎后，这种规整结构不复存在。在 `continuous batching` 与 `chunked prefill` 下，按最长提示词做矩形填充会浪费大量带宽。引擎改在每步为各请求切出变长片段，首尾拼成一维张量 `[N_pad, hidden_size]`。开启 `FULL` CUDA Graph 后，张量末尾还会补入空行，以对齐预捕获的图档位。
 
-![连续批处理下的张量降维：从三维切片到二维扁平拼接](../assets/09-anatomy-of-attn-metadata-fig1-zh.svg)
+![变长请求切片首尾拼接为一维紧凑 token 张量并在尾部附加 CUDA Graph 补齐行](../assets/09-attn-meta-fig1.svg)
 
-只要编写与上下文结构相关的定制算子——无论是稀疏注意力、自适应层跳过，还是按请求维护在线状态——在执行张量运算前都必须建立从**扁平行号 `r`** 到 **`(请求序号, 序列逻辑位置 offset, 生命周期阶段)`** 的精确映射。
+线性投影与 RMSNorm 按行独立计算，丢掉二维坐标并不影响它们。但稀疏 KV 选择、自适应跳层、按请求更新状态等算子都依赖上下文。进入模型层后，每一行 token 都处于“坐标失忆”状态。它不知道自己属于哪条请求，不知道处在序列第几位，也不知道自己是不是补齐空行。
 
-在模型前向传播内部，线性层与归一化层均按行独立计算，唯一持有批次切分信息的结构体是传给注意力层的 **`attn_metadata`**。然而该结构体跨多个版本与后端演化，公开文档稀少，直接翻阅上万行源码常会误判字段含义。
+层内唯一携带切分信息的结构体是 `attn_metadata`。你不能调 `.item()` 或 `.tolist()` 去问 CPU。D2H（Device-to-Host）同步会直接打断 CUDA Graph 捕获，并迫使 `torch.compile` 断图。你也不能靠读注释去猜字段含义，因为不同后端的补齐规则各不相同。
 
----
+整个工程问题由此收束为一个核心命题：**如何仅凭静态偏移数组，在 GPU 内零同步地把一维行号反解为 `(req_idx, token_pos, is_valid)`？**
 
-面对缺乏文档的复杂系统内部结构，高效率的排查方法不是静态通读源码，而是**构造一组覆盖全部状态转移的最小输入，挂载轻量探针把运行期字段逐拍打印出来，再用单请求真值做数值对账**。
-
-怎么在最短步数内触发所有边界情况？我们将单步预算设为 `max_num_batched_tokens = 64` 以强制切分长提示词，开启 CUDA Graph，同时提交三条特征互补的请求：
-- **请求 0**：5 个提示词，设并行采样 `n = 2`（观察引擎如何将其拆分为两个独立子序列 `0_0` 与 `1_0`）；
-- **请求 1**：2 个提示词的短请求；
-- **请求 2**：150 个提示词的长请求（在 64 词预算下必须分三步才能完成预填充）。
-
-在模型执行器的 `prepare_attn` 与元数据构建器外包一层十余行的记录函数（见仓库脚本 `tools/probe_attention_metadata.py`），仅需 **5 个推理步**，就能完整捕获预填充、多样本拆分、解码切换与整图尾部补齐（`FULL` CUDA Graph padding）的真实快照：
-
-![五步探针实测快照：attn_metadata 运行期字段演化全貌](../assets/09-anatomy-of-attn-metadata-fig2-zh.svg)
-
-为了理解为什么表里的字段会出现看似反直觉的数值，需要抓住一个核心建模认知：**`attn_metadata` 并不是给上层业务看的“请求生命周期账本”，而是专门为底层 CUDA 注意力内核准备的“硬件启动参数包”**。从这个视角审视上表，三组关键规律便清晰串了起来：
-
-- **为了方便内核切分网格，批次顺序每步重排且不同后端的阶段计数口径不同**：观察第 1 步到第 2 步，请求并非按到达顺序排列，而是被 `sort_batch_req_ids` 按本步词数 `scheduled` 升序重排——单步长为 1 的解码请求固定排在最前，长分块预填充排在末尾。在此基础上，FlashInfer 后端直接按“本步查询长度 $\le 1$”切分 `num_decodes`（若长提示词最后一块恰好剩 1 个词，也会被归入解码子批），而 FlashAttention 后端的 `num_decode_reqs` 与 `num_prefill_tokens` 字段则常年置为 `0`；至于 `seq_lens`，统一表示算完本步后的有效缓存长度 `computed + scheduled`。
-- **为了对齐静态图固定形状，名叫“实际词数”的 `num_actual_tokens` 包含了补齐空行**：看第 5 步，请求 `2` 结束后只剩 3 个真实请求（共 3 个词）。为了匹配容量为 4 的 `FULL` 静态图档位，张量被补齐到 4 行：`query_start_loc` 在末尾重复了一次 `3`（`[0, 1, 2, 3, 3]`，用长度为 0 的区间表示第 4 个占位数），`seq_lens` 补 `0`，物理缓存写槽 `slot_mapping` 填 `-1`；而 `attn_metadata.num_actual_tokens` 记的是补齐后的图档位行数 **`4`**（源码此处亦留有待重命名注释）。
-- **`logits_indices` 仅代表词表投影采样位，不代表提示词完结**：看第 1、2 步的请求 `2`，150 个提示词尚未读完，其当前分块的末行 `63` 依然出现在 `logits_indices` 中参与 `lm_head` 计算，随后在采样后被丢弃；只有第 3 步 `seq_lens` 抵达 `150` 时的末行 `39` 才是首次有效生成点。（此外，在双卡 `TP = 2` 下重跑探针可确认，各张量并行卡收到的 `InputBatch` 与 `attn_metadata` 数值逐字节一致，仅每卡持有的 KV 头数减半。）
-
-写完任何基于行号的拆包逻辑后，都可以用一项通用的 **单请求 MSE 对账法** 验证正确性：先以 `batch_size = 1` 贪心模式逐条单跑测试请求，记录第 0 层毫无混排歧义的解码隐藏状态作为基准；再将同一批请求并发混跑，核对提取出的各请求对应行与基准的均方误差（MSE）。哪怕下标在分块或补齐边界偏了一行，误差也会立即暴露。
+下面分三步展开。先用五步最小探针看清运行时到底给了什么；再在 GPU 上完成零同步反解与缓存控制；最后划清 GPU 元数据与 CPU 调度的边界。
 
 ---
 
-理清了数据结构，接下来解决第一个工程问题：**当自定义算子位于模型层内部（如 `@pllm.custom_attention` 或图内子层切片），夹在 `torch.compile` 与静态 CUDA Graph 中间，严禁调用 `.cpu()` 或 `.tolist()` 触发主机同步时，如何在纯 GPU 上原地反解并利用这些元数据？**
+## 一、运行时到底给了什么：五步最小探针实测
 
-**第一步：把 `query_start_loc` 建模为 CSR 行偏移，用并行二分反解请求号与序列位置。**
+`attn_metadata` 横跨 FlashAttention、FlashInfer 与 MLA 多个后端，且缺乏公开契约文档。通读数万行后端源码既低效，又容易漏掉运行期补齐逻辑。更直接的做法是在 `prepare_attn` 入口挂一个十余行的探针，用最短步数跑完所有状态转移。
 
-观察 `query_start_loc`（如第 2 步的 `[0, 1, 2, 3, 64]`），它与稀疏矩阵压缩行存储（CSR，广泛用于 `cuSPARSE` 与图计算框架）的 `row_ptr` 数组完全同构：第 $i$ 个请求拥有扁平张量里 `[query_start_loc[i], query_start_loc[i+1])` 的半开行区间。
+我们将单步预算压到 `max_num_batched_tokens = 64`，强制触发 `chunked prefill`。同时开启 `FULL` CUDA Graph，并发提交三条互补的请求：
 
-要在 GPU 上无循环地把每个行号 `row` 映射回所属请求 `i`，直接对右边界数组 `query_start_loc[1:]` 执行并行二分查找 `torch.searchsorted(..., right=True)`（寻找第一个严格大于 `row` 的右边界下标）即可。更关键的是，需要验证它在第 5 步尾部存在零长度补齐段 `[0, 1, 2, 3, 3]` 时的边界行为：
+- **`Req 0`**：5 个提示词 token，并行采样 `n = 2`（拆为子序列 `0_0` 与 `1_0`）。
+- **`Req 1`**：2 个提示词 token 的短请求。
+- **`Req 2`**：150 个提示词 token 的长请求（64 词预算下分三步预填充：`52 + 61 + 37`）。
 
-![第 5 步静态图补齐下的 CSR 并行二分与边界夹紧](../assets/09-anatomy-of-attn-metadata-fig3-zh.svg)
+仅用 5 步，探针就覆盖了 prefill、多样本拆分、chunked prefill、decode 与尾部补齐：
 
-拿到每行对应的请求下标 `requests` 后，利用前面测出的恒等式“步末 `seq_lens` 等于该请求本步最后一个词的绝对位置加 1”，只做一次向量加减法就能还原每行的精确序列坐标 `positions`（见 `pllm/execution/attention.py`）：
+| Step | Graph Mode | Batch 内请求顺序 | `scheduled` | `computed` | `query_start_loc` | `seq_lens` | `logits_indices` | `is_prefilling` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `1` | `NONE` | `[1, 0_0, 1_0, 2]` | `[2, 5, 5, 52]` | `[0, 0, 0, 0]` | `[0, 2, 7, 12, 64]` | `[2, 5, 5, 52]` | `[1, 6, 11, 63]` | `[T, T, T, T]` |
+| `2` | `NONE` | `[0_0, 1_0, 1, 2]` | `[1, 1, 1, 61]` | `[5, 5, 2, 52]` | `[0, 1, 2, 3, 64]` | `[6, 6, 3, 113]` | `[0, 1, 2, 63]` | `[F, F, F, T]` |
+| `3` | `NONE` | `[0_0, 1_0, 1, 2]` | `[1, 1, 1, 37]` | `[6, 6, 3, 113]` | `[0, 1, 2, 3, 40]` | `[7, 7, 4, 150]` | `[0, 1, 2, 39]` | `[F, F, F, T]` |
+| `4` | `FULL` | `[0_0, 1_0, 1, 2]` | `[1, 1, 1, 1]` | `[7, 7, 4, 150]` | `[0, 1, 2, 3, 4]` | `[8, 8, 5, 151]` | `[0, 1, 2, 3]` | `[F, F, F, F]` |
+| `5` | `FULL` | `[0_0, 1_0, 1, pad]` | `[1, 1, 1]` | `[8, 8, 5]` | `[0, 1, 2, 3, 3]` | `[9, 9, 6, 0]` | `[0, 1, 2]` | `[F, F, F]` |
+
+看懂这张表的关键在于定位：**`attn_metadata` 不是请求生命周期表，而是底层 CUDA 注意力内核的启动参数包**。它的每个字段都只服务于内核网格切分与静态图分桶。由此可以提炼出三条跨阶段不变量：
+
+- **`seq_lens` 恒等于 `computed + scheduled`**。第 1 步到第 2 步之间，`sort_batch_req_ids` 按当步长度升序重排请求。步长为 `1` 的 decode 排在前面，多 token 的 prefill 排在末尾。各后端的阶段计数器都服务于自身内核分发，不可通用。例如 `FlashInferMetadata` 把长度为 `1` 的末块 prefill 也计入 `num_decodes`。`FlashAttentionMetadata` 的 `num_decode_reqs` 与 `num_prefill_tokens` 则长期为 `0`。唯独 `seq_lens` 跨阶段、跨后端一致，始终等于当步结束后的有效 KV 长度。
+- **`FULL` CUDA Graph 用零长度区间和 `-1` 占位**。第 5 步中 `Req 2` 退出，只剩 3 条真实 decode 请求。为对齐容量为 4 的图档位，张量末尾补入 1 个空行。`query_start_loc` 在末尾重复写 `3`（`[0, 1, 2, 3, 3]`），用空区间 `[3, 3)` 表示虚拟槽。同时 `seq_lens` 补 `0`，`slot_mapping` 填 `-1`。注意 `num_actual_tokens` 此时记录的是补齐后的档位高度 `4`，而非真实 token 数 `3`。
+- **`logits_indices` 只标投影行，不代表提示词结束**。第 1、2 步中 `Req 2` 尚未算完 150 个提示词。但分块末行 `Row 63` 仍会进入 `logits_indices` 做 `lm_head` 投影，采样后再丢弃。直到第 3 步 `seq_lens` 达到 `150`，末行 `Row 39` 才产出首个生成 token。在 `TP = 2` 下复测可见，各张量并行 rank 收到的 `InputBatch` 与 `attn_metadata` 逐字节相同，仅本地 KV 头数减半。
+
+![第 2 步混合分块预填充与第 5 步 FULL CUDA Graph 补齐档位下的行区间与 query_start_loc 边界](../assets/09-attn-meta-fig2.svg)
+
+写完任何行提取逻辑后，都可以用单请求 MSE 对账验收。先以 `Batch Size = 1` 贪心模式逐条单跑，记录第 0 层 decode 隐藏状态作为真值。再把多条请求混跑，逐拍比对提取行与单流真值的 MSE。只要分块或补齐边界错位 1 行，MSE 就会立刻暴露。
+
+---
+
+## 二、零同步反解：如何仅靠静态数组在 GPU 内还原二维坐标
+
+摸清布局后，层内实现必须满足两条硬约束。第一，全程禁止 `.cpu()`、`.tolist()` 或 `.item()`，避免主机同步。第二，所有索引运算必须安全兼容尾部的补齐空行。下面依次拆解坐标反解、页表读取与缓存控制三个原语。
+
+### 2.1 用 CSR 偏移和并行二分反解 `(req_idx, token_pos)`
+
+无循环反解 `(req_idx, token_pos)` 的突破口在于 `query_start_loc`。看第 2 步的 `[0, 1, 2, 3, 64]`，它与 CSR 稀疏矩阵的 `row_ptr` 完全同构。请求 `i` 占据扁平张量里的半开区间 `[query_start_loc[i], query_start_loc[i + 1])`。
+
+因此，对右端点数组 `query_start_loc[1:]` 做一次 `torch.searchsorted(..., right=True)` 即可。该操作查找首个严格大于 `row` 的边界下标，每线程只需 $O(\log B)$ 步就能定位所属请求槽位。
+
+遇到 `FULL` CUDA Graph 尾部补齐时，需要防越界兜底。第 5 步的 `query_start_loc[1:]` 是 `[1, 2, 3, 3]`，末尾存在零长度区间。补齐行 `row = 3` 对所有右端点都满足 `3 >= 3`，二分查找会返回越界下标 `4`。在后面接上 `.clamp(max=len(seq_lens) - 1)`，即可无分支地将其折叠进第 `3` 号虚拟槽。
+
+拿到请求槽位 `requests` 后，结合 `seq_lens` 不变量（等于步末 token 的逻辑位置加 1），一次向量加减就能算出每行的 `positions`：
 
 ```python
 rows = torch.arange(query_count, device=pages.device)
-# 1. O(log B) 并行反解每行所属请求；clamp 安全兜住静态图尾部的零长度补齐行
-requests = torch.searchsorted(query_start_loc[1:], rows, right=True).clamp(max=len(seq_lens) - 1)
-# 2. 由请求步末总长与批次区间右端点，一步推出当前行的逻辑序列位置 offset
+# 1. O(log B) 并行反解每行所属请求槽位；clamp 兜住静态图尾部的零长度补齐行
+requests = torch.searchsorted(query_start_loc[1:], rows, right=True).clamp(
+    max=len(seq_lens) - 1
+)
+# 2. 由步末有效长度与区间右端点直接推出每行的逻辑序列位置
 positions = seq_lens[requests] - query_start_loc[requests + 1] + rows
 ```
 
-用第 2 步请求 `2`（占据 `Row 3..63`，`seq_lens=113`，`query_start_loc[4]=64`）代入验算：`Row 3` 得 `113 - 64 + 3 = 52`，`Row 63` 得 `113 - 64 + 63 = 112`，与真实偏移完全吻合。（若运行在 DeepSeek V2/V3 的 MLA 后端上，`MLACommonMetadata` 将 `decode` 与 `prefill` 拆成了两个子结构；在 GPU 上拼接完整 `seq_lens` 时，预填充段需用 `prefill.query_start_loc.diff()` 加上分块历史 `prefill.chunked_context.context_lens`，避免遗漏前序分块长度。）
+用第 2 步的 `Req 2` 验算：它占据 `Row 3..63`，`seq_lens = 113`，`query_start_loc[4] = 64`。代入公式，`Row 3` 得 `113 - 64 + 3 = 52`，`Row 63` 得 `113 - 64 + 63 = 112`。这恰为该分块真实的逻辑偏移 `52..112`。
 
-**第二步：在静态图内按页表 `block_table` 抽取稀疏位置时，先做边界夹紧再做数值掩码。**
+在 DeepSeek V2/V3 的 MLA 后端上有一点差异。`MLACommonMetadata` 把 `decode` 和 `prefill` 拆成了两个子结构。设备端拼接 `seq_lens` 时，若 `prefill.chunked_context` 非空，就把分块差分长度加上 `context_lens`。这样才能把前序分块的已缓存 token 数算进去。
 
-算出 `requests` 与 `positions` 后，自定义稀疏注意力常需根据选中的历史位置 `chosen` 去二维页表 `block_table[requests, chosen // 16]` 查物理块号。在静态图固定形状下，未命中的掩码位或尾部补齐行里往往填着 `-1`，或在开启滑窗回收的层上越过有效页界。直接作下标索引会触发设备端越界异常；无分支的安全写法是**先将下标夹紧到合法物理范围内完成读取，再把无效通道乘零屏蔽**：
+![在带零长度补齐槽的 query_start_loc 右边界上执行并行 searchsorted 与 clamp 反解坐标](../assets/09-attn-meta-fig3.svg)
+
+### 2.2 页表稀疏读取：先夹紧地址，再掩码清零
+
+算出 `requests` 和 `positions` 后，稀疏注意力按历史位置 `chosen` 查询二维页表 `block_table`，再收集对应的 Key/Value。
+
+在固定形状的静态图里，未命中槽位和补齐行通常填着 `-1`。开启滑窗驱逐的层还可能产生越过物理页界的下标。拿原始 `chosen` 直接索引页表，会立刻触发 GPU 越界内存错误。无分支的安全写法是把地址合法性与数值掩码拆开：先夹紧下标完成收集，再把无效通道清零。
 
 ```python
 valid = (chosen >= 0) & (chosen <= positions[:, None])
@@ -68,20 +93,40 @@ blocks = torch.where(valid, block_table[requests[:, None], safe // 16], 0).long(
 keys = key_cache[blocks, safe % 16].masked_fill(~valid[..., None, None], 0.0)
 ```
 
-**第三步：利用上游算子的元数据边界约定，实现零新增内核的读写控制。**
+### 2.3 复用上游哨兵：零自定义 CUDA 控制缓存读写
 
-看清底层 C++ 算子如何处理特殊元数据值后，许多看似需要重写 CUDA 内核的需求可以直接通过修改元数据张量完成：
-- **利用 `slot_mapping = -1` 选择性屏蔽缓存写入**：vLLM 的缓存写入算子遇到负数物理槽位会自动跳过存储。例如在自适应深度（CALM 早退）中，某行跳过第 16 层计算时仍需补写该层 KV 缓存供后续词读取，而同批次未跳层的活跃行刚刚已经写过缓存——此时只需把活跃行的 `slot_mapping` 掩码置为 `-1`，临时将 `self_attn.attn.forward` 替换为仅调用 `do_kv_cache_update` 的五行函数，即可直接复用十余种模型家族现成的 `QKV + QK-norm + RoPE` 代码完成补写。（注意：在将活跃行紧缩进 2 的幂次静态图分桶时，未填满的空道除将 `slot_mapping` 置 `-1` 外，还需将 `seq_lens` 置为 `1` 而非 `0`，防止注意力算子内部出现 `0 / 0` 产生 `NaN`。）
-- **利用 `seqused_k = seq_lens - 1` 实现无副作用的只读注意力探测**：若想在层间试算一次注意力又不想改动当前缓存内容，可将可见长度设为 `(metadata.seq_lens - 1).clamp_min(0)` 先读取严格早于当前词的历史缓存，再调用上游 `merge_attn_states` 将当前词的对角线注意力在线归并，全程不触碰一字节物理缓存。
+除了反解坐标和读页表，自适应路由与层间探测还需按行控制 KV Cache 的写入与可见范围。直接复用上游 C++ 内核的哨兵约定，就能免去跨模型家族维护定制 CUDA 内核的负担：
+
+- **用 `slot_mapping = -1` 屏蔽指定行的缓存写入**。vLLM 缓存写入内核遇到负数槽位会自动跳过落盘。在自适应跳层（如 CALM 早退）中，跳过第 16 层主干的行仍需补写该层 KV Cache，供后续 token 读取。但同 batch 里未跳层的活跃行已经写过缓存了。此时把未跳层行的 `slot_mapping` 设为 `-1`。再将 `self_attn.attn.forward` 临时包成只调 `do_kv_cache_update` 的五行函数。这样就能直接复用原生 `QKV + QK-norm + RoPE` 投影代码。若把活跃行紧缩进 2 的幂次 CUDA Graph 分桶，空闲行除设 `slot_mapping = -1` 外，还需将 `seq_lens` 设为 `1` 而非 `0`。否则注意力归一化会出现 `0 / 0` 导致 `NaN`。
+- **用 `seqused_k = seq_lens - 1` 做只读注意力探测**。想在中间层试算探测性注意力，同时保持物理 KV Cache 未改动，可以把可见长度设为 `(metadata.seq_lens - 1).clamp_min(0)`。内核只读取严格早于当前 token 的历史缓存。随后调用上游 `merge_attn_states`，将当前未入库 token 的对角线得分在线归并。全程不改写物理页中的任何字节。
 
 ---
 
-掌握了 GPU 原地解析技巧后，最后回到系统架构层面回答一个分界问题：**是不是所有需要行身份的功能，都应该去解析 `attn_metadata`？**
+## 三、抽象边界：GPU 元数据到哪里为止，CPU 调度从哪里接管
 
-答案是否定的。正如前面五步探针所示，`attn_metadata` 只描述当前这一拍的缓存切片：它既无法区分 `logits_indices` 里的分块中间行与真正的提示词终点，也无法识别当前预填充行究竟是首次计算，还是因显存不足被驱逐后从头重算的回放历史。
+既然 CSR 二分和元数据哨兵在 GPU 上如此干净，是否所有需要请求身份的机制都该放在层内解析 `attn_metadata`？不是的。看看 `InputBatch` 降级为 `attn_metadata` 时丢掉了什么，边界就清楚了。
 
-因此，对于**第 0 层激活捕获、旁路流状态预取、每请求状态路由以及抢占重算过滤**这类跨层机制，正确的切入点是从注意力层往上游退一步，在 CPU 端的 `GPUModelRunner.prepare_attn` 构造 `attn_metadata` 之前读取 `InputBatch`。那里保存着决定调度的三个基础整数——本步词数 `scheduled`、提示词总长 `prompt`、已算词数 `computed`。配合为每个请求维护的单调递增进度上界 `frontier`，不到 30 行无 GIL 的 Rust 整数循环（单步约 `122 µs`）就能算完所有生命周期标签：
+作为单步内核参数包，`attn_metadata` 只回答一个问题：**这一行在当前步里处于什么位置**。它既不保存原始提示词总长 `prompt`，也不记录请求是否经历过 KV 驱逐。
 
-![上游 CPU 三整数判定与单调水位线](../assets/09-anatomy-of-attn-metadata-fig4-zh.svg)
+仅凭 GPU 端的 `attn_metadata`，算子无法分辨两件事。第一，它分不清 `logits_indices` 里的行是 chunked prefill 的中间分块尾（`Row 63`），还是真正的提示词终点（`Row 39`）。第二，它分不清当前的 prefill 切片是首次输入，还是显存不足触发抢占后的重算回放。
 
-在 **[pLLM](https://github.com/LinesHogan/pLLM)**（`pllm`）中，这两套机制各司其职：**跨层状态路由与生命周期判定留在上游 CPU，用三个标量整数隔离后端差异；层内自定义注意力留在下游 GPU，用 `searchsorted` 与元数据掩码保持静态图零同步**（唯一前提是不开启单步塞入多个草稿词的投机解码 `num_draft_tokens == 0`，入口处对此有显式断言检查）。先辨清问题属于“跨层调度语义”还是“层内缓存寻址”，就不会在错误的抽象层上绕弯路。
+因此，第 0 层激活捕获、旁路流预取、每请求状态路由与抢占过滤，都应该向上游退一步。退回主机侧 `GPUModelRunner.prepare_attn`，在 `InputBatch` 降级之前直接读取调度状态。那里保留着三个决定单步调度的整数：当步调度词数 `scheduled`、提示词总长 `prompt` 与历史已算词数 `computed`。
+
+给每条请求维护单调递增的水位线 `frontier`，遍历 `0 <= k < scheduled` 并令 `offset = computed + k`。一段约 30 行的无 GIL Rust 整数循环（单步约 `122 µs`），就能确定性地判定所有跨步生命周期事件：
+
+- **提示词完结行**：`offset == prompt - 1` 只在真实提示词末尾（`Req 2` 的 `offset = 149`）触发一次，不受中间分块尾干扰。
+- **最新 decode 生成行**：`offset >= prompt` 且 `k == scheduled - 1` 锁定当步新生成的 token 行，供跨步状态更新消费。
+- **抢占重算过滤**：KV 驱逐触发从 `0` 重算（如回放 `0..63`）时，`offset < frontier`（`0..63 < 113`）直接标为回放。有状态模型因此不会重复更新。
+
+![上游 CPU 基于 scheduled、prompt、computed 三整数与单调水位线 frontier 的序列生命周期判定](../assets/09-attn-meta-fig4.svg)
+
+至此，pLLM 运行时的两层边界已经划清。**跨步生命周期与状态路由留在上游 CPU，靠三个标量整数隔离各注意力后端的字段差异。层内自定义注意力与稀疏缓存访问留在下游 GPU，靠 CSR `searchsorted` 与元数据哨兵守住 CUDA Graph 的零同步执行。** 入口处通过 `num_draft_tokens == 0` 显式断言关闭多草稿词投机解码，以守住单槽位采样约定。把跨步语义交还 CPU、把单步寻址留在 GPU，两边都能保持最小复杂度。
+
+---
+
+### 代码坐标
+
+上述机制在 [LinesHogan/pLLM](https://github.com/LinesHogan/pLLM) 中的对应位置：
+
+- **五步 `attn_metadata` 探针与单流 MSE 对账脚本**：`tools/probe_attention_metadata.py`
+- **图内 CSR `searchsorted` 反解与页表安全收集**：`pllm/execution/attention.py`

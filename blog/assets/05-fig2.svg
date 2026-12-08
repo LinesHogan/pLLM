@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 310" width="100%" role="img" aria-label="Dynamo custom_op integer constant baking vs Tensor data_ptr dynamic session addressing">
+  <defs>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#e62b2b"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#0047ab"/>
+    </marker>
+  </defs>
+
+  <rect x="4" y="4" width="872" height="302" rx="8" fill="#ffffff" stroke="#111111" stroke-width="2"/>
+
+  <g font-family="JetBrains Mono, SF Mono, Menlo, Consolas, PingFang SC, Microsoft YaHei, monospace">
+    <!-- Top Lane: Scalar Int Constant Baking -->
+    <rect x="24" y="20" width="832" height="126" rx="6" fill="#fff1f2" stroke="#e62b2b" stroke-width="1.75"/>
+    <rect x="40" y="32" width="128" height="22" rx="4" fill="#e62b2b"/>
+    <text x="104" y="47" text-anchor="middle" font-size="11" font-weight="700" letter-spacing="0.4" fill="#ffffff">INT SCALAR</text>
+    <text x="838" y="47" text-anchor="end" font-family="DM Sans, -apple-system, PingFang SC, Microsoft YaHei, sans-serif" font-size="12" font-weight="600" fill="#e62b2b">✕ Stale cache hit</text>
+
+    <rect x="40" y="64" width="154" height="30" rx="5" fill="#ffffff" stroke="#111111" stroke-width="1.5"/>
+    <text x="117" y="83" text-anchor="middle" font-size="12" font-weight="600" fill="#111111">Engine #1</text>
+
+    <rect x="40" y="102" width="154" height="30" rx="5" fill="#ffffff" stroke="#e62b2b" stroke-width="1.5"/>
+    <text x="117" y="121" text-anchor="middle" font-size="12" font-weight="600" fill="#e62b2b">Engine #2</text>
+
+    <path d="M 194 79 L 258 88" fill="none" stroke="#111111" stroke-width="1.6" marker-end="url(#arr-red)"/>
+    <path d="M 194 117 L 258 104" fill="none" stroke="#e62b2b" stroke-width="1.6" marker-end="url(#arr-red)"/>
+
+    <rect x="262" y="68" width="256" height="56" rx="6" fill="#ffffff" stroke="#111111" stroke-width="1.6"/>
+    <text x="390" y="91" text-anchor="middle" font-family="DM Sans, -apple-system, PingFang SC, Microsoft YaHei, sans-serif" font-size="12.5" font-weight="600" fill="#111111">AOT Cache</text>
+    <text x="390" y="112" text-anchor="middle" font-size="12" font-weight="600" fill="#e62b2b">baked id = 1</text>
+
+    <path d="M 518 96 L 596 79" fill="none" stroke="#e62b2b" stroke-width="2" marker-end="url(#arr-red)"/>
+
+    <rect x="600" y="64" width="236" height="30" rx="5" fill="#ffffff" stroke="#e62b2b" stroke-width="1.75"/>
+    <text x="718" y="83" text-anchor="middle" font-size="12" font-weight="600" fill="#e62b2b">Slot #1 (collision)</text>
+
+    <rect x="600" y="102" width="236" height="30" rx="5" fill="#f5f5f4" stroke="#a1a1aa" stroke-width="1.4" stroke-dasharray="4 3"/>
+    <text x="718" y="121" text-anchor="middle" font-size="12" font-weight="600" fill="#71717a">Slot #2</text>
+
+    <!-- Bottom Lane: Tensor Physical Address Key -->
+    <rect x="24" y="164" width="832" height="126" rx="6" fill="#ecfdf5" stroke="#059669" stroke-width="1.75"/>
+    <rect x="40" y="176" width="128" height="22" rx="4" fill="#059669"/>
+    <text x="104" y="191" text-anchor="middle" font-size="11" font-weight="700" letter-spacing="0.4" fill="#ffffff">TENSOR PTR</text>
+    <text x="838" y="191" text-anchor="end" font-family="DM Sans, -apple-system, PingFang SC, Microsoft YaHei, sans-serif" font-size="12" font-weight="600" fill="#059669">✓ Isolated sessions</text>
+
+    <rect x="40" y="208" width="154" height="30" rx="5" fill="#ffffff" stroke="#111111" stroke-width="1.5"/>
+    <text x="117" y="227" text-anchor="middle" font-size="12" font-weight="600" fill="#111111">reads[0] #1</text>
+
+    <rect x="40" y="246" width="154" height="30" rx="5" fill="#eef4ff" stroke="#0047ab" stroke-width="1.5"/>
+    <text x="117" y="265" text-anchor="middle" font-size="12" font-weight="600" fill="#0047ab">reads[0] #2</text>
+
+    <line x1="194" y1="223" x2="258" y2="223" stroke="#059669" stroke-width="1.6" marker-end="url(#arr-green)"/>
+    <line x1="194" y1="261" x2="258" y2="261" stroke="#0047ab" stroke-width="1.6" marker-end="url(#arr-blue)"/>
+
+    <rect x="262" y="212" width="256" height="56" rx="6" fill="#ffffff" stroke="#111111" stroke-width="1.6"/>
+    <text x="390" y="235" text-anchor="middle" font-family="DM Sans, -apple-system, PingFang SC, Microsoft YaHei, sans-serif" font-size="12.5" font-weight="600" fill="#111111">Dynamic Input</text>
+    <text x="390" y="256" text-anchor="middle" font-size="12" font-weight="600" fill="#0047ab">reads[0].data_ptr()</text>
+
+    <line x1="518" y1="223" x2="596" y2="223" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-green)"/>
+    <line x1="518" y1="261" x2="596" y2="261" stroke="#0047ab" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+
+    <rect x="600" y="208" width="236" height="30" rx="5" fill="#ffffff" stroke="#059669" stroke-width="1.75"/>
+    <text x="718" y="227" text-anchor="middle" font-size="12" font-weight="600" fill="#059669">0x7f10… → #1</text>
+
+    <rect x="600" y="246" width="236" height="30" rx="5" fill="#eef4ff" stroke="#0047ab" stroke-width="1.75"/>
+    <text x="718" y="265" text-anchor="middle" font-size="12" font-weight="600" fill="#0047ab">0x7f98… → #2</text>
+  </g>
+</svg>

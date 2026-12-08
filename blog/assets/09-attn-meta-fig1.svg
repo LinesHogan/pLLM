@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 236" width="100%" role="img" aria-label="Ragged request slices packed into a 1D token strip with CUDA Graph padding">
+  <defs>
+    <marker id="arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#0047ab"/>
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#3f3f46"/>
+    </marker>
+  </defs>
+
+  <rect x="4" y="4" width="872" height="228" rx="8" fill="#ffffff" stroke="#111111" stroke-width="1.75"/>
+
+  <g font-family="JetBrains Mono, SF Mono, Menlo, Consolas, monospace">
+    <text x="28" y="34" font-family="DM Sans, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#111111">Per-Request Slices</text>
+
+    <rect x="28" y="48" width="102" height="44" rx="6" fill="#eef4ff" stroke="#111111" stroke-width="1.5"/>
+    <text x="79" y="67" text-anchor="middle" font-size="12" font-weight="700" fill="#0047ab">Req 0_0</text>
+    <text x="79" y="84" text-anchor="middle" font-size="11" font-weight="600" fill="#3f3f46">1 tok</text>
+
+    <rect x="144" y="48" width="102" height="44" rx="6" fill="#eef4ff" stroke="#111111" stroke-width="1.5"/>
+    <text x="195" y="67" text-anchor="middle" font-size="12" font-weight="700" fill="#0047ab">Req 1_0</text>
+    <text x="195" y="84" text-anchor="middle" font-size="11" font-weight="600" fill="#3f3f46">1 tok</text>
+
+    <rect x="260" y="48" width="102" height="44" rx="6" fill="#ecfdf5" stroke="#111111" stroke-width="1.5"/>
+    <text x="311" y="67" text-anchor="middle" font-size="12" font-weight="700" fill="#059669">Req 1</text>
+    <text x="311" y="84" text-anchor="middle" font-size="11" font-weight="600" fill="#3f3f46">1 tok</text>
+
+    <rect x="376" y="48" width="320" height="44" rx="6" fill="#fefce8" stroke="#111111" stroke-width="1.5"/>
+    <text x="536" y="67" text-anchor="middle" font-size="12" font-weight="700" fill="#92400e">Req 2</text>
+    <text x="536" y="84" text-anchor="middle" font-size="11" font-weight="600" fill="#3f3f46">61 tok (52..112)</text>
+
+    <rect x="712" y="56" width="140" height="28" rx="4" fill="#111111"/>
+    <text x="782" y="74" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">no (req, pos)</text>
+
+    <line x1="79" y1="94" x2="62" y2="142" stroke="#3f3f46" stroke-width="1.5" marker-end="url(#arr-g)"/>
+    <line x1="195" y1="94" x2="132" y2="142" stroke="#3f3f46" stroke-width="1.5" marker-end="url(#arr-g)"/>
+    <line x1="311" y1="94" x2="202" y2="142" stroke="#3f3f46" stroke-width="1.5" marker-end="url(#arr-g)"/>
+    <line x1="536" y1="94" x2="477" y2="142" stroke="#0047ab" stroke-width="1.8" marker-end="url(#arr-b)"/>
+
+    <text x="640" y="136" font-family="DM Sans, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#111111">Packed [N_pad, H]</text>
+
+    <rect x="28" y="148" width="68" height="46" rx="4" fill="#eef4ff" stroke="#111111" stroke-width="1.5"/>
+    <text x="62" y="176" text-anchor="middle" font-size="12" font-weight="700" fill="#0047ab">Row 0</text>
+
+    <rect x="98" y="148" width="68" height="46" rx="4" fill="#eef4ff" stroke="#111111" stroke-width="1.5"/>
+    <text x="132" y="176" text-anchor="middle" font-size="12" font-weight="700" fill="#0047ab">Row 1</text>
+
+    <rect x="168" y="148" width="68" height="46" rx="4" fill="#ecfdf5" stroke="#111111" stroke-width="1.5"/>
+    <text x="202" y="176" text-anchor="middle" font-size="12" font-weight="700" fill="#059669">Row 2</text>
+
+    <rect x="238" y="148" width="478" height="46" rx="4" fill="#fefce8" stroke="#111111" stroke-width="1.5"/>
+    <text x="477" y="176" text-anchor="middle" font-size="12.5" font-weight="700" fill="#111111">Row 3..63</text>
+
+    <rect x="720" y="148" width="132" height="46" rx="4" fill="#fff1f2" stroke="#e62b2b" stroke-width="1.5" stroke-dasharray="5 3"/>
+    <text x="786" y="169" text-anchor="middle" font-size="12" font-weight="700" fill="#e62b2b">Row 64..</text>
+    <text x="786" y="185" text-anchor="middle" font-size="10.5" font-weight="600" fill="#e62b2b">Graph Pad</text>
+  </g>
+</svg>

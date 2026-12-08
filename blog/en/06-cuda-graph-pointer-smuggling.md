@@ -1,63 +1,69 @@
 # Dead Graphs, Live Tables: Smuggling Dynamic Pointers and Autograd Inside Frozen CUDA Graphs
 
-> **TL;DR**: Production serving engines capture decode steps into static CUDA Graphs to eliminate Python/driver launch overhead, freezing every kernel's tensor shapes and raw device addresses at warmup. Running online backward passes and `AdamW` inside a single never-recaptured graph—while active request counts, batch row seats, and even upstream input buffer addresses change every step—comes down to borrowing **Bindless Descriptor Tables** from modern graphics APIs: reduce all runtime dynamism (including 64-bit raw pointers to relocated external tensors) to integers inside a fixed-address `int64` routing table. We close by viewing CUDA Graph capture as a literal stream-and-allocator event recorder, turning warmup corruption, cross-stream GC crashes, and `@torch.compile` clone regressions into predictable consequences of one mental model.
+> **TL;DR**: Serving engines capture decode steps into static CUDA Graphs to eliminate CPU launch overhead, freezing every kernel's tensor shapes and entry base addresses at capture time. Under `continuous batching`, however, per-request online training faces changing active `Batch Size`s, shuffling request rows, and upstream buffers that reallocate at new HBM addresses. Binding tensors directly either triggers frequent recaptures or bakes dangling pointers into the graph. Borrowing **Bindless Descriptor Tables** from graphics APIs decouples static ops from live memory targets: fixed slot tables absorb row shuffling, and an asymmetric read-only `Padding Sink` column absorbs partial batches inside a single full-capacity graph. For moving upstream tensors, GPU device pointers are physically plain `int64` integers—writing them into a fixed buffer each step lets Triton cast them back in registers. As long as losses stay independent along `dim=0` and stream side effects (warmup stores, cross-stream `gc` frees, defensive clones) are isolated, one static graph runs dynamic online training with zero recaptures and zero `D2H` sync.
 
-After getting an online learning loop working in a single-request script—say, computing a token-level loss from hidden states, running `autograd` backward, and stepping per-request `AdamW` weights on every decode token—moving it into a concurrent serving engine hits an immediate wall. That first wall isn't on the GPU; it is on the CPU.
+Getting an online learning loop working in a single-request script is straightforward. On each generated token, compute a loss from hidden states, run `autograd` backward, and step per-request `AdamW` weights. Moving that loop into a concurrent serving engine hits an immediate wall—and that first wall is not on the GPU, but on the CPU.
 
-During autoregressive decode, each request processes 1 token per step. A tiny GPU kernel finishes in a few microseconds, whereas launching it from Python walks through the interpreter, the PyTorch dispatcher, and the CUDA driver. Add backward gradients and optimizer updates, and a single step fires fifty to sixty small kernels:
+During autoregressive decode, each request processes 1 token per step. A small GPU kernel finishes in a few microseconds. Launching it from Python, however, walks through the interpreter, the PyTorch dispatcher, and the CUDA driver. Disabling CUDA Graphs on a 0.5B model cuts throughput in half from CPU launch gaps alone. Add backward gradients and optimizer updates, and one step launches fifty to sixty small kernels. To erase that host-side launch overhead, online training must live inside a static CUDA Graph just like the trunk model.
 
-![Eager execution launch gaps vs. static CUDA Graph replay timeline](../assets/06-cuda-graph-pointer-smuggling-fig1-en.svg)
+![Eager CPU kernel launch gaps versus static CUDA Graph single-launch replay](../assets/06-fig1.svg)
 
-To erase that launch tax, online training has to live inside a static CUDA Graph just like the trunk model.
-
-Put both sets of constraints side by side, however, and they collide head-on: CUDA Graphs require **constant tensor shapes, constant base device pointers, and zero GPU-to-CPU synchronization**; continuous batching changes active request counts every step, shuffles which request sits in which batch row, and periodically frees and reallocates upstream input tensors (like sampler outputs) at brand-new HBM addresses.
+Put both sets of constraints side by side, and they collide head-on. CUDA Graphs require **constant tensor shapes, constant kernel entry base pointers (`data_ptr`), and zero `D2H` synchronization**. Yet the outer `continuous batching` scheduler changes every step. Active `Batch Size` changes, request row positions shuffle, and upstream tensors (such as sampler feedback buffers) periodically free old blocks and reallocate at new HBM addresses.
 
 ---
 
-How do you model that contradiction?
+## 1. Dead Graphs, Live Tables: When Requests Shuffle Rows Every Step, How Does a Frozen Graph Find Their State?
 
-Whenever an instruction stream must stay static while the objects it touches move around, look at OS virtual memory page tables or **Bindless Descriptor Tables** in Vulkan and DirectX 12: compiled shader code never changes, because it binds a single fixed-address integer table; before each frame, the CPU writes the active resource slots and buffer addresses into that table, and the GPU dereferences them indirectly.
+"Fixed instruction stream, moving memory targets" is not a new problem. OS virtual memory page tables and **Bindless Descriptor Tables** in Vulkan and DirectX 12 solved it long ago. Compiled shader code never changes because it binds a single fixed-address integer table. Before each frame, the CPU writes active resource slots and addresses into that table, and the GPU dereferences them indirectly.
 
-Carry that exact pattern into PyTorch and Triton, and the entire architecture reduces to six words: **dead graphs, live tables.**
+Carry that pattern into PyTorch and Triton, and the runtime data layout reduces to six words: **dead graphs, live tables.**
 
-At engine startup, we allocate two buffers whose base addresses never move for the lifetime of the server: a physical state pool `pool[capacity, *field_shape]` holding parameter and optimizer pages, and a ~20 KB fixed-address `int64` routing table `TableLayout` (populated by the CPU in pinned memory each step and copied asynchronously in ~6 microseconds).
+At engine startup, we allocate two buffers whose base addresses never change. One is a paged physical state pool `pool[capacity, *field_shape]` holding parameter and optimizer pages. The other is a `~20 KB` fixed-address `int64` routing table `TableLayout`. Before each replay, the CPU populates this table in pinned host memory and copies it asynchronously to HBM in `~6 µs`.
 
-Three layers of runtime dynamism dissolve into that table one by one.
-
-**Layer 1: Row seats shuffle every step—solve with slot indirection.**  
-Request A sits at batch row 0 on step $t$, while Request C sits at row 0 on step $t+1$. Graph kernels never bind per-request tensors; they bind only the pool base pointer and the routing table, reading `src` and `dst` slot indices from the table's `rows` segment before indexing `pool[src]` and `pool[dst]`. Reseating requests just changes integers in the table.
-
-**Layer 2: Active requests fall below capacity—use an asymmetric Padding Sink instead of multi-bucket graphs.**  
-Suppose capacity is $R = 128$ rows and $S = 128$ states, yet an off-peak step arrives with only 30 live requests. Recording dozens of `(rows, states)` bucket graphs—as stateless forward passes do—would multiply private backward-activation memory pools across buckets and starve the KV cache.
-
-Capturing **one single full-capacity graph** takes an asymmetric column split in the routing table: size the read table `sources` to `S + 1` columns (`0..S`), size the write table `destinations` to only `S` columns (`0..S-1`), and dedicate column `S` as a sentinel **Padding Sink**:
-
-![Fixed-shape routing table and asymmetric Padding Sink sentinel](../assets/06-cuda-graph-pointer-smuggling-fig2-en.svg)
-
-Whether 1 request or 128 requests show up, the frozen graph runs the exact same dense tensor shapes without generating `NaN`s or stray HBM stores. (By the same token, when a workload updates only requests satisfying a dynamic data-dependent condition, the CPU never calls `.tolist()` to check the mask—it pre-allocates fresh destination slots for every live request, and an in-graph kernel copies old slots forward whenever a row's runtime predicate evaluates false.)
+With `TableLayout` in place, the first layer of dynamism—**requests shuffling row positions every step**—dissolves immediately. Suppose Request A sits at row 0 on step $t$. On step $t + 1$, an earlier request finishes and Request C moves into row 0. Graph kernels never bind per-request tensors; they bind only the `pool` base pointer and the `TableLayout` base pointer. At runtime, kernels read `src` and `dst` slot IDs from the table's `rows` segment, load from `pool[src]`, and store back to `pool[dst]`. Reshuffling requests across steps merely updates a handful of `int64` integers in the table.
 
 ---
 
-**Layer 3: How does a frozen graph read an upstream tensor whose HBM address changes every few steps?**
+## 2. When a Partial Batch Arrives Below Capacity: How Does One Padding Sink Column Avoid Multi-Bucket Recapture?
 
-We own the state pool, so its base pointer stays put. We do *not* own external tensors handed over by the host engine (such as feedback tensors freshly allocated by the sampler)—whenever upstream resizes a batch, the caching allocator frees the old block and hands back a new address. Binding that external `Tensor` directly as a kernel argument bakes a dangling pointer into the CUDA Graph.
+Slot indirection handles row shuffling at full capacity, **yet production traffic rarely sits pinned at max capacity.** Suppose capacity is configured for $R = 128$ rows and $S = 128$ request states. On an off-peak step, only 30 active requests arrive—what happens to the remaining 98 empty rows?
 
-At first glance that looks impossible: how do you read a tensor without passing it into the graph?
+Stateless forward decode typically pre-records a dozen CUDA Graphs bucketed by `Batch Size`. Online training includes backward passes, however, and each captured graph holds a private memory pool for intermediate autograd activations. Recording dozens of `(rows, states)` bucket graphs multiplies those private pools and starves the KV cache.
 
-Step beneath PyTorch's `Tensor` wrapper to the hardware truth: **under 64-bit unified virtual addressing on modern GPUs, a device pointer is physically just an ordinary 64-bit integer.**
+To capture **one single full-capacity ($R = 128$) graph**, the 98 padded rows must satisfy three invariants at once. Forward loads must not produce `NaN`s from invalid slots, backward passes must contribute zero gradients to live states, and optimizer writes must not overwrite valid pages in `pool`. We enforce all three with an asymmetric column split in `TableLayout`. The read table `sources` has `S + 1` columns (`0..S`), while the write table `destinations` has only `S` columns (`0..S-1`). That extra column `S` serves as a read-only **Padding Sink**:
 
-CUDA Graphs forbid changing a kernel's entry argument pointers; they never forbid changing `int64` values stored inside a fixed-address buffer. So we never pass the external tensor into the graph at all—before replay, the CPU calls `external_tensor.data_ptr()` and writes its raw 64-bit address plus `(stride0, stride1)` as three plain `int64` integers into the `descriptor` segment of the fixed routing table:
+- **Read stage**: Padded rows `rows[30..127]` all map to state ID `S`, where `sources[..., S]` is fixed to `-1`. Load kernels mask negative slots to `0.0`, preventing out-of-bounds reads and `NaN`s.
+- **Gradient stage**: Multiplying per-row loss by `active_mask` (`0.0` on padded rows) zeroes out gradient contributions to live states.
+- **Write stage**: `destinations` has no column `S`. Store kernels iterate only over `0..S-1` and drop padded results with zero HBM writes.
 
-![Smuggling relocated upstream tensor pointers via fixed-address descriptor table](../assets/06-cuda-graph-pointer-smuggling-fig3-en.svg)
+![Fixed-shape TableLayout and asymmetric Padding Sink with S+1 read columns and S write columns](../assets/06-fig2.svg)
 
-Inside Triton, reconstructing the typed device pointer and gathering rows takes ten lines:
+Whether 1 request or 128 requests arrive, the frozen graph runs the same fixed tensor shapes. That same principle—resolving branches inside tables and slots—also handles data-dependent conditional updates. Even if an algorithm updates weights only when loss crosses a threshold, the CPU never calls `.tolist()` to trigger a `D2H` sync. Instead, it pre-allocates fresh `dst` slots for all active requests up front. Whenever a row misses the update condition, an in-graph kernel simply copies `pool[src]` into `pool[dst]`.
+
+---
+
+## 3. When Upstream Tensors Move to New HBM Addresses: How Do You Pass a Live Pointer Through a Fixed int64 Table?
+
+We allocate `pool` and `TableLayout` ourselves, so their base pointers remain unchanged. **External tensors handed over by upstream host stages (such as freshly produced sampler feedback tensors) are not under our control.** Whenever upstream resizes its `Batch Size`, PyTorch's caching allocator can free the old block (say `0x7f881200`). Next, it allocates a new block at a different HBM address (say `0x7f889a00`).
+
+At first glance that looks like a catch-22. Passing the external `Tensor` directly as a graph argument freezes old address `0x7f881200` into the command buffer. On the next replay, the kernel reads freed memory. Yet if you do not pass the tensor into the graph, how can in-graph ops read upstream data?
+
+Look one layer beneath PyTorch's `Tensor` wrapper at the hardware representation, and the answer is right there—**wait a second: under 64-bit unified virtual addressing (UVA) on modern GPUs, isn't a device pointer (`T*`) physically just an ordinary `int64` integer?**
+
+CUDA Graphs freeze the *base addresses of kernel entry buffers*. They never freeze the *`int64` numbers stored inside a fixed-address buffer*. So we never pass the external tensor as a graph argument at all. Before each replay, the CPU calls `external_tensor.data_ptr()` to grab its current 64-bit address. It then writes `(ptr, stride0, stride1)` as three plain `int64` integers into `descriptor[0..2]` inside `TableLayout` (at fixed `0xAAAA0000`). On replay, the kernel dereferences the live HBM block automatically.
+
+![Direct tensor arguments read freed HBM after reallocation, whereas fixed-address int64 table indirection swings the dereferenced pointer to the live block each step](../assets/06-pointer-swing.gif)
+
+Inside Triton, loading `int64` slots from constant `descriptor`, casting back to a typed pointer `T*` in registers, and gathering strided rows takes 10 lines:
+
+![Loading int64 descriptor slots from fixed-address TableLayout and casting back to a 2D device pointer in Triton](../assets/06-fig3.svg)
 
 ```python
 @triton.jit
 def _gather_rows(descriptor, rows, output, width: tl.constexpr):
     row = tl.program_id(0) // tl.cdiv(width, 256)
     col = (tl.program_id(0) % tl.cdiv(width, 256)) * 256 + tl.arange(0, 256)
-    # Capture binds only the constant `descriptor` address; runtime casts the loaded int64 back to T*
+    # Capture binds only constant `descriptor`; runtime casts the loaded int64 back to T*
     address = tl.load(descriptor).to(tl.pointer_type(output.dtype.element_ty))
     stride0 = tl.load(descriptor + 1)
     stride1 = tl.load(descriptor + 2)
@@ -66,25 +72,41 @@ def _gather_rows(descriptor, rows, output, width: tl.constexpr):
     tl.store(output + row * width + col, value, col < width)
 ```
 
-One `.to(tl.pointer_type(...))` cast cleanly decouples the lifetime of the frozen CUDA Graph from the allocation lifetime of upstream tensors.
+One `.to(tl.pointer_type(...))` cast decouples the capture lifetime of the frozen CUDA Graph from the allocation lifetime of upstream tensors.
 
 ---
 
-Once you build stateful CUDA Graphs yourself, how do you anticipate subtle crashes and slowdowns instead of playing whack-a-mole?
+## 4. What Does CUDA Graph Capture Actually Record: Why Do Warmup, Cross-Stream GC, and `torch.compile` Trip Over Stateful Graphs?
 
-Most postmortems list CUDA Graph pitfalls as disconnected trivia. In practice, nearly all of them follow directly from one mental model: **a CUDA Graph recorder does not understand your Python math—it literally records every memory store and every allocator event that touches the capturing CUDA Stream during the capture window, and its in-place world clashes directly with pure-functional compilers.**
+Once an `int64` routing table resolves all three layers of dynamic addressing, running stateful CUDA Graphs in production still surfaces strange failures. Live weights get silently corrupted, captures abort intermittently, or compiler fusion makes latency worse.
 
-Walk forward from that single principle, and three classic failure modes become obvious ahead of time:
+You do not need to memorize these as disconnected gotchas; all three follow from one underlying mechanism. **A CUDA Graph recorder does not understand Python math—it simply records every memory store and allocator event hitting the capturing stream.** **At the same time, mutating a persistent state pool in place clashes directly with pure-functional graph compilers.**
 
-1. **Because warmup and capture execute real instructions, in-place writers will corrupt live state unless masked.**  
-   Before `torch.cuda.graph` capture, standard practice runs 3 warmup iterations on a private stream so cuBLAS and Triton finish lazy workspace allocations. If your graph ends with an in-place `AdamW` kernel over the state pool, 3 warmup runs will overwrite live parameters three times with uninitialized scratch gradients! Following the model makes the safeguard immediate: call `destinations.fill_(-1)` before warmup + capture so all four passes become strictly read-only against the pool, then populate real destination slots on replay.
-2. **Because allocator events are recorded too, any cross-stream free aborts capture.**  
-   When `operation not permitted when stream is capturing` fires intermittently in production, engineers usually hunt for stray `.item()` calls while overlooking Python's cyclic garbage collector (`gc`): allocating wrapper objects mid-capture can trip a GC threshold, finalizing a dead tensor last used steps ago on *another* CUDA Stream. Its C++ destructor notifies the caching allocator across streams and kills capture on the spot—so always bracket capture windows with `gc.disable()`. (Similarly, if you use device-side conditional `IF` nodes inside a graph, PyTorch's C++ internals increment the graph memory pool refcount twice across conditional scope entry/exit while `CUDAGraph.reset()` decrements it once; watching pool refcounts exposes the exact scope release needed to prevent pool leaks.)
-3. **When an in-place state pool meets `@torch.compile`, verify total wall time in a profiler—never just kernel counts.**  
-   Wrapping a captured training step in `@torch.compile` looks like an easy win to fuse fifty small ops. When we measured it, side-stream kernel launches dropped from 59 to 25—yet step duration *regressed* from **~180 µs to nearly 260 µs**! Opening the trace showed why: AOTAutograd's Functionalization pass requires pure side-effect-free ops, so seeing an in-place slice mutation on the persistent pool caused it to inject a ~40 µs `clone_paged_adamw_slice` kernel to copy the pool slice out and back. Once CUDA Graphs have already removed CPU launch overhead, layering pure-functional compilation on top of in-place state pools trades away precious HBM bandwidth.
+Trace forward from those two facts, and three classic traps explain themselves:
+
+1. **Warmup and capture execute real instructions, so unmasked in-place writers corrupt live state.**  
+   Before `torch.cuda.graph` capture, standard practice runs 3 warmup passes on a private stream so cuBLAS and Triton finish lazy workspace allocations. If the graph ends with an in-place paged `AdamW`, 3 warmup passes plus 1 capture pass overwrite live parameters four times with uninitialized scratch buffers. The fix follows directly: call `destinations.fill_(-1)` before warmup and capture to mask all destination slots. All four passes become strictly read-only against `pool`, and real destination slots are restored on replay.
+2. **Allocator events are recorded too, so background cross-stream `gc` frees abort capture.**  
+   When `operation not permitted when stream is capturing` fires intermittently, engineers usually hunt for stray `.item()` calls. The real culprit is often Python's cyclic garbage collector (`gc`). Allocating wrapper objects mid-capture can trip a GC threshold and finalize a dead tensor. If that tensor was last used on *another* CUDA Stream, its C++ destructor emits a cross-stream free event into the allocator. That event hits the capturing stream and aborts capture immediately, so capture windows must be wrapped with `gc.disable()`. A similar pool-lifecycle trap appears with device-side conditional `IF` nodes: PyTorch's C++ internals increment the graph memory pool refcount twice across conditional scope entry and exit, whereas `CUDAGraph.reset()` decrements it once. Checking pool refcounts exposes the manual scope release needed to stop pool leaks.
+3. **When an in-place state pool meets `@torch.compile`, check profiler wall time rather than counting kernels.**  
+   After capturing a training step, wrapping it in `@torch.compile` looks like an easy way to fuse fifty small ops. In our measurements, side-stream kernel launches did drop from `59` to `25`. Yet per-step GPU duration regressed from **`~180 µs` to nearly `260 µs`**. Opening the profiler showed why: the compiler inserted a `~40 µs` `clone_paged_adamw_slice` kernel before `AdamW`. `AOTAutograd`'s Functionalization pass requires side-effect-free pure functions, so seeing an in-place write into the persistent state pool caused it to clone the slice out and copy it back. Once CUDA Graphs have already erased CPU launch overhead, layering pure-functional compilation onto in-place pools wastes HBM bandwidth on defensive copies.
 
 ---
 
-This single-descriptor-table capture architecture drives every per-request online training and state-mutation graph in **[pLLM](https://github.com/LinesHogan/pLLM)** (`pllm`); at 128-way concurrency on a 7B model, replaying a full forward, backward, and paged `AdamW` step takes ~600 microseconds.
+## 5. What Zero-Recapture Graphs Buy—and Their Two Invariant Boundaries
 
-Nothing in systems engineering is free, and buying "one graph, zero recaptures" carries two explicit costs: at low concurrency, Padding Sink rows still ride along through full-capacity GEMMs; and because live rows and sink rows share the batch tensor, user loss functions must stay strictly independent along `dim=0`—any cross-row mean or batch norm mixes sink zeros into live request gradients.
+This fixed `int64` descriptor-table architecture powers all per-request online training graphs in **[pLLM](https://github.com/LinesHogan/pLLM)**. At 128-way concurrency on a 7B model, asynchronously updating the `20 KB` routing table takes `~6 µs` on the CPU. Replaying the full forward loss, backward pass, and paged `AdamW` step takes `~600 µs` on the GPU—with zero recaptures and zero `D2H` synchronization.
+
+There is no free lunch in systems engineering. Trading multi-bucket graphs for "one graph, zero recaptures" via `Padding Sink` and `int64` pointer tables comes with two explicit boundaries:
+
+1. **Full-capacity GEMM compute during low concurrency**: When active requests fall below capacity $R$, padded rows issue zero state writes, yet they still participate in fixed-shape forward and backward matrix multiplies. Size $R$ to realistic peak concurrency rather than over-provisioning arbitrarily.
+2. **Strict row independence along `dim=0` in loss functions**: Live rows and `Padding Sink` rows share the same `batch` tensor, so losses and normalizations must stay independent along `dim=0`. Any unmasked cross-row `.mean()` mixes `0.0` sink values directly into live request gradients.
+
+---
+
+### Codebase Map
+
+Corresponding static-graph descriptor table and pointer-indirection implementation in [LinesHogan/pLLM](https://github.com/LinesHogan/pLLM):
+
+- **Fixed-address routing table & asymmetric `Padding Sink` (`TableLayout`)**: state-pool routing and single-graph capture runtime
+- **External dynamic tensor `int64` descriptor gather & paged `AdamW` kernels**: Triton `_gather_rows` and in-graph optimizer execution path

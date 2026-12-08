@@ -1,106 +1,191 @@
 # Bandwidth Accounting at the Decode Tail—and a 5-Line IEEE 754 Order-Preserving Bit Trick
 
-> **TL;DR**: Autoregressive decode ends in a memory-bandwidth bottleneck over the vocabulary matrix, where a few innocent lines of logit rescoring can run slower than `lm_head` itself. Measuring how many tokens actually survive `top-p` filtering turns a full-vocabulary GEMM into on-demand dot products over a handful of surviving rows; packing `(float32 logit, uint32 token_id)` into a single `uint64` integer comparison takes a 5-line IEEE 754 order-preserving bijection borrowed from radix sort. We close with two reusable kernel-debugging habits—seed-locked token-by-token parity and profiling batch `max` rather than batch mean—that surface subtle BF16 rounding shifts and tail stragglers early.
+> **TL;DR**: Autoregressive decoding ends in an HBM-bandwidth bottleneck over the vocabulary projection. Rescoring logits or running multi-pass radix sorts across all 152,064 columns re-streams 1.1 GB of weights and sweeps a 78 MB workspace repeatedly—spending over 99.99% of that traffic on candidates already killed by `top-p` / `min-p` filtering. Because filtered rows average just 4.83 surviving tokens, compacting survivors in one scan and gathering only their `lm_head` rows (~35 KB) eliminates full-vocabulary passes. Pairing that gather with a 5-line branchless IEEE 754 `float32`-to-`uint32` bijection packs `(logit_desc, token_id_asc)` into a single `uint64` register or atomic reduction with zero extra HBM round-trips. This holds whenever an unsharded, non-block-quantized `lm_head` sits on the local GPU and filtering keeps $K \ll V$—with `K = 4096` scratchpad sizing and single-winner short-circuiting to clear `continuous batching` tail spikes—while `TP > 1` or block-packed quantized weights fall back to a single batch-concatenated GEMM.
 
-Adding custom sampling guidance to the end of an LLM decode loop—say, using an online-trained lightweight predictor $g$ to suppress bland candidate tokens in the trunk hidden state $h$—usually takes one line of math: over the candidate set surviving the trunk's `top-k` / `top-p` filter, rescore each surviving token as $(1 + \beta) s_i - \beta g_i$ before drawing the next token.
+Adding custom sampling guidance to the end of an LLM decode loop takes only one line of math. Suppose an online-trained predictor $g$ suppresses bland candidates in the trunk hidden state $h$. After `top-k` / `top-p` / `min-p` filtering trims the vocabulary, we rescore surviving candidates as $(1 + \beta) s_i - \beta g_i$ and draw the next token.
 
-In a research script, the natural implementation projects both $h$ and $g$ through `lm_head`, waits for the sampler filter to mask rejected columns to `-inf`, and calls `torch.where`:
+In a single-request research script, the "definition-style" PyTorch code writes itself. Project both $h$ and $g$ through `lm_head`, let the filter mask rejected columns to `-inf`, and call `torch.where`:
 
 ```python
 scores = torch.where(torch.isfinite(s), (1.0 + beta) * s - beta * pred, s)
 ```
 
-Drop that snippet into a concurrent serving engine and open a profiler trace, and the timeline delivers an immediate surprise: after more than twenty Transformer layers finish, those last few vocabulary lines burn more GPU time than running `lm_head` itself.
+Drop those lines unchanged into a `continuous batching` serving engine, though, and the profiler trace flips expectations upside down. Twenty-plus Transformer layers have already finished, yet these last few vocabulary-level lines take more GPU time than `lm_head` itself.
 
 ---
 
-To diagnose why, draw the dataflow and byte volumes at the end of a decode step before reading any kernel code.
+## 1. Why Do Four Lines of Rescoring Run Slower Than `lm_head`?
 
-Take a 7B model serving 128 concurrent decode requests with a vocabulary of `152,064` and hidden dimension `3,584`. Every step pushes data through this bandwidth funnel:
+Before touching any kernel code, count the bytes crossing the HBM bus at the end of a decode step. The slowdown becomes obvious immediately.
 
-![Decode-tail HBM bandwidth funnel](../assets/04-sampler-tail-and-bit-hack-fig1-en.svg)
+Take a 7B model serving `batch = 128` concurrent decode requests, with vocabulary size $V = 152{,}064$ and hidden width $H = 3{,}584$. Entering the vocabulary projection, hidden state `h` (`[128, 3584]`, `bfloat16`) takes less than `0.92 MB`. Computing `[128, 3584] × [3584, 152064]` barely exercises modern GPU Tensor Cores at `128` rows. Execution time is dominated by streaming **`1.1 GB`** of `bfloat16` `lm_head` weights out of HBM. Right after `lm_head`, the sampler's `float32` `[128, 152064]` workspace occupies another **`~78 MB`**.
 
-Staring at the byte counts makes the bottleneck obvious. At 128 rows per step, the arithmetic in `[128, 3584] × [3584, 152064]` barely warms up modern Tensor Cores; runtime is dominated by streaming **1.1 GB** of weights out of HBM. Once past `lm_head`, the FP32 `[128, 152064]` sampler workspace spans nearly **80 MB**.
+![Decode-tail HBM traffic comparison between naive eager rescoring and fused survivor gather](../assets/04-decode-tail-funnel.svg)
 
-The naive snippet pays that toll twice over on the most congested stretch of the step: first streaming the 1.1 GB `lm_head` matrix a second time for $g$, then letting eager PyTorch decompose `torch.where` into seven elementwise kernels (`isfinite`, cast, multiply, subtract, select, and friends) that sweep back and forth across the 80 MB workspace seven times.
+Measured against that byte budget, the naive snippet pays two heavy tolls on the most congested stretch of the step. First, it streams the `1.1 GB` `lm_head` weight matrix a second time just for $g$. Second, eager PyTorch breaks `torch.where` into 7 unfused elementwise kernels (`isfinite`, cast, multiply, subtract, select, and companions). Those 7 kernels read and write the `78 MB` workspace 7 times, burning another `~1.1 GB` of HBM traffic.
 
-That reframes the optimization problem cleanly: at the bandwidth-bound decode tail, **the goal is not trimming arithmetic instructions—it is driving extra full-vocabulary HBM round-trips to zero**. Any math piggybacked inside registers during an already-mandatory memory pass is effectively free.
-
----
-
-How do you avoid reading that 1.1 GB `lm_head` matrix a second time? Flip the question around: **after `top-p = 0.95` (at temperature `0.8`) finishes masking the vocabulary, how many of those `152,064` columns are actually still alive?**
-
-Instead of guessing, instrument a live decode stream and count finite entries per row. Across `652,000` real decode rows, the survivor count is heavily skewed:
-
-![Surviving candidates distribution after top-p = 0.95 filtering](../assets/04-sampler-tail-and-bit-hack-fig2-en.svg)
-
-Seeing `4.83` turns the algorithm upside down: when four or five candidates survive on a typical step, multiplying $g$ against all `152,064` columns only to throw away `99.997%` of the dot products is pure waste.
-
-Invert the execution order instead: wait until upstream filtering finishes, collect the surviving scores and indices into a small fixed scratchpad during a single scan over the filtered row, fetch only those four or five rows from `lm_head` (5 rows of BF16 weights total **35 KB**), compute five dot products with $g$, and draw the Gumbel sample inside the same Triton kernel.
+That sharpens the optimization goal cleanly. At the bandwidth-bound decode tail, **trimming arithmetic FLOPs buys almost nothing—the goal is driving extra full-vocabulary HBM round-trips to zero**. Any arithmetic folded into registers during a mandatory memory pass is effectively free.
 
 ---
 
-Writing that Triton kernel hits a concrete low-level obstacle right away.
+## 2. How Many Tokens Actually Survive Filtering? Inverting the Pipeline
 
-Whenever the kernel scans survivors, finds a row maximum, or invokes `tl.sort` to cap rare high-entropy rows to the top-$K$ candidates, deterministic tie-breaking requires a composite ordering: **sort by `float32` `logit` descending first; when two tokens tie in score, prefer the smaller `uint32` `token_id` ascending.**
+Once a second `1.1 GB` weight stream and multi-pass full-vocabulary scans are off the table, flip the question around. **After `top-p = 0.95` (at temperature `0.8`) or `min-p` thresholding masks the vocabulary, how many of those `152,064` columns are still alive?**
 
-GPU register primitives like Triton's `tl.maximum` and `tl.sort` only compare a **single scalar tensor**—you cannot hand them a two-field C++ `std::sort` comparator lambda, and splitting comparisons into multi-pass masks bloats register pressure and branching.
+Rather than guessing, we instrumented a live generation stream and counted finite columns across `652,000` decode rows. The distribution is starkly heavy-tailed: a typical decode row leaves an average of just **`4.83`** surviving tokens, with `99.997%` of all `152,064` columns already set to `-inf`. Even the highest-entropy row across all `652,000` steps peaks at **`2,785`** survivors—less than `1.84%` of the vocabulary.
 
-How do you make hardware execute a composite `(float32_desc, uint32_asc)` comparison using a single plain integer `a > b` instruction?
+![To-scale surviving candidate share across 152,064 vocabulary columns after top-p = 0.95 filtering](../assets/04-survivor-tail.svg)
 
-The inspiration comes from two classic systems domains: **floating-point radix sort** in graphics and HPC (summarized by Michael Herf's 2001 `FloatFlip` note and used inside NVIDIA CUB's `RadixSort`), and **memcomparable composite index keys** in storage engines like RocksDB and MySQL. Both construct an **order-preserving bijection** from IEEE 754 floats onto unsigned integers.
+Seeing `4.83` turns the execution order upside down. Only four or five candidates survive a typical decode step. Multiplying $g$ against all `152,064` columns just to throw away `99.997%` of the dot products is pure wasted bandwidth.
 
-Draw the bit layout of an IEEE 754 `float32`, and the derivation falls out visually:
+Inverting the pipeline eliminates that waste. Wait for upstream filtering to finish, then compact finite survivor scores and indices into a small fixed scratchpad during a single scan. Next, gather only those four or five rows from `lm_head`. Five rows of `bfloat16` weights total **`~35 KB`**—more than three orders of magnitude smaller than `1.1 GB`. Evaluate five dot products with $g$ in registers, and draw the Gumbel sample inside the same Triton kernel.
 
-![IEEE 754 float32 bit layout and order-preserving bit transform](../assets/04-sampler-tail-and-bit-hack-fig3-en.svg)
+---
 
-Why does this work so cleanly? IEEE 754 designed its biased exponent specifically so non-negative floats could be compared with integer hardware; the only obstacles are the sign bit and the reversed magnitude of negatives. Canonicalizing `-0.0` to `+0.0` first, flipping the sign bit on non-negatives to lift them into the upper half, and complementing all 32 bits on negatives to drop and reverse them into the lower half maps every finite float strictly in order onto `uint32`.
+## 3. Packing Descending Floats and Ascending IDs into One Integer Comparison
 
-Take one more step: shift that 32-bit ordered float into the upper half of a `uint64`, pack `0xFFFFFFFF - token_id` into the lower 32 bits (turning smaller token IDs into larger unsigned values), and reserve `0` for masked `-inf` entries:
+Turning "compact survivors first, gather sparse rows second" into a single-pass Triton kernel immediately hits a low-level comparison constraint.
 
-![Composite uint64 sort key bit layout](../assets/04-sampler-tail-and-bit-hack-fig4-en.svg)
+Whether the kernel tracks row maxima via register/atomic reductions or calls `tl.sort` to cap a high-entropy row at top-$K$, deterministic tie-breaking demands a two-field order. The rule is straightforward: **sort by `float32` `logit` descending first; when two tokens tie, break ties by `uint32` `token_id` ascending.**
 
-Translated into Triton, encoding and decoding are symmetric and fit in ten lines:
+The catch is that GPU register and atomic primitives (`tl.maximum`, `tl.sort`, integer `atomicMax`) accept only a **single scalar tensor**. There is no two-field comparator lambda like C++ `std::sort`. Splitting comparisons into multi-pass masks doubles register pressure and branch instructions. The cleanest escape hatch is packing `(float32 logit, uint32 token_id)` into one `uint64` unsigned integer, so hardware resolves both fields in a single `key_a > key_b` instruction.
+
+### 3.1 What Breaks If We Reinterpret `float32` Bits Directly as `uint32`?
+
+To place a 32-bit float into the upper half of an integer key, the simplest zero-cost attempt is reinterpreting its raw bits as `uint32` (`bitcast`). Does raw bitcasting preserve numerical order? Writing a few concrete numbers in hexadecimal answers the question immediately.
+
+Start with `+1.0f` and `+2.0f`. An IEEE 754 `float32` packs three fields: a 1-bit sign `S` at bit 31, an 8-bit biased exponent (bias `127`) at bits `[30:23]`, and a 23-bit mantissa at bits `[22:0]`:
+
+- `+1.0f` ($S = 0$, exponent `127`, mantissa `0`) has hex bits `0x3F800000`;
+- `+2.0f` ($S = 0$, exponent `128`, mantissa `0`) has hex bits `0x40000000`.
+
+Compared as unsigned integers, `0x3F800000 < 0x40000000`. **Wait: positive `float32` values already compare in the exact right order as `uint32`.** That is no accident. IEEE 754 placed the biased exponent above the mantissa specifically so non-negative floats from `+0.0f` (`0x00000000`) to `+inf` (`0x7F800000`) increase monotonically as unsigned integers.
+
+The trouble starts with negative numbers—where unnormalized vocabulary logits routinely live. Test `-1.0f` and `-2.0f`. Because IEEE 754 uses **sign-magnitude** rather than two's complement, negating a float only sets bit 31 (`S = 1`) and leaves the lower 31 bits untouched:
+
+- `-1.0f` has hex bits `0xBF800000`;
+- `-2.0f` has hex bits `0xC0000000`.
+
+Feed those two hex values to an unsigned `uint32` comparator, and two things break at once:
+
+1. **Every negative float sits above every positive float**: because bit 31 is `1`, `-1.0f` (`0xBF800000`) compares larger than `+2.0f` (`0x40000000`).
+2. **Negative floats compare backwards**: larger negative magnitude means a larger exponent in bits `[30:23]`. As a result, `-2.0f` (`0xC0000000`) looks *larger* than `-1.0f` (`0xBF800000`), pushing `-inf` all the way up to `0xFF800000` while `-0.0f` sits at `0x80000000`.
+
+### 3.2 Unfolding the Real Line: The 5-Line Branchless Bit Bijection
+
+Once you see both inversions on `-1.0f` and `-2.0f`, the fix reads straight off the bits. We need to lift non-negative floats into the upper half of `uint32`, drop negative floats into the lower half, and reverse the negative magnitude bits.
+
+Splitting on the sign bit handles both halves in one bitwise op each:
+
+1. **Canonicalize signed zero first**: `-0.0f` (`0x80000000`) and `+0.0f` (`0x00000000`) are equal in value but differ in bits. Merge them up front with `logits = tl.where(logits == 0, 0.0, logits)` so tied zero scores never split.
+2. **Non-negative floats (`S = 0`) — set bit 31**: their internal order is already ascending, so `bits | 0x80000000` shifts `[+0.0f .. +inf]` into `[0x80000000 .. 0xFF800000]`. Under this shift, `+1.0f` maps to `0xBF800000` and `+2.0f` maps to `0xC0000000`.
+3. **Negative floats (`S = 1`) — invert all 32 bits**: a single bitwise NOT **`~bits`** flips bit 31 from `1` to `0` (dropping negatives into the lower half) while reversing the lower 31 bits at the same time. Checking our test values: `-inf` (`0xFF800000`) becomes `0x007FFFFF`, `-2.0f` (`0xC0000000`) becomes `0x3FFFFFFF`, and `-1.0f` (`0xBF800000`) becomes `0x407FFFFF`. An unmerged `-0.0f` would land at `0x7FFFFFFF`, right below `+0.0f`.
+
+Line up the transformed hex outputs and verify:
+
+```text
+0x007FFFFF (-inf) < 0x3FFFFFFF (-2.0f) < 0x407FFFFF (-1.0f) < 0x80000000 (+0.0f) < 0xBF800000 (+1.0f) < 0xC0000000 (+2.0f) < 0xFF800000 (+inf)
+```
+
+The entire real line from `-inf` to `+inf` now maps monotonically onto `[0x00000000 .. 0xFFFFFFFF]`. This branchless formula—`sign ? ~bits : (bits | 0x80000000)`—has deep roots in systems engineering. It powers floating-point radix sort (Michael Herf's 2001 `FloatFlip` and NVIDIA CUB's `RadixSort`) as well as memcomparable index keys in RocksDB and MySQL.
+
+![IEEE 754 float32 sign, exponent, and mantissa bit flip mapping negative infinity through positive infinity monotonically onto uint32](../assets/04-ieee754-bitflip.gif)
+
+### 3.3 Packing the `uint64` Key: Resolving Tie-Breaks and Masked Slots in One Instruction
+
+A monotonic 32-bit `ordered` float settles primary descending score order. Resolving ascending `token_id` ties and rejected `-inf` columns in the same instruction only takes the lower 32 bits of a `uint64`.
+
+Shift `ordered` into bits `[63:32]`, and pack `0xFFFFFFFF - token_id` into bits `[31:0]`. That flips "smaller token ID wins" into "larger unsigned difference wins." Map non-finite `-inf` slots directly to `0`. Since even the most negative finite float maps above `0x007FFFFF`, `0` always sorts dead last.
+
+Decoding is equally symmetric. Bit 31 of `ordered` is `1` if and only if the original float was non-negative (`ordered ^ 0x80000000` restores it), and `0` if negative (`~ordered` restores it).
+
+![Composite uint64 sort key upper and lower 32-bit register layout](../assets/04-uint64-key.svg)
+
+Written as inline Triton helpers, encoding and decoding take 10 branchless lines total:
 
 ```python
 @triton.jit
 def _keys(logits: tl.tensor, tokens: tl.tensor, finite: tl.tensor) -> tl.tensor:
     logits = tl.where(logits == 0, 0.0, logits)
     bits = logits.to(tl.uint32, bitcast=True)
-    ordered = tl.where(bits & 0x80000000 != 0, ~bits, bits ^ 0x80000000)
+    ordered = tl.where((bits & 0x80000000) != 0, ~bits, bits | 0x80000000)
     return tl.where(finite, (ordered.to(tl.uint64) << 32) | (0xFFFFFFFF - tokens.to(tl.uint32)), 0)
 
 @triton.jit
 def _decode(keys: tl.tensor) -> tuple[tl.tensor, tl.tensor]:
     ordered = (keys >> 32).to(tl.uint32)
-    bits = tl.where(ordered & 0x80000000 != 0, ordered ^ 0x80000000, ~ordered)
+    bits = tl.where((ordered & 0x80000000) != 0, ordered ^ 0x80000000, ~ordered)
     return bits.to(tl.float32, bitcast=True), (0xFFFFFFFF - keys.to(tl.uint32)).to(tl.int32)
 ```
 
 ---
 
-Once a custom GPU kernel compiles and runs fast, how do you verify that it neither drifts numerically nor hides latency spikes over hundreds of thousands of production steps? Two general diagnostic habits caught every single edge case we hit afterward.
+## 4. After the Kernel Runs: Two Subtle Production Traps
 
-**Habit 1: Replace eyeball fluency checks with seed-locked token-by-token parity.**
+Getting single-pass survivor compaction and `uint64` bit-key reductions running fast in a microbenchmark is only half the job. Across hundreds of thousands of `continuous batching` steps, two subtle issues hide completely from casual prompt checks and mean-latency averages.
 
-Eyeballing generated prose lets 99% of numerical discrepancies slip right past you. Lock the random seed instead, run the fused kernel side by side against the naive full-vocabulary reference across hundreds of thousands of generated tokens, and halt at the very first token divergence.
+### 4.1 Why Did Thousands of Identical Tokens Suddenly Diverge Mid-Sentence?
 
-On our first parity run, several thousand tokens matched verbatim before an entire sentence suddenly branched off. Inspecting the candidate distribution on the diverging row revealed why: our fused kernel kept dot products in `float32` registers (as did the companion logit-bias kernel), whereas upstream's unquantized `lm_head` rounded its projection output through `bfloat16` on the way to memory. Almost everywhere that tiny mantissa difference is harmless—except when a borderline token sits right on the `top-p = 0.95` cumulative probability cutoff. Skipping the intermediate `bfloat16` rounding kept one extra token alive, shifting the downstream Gumbel draw and altering the rest of the sequence.
+Checking a custom sampler kernel by reading a few generated paragraphs lets subtle numerical drift slip right past. Instead, lock the random seed and run the fused kernel side by side against the naive full-vocabulary reference across hundreds of thousands of tokens. Compare token by token, and stop on the first mismatch.
 
-Once isolated, the fix took half a line in registers: apply an explicit `.to(bf16).to(fp32)` step to mirror upstream's rounding staircase and inline upstream's exact `gumbel_block_argmax` helper. Across nearly `300,000` generated tokens, mismatches dropped to zero.
+On our first parity run, several thousand tokens matched identically before an entire sentence suddenly branched off. Inspecting the candidate distribution on that diverging step explained why. Our fused kernel accumulated dot products in `float32` registers (as did the companion logit-bias kernel), whereas upstream's unquantized `lm_head` rounded its projection through `bfloat16` on the way to HBM.
 
-**Habit 2: In batched GPU kernels, profile the batch `max` (`p99.9`), never just the mean.**
+Almost everywhere, that `1 ULP` difference is harmless. On that one step, however, a borderline candidate sat right on the `top-p = 0.95` cumulative probability cutoff. Skipping intermediate `bfloat16` rounding kept one extra token alive in the survivor pool, shifting the downstream Gumbel draw and rewriting every token that followed.
 
-Earlier we saw that a typical row has `4.83` survivors. Thinking in averages, sizing the per-row scratchpad capacity `K` to `256` looks fifty times larger than necessary. Yet under realistic load, profiler traces showed periodic latency spikes every few dozen steps—and raising `K` to `4096` actually ran *faster* than `256`.
+The fix is straightforward: add an explicit `.to(bf16).to(fp32)` at the end of the register dot product to match upstream's rounding staircase, and inline upstream's `gumbel_block_argmax` draw. Re-running parity across `300,000` generated tokens brought mismatches down to zero.
 
-Pulling out the specific rows behind those spikes exposed two phenomena that batch averages completely hide:
-- **Batch straggler coupling**: 128 requests execute concurrently inside one kernel launch, so step latency equals `max(row_0, ..., row_127)`, not the mean. Even if 127 rows finish 5 dot products in microseconds, a single high-entropy row exceeding `256` survivors falls into the multi-pass `tl.sort` overflow path while the other 127 thread blocks wait. Spending `4 MiB` of scratch memory to set `K = 4096` above the empirical ceiling (`2,785`) buys out the straggler branch;
-- **The `0.12%` unmasked confident rows**: A subset of slow-path rows were not uncertain at all—they were maximally confident! When the top token's probability exceeded `0.9999999`, it cleared `top_p = 0.95` by itself, so upstream's filter took an early-exit shortcut and returned the raw logits untouched without writing a single `-inf`. Tracking the softmax denominator `mass` during the scan and short-circuiting directly to the argmax dot product whenever no `-inf` appears and `1.0 / mass >= top_p` eliminated those spikes immediately.
+### 4.2 Why Did Growing the Scratchpad from `256` to `4096` Run Faster?
 
-*(Tracking steady-state memory watermarks the same way caught one bonus PyTorch registration trap: wrapping a variable-shape Triton launch with `torch.library.wrap_triton` and passing `tuple[Tensor, ...]` makes the dispatcher memoize the tensor tuple as a compile-time specialization key, pinning temporary tensors forever on every step; registering a `@torch.library.custom_op` taking `list[Tensor]` treats them as normal runtime operands.)*
+Section 2 measured an average of `4.83` survivors per row. Sizing the static per-row scratchpad `K` to `256` therefore looks fifty times larger than needed. Yet under realistic load, profiler traces showed periodic latency spikes every few dozen steps—and raising `K` to `4096` ran *faster* than `256`.
+
+Inspecting the specific rows behind those spikes uncovered two phenomena that `batch` averages hide:
+
+- **Batch straggler coupling**: All 128 requests in a `batch` execute concurrently in one kernel launch, so step time equals `max(row_0, ..., row_127)` rather than the mean. Even when 127 rows finish 5 dot products in microseconds, a single high-entropy row exceeding `256` survivors drops into the multi-pass `tl.sort` overflow path while 127 thread blocks wait. Spending `4 MiB` of scratch memory to set `K = 4096` (above the empirical `2,785` ceiling) buys out the multi-pass overflow branch completely.
+- **The `0.12%` unmasked single-winner rows**: Another group of slow-path rows was not uncertain at all—the model was overwhelmingly confident. Its top-1 token had probability above `0.9999999`, clearing `top_p = 0.95` on its own. Upstream's filter took an early-exit shortcut and returned all `152,064` raw logits unmodified without writing a single `-inf`. Accumulating the softmax denominator `mass` during the scan and short-circuiting directly to one argmax dot product whenever zero `-inf` appear and `1.0 / mass >= top_p` removed those spikes completely.
+
+Monitoring steady-state memory watermarks the same way also caught a PyTorch dispatcher trap. Wrapping a variable-batch Triton kernel with `torch.library.wrap_triton` and passing `tuple[Tensor, ...]` causes the dispatcher to cache the tensor tuple as a compile-time specialization key, pinning temporary tensors on every step. Registering `@torch.library.custom_op` with `list[Tensor]` treats them as normal runtime operands instead.
 
 ---
 
-This bandwidth-first tail pipeline powers `@pllm.guide_sampling` and `@pllm.add_logits` in **[pLLM](https://github.com/LinesHogan/pLLM)** (`pllm`), our open-source programmable extension layer on top of vLLM, keeping 7B serving with 128-way online per-request training and guided sampling above `96%` of baseline throughput.
+## 5. Applicability Boundaries and 20-Line Verification Script
 
-Knowing the exact constraint model also tells you when this sparse gather stops applying: indexing individual vocabulary rows requires an unsharded, non-block-quantized `lm_head` matrix on the local GPU. Under tensor parallelism (`TP > 1`) across the vocabulary axis or block-packed quantized weights, local thread blocks cannot evaluate arbitrary vocabulary dot products independently; the engine then falls back to concatenating $h$ and $g$ along the batch axis (`lm_head(torch.cat((h, g), dim=0))`)—trading away sparsity, while still guaranteeing that the 1.1 GB weight matrix streams out of HBM only once.
+Whether sparse survivor gather applies depends jointly on the post-filter candidate distribution and how `lm_head` weights are laid out in memory:
+
+| Regime | Execution Path | HBM `lm_head` Weight Traffic | Boundary & Reason |
+| --- | --- | --- | --- |
+| Local unsharded `lm_head` (`TP = 1`, non-block-quantized) with `top-p` / `min-p` / `top-k` filtering ($K \ll V$) | **Fused survivor compaction + `uint64` bit-key + sparse row dot products** | `1.1 GB + ~35 KB` (`~1.00×`) | Thread blocks address individual `token_id` weight rows directly; sustains `96%+` of baseline throughput on 7B 128-way online training + guided sampling |
+| Vocabulary-sharded tensor parallelism (`TP > 1`), block-packed quantized weights, or unfiltered full-vocab sampling ($K \approx V$) | **Batch-concatenated dense fallback** `lm_head(cat([h, g]))` | `1.1 GB` (single pass) | Local thread blocks cannot evaluate arbitrary vocabulary rows independently; concatenating `[h; g]` streams the `1.1 GB` matrix once |
+
+Run these 20 standalone Python lines (no GPU required) to verify both halves of the trick. You can watch `-1.0f` vs `-2.0f` invert under raw `uint32` bitcasting, then check that the 5-line bit bijection packed into `uint64` matches reference `(-logit, token_id)` ordering across negatives, signed zeros, ties, and infinities:
+
+```python
+import struct
+
+f2u = lambda x: struct.unpack("<I", struct.pack("<f", 0.0 if x == 0.0 else x))[0]
+u2f = lambda u: struct.unpack("<f", struct.pack("<I", u))[0]
+
+def pack_key(logit: float, token_id: int, finite: bool = True) -> int:
+    if not finite:
+        return 0
+    b = f2u(logit)
+    ordered = (~b & 0xFFFFFFFF) if (b & 0x80000000) else (b | 0x80000000)
+    return (ordered << 32) | (0xFFFFFFFF - token_id)
+
+samples = [(-2.0, 9), (-1.0, 3), (-0.0, 8), (0.0, 2), (1.5, 42), (1.5, 7), (float("inf"), 1)]
+print("raw uint32 (-2.0 > -1.0?):", hex(f2u(-2.0)), ">", hex(f2u(-1.0)), f2u(-2.0) > f2u(-1.0))
+
+by_u64 = [s for s in sorted(samples, key=lambda s: pack_key(s[0], s[1]), reverse=True)]
+by_ref = [s for s in sorted(samples, key=lambda s: (-s[0], s[1]))]
+assert by_u64 == by_ref, f"mismatch: {by_u64} != {by_ref}"
+print("uint64 composite order :", by_u64)
+```
+
+At the bandwidth-bound decode tail, casual full-vocabulary broadcasts often cost more than the trunk projection itself. Measure how few candidates survive thresholding, then lean on the bit-level structure of IEEE 754 to pack multi-field comparisons into a single machine word. Most full-table passes never needed to touch HBM in the first place.
+
+---
+
+### Codebase Map
+
+The decode-tail bandwidth fusion and `uint64` order-preserving key implementation live in [LinesHogan/pLLM](https://github.com/LinesHogan/pLLM):
+
+- **Guided sampling and vocabulary logit-bias decorator entry points**: `@pllm.guide_sampling`, `@pllm.add_logits`

@@ -68,7 +68,7 @@ print(res)         # tensor([7., 7., 7., 7.])  <- Downstream output is fine!
 print(probe_pool)  # tensor([0., 0., 0., 0.])  <- Probe pool is all zeros!
 ```
 
-No exception was raised, no graph break occurred, and `LayerHook.run()` definitely executed—otherwise `res` could not be `[7., 7., 7., 7.]`. Even stranger, if you put `print(self.pool)` right after `self.pool.copy_(h)` inside `run()`, it prints `[7., 7., 7., 7.]`! Yet the microsecond `compiled_step` returns to the caller, `probe_pool` is back to `[0., 0., 0., 0.]`.
+No exception was raised, no graph break occurred, and `LayerHook.run()` definitely executed—otherwise `res` could not be `[7., 7., 7., 7.]`. Even stranger, if you put `print(self.pool)` right after `self.pool.copy_(h)` inside `run()`, it prints `[7., 7., 7., 7.]`. Yet the microsecond `compiled_step` returns to the caller, `probe_pool` is back to `[0., 0., 0., 0.]`.
 
 ---
 

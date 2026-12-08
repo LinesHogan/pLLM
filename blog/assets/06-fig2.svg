@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 318" width="100%" role="img" aria-label="Asymmetric Padding Sink routing table with S+1 read columns and S write columns">
+  <defs>
+    <marker id="arr-blu" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1d4ed8"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#dc2626"/>
+    </marker>
+    <clipPath id="tbl-clip">
+      <rect x="28" y="54" width="256" height="240" rx="6"/>
+    </clipPath>
+  </defs>
+  <style>
+    .hdr { font: 700 13.5px "DM Sans", -apple-system, "PingFang SC", sans-serif; }
+    .badge { font: 700 11px "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace; letter-spacing: 0.04em; }
+    .mono { font: 600 12.5px "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace; }
+  </style>
+
+  <rect x="4" y="4" width="872" height="310" rx="8" fill="#ffffff" stroke="#18181b" stroke-width="2"/>
+
+  <text x="28" y="36" class="hdr" fill="#18181b">TableLayout (R=128)</text>
+  <text x="344" y="36" class="hdr" fill="#18181b">State Pool (S+1 / S)</text>
+
+  <!-- Left Routing Table -->
+  <g clip-path="url(#tbl-clip)">
+    <rect x="28" y="54" width="256" height="92" fill="#ecfdf5"/>
+    <rect x="28" y="146" width="256" height="148" fill="#fefce8"/>
+  </g>
+  <line x1="28" y1="146" x2="284" y2="146" stroke="#18181b" stroke-width="1.6"/>
+  <rect x="28" y="54" width="256" height="240" rx="6" fill="none" stroke="#18181b" stroke-width="1.6"/>
+
+  <rect x="44" y="68" width="58" height="20" rx="4" fill="#059669"/>
+  <text x="73" y="82" text-anchor="middle" class="badge" fill="#ffffff">LIVE</text>
+  <text x="114" y="82" class="mono" fill="#18181b">rows 0..29</text>
+  <text x="44" y="116" class="mono" fill="#047857">id = 0..29</text>
+
+  <rect x="44" y="162" width="58" height="20" rx="4" fill="#d97706"/>
+  <text x="73" y="176" text-anchor="middle" class="badge" fill="#ffffff">PAD</text>
+  <text x="114" y="176" class="mono" fill="#18181b">rows 30..127</text>
+  <text x="44" y="212" class="mono" fill="#b45309">id = S</text>
+  <text x="44" y="244" class="mono" fill="#52525b">mask = 0.0</text>
+
+  <!-- Routing Arrows -->
+  <line x1="286" y1="100" x2="338" y2="100" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arr-blu)"/>
+  <line x1="286" y1="220" x2="338" y2="220" stroke="#dc2626" stroke-width="2" marker-end="url(#arr-red)"/>
+
+  <!-- Right Top: Live States -->
+  <rect x="344" y="54" width="508" height="92" rx="6" fill="#eff6ff" stroke="#18181b" stroke-width="1.6"/>
+  <text x="364" y="80" class="hdr" fill="#1d4ed8">States 0..29</text>
+  <text x="364" y="106" class="mono" fill="#18181b">src[0..S-1]  -&gt; pool[src]</text>
+  <text x="364" y="130" class="mono" fill="#18181b">dest[0..S-1] -&gt; pool[dst]</text>
+
+  <!-- Right Bottom: Padding Sink -->
+  <rect x="344" y="160" width="508" height="134" rx="6" fill="#fff1f2" stroke="#18181b" stroke-width="1.6"/>
+  <text x="364" y="186" class="hdr" fill="#dc2626">State S · Sink</text>
+
+  <rect x="364" y="200" width="58" height="20" rx="4" fill="#18181b"/>
+  <text x="393" y="214" text-anchor="middle" class="badge" fill="#ffffff">READ</text>
+  <text x="434" y="215" class="mono" fill="#18181b">src[S] = -1 -&gt; 0.0</text>
+
+  <rect x="364" y="230" width="58" height="20" rx="4" fill="#1d4ed8"/>
+  <text x="393" y="244" text-anchor="middle" class="badge" fill="#ffffff">GRAD</text>
+  <text x="434" y="245" class="mono" fill="#18181b">loss * 0.0 -&gt; 0</text>
+
+  <rect x="364" y="260" width="58" height="20" rx="4" fill="#dc2626"/>
+  <text x="393" y="274" text-anchor="middle" class="badge" fill="#ffffff">WRITE</text>
+  <text x="434" y="275" class="mono" fill="#18181b">no dest[S]</text>
+</svg>

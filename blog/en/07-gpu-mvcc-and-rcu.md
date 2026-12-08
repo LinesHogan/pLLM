@@ -1,97 +1,131 @@
-# When a Hundred Live Requests Mutate Weights Concurrently: Building Lock-Free MVCC and Async RCU in GPU Memory
+# Lock-Free MVCC and Asynchronous RCU in GPU Memory: Fixed-Base Field Pools, Redirect-on-Write, and Event Grace-Period Reclamation
 
-> **TL;DR**: Carrying `param.add_()` in-place weight updates from a single-stream script into a concurrent serving engine triggers four simultaneous failures: frozen CUDA Graph pointers, two-stream torn reads, mid-sentence SSE hot-reload drift, and corrupted KV preemption replays. Bringing database **MVCC** and kernel **RCU** onto the GPU restores time as immutable versions over fixed-base field pools. We unpack the five hardest systems problems underneath: turning Copy-on-Write into zero-copy **Redirect-on-Write** for `AdamW` while cutting 30% of momentum VRAM, catching ABA stale-slot bugs in a lock-free Rust generation ledger, non-blocking two-tier `stream.wait_event` reclamation and `abort()` fences, why cross-process `CUDA IPC` borrowing cannot trust local events, and the 5-line `applied & rewritten` set intersection governing preemption rollback.
+> **TL;DR**: Companion post [#11](11-ptts-beyond-paged-attention.md) distilled stateful inference workloads into PTTS's three abstract primitives; turning that abstraction into a production GPU runtime is a concurrency engineering problem. Carrying in-place mutations (`param.add_()`) into continuous batching collapses historical snapshots, active reads, and in-flight writes onto one physical address, whereas host mutexes or `event.synchronize()` serialize asynchronous GPU streams. Bringing database MVCC and kernel RCU into fixed-base field pools—publishing immutable version roots via fused Redirect-on-Write, backed by a lock-free generation ledger and two-tier `CUDA Event` grace-period reclamation—isolates concurrent readers with zero host synchronization and zero extra slack pages. On `Qwen2.5-7B` at 128-way concurrency, rank-4 online updates consume `110 MiB` of state-pool VRAM while sustaining `97.4%` of stateless throughput.
 
-In a single-request research script, mutating online state barely registers as a design problem: keep a Python dict `states[req_id]`, call `param.add_(delta)` in place after each step, and `del` it when generation finishes.
+In companion post [#11](11-ptts-beyond-paged-attention.md), we distilled activation probes, live steering, and test-time adaptation into PTTS's three orthogonal primitives. Turning that abstraction into a real GPU runtime under continuous batching—without host synchronization, without breaking frozen CUDA Graphs, and without corrupting state across KV preemption—is where the concurrency engineering begins.
 
-Drop that exact pattern into a loaded production serving engine, and four seemingly unrelated failures detonate one after another:
-1. **Frozen graph pointers**: CUDA Graphs lock raw tensor addresses at warmup, so dynamically allocated per-request dict tensors cannot enter captured decode loops;
-2. **Two-stream torn reads**: Hiding backward + `AdamW` latency behind the next token's forward pass requires running training on a side CUDA Stream concurrently with the main forward Stream—mutating one slot in place makes the main stream read half-written weights mid-kernel, while adding a mutex serializes both streams;
-3. **Mid-sentence SSE hot-reload drift**: Client A is halfway through a streamed sentence when an operator calls `import_state` to update a shared steering vector in place, abruptly changing Client A's persona on token 15;
-4. **Corrupted KV preemption replays**: Under KV memory pressure, the scheduler evicts a request at step 50 and later replays its prompt + emitted tokens from position 0—in-place updates destroyed step 0's initial weights long ago, so replaying token 0 under step-50 weights computes contradictory K/V history.
+In a single-request research script, online parameter updates are not a concurrency problem. You keep mutable tensors in `states[req_id]`, run `param.add_(delta)` in place after each step, and delete the entry when decoding ends.
 
-Patching those four symptoms one by one—static slots for graphs, ping-pong buffers for two streams, blocking queues for imports, backup clones for preemption—produces a brittle tangle of conflicting state machines.
+Move that pattern into a production continuous batching engine, and in-place mutation breaks four runtime invariants at once:
 
-Strip away the surface details, and all four failures are fighting over one question: **at any instant on the timeline, which exact snapshot of state should a given reader see?** In-place mutation makes that question unsolvable because it erases time—flattening past, present, and half-written future onto one physical address.
+1. **Frozen CUDA Graph virtual base addresses**: CUDA Graph warmup freezes the raw virtual addresses accessed by captured kernels. Dynamically allocated per-request dictionary tensors cannot enter captured decode loops.
+2. **Main/side CUDA Stream torn reads**: Overlapping backward passes and `AdamW` updates with the next decode step requires running training on a `side` stream concurrently with the `main` forward stream. Mutating a shared slot in place exposes half-written weights to the forward kernel; adding a mutex serializes both streams.
+3. **Mid-stream hot-reload drift**: If an operator overwrites a shared steering vector in place while an SSE request is mid-response, the output distribution shifts abruptly mid-sentence.
+4. **Corrupted KV preemption replays**: Under KV pressure, the scheduler may evict a request at step 50 and later re-prefill it from token 0. In-place updates have already overwritten step 0's initial weights, so recomputing token 0 under step-50 weights diverges from the pre-eviction trajectory.
 
-Databases (PostgreSQL **MVCC**) and OS kernels (Linux **RCU**) solved this decades ago: **make state immutable; writers claim fresh slots from a pool and atomically swing a version root, while old slots wait out a Grace Period before reuse.**
+Patching these four failures separately—static buffers for graphs, ping-pong buffers for dual streams, blocking queues for hot reloads, and backup clones for preemption—yields coupled ad-hoc state machines that conflict under load.
 
-Translating textbook MVCC/RCU onto **frozen-base CUDA Graphs, asynchronous multi-stream GPU queues, and cross-process shared HBM**, however, is where the real engineering begins. Here are the five hardest problems inside our Paged Tensor Transition System (PTTS).
+Beneath the surface, all four stem from one root conflict: **at any instant along an asynchronous timeline, concurrent readers need distinct point-in-time snapshots of the same logical state**. In-place mutation erases the time dimension, collapsing historical baselines, committed reads, and in-flight writes onto one physical address.
 
----
-
-Problem 1: **What is the right page granularity—and how do you eliminate both the "Copy" in Copy-on-Write and `AdamW` momentum bloat?**
-
-Hearing "paging," engineers instinctively think of PagedAttention's 16-token blocks, or multi-LoRA servers (S-LoRA / Punica) packing heterogeneous-rank *read-only* adapters. Live mutable state obeys different physics: KV caches append one token at a time (needing small blocks against internal fragmentation), whereas online updates read and write **entire parameter tensors at once**. Slicing a `[4, 3584]` matrix into sub-pages adds page-table indirection while saving zero bytes of copy bandwidth.
-
-So each field owns one contiguous fixed-base tensor `pool[capacity, *field_shape]` allocated once at startup. One "page" is one whole-field `slot_id` along axis 0, and a `VersionRoot` is just a small tuple of integer slot IDs.
-
-Whole-field slots unlock two immediate wins. First is **zero-copy untouched sharing plus Redirect-on-Write**:
-
-![Zero-copy field sharing and fused Redirect-on-Write](../assets/07-gpu-mvcc-and-rcu-fig1-en.svg)
-
-Standard COW copies the old page before mutating (`fill_versions`). For full-tensor writers like `AdamW`, our paged optimizer kernel reads `sources[0]` into registers, computes the step, and writes straight out to `destinations[3]`—**skipping the pre-copy HBM round-trip altogether** (only partial-row writers opt into `copy_fields`).
-
-Second, ask **who actually reads historical versions?** An `AdamW`-backed parameter has four fields (`weight`, `step`, `exp_avg`, `exp_avg_sq`). Forward inference only ever reads `weight`, and preemption rollback only resets to `v0`'s `weight`—no external reader ever inspects *historical* `AdamW` momentum, which is chained strictly at `lag = 0` by the writer itself! Attaching a per-field `pinned: Vec<bool>` mask in the ledger restricts historical pins to model parameters, capping all three optimizer fields at a flat **2 pages** per lineage (1 read + 1 write) regardless of lag window and cutting state-pool VRAM by **~30%**.
+CPU systems software solved this decades ago with database **Multi-Version Concurrency Control (MVCC)** and OS kernel **RCU (Read-Copy-Update)**. Published versions are immutable; writers allocate fresh slots and atomically swing a version root; retired slots wait out a **Grace Period** until all concurrent readers finish. Porting MVCC and RCU onto an asynchronous GPU with frozen CUDA Graphs and cross-process IPC requires solving five concrete engineering problems.
 
 ---
 
-Problem 2: **How do you run sub-200 µs lock-free bookkeeping while catching silent ABA stale-slot bugs?**
+## 1. Fixed-Base Field Pools: Redirect-on-Write and Selective Historical Pinning
 
-Tracking hundreds of page refcounts through Python objects and locks would bottleneck small-model decode steps on the CPU. Instead, we split **control plane from data plane**: Python holds only heavyweight GPU handles (pool `Tensor`s and `torch.cuda.Event`s), while all numeric ownership lives inside a single-threaded, lock-free Rust ledger (`slot_ledger.rs` and `page_ledger.rs`, marked `#[pyclass(unsendable)]` and releasing Python's GIL via `py.allow_threads`).
+As introduced in [#11](11-ptts-beyond-paged-attention.md), PTTS allocates one persistent contiguous tensor `pool[capacity, *field_shape]` per state field at startup, keeping virtual base addresses constant for CUDA Graphs. Each axis-0 index `slot_id` is one whole-field page, and a **`VersionRoot`** is physically just a tuple of integer slot IDs across fields.
 
-Inside `slot_ledger.rs`, each physical pool is just three flat integer/bit vectors:
+### 1.1 Zero-copy field sharing and fused Redirect-on-Write
+
+With whole-field slots in place, the naive MVCC update is Copy-on-Write (CoW): copy the old slot into a fresh slot, then mutate the fresh slot in place. That pays an extra full-page HBM read/write round-trip on every single update.
+
+Factoring version roots per field removes redundant copies in two ways. First, untouched fields (such as `bias` during a `weight`-only update) keep their existing `slot_id` in the new `VersionRoot` and increment their holder count, sharing storage zero-copy. Second, for full-tensor writers like `AdamW`, a fused paged `AdamW` kernel loads old weights and moments directly from `sources[#0]` into registers and writes updated values straight to leased `dest[#3]`. This **Redirect-on-Write** eliminates the pre-copy HBM round-trip; only partial-row writers opt into explicit pre-copy.
+
+![Fixed-base field pools sharing untouched bias zero-copy while paged AdamW redirects updates from source slot 0 straight to destination slot 3](../assets/07-mvcc-cow.gif)
+
+### 1.2 Selective historical pinning: cutting 30% of optimizer momentum VRAM
+
+Memory pressure appears immediately if every field retains multi-step history uniformly. One `AdamW`-trained parameter carries four fields: `weight`, `step`, `exp_avg`, and `exp_avg_sq`. Pinning all four across the lag window wastes substantial VRAM on optimizer state.
+
+Inspecting actual readers reveals a sharp asymmetry. Main-stream forward inference only reads `weight`, and KV preemption rollback only restores initial version `v0`'s `weight`. No external reader ever inspects historical optimizer moments; the side-stream trainer consumes them strictly at zero lag (`lag = 0`) from the latest version.
+
+The ledger therefore tracks a per-field boolean mask `pinned`. Historical snapshot pins retain only parameter fields, releasing old optimizer slots immediately after each update. Regardless of how wide the cross-step lag window grows, all three `AdamW` auxiliary fields stay capped at **2 slots** per request lineage (1 read + 1 write), cutting state-pool VRAM by roughly **30%**.
+
+![Selective historical pinning retains parameter versions across the lag window while capping unpinned optimizer momentum fields at 2 physical slots](../assets/07-mvcc-pin-mask.svg)
+
+---
+
+## 2. Control/Data Plane Split: Lock-Free Generation Ledger and ABA Detection
+
+With physical pools fixed, host-side bookkeeping becomes the next bottleneck. Small-model decode steps finish in a few milliseconds; tracking hundreds of slot reference counts through Python objects and thread mutexes quickly caps batch throughput.
+
+The runtime therefore enforces a strict **control-plane / data-plane split**. Python holds only heavyweight GPU handles (field pool tensors and a `torch.cuda.Event` pool). All ownership and lifecycle metadata live in a single-threaded, lock-free Rust flat-array ledger—marked unsendable across threads to eliminate mutexes altogether while releasing Python's GIL during batch scans:
 
 ```rust
 pub(crate) struct Pool {
     pub width: usize,
     pub capacities: Vec<usize>,
     offsets: Vec<usize>,
-    holders: Vec<i64>,            // Logical refcount per slot (pins + latest root + active write)
-    generations: Vec<i64>,        // ABA fuse: increments every time `holders` drops to 0
+    holders: Vec<i64>,            // Logical refcount (historical pins + latest root + active write)
+    generations: Vec<i64>,        // Allocation generation: increments whenever holders drops to 0
     fences: Vec<(i64, Vec<bool>)> // Hardware grace periods: (uncompleted Event ID, guarded slot bitmap)
 }
 ```
 
-Why keep `generations`? Custom memory pools are notorious for silent **ABA / use-after-free aliasing**: suppose buggy caller code retains a stale handle `PageSlot(slot=3, gen=12)` after release; slot 3 hits `holders == 0`, gets reallocated to Tenant B, and receives Tenant B's private weights. Without generation tags, dereferencing `slot=3` succeeds silently and leaks Tenant B's state! Incrementing `generations[index] += 1` whenever `holders` hits zero and asserting `holders >= 1 && generations == gen` on every view turns silent corruption into an immediate crash.
+Reference counts alone are not enough. The ledger maintains a parallel `generations` array to catch **ABA stale-slot aliasing** at the pool boundary. Suppose a lifetime bug leaves upper-layer code holding an expired handle `PageSlot(slot=3, gen=12)` after release; meanwhile slot `3` reaches `holders == 0` and gets reassigned to active tenant request B.
 
-Paired with lazy receipt collection (skipping event polling until `PageCapacity` actually runs low), 128-way bookkeeping takes **`~181 µs`** for `prepare_transition`, **`~82 µs`** for `publish`, and **`~58 µs`** for `release`.
+Without generation tags, dereferencing `slot=3` succeeds without any bounds error, silently reading or corrupting request B's private weights. By incrementing `generations[index] += 1` whenever `holders` drops to zero and asserting `holders >= 1 && generations == gen` at every tensor-view entry, stale handles fail fast before touching another tenant's data.
 
----
-
-Problem 3: **On an asynchronous GPU, `holders == 0` never means hardware is idle—how do you recycle slots without stalling the CPU?**
-
-In a CPU database, `holders == 0` means memory is immediately reusable. On an asynchronous GPU, dropping the last logical reference on the host only means the CPU *finished queuing commands*—kernels reading or writing that slot may still be executing in a CUDA Stream!
-
-Calling `event.synchronize()` on the CPU before reusing a slot would stall the host launch pipeline. Look at how `Pool::allocate` avoids CPU stalls completely via **two-tier non-blocking allocation (`ready` vs. `reuse`)**:
-
-![Two-tier non-blocking slot reclamation (ready vs. reuse)](../assets/07-gpu-mvcc-and-rcu-fig2-en.svg)
-
-This two-tier handoff yields a remarkable capacity property: **our memory budget reserves zero extra slack pages for in-flight GPU kernels!** Once logical ownership ends, slots are immediately reallocatable behind GPU-side `wait_event` ordering.
-
-Following that same async hardware law explains two subtleties that bite almost every first-time implementation:
-- **Why `abort(token)` looks nearly identical to `publish(token)`**: Even when a write transaction aborts mid-step (due to an error or false runtime predicate), `abort(token)` *must* record a `cuda.Event` on `token.stream` and register it in `fences`, differing from `publish` only in setting `aborted = True` so the root stays unpublished. Microseconds before the host decided to abort, kernels may already have launched onto `token.stream`; returning the aborted slot unfenced lets the next tenant collide with still-running aborted writes! (Likewise, every newly bound stream calls `tensor.record_stream(stream)` on backing pools so async engine teardown never lets PyTorch's caching allocator premature-free HBM.)
-- **Why cross-process `CUDA IPC` readers cannot rely on local `cuda.Event`s**: When an external ingestion process exports pinned pages zero-copy over `CudaIpcStorage` to an inference worker, local stream completion tells you nothing about when the remote OS process finishes reading! `release_pin` therefore parks a `PageRelease` in `pending_releases` until *both* the local Event and every remote stream-synchronized pipe `ACK` arrive—and if a peer crashes or disconnects without ACKing, the arena permanently quarantines those pages and fail-stops rather than risking overwriting live IPC-mapped HBM.
+Paired with lazy receipt sweeping—leaving completed release receipts queued instead of polling events every step, and sweeping only when free slots run low—128-way concurrent bookkeeping takes **`181 µs`** for `prepare_transition`, **`82 µs`** for `publish`, and **`58 µs`** for `release`.
 
 ---
 
-Problem 4: **Exact deadlock-free page arithmetic under `publish_lag = 1`.**
+## 3. RCU Grace Periods on Asynchronous GPUs: Two-Tier Reclamation and Boundary Fences
 
-Online loss computation cannot start on the side stream until step $n$ commits its sampled token (`token.commit`), right as the main stream crosses into step $n+1$'s forward pass. Demanding `publish_lag = 0` stalls step $n+1$ behind step $n$'s backward pass.
+In CPU memory, `holders == 0` means the slot can be overwritten immediately. On an asynchronous GPU, dropping `holders` to `0` on the host only means the CPU finished enqueuing stream commands; device kernels may still be touching that physical slot. Calling `event.synchronize()` on the host before every reuse stalls the CPU launch pipeline.
 
-Allowing a one-step lag (`publish_lag = 1`) decouples both streams lock-free: step $n+1$ forward reads `v_{n-1}` (`(boundary, 1)`), step $n+2$ reads `v_n`, while the side-stream trainer chains `(latest, 0)` (`v_{n-1} -> v_n`) without dropping a single gradient step.
+### 3.1 Two-tier non-blocking allocation (`ready` vs. `reuse`)
 
-How many pages guarantee zero deadlocks at peak concurrency? One exact formula with zero fudge factors:
+To reclaim slots safely without stalling the host, the allocator scans logically free slots (`holders == 0`) against active `fences` bitmaps in **two non-blocking tiers**:
 
-$$\text{Per-request parameter pages} = (1 + H + W) \times N_{\text{max\_seqs}}$$
+- **Tier 1 (`ready` slots)**: `holders == 0` and absent from every uncompleted `CUDA Event` bitmap in `fences`. Prior GPU kernels have finished; the allocator returns the slot immediately with zero CPU or GPU wait.
+- **Tier 2 (`reuse` slots)**: `holders == 0`, but still guarded by an uncompleted `CUDA Event` (such as `Event #42` on an earlier stream). The allocator still returns the slot immediately without host blocking, attaching `waits = [Event #42]`. The writer stream simply enqueues a device-side `writer_stream.wait_event(event_42)` ahead of its write kernel.
 
-Every term maps to one physical role: **`1`** for the current step's pinned forward read; **`H`** for lagged retention (`publish_lag`—noting neatly that the newest slot inside `H` *is* the latest published root, needing no extra `+1`, and retiring requests share lag quota seamlessly with newly admitted ones); and **`W`** (`0` or `1`) for the private write slot in flight. For live-updatable shared `InstanceState` pinned at admission, accounting for the worst case where every active SSE request holds a distinct historical `import_state` snapshot yields `1 + H + 1 + N_{\text{max\_seqs}}`.
+This handoff yields a tight capacity invariant: **the state-pool budget reserves zero extra slack pages for in-flight GPU kernels**. Slots become reallocatable the instant logical ownership ends, while hardware event fences enforce cross-stream ordering on device.
+
+![Two-tier non-blocking reclamation handing out idle ready slots directly and ordering in-flight reuse slots via device-side wait_event with zero host synchronization](../assets/07-rcu-grace.gif)
+
+### 3.2 Mid-step `abort` fences and cross-process `CUDA IPC` reclamation
+
+Zero-slack reuse stays sound across failure and process boundaries only if every asynchronous path closes its hardware grace-period fence before releasing logical ownership.
+
+The first subtle hazard is **mid-step `abort(token)`**. A state transition may abort due to an operator error or a false runtime predicate. Even then, `abort(token)` must record a `CUDA Event` on `token.stream` and register it in `fences`, differing from `publish(token)` solely in setting `aborted = True` so the new version root stays unpublished. Microseconds before the host aborts, write kernels may already sit in `token.stream`'s hardware queue; returning the slot unfenced would race still-running aborted writes against the next tenant. Likewise, every newly bound CUDA Stream invokes `tensor.record_stream(stream)` on backing pool tensors so asynchronous teardown never lets PyTorch's caching allocator free HBM prematurely.
+
+The second boundary is **cross-process `CUDA IPC` zero-copy borrowing**. In multi-process ingestion pipelines, an upstream process exports read-only pinned pages over `CudaIpcStorage` to an inference worker. Local stream completion gives no guarantee that the remote OS process has finished reading. `release_pin` therefore parks the receipt in `pending_releases` until both the local `CUDA Event` and stream-synchronized pipe `ACK`s from all remote borrowers arrive. If a remote peer crashes or disconnects without returning an `ACK`, the ledger permanently quarantines those slots and fail-stops rather than overwriting live IPC-mapped HBM.
 
 ---
 
-Problem 5: **When KV preemption evicts a request, when is `keep` safe and when is `reset` mandatory?**
+## 4. Dual-Stream Lagged Pipelining (`publish_lag`) and Deadlock-Free Capacity Bounds
 
-In `preemption.py`, five lines of set algebra draw the exact causal boundary:
+With non-blocking reclamation solved, pipeline scheduling must decouple main-stream decoding from side-stream updates and establish an exact deadlock-free capacity bound.
+
+Online loss computation on the side stream cannot start until step $n$ commits its sampled token (`token.commit`), right as the main stream enters step $n+1$'s forward pass. Enforcing zero visibility lag (`publish_lag = 0`) forces step $n+1$ forward to wait for step $n$'s backward and optimizer kernels, serializing both streams.
+
+Allowing a one-step visibility lag (default `publish_lag = 1`) decouples both streams lock-free. Step $n+1$ forward reads `v1` committed at the step boundary, and step $n+2$ forward reads `v2`. Meanwhile, the side-stream trainer reads `(latest, 0)` to chain `v1 → v2 → v3` back-to-back without dropping a single gradient step.
+
+![Dual-stream publish_lag=1 timeline running main-stream forward steps back-to-back while overlapping side-stream chained parameter updates](../assets/07-mvcc-dual-stream.svg)
+
+At peak concurrency, the exact physical slot budget guaranteeing zero deadlocks or exhaustion is:
+
+$$\text{Per-request parameter slots} = (1 + H + W) \times N_{\text{max\_seqs}}$$
+
+Each term maps to one lifecycle role:
+
+- **`1`**: The version pinned by the active forward step.
+- **`H`**: The lagged retention window (`H = publish_lag`). Because the newest slot among these `H` versions is already the latest published root, the published root needs no extra `+1`; retiring requests also share lag quota with newly admitted requests that have no prior history yet.
+- **`W`** (`0` or `1`): The private in-flight write slot on the side stream.
+
+For live-updatable shared `InstanceState` pinned at request admission, the worst case has every active request holding a distinct historical `import_state` snapshot, bounding total slots at $1 + H + 1 + N_{\text{max\_seqs}}$.
+
+---
+
+## 5. Causal KV Preemption Boundaries and Scaling Limits
+
+When KV pressure forces the scheduler to evict a request at step 50 and later re-prefill from token 0, the state manager must decide statically whether to preserve evolved parameters (`keep`) or rewind to admission snapshot `v0` (`reset`).
+
+### 5.1 Preemption rollback resolution via set intersection (`keep` vs. `reset`)
+
+Five lines of static set intersection between model-applied state bindings and graph-rewritten resources define the exact rule:
 
 ```python
 applied = {b.resource for b in (*spec.overlay_bindings, *spec.activation_bindings)}
@@ -99,14 +133,29 @@ custom = any(not rewrite.patch for rewrite in sites)
 return "reset" if (applied & _rewritten(graph)) or custom or probe.custom_attention or adaptive else "keep"
 ```
 
-- **Never alters trunk K/V (e.g., side-stream distillation steering only the sampler) → `keep`**: replaying the first 50 tokens produces identical trunk K/V, so 50 steps of learned weights stay intact (with `frontier` filtering replayed tokens out of training);
-- **Mutated during inference AND applied inside trunk layers (`applied & _rewritten(graph)` non-empty) → `reset`**: token 10's K/V depended on `v10`, so eviction rewinds to admission-pinned `v0`;
-- **The sharp edge outside the intersection**: an in-model `Adapter` (`in applied`) imported before admission and never rewritten mid-request (`not in _rewritten`) still gets **`keep`**—avoiding pointless rollbacks!
+The criterion tracks one causal boundary: **whether the state alters trunk K/V activations**.
+
+- **Never alters trunk K/V (`keep`)**: Workloads like side-stream online distillation read hidden states and steer only final logits. Re-prefilling the first 50 tokens reproduces the exact same trunk K/V activations, so 50 steps of learned weights remain valid while a token-position frontier filters replayed tokens to avoid duplicate training.
+- **Mutated online and applied inside trunk layers (`applied & _rewritten(graph)` non-empty → `reset`)**: Token 10's K/V activations were computed under `v10`; replaying tokens 0..50 under `v50` would shift historical K/V. The runtime pins `v0` at admission and rewinds the version root to `v0` upon eviction so state re-evolves deterministically.
+- **In-model static imported state (`in applied`, `not in _rewritten` → `keep`)**: An adapter imported via `StateImport` before admission and never rewritten during decoding yields an empty intersection, resolving to `keep` without unnecessary rollback.
+
+### 5.2 Precision rules, measured throughput, and boundaries of whole-field pools
+
+For numerical stability across long contexts, cross-chunk recurrence accumulators and optimizer-updated parameters promote automatically to `float32`. On a 32k-token, 64-token-chunk recurrence benchmark, `float32` holds relative error at $3.7 \times 10^{-4}$ versus $1.4 \times 10^{-1}$ in `bfloat16`—nearly three orders of magnitude lower drift.
+
+On `Qwen2.5-7B` at 128-way concurrency running rank-4 per-request online `AdamW` updates (`publish_lag = 1`: 384 parameter slots and 256 optimizer slots), the entire state pool takes **`110 MiB`** of VRAM and sustains **`97.4%`** of stateless baseline throughput.
+
+Upfront whole-field reservation still has clear physical limits. Hosting 6-layer full-rank `[2560, 9728]` fast weights per request on a 4B model consumes **`5.6 GiB`** across 4 concurrent requests (8 version roots). Updating 2 rows of a multi-thousand-row memory table triggers whole-field write amplification. External `import_state` updates outpacing slow-client snapshot drain raise non-blocking `WindowBackpressure` rather than overwriting pinned history.
+
+In `v0.6.0`, the compiler addresses the first two scaling limits with specialized lowering paths. Request-private dense chunk updates under `reset` preemption (such as 4B In-Place TTT) can opt into `ExecutionOptions(allow_in_place_overwrite=True)` with `Poison-on-Abort` to halve reservations from $2N$ to $N$ slots: `bs = 4` state memory drops from `5.65 GiB` to `2.86 GiB`, fitting `bs = 8` at `234.38 tok/s` within `5.65 GiB`. Single-axis sparse row updates lower automatically to a GPU-native static two-level `SparseEntryPool`, eliminating whole-field write amplification at the source.
 
 ---
 
-This Rust-ledger + CUDA-event MVCC engine backs every stateful workload in **[pLLM](https://github.com/LinesHogan/pLLM)** (`pllm`), paired with automatic `float32` promotion on optimizer-updated fields and recurrences (across a 32k-token, chunk-64 recurrence test, `float32` relative error stays at $3.7 \times 10^{-4}$ versus $1.4 \times 10^{-1}$ in `bfloat16`—nearly three orders of magnitude cleaner).
+## Codebase Map
 
-On `Qwen2.5-7B` at 128-way concurrency, rank-4 per-request online training (`publish_lag=1`: 384 parameter pages, 256 optimizer pages) takes **`110 MiB`** total and sustains **97.4%** of stateless throughput. Whole-field fixed-ceiling pools carry clear trade-offs on giant states, however: 6-layer full-rank `[2560, 9728]` fast weights on 4B consume **`5.6 GiB`** across 4 requests, mutating two rows copies the whole field, and outrunning slow-client snapshot drain raises non-blocking `WindowBackpressure`. Paying upfront for versioned slots buys a guarantee no lock can match: asynchronous streams interleaving at microsecond granularity without corrupting a single bit.
+Corresponding implementation in [LinesHogan/pLLM](https://github.com/LinesHogan/pLLM):
 
-> **v0.6.0 Update**: Both ceilings above are directly addressed in `v0.6.0`—sparse row updates now route through a GPU-native `SparseEntryPool` to avoid whole-field write amplification, and proven request-local `ChunkUpdate` states under `reset` preemption can opt into `ExecutionOptions(allow_in_place_overwrite=True)` to shrink reservations from `2N` to `N` pages (cutting 4B In-Place TTT `bs=4` state pool from `5.65 GiB` to `2.86 GiB` and unlocking `bs=8` at `234.38 tok/s` in the same `5.65 GiB`, trading single-step CoW rollback for poison-on-abort).
+- **Lock-free Rust generation slot ledger & versioned page tracking**: `rust/pllm_core/src/slot_ledger.rs`, `rust/pllm_core/src/page_ledger.rs`
+- **Fixed-base field pools, Redirect-on-Write & async `CUDA Event` / `CUDA IPC` transitions**: `pllm/execution/ptts/page_bundle.py`, `pllm/execution/ptts/page_bundle_planning.py`
+- **Causal KV preemption `keep` / `reset` resolution**: `pllm/execution/preemption.py`
+- **`v0.6.0` static two-level sparse entry pool & single-page overwrite extensions**: `pllm/execution/ptts/sparse_entry_pool.py`, `pllm/kernels/sparse_entry.py`

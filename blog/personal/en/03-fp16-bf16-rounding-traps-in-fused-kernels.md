@@ -1,6 +1,6 @@
 # Two Rounding Divergences Between Fused Triton Kernels and Eager PyTorch: FP16 Absorption and Weak-Scalar Promotion
 
-> **TL;DR**: When fusing a chain of PyTorch operators into a single Triton kernel, keeping intermediates in `float32` registers versus rounding back to half precision after each sub-expression can produce different outputs even when the algebraic formula is identical. Starting from why a 1-ULP difference snowballs under `temperature=0` greedy decoding, this note walks through two real numerical mismatches: an IEEE 754 `float16` tick-spacing trap on `[2048, 0]` (`ULP = 2.0`) where `+ 1` is absorbed into `0` in stepwise PyTorch, and a multi-GPU tensor-parallel (`TP > 1`) `float32` partial-sum divergence caused by PyTorch's weakly-typed Python `float` promotion on `27.0 * 0.123`. We close with three tiny deterministic test probes that catch rounding and stride bugs missed by `torch.randn`.
+> **TL;DR**: When fusing stepwise PyTorch ops into a single Triton kernel, keeping intermediates in `float32` registers versus rounding back to half precision after each op can diverge on boundary inputs and snowball under greedy decoding. Two real mismatches illustrate this: an IEEE 754 `float16` tick-spacing trap (`ULP = 2.0` at `[2048, 0]`) where stepwise PyTorch swallows `+ 1` into `0`, and a `TP > 1` `float32` partial-sum divergence caused by PyTorch's weakly-typed Python `float` promotion on `27.0 * 0.123`. Pairing `torch.randn` with three tiny deterministic probes and sentinel columns catches these rounding and stride bugs early.
 
 When building custom operators inside an LLM inference engine, you frequently end up maintaining two implementations of the same math:
 
@@ -57,14 +57,14 @@ In exact arithmetic, $h W^\top = 2048$, $h R = 2048$, the inner coefficient is $
 Running both paths on GPU produced:
 
 - Initial fused Triton kernel: **`[2048., 1.]`** (coordinate 0 rounds to `2048` on final `float16` store; coordinate 1 is `1`);
-- Eager PyTorch reference: **`[2048., 0.]`**—the `1` in coordinate 1 vanished completely!
+- Eager PyTorch reference: **`[2048., 0.]`**—the `1` in coordinate 1 vanished completely.
 
 Where did `+ 1.0` go? Here it helps to recall a hardware detail easy to forget in daily ML work: **floating-point ticks are not evenly spaced—the larger the number, the wider the gap between representable values.**
 
 An IEEE 754 `float16` value has 1 sign bit, 5 exponent bits, and 10 explicit mantissa bits. Between any two consecutive powers of two, those 10 mantissa bits divide the interval into $2^{10} = 1024$ equal steps:
 
 - On $[1, 2)$, the interval width is $1$, so adjacent `float16` values sit $1 / 1024 \approx 0.000977$ apart;
-- On **$[2048, 4096)$ ($[2^{11}, 2^{12})$)**, the interval width is $2048$, so dividing into $1024$ steps makes **the spacing between adjacent `float16` numbers (`1 ULP`) exactly `2.0`!**
+- On **$[2048, 4096)$ ($[2^{11}, 2^{12})$)**, the interval width is $2048$, so dividing into $1024$ steps makes **the spacing between adjacent `float16` numbers (`1 ULP`) exactly `2.0`.**
 
 ![Trap 1: IEEE 754 float16 Tick Spacing (ULP = 2.0) Near 2048 Swallows +1.0](../../assets/personal-03-fig1-en.svg)
 
@@ -122,13 +122,13 @@ delta = scaled.to(out_ptr.dtype.element_ty) # Cast to output dtype (stays float3
 On a single GPU (`TP = 1`), both paths wrote `3.328125`. Under `TP = 2` (`output` in `float32`) with `result = 27.0` and `scale = 0.123`:
 
 - Initial Triton kernel wrote **`3.3210001`**;
-- Eager PyTorch wrote **`3.3281250`**!
+- Eager PyTorch wrote **`3.3281250`**.
 
 At first glance that looks backwards: a Python `float` is a 64-bit IEEE double, so why did `bfloat16(27.0) * 0.123` in PyTorch lose *more* precision than `float32`?
 
 The answer lies in PyTorch's **weakly-typed Python scalar promotion rule**.
 
-If multiplying `half_tensor * 0.5` promoted the entire tensor to `float32` or `float64` just because `0.5` is a Python `float`, half-precision models would silently double their memory footprint everywhere. To prevent accidental upcasting, PyTorch treats bare Python `float` and `int` scalars as **weakly typed**: when multiplied with any floating-point `Tensor` (`float16` or `bfloat16`), **the Python scalar adopts the tensor's lower precision instead of promoting it!**
+If multiplying `half_tensor * 0.5` promoted the entire tensor to `float32` or `float64` just because `0.5` is a Python `float`, half-precision models would silently double their memory footprint everywhere. To prevent accidental upcasting, PyTorch treats bare Python `float` and `int` scalars as **weakly typed**: when multiplied with any floating-point `Tensor` (`float16` or `bfloat16`), **the Python scalar adopts the tensor's lower precision instead of promoting it.**
 
 ![Trap 2: Multi-GPU FP32 Partial Sums Meet PyTorch's Weakly-Typed Python float](../../assets/personal-03-fig2-en.svg)
 
@@ -136,7 +136,7 @@ Tracing `(result * self.scale).to(output.dtype)` with that rule in mind:
 
 1. `result * 0.123` multiplies a `bfloat16` tensor by a weak Python `float`, so the product immediately rounds to `bfloat16` (`3.321` snaps to the nearest `bfloat16` grid point, `3.328125`);
 2. `.to(torch.float32)` simply pads zeros onto an already-rounded `3.328125`;
-3. Single-GPU tests hid the discrepancy because `output` was `bfloat16` too, so Triton's `3.3210001` got rounded to `3.328125` on final store anyway!
+3. Single-GPU tests hid the discrepancy because `output` was `bfloat16` too, so Triton's `3.3210001` got rounded to `3.328125` on final store anyway.
 
 Adding one explicit cast to `hidden_ptr.dtype.element_ty` after scaling inside the Triton kernel aligned single-GPU and multi-GPU paths completely:
 

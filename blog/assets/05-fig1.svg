@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 320" width="100%" role="img" aria-label="Unfused sublayer residual add vs vLLM fused_add_rms_norm tuple seam">
+  <defs>
+    <marker id="arr-ink" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#111111"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#e62b2b"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#0047ab"/>
+    </marker>
+  </defs>
+
+  <rect x="4" y="4" width="872" height="312" rx="8" fill="#ffffff" stroke="#111111" stroke-width="2"/>
+
+  <g font-family="JetBrains Mono, SF Mono, Menlo, Consolas, PingFang SC, Microsoft YaHei, monospace">
+    <!-- Left Panel: Unfused Textbook Boundary -->
+    <rect x="24" y="22" width="392" height="276" rx="6" fill="#f5f5f4" stroke="#111111" stroke-width="1.5"/>
+    <rect x="40" y="36" width="164" height="24" rx="4" fill="#ffffff" stroke="#111111" stroke-width="1.5"/>
+    <text x="122" y="52" text-anchor="middle" font-size="11" font-weight="700" letter-spacing="0.4" fill="#111111">UNFUSED BOUNDARY</text>
+    <text x="398" y="52" text-anchor="end" font-family="DM Sans, -apple-system, PingFang SC, Microsoft YaHei, sans-serif" font-size="12" font-weight="600" fill="#e62b2b">2 HBM passes</text>
+
+    <rect x="52" y="78" width="136" height="38" rx="6" fill="#ffffff" stroke="#111111" stroke-width="1.6"/>
+    <text x="120" y="102" text-anchor="middle" font-size="12.5" font-weight="600" fill="#111111">branch</text>
+
+    <rect x="252" y="78" width="136" height="38" rx="6" fill="#eef4ff" stroke="#0047ab" stroke-width="1.6"/>
+    <text x="320" y="102" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0047ab">residual</text>
+
+    <path d="M 120 116 L 120 132 L 196 132 L 196 146" fill="none" stroke="#111111" stroke-width="1.75" marker-end="url(#arr-ink)"/>
+    <path d="M 320 116 L 320 132 L 244 132 L 244 146" fill="none" stroke="#0047ab" stroke-width="1.75" marker-end="url(#arr-blue)"/>
+
+    <rect x="144" y="150" width="152" height="38" rx="6" fill="#fff1f2" stroke="#e62b2b" stroke-width="1.75"/>
+    <text x="220" y="174" text-anchor="middle" font-size="12.5" font-weight="600" fill="#e62b2b">aten.add</text>
+
+    <line x1="220" y1="188" x2="220" y2="232" stroke="#e62b2b" stroke-width="1.75" marker-end="url(#arr-red)"/>
+    <line x1="92" y1="211" x2="348" y2="211" stroke="#e62b2b" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <rect x="158" y="200" width="124" height="20" rx="4" fill="#fff1f2"/>
+    <text x="220" y="214" text-anchor="middle" font-family="DM Sans, -apple-system, PingFang SC, Microsoft YaHei, sans-serif" font-size="12" font-weight="500" fill="#e62b2b">HBM round-trip</text>
+
+    <rect x="144" y="236" width="152" height="38" rx="6" fill="#ffffff" stroke="#111111" stroke-width="1.6"/>
+    <text x="220" y="260" text-anchor="middle" font-size="12.5" font-weight="600" fill="#111111">rms_norm</text>
+
+    <!-- Right Panel: vLLM Fused Tuple Seam -->
+    <rect x="436" y="22" width="420" height="276" rx="6" fill="#fefce8" stroke="#111111" stroke-width="1.75"/>
+    <rect x="452" y="36" width="218" height="24" rx="4" fill="#111111"/>
+    <text x="561" y="52" text-anchor="middle" font-size="11" font-weight="700" letter-spacing="0.4" fill="#ffffff">vLLM FUSED SEAM (2L + 1)</text>
+    <text x="838" y="52" text-anchor="end" font-family="DM Sans, -apple-system, PingFang SC, Microsoft YaHei, sans-serif" font-size="12" font-weight="600" fill="#059669">1 HBM pass</text>
+
+    <rect x="468" y="78" width="156" height="38" rx="6" fill="#ffffff" stroke="#111111" stroke-width="1.6"/>
+    <text x="546" y="102" text-anchor="middle" font-size="12.5" font-weight="600" fill="#111111">branch</text>
+
+    <rect x="668" y="78" width="156" height="38" rx="6" fill="#eef4ff" stroke="#0047ab" stroke-width="1.6"/>
+    <text x="746" y="102" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0047ab">residual</text>
+
+    <line x1="546" y1="116" x2="546" y2="164" stroke="#111111" stroke-width="1.75" marker-end="url(#arr-ink)"/>
+    <line x1="746" y1="116" x2="746" y2="164" stroke="#0047ab" stroke-width="1.75" marker-end="url(#arr-blue)"/>
+
+    <rect x="488" y="129" width="316" height="22" rx="11" fill="#ecfdf5" stroke="#059669" stroke-width="1.5" stroke-dasharray="4 2"/>
+    <text x="646" y="144" text-anchor="middle" font-size="11" font-weight="700" letter-spacing="0.4" fill="#059669">UNMERGED TUPLE SEAM</text>
+
+    <rect x="483" y="171" width="332" height="46" rx="6" fill="#111111"/>
+    <rect x="480" y="168" width="332" height="46" rx="6" fill="#ecfdf5" stroke="#111111" stroke-width="1.75"/>
+    <text x="646" y="196" text-anchor="middle" font-size="12.5" font-weight="600" fill="#111111">fused_add_rms_norm(branch, residual)</text>
+
+    <line x1="546" y1="214" x2="546" y2="234" stroke="#111111" stroke-width="1.75" marker-end="url(#arr-ink)"/>
+    <line x1="746" y1="214" x2="746" y2="234" stroke="#0047ab" stroke-width="1.75" marker-end="url(#arr-blue)"/>
+
+    <rect x="468" y="238" width="156" height="38" rx="6" fill="#ffffff" stroke="#111111" stroke-width="1.5"/>
+    <text x="546" y="262" text-anchor="middle" font-size="12.5" font-weight="600" fill="#111111">normed_x</text>
+
+    <rect x="668" y="238" width="156" height="38" rx="6" fill="#eef4ff" stroke="#0047ab" stroke-width="1.5"/>
+    <text x="746" y="262" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0047ab">new_residual</text>
+  </g>
+</svg>

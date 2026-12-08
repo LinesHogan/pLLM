@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 272" width="100%" role="img" aria-label="Dual-stream pipeline under publish_lag = 1">
+  <style>
+    .hdr { font: 700 13px "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace; letter-spacing: 0.04em; }
+    .mono { font: 600 12px "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace; }
+    .tag { font: 700 11px "JetBrains Mono", "SF Mono", Menlo, monospace; }
+  </style>
+
+  <defs>
+    <marker id="arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0047ab"/>
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d97706"/>
+    </marker>
+  </defs>
+
+  <rect x="4" y="4" width="852" height="264" rx="8" fill="#ffffff" stroke="#111111" stroke-width="1.8"/>
+
+  <text x="26" y="32" class="hdr" fill="#111111">DUAL-STREAM · publish_lag = 1</text>
+  <rect x="668" y="15" width="166" height="24" rx="4" fill="#111111"/>
+  <text x="751" y="31" text-anchor="middle" class="tag" fill="#ffffff">1 + H + W = 3</text>
+
+  <line x1="26" y1="48" x2="834" y2="48" stroke="#e4e4e7" stroke-width="1.4"/>
+
+  <!-- Stream Labels -->
+  <text x="26" y="102" class="mono" fill="#111111">Main Stream</text>
+  <text x="26" y="119" class="tag" fill="#0047ab">forward</text>
+
+  <text x="26" y="188" class="mono" fill="#111111">Side Stream</text>
+  <text x="26" y="205" class="tag" fill="#059669">lag = 0 train</text>
+
+  <!-- Main Stream Forward Blocks (back-to-back, zero stall) -->
+  <rect x="148" y="76" width="210" height="48" rx="6" fill="#eef4ff" stroke="#0047ab" stroke-width="1.6"/>
+  <text x="253" y="104" text-anchor="middle" class="mono" fill="#0047ab">Fwd n · v0</text>
+
+  <rect x="366" y="76" width="210" height="48" rx="6" fill="#eef4ff" stroke="#0047ab" stroke-width="1.6"/>
+  <text x="471" y="104" text-anchor="middle" class="mono" fill="#0047ab">Fwd n+1 · v1</text>
+
+  <rect x="584" y="76" width="210" height="48" rx="6" fill="#ecfdf5" stroke="#059669" stroke-width="1.8"/>
+  <text x="689" y="104" text-anchor="middle" class="mono" fill="#047857">Fwd n+2 · v2</text>
+
+  <!-- Side Stream Update Blocks (overlapped underneath) -->
+  <rect x="164" y="164" width="184" height="48" rx="6" fill="#f4f4f5" stroke="#71717a" stroke-width="1.4"/>
+  <text x="256" y="192" text-anchor="middle" class="mono" fill="#3f3f46">AdamW: v0→v1</text>
+
+  <rect x="382" y="164" width="184" height="48" rx="6" fill="#fefce8" stroke="#d97706" stroke-width="1.6"/>
+  <text x="474" y="192" text-anchor="middle" class="mono" fill="#b45309">AdamW: v1→v2</text>
+
+  <rect x="600" y="164" width="184" height="48" rx="6" fill="#fefce8" stroke="#d97706" stroke-width="1.6"/>
+  <text x="692" y="192" text-anchor="middle" class="mono" fill="#b45309">AdamW: v2→v3</text>
+
+  <!-- Token Commit & Publish Dependency Arrows -->
+  <path d="M 352 124 L 380 162" fill="none" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4 2" marker-end="url(#arr-a)"/>
+  <path d="M 570 124 L 598 162" fill="none" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4 2" marker-end="url(#arr-a)"/>
+
+  <path d="M 348 164 L 366 126" fill="none" stroke="#0047ab" stroke-width="1.6" marker-end="url(#arr-b)"/>
+  <path d="M 566 164 L 584 126" fill="none" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-g)"/>
+
+  <!-- Side-stream direct lag=0 chaining -->
+  <line x1="348" y1="188" x2="379" y2="188" stroke="#059669" stroke-width="1.7" marker-end="url(#arr-g)"/>
+  <line x1="566" y1="188" x2="597" y2="188" stroke="#059669" stroke-width="1.7" marker-end="url(#arr-g)"/>
+
+  <!-- Footer timeline note -->
+  <text x="148" y="244" class="tag" fill="#3f3f46">Step n+1 slots:  1 read (v1)  +  H lag (v1)  +  W write (v2)</text>
+</svg>
