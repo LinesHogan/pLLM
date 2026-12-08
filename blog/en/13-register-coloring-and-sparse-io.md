@@ -1,31 +1,35 @@
 # Bringing Compiler Register Coloring to GPU VRAM Pools: Opening Up FX Graphs, O(2N) → O(N+1), and Triton-Native Sparse IO
 
-> **TL;DR**: VRAM walls in stateful serving engines are often not a hardware shortage. They happen when the runtime treats user code as an opaque black box and reserves worst-case shadow memory for every request. Once startup `torch.fx` tracing exposes each state field's live range and write footprint, GPU memory allocation reduces to a familiar compiler problem: register graph coloring. Dead pages no longer need double-buffered shadows, and sparse tables that touch two rows per step no longer pay for full-tensor copies.
+> **TL;DR**: When a multi-tenant serving engine hosts stateful models, guarding against mid-step preemption and concurrent readers naturally calls for Copy-on-Write (CoW), keeping a shadow page per active request; yet applying whole-page CoW blindly across an opaque Python step function cuts single-GPU batch concurrency in half. By piercing that black-box abstraction at startup with PyTorch's `FakeTensor` and `torch.fx` to extract each state tensor's actual write footprint and lifetime, GPU state management reduces to two classic systems techniques: compiler register coloring to drop double-buffered shadow pages on contiguous buffers, and a static two-level pointer pool to execute incremental sparse updates inside frozen CUDA Graphs.
 
-In standard LLM serving, model weights are frozen and read-only; Test-Time Training (TTT) instead attaches private parameters (**fast weights**) to each request and updates them on the fly as context arrives. After wiring a single-stream (`bs = 1`) TTT algorithm into a continuous-batching engine and seeing throughput triple, the next step seems straightforward: keep increasing `batch_size` and let throughput scale with it.
+In standard LLM serving, model weights are read-only and shared: a 4B model occupies roughly 8 GiB of VRAM, hundreds of concurrent requests read that same copy, and only the KV cache grows with sequence length.
 
-Unfortunately, once you run 4B In-Place TTT at 4,096- or 16,384-token contexts on a single GPU, the first bottleneck is not compute. It is the extra set of shadow pages reserved for **Copy-on-Write (CoW—cloning a fresh page before writing so the old page stays untouched)**.
+Inference-time adaptation algorithms break that assumption—including **Test-Time Training (TTT)**, online episodic memory tables, and per-request **fast weights** that evolve with incoming context. In these workloads, every active request holds its own mutable parameters and updates them continuously during decoding.
 
-Below is the to-scale HBM breakdown on a single 24 GiB RTX 4090 across three configurations:
+To serve these requests concurrently under continuous batching, pLLM manages per-request mutable parameters inside a shared **state pool**. In a multi-tenant runtime, user code cannot simply overwrite GPU buffers in place: a decode step can abort or get preempted mid-way when KV cache fills up (corrupting historical state if partially overwritten), and session snapshots, shared prefixes, or background streams may still reference the previous step's version. For transactional safety, the state pool defaults to **Copy-on-Write (CoW)**: keep the prior physical page untouched, write the new step into a freshly allocated shadow page, and switch the version pointer upon commit.
 
-![24 GiB RTX 4090 VRAM breakdown: 4 live plus 4 CoW shadow requests take 5.65 GiB, dropping shadows cuts bs=4 to 2.86 GiB and fits bs=8 in the same 5.65 GiB](../assets/13-regcolor-fig0.svg)
+Running 4B In-Place TTT (4,096 context) on a single 24 GiB RTX 4090 leaves `5.65 GiB` for the state pool after reserving `8.0 GiB` for base weights and `10.35 GiB` for KV cache. Each request's active FP32 fast weights take roughly `0.7 GiB`; reserving an equal CoW shadow page doubles the per-request footprint to `1.4 GiB`, capping concurrency at `bs = 4`.
 
-Follow the vertical `+5.65G` dashed line down the three rows:
+At first glance, doubling state memory looks like an inherent cost of safe concurrency. Tracing In-Place TTT's actual update semantics, however, shows that whole-page CoW is unnecessary here:
 
-- **Row 1 (Default CoW, `bs = 4`)**: The 4B base weights use 8.0 GiB. The live FP32 fast weights for 4 concurrent requests (`R0..R3`, blue) use `2.83 GiB`. Default Copy-on-Write keeps an additional red shadow page (`R0'..R3'`) for each request, doubling the state pool to `5.65 GiB`.
-- **Row 2 (In-Place Reuse, `bs = 4`)**: Removing those 4 shadow pages frees `2.8G` on the right and brings the state pool down to `2.86 GiB` (49.4% less).
-- **Row 3 (Reclaiming that budget for concurrency, `bs = 8`)**: Within the same `5.65 GiB` budget that previously held 4 live requests plus 4 shadow pages, the pool now holds 8 active requests (`R0..R7`). Throughput reaches **`234.38 tok/s`**, or **4.28×** the official single-stream baseline.
+- Fast weights are strictly private to each request, never shared across requests;
+- On ordinary decode steps between chunk boundaries, the fast-weight matrix is read-only and never modified;
+- Even at chunk boundaries where a gradient step updates `W` (`W_new = W - lr * grad`), once the operator finishes reading the old weights, no lagged step or background stream ever accesses that old version again, and KV eviction recomputes from scratch anyway.
 
-The algorithm author does not change any model math to get this. The question is why the engine had to reserve that extra copy of memory in the first place. Answering that starts with what the runtime sees at the boundary of `step()`.
+Keeping full shadow pages on standby every step therefore over-insures against conflicts that never arise. Under default CoW at `bs = 4`, `2.83 GiB` of active state plus `2.82 GiB` of shadow pages fill the entire `5.65 GiB` budget (`185.11 tok/s`); eliminating redundant shadow pages drops `bs = 4` state memory to `2.86 GiB` (−49.4%), and reinvesting that freed budget fits `bs = 8` active requests within the same `5.65 GiB` ceiling, raising throughput to **`234.38 tok/s` (4.28× official single-stream)**.
+
+![24 GiB RTX 4090 VRAM breakdown: under CoW bs=4, 4 active plus 4 shadow pages fill 5.65 GiB; removing redundant shadows cuts bs=4 to 2.86 GiB and fits 8 active requests in the same 5.65 GiB](../assets/13-regcolor-fig0.svg)
 
 ---
 
-## 1. Why an Opaque Step Function Costs $O(2N)$ Memory
+## 1. The Cost of Black-Box Abstraction vs. Piercing the Layer
 
-Consider a common stateful step function. It combines two patterns: chunked fast weights (ordinary decode steps leave the large matrix `W` untouched and append one row to a buffer `tail`), and a sparse memory table (`tbl`) where each step updates only a few rows:
+Generalizing that observation shows that the `2×` memory overhead comes not from safety itself, but from the **opaque boundary between the runtime and the user's time-varying step function**.
+
+Consider a representative example combining three common mutable state patterns: a chunk-updated dense matrix `W`, an append buffer `tail` adding one row per step at valid offset `tail_len` (labeled `len` in diagrams), and a 16,384-row sparse memory table `tbl` updating 2 indexed rows per step:
 
 ```python
-def step(W: torch.Tensor, tail: torch.Tensor, pending: torch.Tensor,
+def step(W: torch.Tensor, tail: torch.Tensor, tail_len: torch.Tensor,
          tbl: torch.Tensor, x: torch.Tensor, idx: torch.Tensor):
     row = tbl.index_select(0, idx)
     out = x @ W + row
@@ -34,96 +38,79 @@ def step(W: torch.Tensor, tail: torch.Tensor, pending: torch.Tensor,
     new_tbl = tbl.index_put((idx,), new_row)
 
     new_tail = tail.clone()
-    new_tail[pending : pending + 1] = x
-    return out, (W, new_tail, pending + 1, new_tbl)
+    new_tail[tail_len : tail_len + 1] = x
+    return out, (W, new_tail, tail_len + 1, new_tbl)
 ```
 
-When a multi-tenant serving engine receives this pure function, why does it avoid writing in place? Comparing the two panels below shows the gap:
+When the runtime treats `step()` as a black box, it has no visibility into per-tensor read/write boundaries—unable to tell that `W` was never written on this step, that `tail` only wrote past `len`, or that `tbl` modified 2 rows rather than all 16,384. Without dataflow visibility, the only sound policy is worst-case whole-page CoW across all three tensors ($2N$ memory). Once we pierce that abstraction layer and expose each field's true write footprint, the runtime can route the three tensors automatically to zero-copy reuse, in-place tail append, and sparse incremental updates ($O(N + \Delta)$) without asking model authors to write manual in-place mutations like `add_()`.
 
-![Opaque step function forces full 2N CoW clones of every field versus X-rayed FX contract revealing exact per-field write footprints](../assets/13-regcolor-fig1.svg)
+![Opaque step function forces full 2N CoW clones of all fields, whereas piercing the abstraction routes each field by its exact write footprint](../assets/13-regcolor-fig1.svg)
 
-In **Panel A (Opaque Runtime)**, the engine sits outside `step()` and cannot see which fields actually mutate. At the same time, KV cache pressure can preempt a request at any step, and a side stream or snapshot may still read an earlier version. To stay safe, the engine assumes the worst case and reserves a full red shadow page for `W`, `tail`, and `tbl`, paying $2N$ memory on every step.
-
-In **Panel B (FX View)**, the real write footprints are very different. `W` is read-only (0 copies). `tail` appends `+1` slice at `len`. The 16,384-row `tbl` modifies only 2 rows.
-
-The issue is not that CoW is overly cautious. The issue is that the runtime lacks static information about what changes inside `step()`. How can the engine inspect that dataflow at startup without allocating real GPU memory? That is what `torch.fx.Graph` does.
+How do we pierce a user-defined time-varying function cleanly? We do not need to build a custom compiler from scratch—we can pair PyTorch's `FakeTensor` with `torch.fx` to trace the dataflow inside `step()`.
 
 ---
 
-## 2. Flattening Python into a Dataflow Graph: Two Steps Through `torch.fx.Graph`
+## 2. Tracing State Dataflow with `FakeTensor` and `torch.fx`
 
-`torch.fx.Graph` works in a direct way. At startup, it constructs zero-byte `FakeTensor` objects on CPU (shape and dtype metadata only, no GPU allocation), executes `step()` once, and records every operator and data edge.
+Standard `register_forward_hook` callbacks only observe `nn.Module` boundaries and miss bare tensor operations such as `x @ W`, `tbl.index_put`, and slice assignments. To capture every primitive tensor operator, startup dispatches `FakeTensor` inputs through `make_fx` via `__torch_dispatch__`:
 
-Standard PyTorch hooks observe only module boundaries. `make_fx` unrolls Python loops and helper wrappers into a flat **Static Single Assignment (SSA)** graph. "Single assignment" simply means never reusing a variable name for a new value (rewriting `x = x + 1; x = x * 2` as `x1 = x0 + 1; x2 = x1 * 2`): because every node is assigned once, its inputs (`args`) and downstream readers (`users`) are unambiguous.
+1. **Symbolic metadata propagation (`FakeTensor`)**: `FakeTensor` carries tensor metadata (`shape`, `dtype`, `device`) without physical storage, running `step()` symbolically on CPU to record the full operator chain via shape inference.
+2. **Static Single Assignment (`SSA`) graph**: Everyday Python reuses variable names across mutations (`x = x + 1; x = x * 2`); `make_fx` emits a `torch.fx.Graph` in SSA form where every intermediate result receives a unique node name assigned once (`x1 = x0 + 1; x2 = x1 * 2`), allowing static analysis of how each state input flows to the outputs.
 
-### 2.1 Clean code: building the graph and classifying fields
+### 2.1 Automatic classification across three state patterns
 
-The short animation below shows the first pass. The right panel starts empty; as the highlight steps down the Python code on the left, `FakeTensor` builds SSA nodes in execution order and assigns each field an independent classification:
+Tracing `step()` once classifies all three state fields directly from their operator paths without user annotations:
 
-![FakeTensor tracing clean code: builds SSA nodes line by line and classifies W as 0-copy, tail as append, and tbl as sparse](../assets/13-fx-1-trace.gif)
+- **`W` (read-only zero-copy)**: Input `%W` is read by `x @ W` and returned directly as an output node without passing through any mutating op, qualifying for zero-copy reuse.
+- **`tail` (prefix-preserving append)**: Although the source calls `tail.clone()` before slice-assigning to stay functional, the SSA graph shows writes confined past offset `len` while `[0 : len]` remains untouched, qualifying as tail append.
+- **`tbl` (single-axis sparse IO)**: Input `%tbl` flows solely through single-axis `index_select` and bounded `index_put` without touching dense whole-table ops, qualifying for sparse storage.
 
-Walking each input's downstream `users` to `output` yields three static facts:
+![FakeTensor symbolic trace building the SSA graph and classifying W as 0-copy, tail as append, and tbl as sparse](../assets/13-fx-1-trace.gif)
 
-- **`W: 0-COPY ✓`**: A green edge bypasses `x @ W` and connects `%W` directly to `output`, proving `W` is unchanged and can share its existing page.
-- **`tail: APPEND ✓`**: `%tail` only appends past `len` (`PREFIX_APPEND`), leaving the committed prefix `[0 : len]` untouched.
-- **`tbl: SPARSE ✓`**: `%tbl` is accessed only through single-axis `index_select` and `index_put`. When entry count $\ge 8$, payload $\ge 64\text{ KiB}$, and write ratio $\le 25\%$, it promotes automatically to the native sparse pool.
+### 2.2 Distinguishing sparse-eligible vs. non-sparse implementations
 
-### 2.2 When a rule breaks: falling back on one field only
+FX Graph analysis cleanly distinguishes sparse-eligible implementations from non-sparse ones and falls back per field when constraints are violated. For example, adding a whole-table reduction `s = tbl.sum()` inside `step()` attaches an `aten.sum` node reading every row of `%tbl`, invalidating the single-axis sparse contract; the verifier downgrades `tbl` alone to conservative CoW while preserving zero-copy on `W` and tail-append on `tail`. Likewise, any whole-tensor dense op (`mm`, `view/reshape`) or unbounded write triggers fallback on that single field without affecting sibling state tensors.
 
-Clean code is easy to verify, but real code changes all the time. Suppose someone inserts a single whole-table sum `+ s = tbl.sum()` into `step()`. Watch how the verifier responds:
-
-![Adding s = tbl.sum attaches red aten.sum to tbl and falls back to CoW on tbl only while W and tail stay intact](../assets/13-fx-2-failclosed.gif)
-
-A red `aten.sum!` node immediately branches off `%tbl`. Because summing the full table breaks the sparse-index contract, **only `tbl` falls back to conservative `tbl: CoW ✕`, while `W: 0-COPY ✓` and `tail: APPEND ✓` stay intact**. Whenever any field hits a dense read (`mm`, `view`, `sum`, `reshape`) or an unbounded write count, fallback is isolated to that field alone.
-
-The engine now knows exactly how every field is written. The next question is how the runtime turns those facts into half the state-pool VRAM—going from $O(2N)$ to $O(N+1)$—without breaking abort safety or concurrent snapshots.
+![Adding s = tbl.sum attaches aten.sum to tbl and falls back to CoW on tbl alone while keeping W and tail optimized](../assets/13-fx-2-failclosed.gif)
 
 ---
 
-## 3. Register Graph Coloring in the State Pool
+## 3. Materializing Contiguous-Memory Optimizations: Liveness Analysis and Register Coloring
 
-Compilers settled the underlying allocation rule forty years ago (Chaitin, 1981): hundreds of variables do not require hundreds of physical registers. The span from when a value is written to the last moment anyone reads it is its **live range**. Connect any two variables whose live ranges overlap in time (an **interference graph**), and only connected variables need separate slots; if the old value dies before the new one is written, they can share one physical slot.
+Next, consider how to materialize the optimization cues extracted from the FX graph in the VRAM pool—starting with contiguous buffers (`W` and `tail`) here, followed by indexed sparse tables (`tbl`) in Section 4.
 
-Compare the negative and positive cases side by side:
+In chunked TTT, even though ordinary decode steps leave `W` read-only, periodic chunk-boundary steps still run a gradient update that rewrites the entire matrix; as long as those update steps require a shadow page, a fixed-capacity state pool must still reserve $2N$ memory per active request. Eliminating that shadow reservation is fundamentally a tensor **liveness analysis** problem, which we solve by borrowing **register graph coloring** from compilers:
 
-![Live-range positive vs negative comparison: overlapping lifetimes under lag > 0 require 2 physical slots, whereas disjoint lifetimes fold v1 directly into v0's slot](../assets/13-color-0-liverange.gif)
+- **Live range**: the execution interval from when a tensor version is written until its final read completes.
+- **Interference graph**: draw an edge between two versions whose live ranges overlap; interfering versions require separate physical slots, whereas non-overlapping versions reuse the same physical slot.
 
-- **Left (Negative example — overlapping lifetimes)**: When a lagged reader (`lag > 0`) or side stream still reads `v0` while the main step writes `v1`, both versions are alive simultaneously and must occupy 2 slots (`2N`).
-- **Right (Positive example — disjoint lifetimes)**: Once the forward op finishes reading `v0` and no other reader holds it, `v0` dies immediately, allowing `v1` to reuse `Slot 0` (`1×N`).
+### 3.1 Live-range interference and physical slot reuse
 
-Compressing a state pool from $O(2N)$ to $O(N+1)$ removes the blanket assumption that old and new versions always overlap. Moving this into a multi-tenant serving engine breaks down into three concrete questions.
+When a workload retains lagged readers or background streams that continue reading `v0` while the main step writes `v1`, the two live ranges overlap, creating an interference edge that requires 2 physical slots. Conversely, in workloads like In-Place TTT—private per-request state, no asynchronous lagged readers, and recompute-on-preemption—`v0`'s live range ends as soon as the forward/gradient op finishes reading it, so `v1` has a disjoint live range and writes directly back into the same physical slot.
 
-### 3.1 How dropping shadow pages doubles batch size
+![Liveness comparison: overlapping version lifetimes require two physical slots, whereas disjoint lifetimes reuse the same physical slot](../assets/13-color-0-liverange.gif)
 
-Start with the memory budget. Picture a fixed 4-slot pool (`Slot 0..3`). Under default CoW, `R0` and `R1` occupy `Slot 0, 1`, while their red shadow pages `R0'` and `R1'` fill `Slot 2, 3`, leaving `R2` and `R3` stuck in `BLOCKED (OOM)`.
+Inside a fixed-capacity pool, slot reuse translates directly into batch concurrency. In a 4-slot pool, CoW consumes all 4 slots on just 2 active requests and their shadow pages, blocking additional requests; folding `v1` back onto the existing physical slots frees 2 slots immediately, doubling batch size from `bs = 2` to `bs = 4` in the same VRAM footprint.
 
-For workloads like In-Place TTT that satisfy four static conditions—request-local state, `history == 0`, no side streams, and `reset` KV preemption—`v0` is dead once the forward pass reads it. With `ExecutionOptions(allow_in_place_overwrite=True)`, watch what happens to those 4 slots:
+![Reclaiming shadow slots in a fixed 4-slot pool doubles concurrency from bs=2 to bs=4](../assets/13-color-1-batch.gif)
 
-![In a 4-slot pool, CoW blocks R2 and R3; enabling in-place reuse folds v1 onto Slots 0 and 1 and admits R2 and R3 into Slots 2 and 3](../assets/13-color-1-batch.gif)
+With shadow pages removed, mid-step aborts and external snapshots are handled differently for append buffers (`tail`) versus full-matrix overwrites (`W`).
 
-The shadow pages disappear, `v1` overwrites `Slot 0, 1` in place, and the freed `Slot 2, 3` immediately admit `R2` and `R3`—doubling concurrency from `bs = 2` to `bs = 4` in the same 4 slots.
+### 3.2 Append buffer `tail`: `.clone()` elision, offset rollback, and shared-page forking
 
-### 3.2 What happens if an in-place append aborts mid-step
+In Section 1's functional code (`new_tail = tail.clone(); new_tail[tail_len : tail_len + 1] = x`), once FX identifies tail-append semantics and the page ledger confirms sole ownership (`ref = 1`), the compiled execution path elides `.clone()` and writes the new slice directly past `committed_len` on the existing page.
 
-Reusing a slot raises an immediate safety question: for an append buffer like `tail`, what happens if an in-place write aborts halfway through?
+Rolling back an aborted append requires zero page copies because visibility is governed solely by the `committed_len` offset: a successful step advances `committed_len` from `3` to `4`, whereas a mid-step abort after writing index `4` leaves `committed_len = 4` unchanged. Downstream readers slice `[0 : committed_len]`, leaving uncommitted tail bytes unread until overwritten on retry.
 
-Look at a single `tail` page carrying the green `ref = 1 (SOLE)` badge (no external reader holds a reference). The short animation below runs a commit followed by an abort:
+![Sole-owner append page advances committed_len on commit and leaves committed_len unchanged on abort for zero-copy rollback](../assets/13-color-2-abort.gif)
 
-![Sole-owner ref=1 tail page: writing t3 and committing moves len from 3 to 4; writing t4 and aborting freezes len at 4 and keeps the tail invisible](../assets/13-color-2-abort.gif)
+When external references share the physical page (for instance, a session snapshot or branched conversation prefix raises `ref > 1`), in-place append would mutate shared state; the reference-count guard intercepts the write and forks a private page for the new element while preserving the shared page intact.
 
-First, `t3` writes at `[3]` and `COMMIT ✓` advances `committed len` from `3` to `4`. Next, `t4` writes at `[4]` and hits `ABORT ✕`: the red pointer stays at `committed len = 4` and `[4..7]` is masked off. Uncommitted data stays invisible to readers with no copy rollback.
+![When reference count rises above 1, the sole-owner guard forks a private page automatically](../assets/13-color-3-fork.gif)
 
-### 3.3 What happens if an external snapshot pins the page
+### 3.3 Full matrix `W`: single-page overwrite and `Poison-on-Abort`
 
-Writing in place is safe while `ref = 1`. What if an external snapshot reader (or prefix-shared request) pins the page right before the write?
-
-Before every write, the runtime checks the page's reference count in the Rust ledger:
-
-![External Snapshot Reader pins Page A raising ref to 2; the sole-owner guard automatically forks private Page B for t4 while keeping Page A intact](../assets/13-color-3-fork.gif)
-
-When the purple `Snapshot Reader` pins `Page A`, the reference count switches to `ref = 2 (SHARED)`. When the writer tries to append `t4`, the guard detects `ref > 1` and forks a private `Page B (ref = 1)` for `t4 ✓`. `Page A` stays intact for the snapshot reader.
-
-One trade-off applies to full-matrix cross-chunk overwrites (`W_fast`, $2N \to N$). Without a shadow copy, normal decoding and `reset` KV preemption stay 100% token-identical to CoW, but a rare mid-step CUDA fault cannot roll back in place. pLLM handles that with **poison-on-abort**: it marks and reclaims only the failed request without affecting healthy requests in the same batch.
+Full-matrix updates on `W` have no append offset boundary; enabling single-page overwrite (`ExecutionOptions(allow_in_place_overwrite=True)`) overwrites the matrix directly on its physical page. Standard KV preemption already recomputes from scratch; the remaining edge case is a mid-step operator or hardware fault—where absence of a shadow page prevents restoring partially overwritten weights. Here pLLM applies **`Poison-on-Abort`**, marking only the faulted request's slot invalid and reclaiming it in isolation without disturbing healthy requests in the batch.
 
 Measured on a single 24 GiB RTX 4090 (vLLM 0.32.0, CUDA graphs ON, 4B In-Place TTT, prompt 4096, 256 greedy tokens, 2026-12-04):
 
@@ -136,55 +123,54 @@ Measured on a single 24 GiB RTX 4090 (vLLM 0.32.0, CUDA graphs ON, 4B In-Place T
 | pLLM v0.6.0 in-place overwrite | `bs = 6` | **`4.26 GiB`** | `206.65` | `3.77×` |
 | pLLM v0.6.0 in-place overwrite | **`bs = 8`** | **`5.65 GiB`** | **`234.38`** | **`4.28×`** |
 
-In the same run, `Qwen2.5-7B-Instruct` at 128 concurrent online-training streams (ESamp, native baseline `6,034 tok/s`) holds `5,882 tok/s` (`97.5%`, train-only) and `5,811 tok/s` (`96.4%`, train plus guided sampling).
-
-That covers dense fast weights (`W_fast`) and append buffers (`tail`). Returning to the step function from Section 1, one field remains: the 16,384-row sparse memory table `tbl`, which updates only 2 rows per step and still has to run inside a frozen CUDA Graph. That leads directly to Section 4.
+With contiguous buffers settled, we turn to the third pattern identified in the FX graph: the 16,384-row sparse table `tbl` updating a handful of indexed rows per step.
 
 ---
 
-## 4. Triton-Native Sparse IO: A Two-Level Pool Inside a Frozen CUDA Graph
+## 4. Updating Sparse Tables Inside Frozen CUDA Graphs: Triton-Native Sparse IO
 
-You cannot put a dynamic hash table or `cudaMalloc` inside the decode loop because a frozen CUDA Graph requires static base addresses, static launch grids, and zero host synchronization or dynamic allocation inside the graph.
+Updating 2 rows of a table is trivial in eager scripts using dictionaries or dynamic allocations; the systems challenge comes from running inside **CUDA Graphs**, which production serving engines enable to eliminate per-kernel CPU launch overhead during decoding.
 
-Instead, pLLM splits the sparse table into two fixed-base tensors paired with pre-step leasing and off-graph async reclamation. Again, we look at the normal path and the edge cases separately.
+During warmup capture, a CUDA Graph freezes the entire kernel sequence alongside every tensor's virtual base address and fixed batch launch grid, imposing two replay invariants:
 
-### 4.1 The normal step: static scatter, shared entries, and `16B` reclamation
+1. **Fixed virtual base addresses**: kernels cannot call `cudaMalloc` during replay because newly allocated addresses are absent from the captured graph;
+2. **Zero in-graph host synchronization**: the GPU cannot pause mid-replay to query a CPU allocator for free row slots.
 
-The L1 `entry_map` stores 8-byte `int64` entry IDs, with unwritten cells pointing to `#0`. The L2 `entries[eid]` slab holds actual payloads, allowing multiple slots to share one physical entry (`S0[1]` and `S1[1]` both point to purple `#14`).
+### 4.1 Deriving the static two-level pointer pool
 
-Before the step starts, the host pre-leases `#31` (for `S1`) and `#32` (for `S2`). Watch the graph step and commit complete together:
+Evaluating candidate designs against those two invariants narrows the solution immediately: whole-table CoW preserves fixed addresses at the cost of copying thousands of untouched rows (hundreds-fold bandwidth amplification), while dynamic `cudaMalloc` touches only 2 rows at the cost of changing virtual addresses and invalidating the captured CUDA Graph. Borrowing virtual-memory page-table indirection satisfies both constraints simultaneously: startup allocates two persistent tensors with **fixed base addresses**—an L1 `entry_map` storing 8-byte integer entry IDs and an L2 `slab` storing row payloads. Updating a row writes the new payload into a pre-leased L2 slot and updates one integer ID in `entry_map`, leaving both base addresses untouched (enabled automatically when a sparse table is at least `64 KiB` and updates at most 25% of its rows per step).
 
-![Step 1 normal sparse write: Triton scatter writes #31 and swings S1 pointer while keeping shared #14 intact, skipping S2 sentinel -1, and reclaiming #29 and #32 via 16B D2H](../assets/13-sparse-1-step.gif)
+![Whole-table CoW amplifies bandwidth and dynamic cudaMalloc breaks fixed CUDA Graph addresses, whereas a static two-level pointer pool satisfies both](../assets/13-sparse-0-why.gif)
 
-1. **Static-grid scatter inside the graph**: The Triton `scatter` kernel writes the new payload into `#31` and swings `S1[2]` from `#29` to `#31`. Shared `#14` stays untouched; `S2` skips cleanly on sentinel `idx = -1`, leaving `#32` unused.
-2. **`16B` async reclamation at commit**: No payload crosses PCIe. Only the `16B D2H + Event` channel copies displaced `#29` and unused lease `#32` to the CPU Rust `SlotLedger`. When the CUDA Event completes, the non-blocking FIFO returns `#29` and `#32` side by side to `free pool`.
+### 4.2 Single-step execution and `CUDA Event` asynchronous reclamation
 
-### 4.2 Two real edge cases: duplicate writes and mid-step aborts
+Because the CUDA Graph launch grid is fixed across the batch, host-device coordination splits cleanly around graph replay:
 
-Once the happy path works, two edge cases are where static-graph sparse pools usually break:
+- **Pre-replay leasing & in-graph scatter**: Before replay, the host pre-leases spare entry IDs per batch slot from a FIFO free queue up to the static per-step write bound. Inside the captured graph, a Triton `scatter` kernel writes new row payloads into the leased L2 entries and updates the corresponding L1 IDs, leaving shared unmodified rows (such as prefix-branched history entries) untouched; batch slots with no write on the current step pass sentinel `idx = -1` and are masked out in-kernel.
+- **Post-replay `16B D2H` & `CUDA Event` reclamation**: After replay, multi-megabyte row payloads remain stationary in VRAM; only the displaced old IDs and unused pre-leased IDs (`16B` for two 8-byte integers) copy back asynchronously via `D2H` alongside a recorded `CUDA Event`. Once that `CUDA Event` semaphore completes and reclaims, the host Rust manager returns those IDs to the FIFO free pool without stalling the GPU stream.
 
-- **Writing the same slot twice in one step**: If `S1[2]` updates `#31 → #35 → #38` within a single step, logging only the pre-step `#31` would leak `#35` permanently.
-- **Aborting before commit**: If the step fails after writing, old pointers must be restored and unused leases returned.
+![Single-step sparse write: in-graph Triton scatter updates L2 entries and L1 IDs while skipping -1 sentinels, followed by 16B D2H and CUDA Event async reclamation](../assets/13-sparse-1-step.gif)
 
-The animation below walks through both cases back to back:
+### 4.3 Duplicate same-step writes and mid-step `abort` rollback
 
-![Step 2 edge cases: duplicate write #31->#35->#38 logs both #31 and #35 to avoid leaks, then ABORT restores #31 and returns #35 and #38 to free pool](../assets/13-sparse-2-edge.gif)
+Sustained online serving must also close two lifecycle edge cases:
 
-In the first half, `write #1` logs `#31` and `write #2` appends intermediate `#35` into `displaced_eids` (`[#31, #35]`), leaking nothing. In the second half, `ABORT ✕` restores `S1[2]` back to committed blue `#31 (RESTORED ✓)`, and both private leases `#35` and `#38` return side by side to `free pool`.
+- **Multiple writes to the same logical row within one step**: If `step()` invokes `index_put` twice on the same index (`#31 → #35 → #38`), logging only the pre-step ID `#31` would leak intermediate entry `#35`. Recording every displaced ID sequentially into `displaced_eids` (`[#31, #35]`) ensures intermediate entries are reclaimed alongside the initial entry.
+- **Mid-step `abort`**: If execution aborts prior to commit, the host manager discards the uncommitted L1 map update, restores the pre-step committed ID `#31`, and returns all newly leased entries (`#35`, `#38`) directly to the free pool.
 
-Users never hand-write this pool. Any field classified as `INDEXED_SPARSE` in Section 2 lowers to it automatically.
+![Logging all displaced IDs across duplicate same-step writes prevents leaks, while mid-step abort restores the prior committed ID and reclaims newly leased slots](../assets/13-sparse-2-edge.gif)
 
-With FX inspection, register coloring, and sparse IO all in place, one practical question remains: when you bring your own algorithm, how do you verify which tier each field actually landed on?
+All two-level indirection and reclamation code is lowered automatically—any state tensor classified as sparse in Section 2 executes standard PyTorch `index_select / index_put` calls against this pool without source changes.
 
 ---
 
-## 5. Boundaries and Inspectability
+## 5. Static Analysis Boundaries and Checking with `pllm.explain`
 
-Static analysis has clear limits. Python `if` branches that depend on GPU tensor values fall back to the conservative path. Workloads that need `publish_lag > 0` multi-version overlap, side streams, or cross-turn shared `ROUTE` state automatically disable single-page overwrite.
+Static dataflow tracing has explicit boundaries: Python `if` branches conditioned on runtime GPU tensor values cannot be resolved at startup and fall back safely to conservative CoW; likewise, workloads configured with lagged version retention or cross-request shared mutable state retain shadow pages to preserve correctness.
 
-To check your own workload before touching a GPU, run `pllm.explain(workload, cfg)` on a laptop CPU. It reports whether each field landed on auto-sparse, single-page overwrite, or conservative CoW, along with the exact operator or constraint behind any fallback.
+Running `pllm.explain(workload, cfg)` on a local CPU prints the resolved storage policy for every state tensor (auto-sparse pool, single-page in-place overwrite, or conservative CoW) and pinpoints the exact operator or configuration constraint responsible for any fallback.
 
-Bringing register coloring to GPU state pools does not rely on new hardware. It simply stops a blind runtime boundary from discarding lifetime facts that were already known at startup.
+Copy-on-Write itself was never a flawed design—outside an opaque function boundary, it remains the necessary default for multi-tenant safety. Piercing that boundary at startup with `torch.fx` exposes the time-varying algorithm's own dataflow and liveness invariants, letting compiler register coloring and two-level page tables reclaim the half of state memory previously spent insuring against the unknown.
 
 ---
 

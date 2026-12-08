@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 300" width="100%" role="img" aria-label="Why DCT-II uses cell centers j+0.5 and 2N mirror reflection: periodic repeat creates a boundary cliff whereas cell-centered mirror reflection stays smooth and uniformly spaced">
+  <defs>
+    <style>
+      .hd  { font: 700 12.5px "JetBrains Mono", "SF Mono", Menlo, monospace; }
+      .sm  { font: 600 10.5px "JetBrains Mono", "SF Mono", Menlo, monospace; }
+      .xs  { font: 600 9.5px "JetBrains Mono", "SF Mono", Menlo, monospace; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="920" height="300" rx="10" fill="#0d1321"/>
+
+  <!-- Left panel: Periodic tiling [x, x] -> sharp boundary cliff -->
+  <rect x="18" y="16" width="430" height="268" rx="8" fill="#141d30" stroke="#f87171" stroke-width="1.4"/>
+  <text x="34" y="40" class="hd" fill="#f87171">A. Periodic Repeat [x, x] → Boundary Cliff</text>
+  <line x1="42" y1="224" x2="424" y2="224" stroke="#64748b" stroke-width="1.2"/>
+
+  <!-- Seam line at N=4 -->
+  <line x1="233" y1="62" x2="233" y2="236" stroke="#f87171" stroke-width="1.6" stroke-dasharray="4,3"/>
+  <text x="233" y="57" text-anchor="middle" class="xs" fill="#f87171">seam (cliff)</text>
+
+  <!-- Ramp 1: x0..x3 at x = 66, 114, 162, 210; y = 196, 158, 120, 82 -->
+  <!-- Ramp 2: x0..x3 at x = 256, 304, 352, 400; y = 196, 158, 120, 82 -->
+  <polyline points="66,196 114,158 162,120 210,82" fill="none" stroke="#38bdf8" stroke-width="2.4"/>
+  <line x1="210" y1="82" x2="256" y2="196" stroke="#f87171" stroke-width="2.8"/>
+  <polyline points="256,196 304,158 352,120 400,82" fill="none" stroke="#f87171" stroke-width="2.2" stroke-dasharray="4,3"/>
+
+  <circle cx="66" cy="196" r="5.5" fill="#38bdf8" stroke="#f8fafc" stroke-width="1.2"/>
+  <circle cx="114" cy="158" r="5.5" fill="#38bdf8" stroke="#f8fafc" stroke-width="1.2"/>
+  <circle cx="162" cy="120" r="5.5" fill="#38bdf8" stroke="#f8fafc" stroke-width="1.2"/>
+  <circle cx="210" cy="82" r="5.5" fill="#38bdf8" stroke="#f8fafc" stroke-width="1.2"/>
+
+  <circle cx="256" cy="196" r="5.5" fill="#f87171" stroke="#f8fafc" stroke-width="1.2"/>
+  <circle cx="304" cy="158" r="5.5" fill="#f87171" stroke="#f8fafc" stroke-width="1.2"/>
+  <circle cx="352" cy="120" r="5.5" fill="#f87171" stroke="#f8fafc" stroke-width="1.2"/>
+  <circle cx="400" cy="82" r="5.5" fill="#f87171" stroke="#f8fafc" stroke-width="1.2"/>
+
+  <text x="66" y="244" text-anchor="middle" class="xs" fill="#38bdf8">x0</text>
+  <text x="114" y="244" text-anchor="middle" class="xs" fill="#38bdf8">x1</text>
+  <text x="162" y="244" text-anchor="middle" class="xs" fill="#38bdf8">x2</text>
+  <text x="210" y="244" text-anchor="middle" class="xs" fill="#38bdf8">x3</text>
+  <text x="256" y="244" text-anchor="middle" class="xs" fill="#f87171">x0</text>
+  <text x="304" y="244" text-anchor="middle" class="xs" fill="#f87171">x1</text>
+  <text x="352" y="244" text-anchor="middle" class="xs" fill="#f87171">x2</text>
+  <text x="400" y="244" text-anchor="middle" class="xs" fill="#f87171">x3</text>
+  <text x="233" y="270" text-anchor="middle" class="sm" fill="#fca5a5">x3 jumps straight down to x0</text>
+
+  <!-- Right panel: Cell-centered mirror [x, flip(x)] -> j + 0.5 & smooth 2N cycle! -->
+  <rect x="472" y="16" width="430" height="268" rx="8" fill="#141d30" stroke="#4ade80" stroke-width="1.4"/>
+  <text x="488" y="40" class="hd" fill="#4ade80">B. Cell-Center Mirror [x, flip(x)] → Smooth 2N</text>
+
+  <!-- 8 unit cells from t=0..8 (each cell 46px wide, x_start = 502, mirror at t=4 -> x = 686, end t=8 -> x = 870) -->
+  <line x1="502" y1="68" x2="502" y2="228" stroke="#facc15" stroke-width="1.5" stroke-dasharray="3,3"/>
+  <line x1="548" y1="196" x2="548" y2="228" stroke="#334155" stroke-width="1"/>
+  <line x1="594" y1="196" x2="594" y2="228" stroke="#334155" stroke-width="1"/>
+  <line x1="640" y1="196" x2="640" y2="228" stroke="#334155" stroke-width="1"/>
+  <line x1="686" y1="64" x2="686" y2="228" stroke="#facc15" stroke-width="2.0" stroke-dasharray="5,3"/>
+  <line x1="732" y1="196" x2="732" y2="228" stroke="#334155" stroke-width="1"/>
+  <line x1="778" y1="196" x2="778" y2="228" stroke="#334155" stroke-width="1"/>
+  <line x1="824" y1="196" x2="824" y2="228" stroke="#334155" stroke-width="1"/>
+  <line x1="870" y1="68" x2="870" y2="228" stroke="#facc15" stroke-width="1.5" stroke-dasharray="3,3"/>
+  <line x1="494" y1="224" x2="878" y2="224" stroke="#64748b" stroke-width="1.2"/>
+
+  <text x="502" y="60" text-anchor="middle" class="xs" fill="#facc15">0</text>
+  <text x="686" y="57" text-anchor="middle" class="xs" fill="#facc15">mirror N=4</text>
+  <text x="870" y="60" text-anchor="middle" class="xs" fill="#facc15">2N=8</text>
+
+  <!-- Cell centers at 0.5, 1.5, 2.5, 3.5 | 4.5, 5.5, 6.5, 7.5 -> x = 525, 571, 617, 663 | 709, 755, 801, 847 -->
+  <polyline points="525,196 571,158 617,120 663,82 709,82 755,120 801,158 847,196" fill="none" stroke="#4ade80" stroke-width="2.5"/>
+
+  <circle cx="525" cy="196" r="5.5" fill="#38bdf8" stroke="#f8fafc" stroke-width="1.2"/>
+  <circle cx="571" cy="158" r="5.5" fill="#38bdf8" stroke="#f8fafc" stroke-width="1.2"/>
+  <circle cx="617" cy="120" r="5.5" fill="#38bdf8" stroke="#f8fafc" stroke-width="1.2"/>
+  <circle cx="663" cy="82" r="5.5" fill="#38bdf8" stroke="#f8fafc" stroke-width="1.2"/>
+
+  <circle cx="709" cy="82" r="5.5" fill="#fb923c" stroke="#f8fafc" stroke-width="1.2"/>
+  <circle cx="755" cy="120" r="5.5" fill="#fb923c" stroke="#f8fafc" stroke-width="1.2"/>
+  <circle cx="801" cy="158" r="5.5" fill="#fb923c" stroke="#f8fafc" stroke-width="1.2"/>
+  <circle cx="847" cy="196" r="5.5" fill="#fb923c" stroke="#f8fafc" stroke-width="1.2"/>
+
+  <text x="525" y="242" text-anchor="middle" class="xs" fill="#38bdf8">0.5</text>
+  <text x="571" y="242" text-anchor="middle" class="xs" fill="#38bdf8">1.5</text>
+  <text x="617" y="242" text-anchor="middle" class="xs" fill="#38bdf8">2.5</text>
+  <text x="663" y="242" text-anchor="middle" class="xs" fill="#38bdf8">3.5</text>
+  <text x="709" y="242" text-anchor="middle" class="xs" fill="#fb923c">4.5</text>
+  <text x="755" y="242" text-anchor="middle" class="xs" fill="#fb923c">5.5</text>
+  <text x="801" y="242" text-anchor="middle" class="xs" fill="#fb923c">6.5</text>
+  <text x="847" y="242" text-anchor="middle" class="xs" fill="#fb923c">7.5</text>
+
+  <text x="525" y="257" text-anchor="middle" class="xs" fill="#94a3b8">x0</text>
+  <text x="571" y="257" text-anchor="middle" class="xs" fill="#94a3b8">x1</text>
+  <text x="617" y="257" text-anchor="middle" class="xs" fill="#94a3b8">x2</text>
+  <text x="663" y="257" text-anchor="middle" class="xs" fill="#94a3b8">x3</text>
+  <text x="709" y="257" text-anchor="middle" class="xs" fill="#fdba74">x3</text>
+  <text x="755" y="257" text-anchor="middle" class="xs" fill="#fdba74">x2</text>
+  <text x="801" y="257" text-anchor="middle" class="xs" fill="#fdba74">x1</text>
+  <text x="847" y="257" text-anchor="middle" class="xs" fill="#fdba74">x0</text>
+
+  <text x="686" y="275" text-anchor="middle" class="sm" fill="#86efac">centers at j + 0.5 → uniform step 1.0, 0 cliff</text>
+</svg>

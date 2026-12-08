@@ -41,8 +41,8 @@ Fourteen peer-independent articles (in Chinese and English) written for the infe
    *用零字节 `meta` 追踪拦截隐式同步，将连续批处理压缩为静态整数三元组（Schedule-as-Data）；配合分块/抢占不变性、百万加盐蜕变测试与单行 `return None` 抢占注入，两秒内在笔记本 CPU 上抓出跨租户泄密。*
 13. **[`[极客拆解 · 染色与稀疏 IO]` 《把编译器的寄存器染色搬进 GPU 显存池：打穿 FX Graph、O(2N) → O(N+1) 与 Triton 原生稀疏 IO》](zh/13-register-coloring-and-sparse-io.md)**  
     *用 `torch.fx` 在启动期看清字段存活区间与写范围后，GPU 状态池可退化为编译器寄存器图着色（4B In-Place TTT 状态池从 `5.65 GiB` 减半至 `2.86 GiB`，同预算可并发 `bs=8 @ 234.38 tok/s`），稀疏大表则自动落进冻结 CUDA Graph 内的两级 Triton 稀疏池。*
-14. **[`[极客拆解 · 频域与精度]` 《天哪，显存里根本没有矩阵！——用 10 行 `rfft` 重写视频码流预处理，省显存还更准》](zh/14-no-matrix-in-the-vram-rfft.md)**  
-    *显式物化 `(H, N)` 余弦矩阵不仅多占数百 MiB 显存，还会把 FP32 尾数耗在记录整圈数上；从单位圆视角拆解 `2N` 镜像 `rfft`、半步相移与高频折返，删掉二维矩阵后显存压缩 `565×`，精度反而提升 `2,000×–6,490×`。*
+14. **[`[极客拆解 · 频域与精度]` 《天哪，显存里根本没有矩阵！——拆开余弦对称性，用 10 行一维 PyTorch 消掉 256 MiB 中间张量》](zh/14-no-matrix-in-the-vram-rfft.md)**  
+    *定义式广播 `(H, N)` 余弦矩阵不仅多占数百 MiB 临时显存，还会把 FP32 尾数耗在记录整圈数上；顺着 `j + 0.5` 拆解 `2N` 镜像对称、和角公式相移与半整数折返，用 10 行一维 `rfft` 消掉二维矩阵后显存压缩 `565×`，精度反而提升 `2,000×–6,490×`。*
 
 ### 工程与排障笔记 (`blog/personal/`)
 - **[工程与排障笔记目录](personal/README.md)**
@@ -72,7 +72,7 @@ Fourteen peer-independent articles (in Chinese and English) written for the infe
 9. **[`[Deep Dive · Unpacking Jagged Batches]` Reconstructing Token Coordinates in Flattened Batches: Probing vLLM's `attn_metadata` and Sync-Free On-GPU Parsing](en/09-anatomy-of-attn-metadata.md)**
 10. **[`[Deep Dive · Multi-Tenant Verification]` `h - h.mean(dim=0)` Throws Zero Errors While Leaking Prompts Across Tenants: Turning Batch Schedules into Testable Data](en/10-schedule-as-data-verification.md)**
 13. **[`[Deep Dive · Register Coloring & Sparse IO]` Bringing Compiler Register Coloring to GPU VRAM Pools: Opening Up FX Graphs, O(2N) → O(N+1), and Triton-Native Sparse IO](en/13-register-coloring-and-sparse-io.md)**
-14. **[`[Deep Dive · FFT & Precision]` Oh My God, There's No Matrix in the VRAM! Rewriting Video Byte-Stream Preprocessing in 10 Lines of `rfft`](en/14-no-matrix-in-the-vram-rfft.md)**
+14. **[`[Deep Dive · FFT & Precision]` Oh My God, There's No Matrix in the VRAM! Unpacking Cosine Symmetry to Eliminate a 256 MiB Tensor in 10 Lines of 1D PyTorch](en/14-no-matrix-in-the-vram-rfft.md)**
 
 ### Engineering & Debugging Notes (`blog/personal/en/`)
 - **[Engineering & Debugging Notes Index](personal/README.md)**
