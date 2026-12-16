@@ -122,6 +122,8 @@ class StepDriver:
         self._recompute_rejection = attachment.plan.schedule.recompute_rejection
         graph = attachment.plan.semantic_graph
         self._tapped_phases = frozenset(resource.phase for resource in attachment.probe.hidden_resources)
+        if attachment.spec.decision is not None:
+            self._tapped_phases |= {attachment.spec.decision.phase}
         imported = graph.host_state(StateImport.schema)
         self._request_import = imported is not None and imported.scope is StateScope.REQUEST
         self.receiver: FeedReceiver | None = None

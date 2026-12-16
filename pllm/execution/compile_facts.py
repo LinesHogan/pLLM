@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from pllm.contracts.backend_attachment import BackendAttachmentSpec, ModelProbe
+from pllm.contracts.backend_attachment import BackendAttachmentSpec, DecisionSpec, ModelProbe
 from pllm.contracts.hidden_locator import HiddenPhase
 from pllm.contracts.kv_layout import KVLayout
 from pllm.contracts.parameter_overlay import Projection, ProjectionName
@@ -176,6 +176,7 @@ class BackendCompileFacts:
     guidance_capacity: int | None = None
     guidance_rejection: str | None = None
     allow_in_place_overwrite: bool = False
+    decision: DecisionSpec | None = None
 
     @property
     def device(self) -> torch.device:

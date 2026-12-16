@@ -941,7 +941,7 @@ class StateExecution:
     def finish_step(self, context: StateTaskContext, stream: torch.cuda.Stream | None = None) -> TensorOutput:
         """Complete the step; pass the stream that will read the result so it is ordered after the writer lane.
 
-        The vLLM session passes none: it discards results, and waiting would serialize the overlap.
+        The vLLM session supplies a consumer stream only when it needs committed decision values.
         """
         self._require_borrow_live()
         if context.prefetch_stream is not None and stream is not None:

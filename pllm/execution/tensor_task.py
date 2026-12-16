@@ -197,6 +197,7 @@ class TensorTask:
     resource: StateResource = StateResource("")
     # A write returns a tuple even when it declares only one field.
     tuple_output: bool = False
+    decision: bool = False
     export: TensorExport | None = None
     sampler_stage: SamplerStage | None = None
     sampler_beta: float = 0.0

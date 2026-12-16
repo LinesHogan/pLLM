@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 from pllm.config import ExecutionOptions
-from pllm.contracts.backend_attachment import ModelProbe
+from pllm.contracts.backend_attachment import DecisionSpec, ModelProbe
 from pllm.contracts.hidden_locator import HiddenLayerKind, HiddenPhase, HiddenSite
 from pllm.contracts.host_batch import WeightedCEBatch, WeightedRowBatch
 from pllm.contracts.packed_hidden import HiddenRowBatch, HiddenRows, PackedHiddenResourceBinding
@@ -36,6 +36,7 @@ from pllm.contracts.semantic_graph import (
     ValueResourceFact,
 )
 from pllm.contracts.state_ref import LayoutId, LineageId, StateRef, VersionId
+from pllm.contracts.tensor_layout import TensorDType
 from pllm.execution.compile_facts import BackendCompileFacts
 from pllm.execution.declaration import Call
 from pllm.execution.host_runtime import HostConfig, measured_timeline
@@ -382,6 +383,20 @@ def derive_resources(
                 "use tensor operations such as torch.where, not .item() or Python branches on tensor values"
             )
             raise
+        if task is not None and task.decision:
+            result = batch.results[symbol, "value"]
+            if result.dtype == torch.int32 and result.ndim == 1:
+                dtype, width = TensorDType.INT32, 1
+            elif result.dtype == torch.float32 and result.ndim == 2 and 1 <= result.shape[1] <= 16:
+                dtype, width = TensorDType.FLOAT32, result.shape[1]
+            else:
+                raise ValueError(
+                    f"@pllm.decision {symbol} must return torch.int32[rows] or torch.float32[rows, K] "
+                    f"with 1 <= K <= 16, got {result.dtype} {tuple(result.shape)}"
+                )
+            assert phase is not None
+            spec = DecisionSpec(str(symbol), dtype, width, phase, len(data.rows))
+            binding.effects = replace(binding.effects, decision=spec)
         if task is not None and task.sampler_stage is not None:
             result = batch.results[symbol, task.outputs[0]]
             additive = task.sampler_stage is SamplerStage.PACKED_PRE_FILTER_ADD
@@ -398,6 +413,9 @@ def derive_resources(
                 )
         # Model overlays capture bounded tiles, not their whole maximum-shape operation.
         required = operation.resident(usage.capture)
+        if required and task is not None and task.decision:
+            assert binding.effects.decision is not None
+            required += binding.effects.decision.bytes
         if task is not None or symbol in binding.writers:
             required_capture = max(required_capture, required)
         resident = required

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
+from math import isfinite
 from typing import Protocol
 
 from pllm.contracts.request_identity import RequestIdentity
@@ -39,6 +40,34 @@ class ControlReason(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class DecisionOutput:
+    """One decision's values in consumed token order for a single completion."""
+
+    name: str
+    positions: tuple[int, ...]
+    codes: tuple[int, ...] = ()
+    scores: tuple[tuple[float, ...], ...] = ()
+
+    def __post_init__(self) -> None:
+        if (
+            not self.name
+            or any(p < 0 for p in self.positions)
+            or any(a >= b for a, b in zip(self.positions, self.positions[1:]))
+        ):
+            raise ValueError("decision requires a name and strictly increasing token positions")
+        if (self.codes and self.scores) or len(self.codes) + len(self.scores) != len(self.positions):
+            raise ValueError("decision requires exactly one code or score row per position")
+        if any(type(code) is not int or not -(2**31) <= code < 2**31 for code in self.codes):
+            raise ValueError("decision codes must be int32")
+        if self.scores:
+            width = len(self.scores[0])
+            if not 1 <= width <= 16 or any(len(row) != width for row in self.scores):
+                raise ValueError("decision scores require a fixed width between 1 and 16")
+            if any(not isfinite(score) for row in self.scores for score in row):
+                raise ValueError(f"decision {self.name!r} returned nonfinite scores")
+
+
+@dataclass(frozen=True, slots=True)
 class Completion:
     identity: RequestIdentity
     output_index: int
@@ -46,6 +75,7 @@ class Completion:
     token_ids: tuple[int, ...]
     text: str
     finish_reason: FinishReason
+    decisions: tuple[DecisionOutput, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

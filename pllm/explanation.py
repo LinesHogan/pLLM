@@ -7,7 +7,12 @@ from math import ceil
 from typing import TYPE_CHECKING
 
 from pllm.config import ExecutionOptions, ModelConfig
-from pllm.contracts.backend_attachment import TOKEN_CAPTURE_CAPABILITY, AttachmentGraphMode, BackendAttachment
+from pllm.contracts.backend_attachment import (
+    TOKEN_CAPTURE_CAPABILITY,
+    AttachmentGraphMode,
+    BackendAttachment,
+    DecisionSpec,
+)
 from pllm.contracts.compilation import PlanBundle
 from pllm.contracts.hidden_locator import HiddenPhase, HiddenSite
 from pllm.contracts.host_batch import CausalTrainBatch
@@ -185,6 +190,7 @@ class ExplainResult:
     shared_layer_groups: tuple[tuple[int, ...], ...] = ()
     advice: tuple[ExplainAdvice, ...] = ()
     lookahead: tuple[str, ...] = ()
+    decision: DecisionSpec | None = None
 
     def __str__(self) -> str:
         forward = f"eager: {self.eager_reason}" if self.eager_reason else "CUDA graphs: no effect needs eager"
@@ -270,6 +276,12 @@ class ExplainResult:
         lines.append(
             f"host     {self.workload_host_syncs if self.workload_host_syncs is not None else 'unverified'} syncs in traced workload math"
         )
+        if self.decision is not None:
+            item = self.decision
+            lines.append(
+                f"decision {item.name}  {item.phase.value}  {item.dtype.value} width {item.width}, "
+                f"{item.rows} rows, {item.bytes} bytes per step"
+            )
         lines.extend(
             f"export   {item.name}: {item.rows} of up to {item.source_rows} rows x {item.columns} columns / step, "
             f"<= {item.bytes} bytes device-to-host in {item.events} trace events [8-byte values; the trace buffers "
@@ -858,4 +870,5 @@ def explain_facts(
         requirements.shared_layer_groups,
         advice=_advice(binding, costs),
         lookahead=_lookahead(binding),
+        decision=facts.decision,
     )

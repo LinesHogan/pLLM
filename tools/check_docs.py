@@ -135,6 +135,7 @@ API_GROUPS = (
     (
         "结果去哪：效果与时机",
         (
+            "decision",
             "export",
             "add_logits",
             "guide_sampling",
@@ -193,6 +194,7 @@ API_GROUPS = (
             "host.CompletionInput",
             "host.Completion",
             "host.CompletionBatch",
+            "host.DecisionOutput",
             "host.RewardOutcome",
             "host.RetryControl",
             "host.RetryAction",

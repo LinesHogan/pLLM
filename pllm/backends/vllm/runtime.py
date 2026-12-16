@@ -15,6 +15,7 @@ from enum import StrEnum
 from hashlib import sha256
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, TypeVar
+from uuid import uuid4
 
 import torch
 from vllm import RequestOutput, SamplingParams
@@ -25,9 +26,12 @@ from pllm.backends.vllm.checkpoint import load_options
 from pllm.backends.vllm.compile_facts import compile_facts
 from pllm.backends.vllm.control import (
     BackendCompletions,
+    BackendDecisions,
     BackendImport,
     BackendTrain,
+    DecisionRequest,
     completion_hidden,
+    decision_outputs,
     import_versions,
     reported_result,
     train_result,
@@ -53,6 +57,7 @@ from pllm.contracts.feedback import (
     Completion,
     CompletionBatch,
     CompletionFeedback,
+    DecisionOutput,
     FinishReason,
     RetryAction,
 )
@@ -108,6 +113,7 @@ class BackendCommand(StrEnum):
     FEED = "feed"
     STAGE_COMPLETIONS = "stage_completions"
     FINISH_COMPLETIONS = "finish_completions"
+    COLLECT_DECISIONS = "collect_decisions"
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +123,7 @@ class BackendStage:
     completion: SharedTensor | None
     samples_per_prompt: int = 1
     driver_pid: int = field(default_factory=os.getpid)
+    generation: str = ""
 
 
 FeedbackT = TypeVar("FeedbackT", bound=CompletionFeedback)
@@ -132,6 +139,7 @@ class _Generation:
     external: dict[str, RequestIdentity]
     destination: torch.Tensor | None
     n: int
+    decisions: dict[str, tuple[DecisionOutput, ...]] | None = None
 
     def completion_input(self, group_id: str) -> CompletionInput:
         """Every sample as a Completion labelled `group_id`, in prompt-major order, with its final hidden row."""
@@ -147,6 +155,7 @@ class _Generation:
                 tuple(completion.token_ids),
                 completion.text,
                 FinishReason(completion.finish_reason),
+                () if self.decisions is None else self.decisions[identity.request_id],
             )
         return CompletionInput(
             CompletionBatch(tuple(completions[identity] for identity in self.identities)), self.destination
@@ -493,6 +502,8 @@ class VllmLlm:
                 llm.llm_engine.output_processor.request_states[identity.request_id].external_req_id: identity
                 for identity in identities
             }
+            spec = None if self.backend_attachment is None else self.backend_attachment.spec.decision
+            generation = "" if spec is None else uuid4().hex
             if self.backend_attachment is None:
                 capture = BackendCompletions(
                     tuple((key, llm.llm_engine.output_processor.request_states[key].prompt_len) for key in request_ids)
@@ -501,10 +512,28 @@ class VllmLlm:
                     reported_result(reply, type(None))
                 destination = None
             else:
-                destination = self._stage(identities, batch, completion_device, lifetime, n)
+                destination = self._stage(identities, batch, completion_device, lifetime, n, generation)
             self.next_prompt_index = max(self.next_prompt_index, max(indices) + 1)
             llm.wake_up(tags=["scheduling"])
             outputs = llm.wait_for_completion(RequestOutput, use_tqdm=use_tqdm)
+            decisions = None
+            if spec is not None:
+                command = BackendDecisions(
+                    tuple(
+                        DecisionRequest(
+                            external[output.request_id].request_id,
+                            generation,
+                            len(output.prompt_token_ids or ()),
+                            len(output.outputs[0].token_ids),
+                        )
+                        for output in outputs
+                    )
+                )
+                decisions = decision_outputs(
+                    self.command(BackendCommand.COLLECT_DECISIONS, encode_boundary(command)), command, spec
+                )
+                if decisions.keys() != set(request_ids):
+                    raise ValueError("missing decision completion")
             # FINISH validates and synchronizes the staged rows before releasing requests.
             if capture is None:
                 self.command(BackendCommand.FINISH)
@@ -513,7 +542,7 @@ class VllmLlm:
                 destination = completion_hidden(
                     self.command(BackendCommand.FINISH_COMPLETIONS, encode_boundary(capture))
                 ).to(completion_device)
-            return _Generation(outputs, identities, external, destination, n)
+            return _Generation(outputs, identities, external, destination, n, decisions)
         except Exception as original:
             try:
                 llm.llm_engine.abort_request(request_ids, internal=True)
@@ -594,6 +623,7 @@ class VllmLlm:
         completion_device: torch.device | None,
         lifetime: ExitStack,
         samples_per_prompt: int,
+        generation: str,
     ) -> torch.Tensor | None:
         destination = None
         completion_wire = None
@@ -619,12 +649,14 @@ class VllmLlm:
             )
             self.command(
                 BackendCommand.STAGE,
-                encode_boundary(BackendStage(identities, batch_wire, completion_wire, samples_per_prompt)),
+                encode_boundary(
+                    BackendStage(identities, batch_wire, completion_wire, samples_per_prompt, generation=generation)
+                ),
             )
         else:
             batch = map_host_batch(batch, lambda tensor: tensor.to(self.device))
             self.runner.require_session().stage_input(
-                batch, identities, destination, samples_per_prompt=samples_per_prompt
+                batch, identities, destination, samples_per_prompt=samples_per_prompt, generation=generation
             )
         return destination
 

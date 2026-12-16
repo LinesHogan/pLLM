@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from pllm import _core
+from pllm.contracts.backend_attachment import DecisionSpec
 from pllm.contracts.hidden_locator import HiddenPhase, route_locator_tag
 from pllm.contracts.packed_rows import PackedPhaseRow, PackedRows
 from pllm.contracts.parameter_overlay import Projection
@@ -156,6 +157,30 @@ class InvocationOutput:
 
 
 @dataclass(frozen=True, slots=True)
+class DecisionRows:
+    """Owned device values and the fresh input rows that produced them, in the same order."""
+
+    identities: tuple[RequestIdentity, ...]
+    positions: tuple[int, ...]
+    values: torch.Tensor
+
+    def validate(self, spec: DecisionSpec, expected: PackedRows) -> None:
+        # Sampler order may differ from packed order. Compare the pairs without losing their association.
+        if (
+            len(self.identities) != len(expected)
+            or len(self.positions) != len(expected)
+            or set(zip(self.identities, self.positions))
+            != set(zip(expected.identities, expected.token_offsets.tolist()))
+            or self.values.shape != spec.shape(len(expected))
+            or self.values.dtype != spec.dtype.torch
+        ):
+            raise ValueError(f"decision {spec.name!r} has missing or mismatched rows for step {expected.batch.step_id}")
+        # Device scores are checked after the worker's asynchronous copy, never inside a graph.
+        if self.values.device.type == "cpu" and not torch.isfinite(self.values).all():
+            raise ValueError(f"decision {spec.name!r} returned nonfinite scores")
+
+
+@dataclass(frozen=True, slots=True)
 class StepResult:
     value: torch.Tensor | None
     invocation: InvocationOutput
@@ -171,6 +196,8 @@ class StepResult:
     # A host training step's state after its update, by field name: owned copies on the step's stream. Empty for
     # engine steps.
     parameters: Mapping[str, torch.Tensor] = field(default_factory=lambda: dict[str, torch.Tensor]())
+
+    decision: DecisionRows | None = None
 
     @property
     def parameter_gradients(self) -> Mapping[StateRef, torch.Tensor]:
@@ -354,6 +381,7 @@ class TensorFrame:
     fixed: FixedRows | None = None
     # Owned by row_task_binding's weighted batch training.
     weighted: WeightedBatch | None = None
+    decision: DecisionRows | None = None
 
     def producer_rows(self, phase: HiddenPhase | None) -> PackedRows:
         """Select the producer's eligible rows in this frame's order without inspecting records. The frame holds

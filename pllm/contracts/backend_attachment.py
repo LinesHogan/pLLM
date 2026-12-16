@@ -123,6 +123,24 @@ class SamplerBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class DecisionSpec:
+    """Fixed row layout shared by the captured task and its host consumer."""
+
+    name: str
+    dtype: TensorDType
+    width: int
+    phase: HiddenPhase
+    rows: int
+
+    def shape(self, rows: int) -> tuple[int, ...]:
+        return (rows,) if self.dtype is TensorDType.INT32 else (rows, self.width)
+
+    @property
+    def bytes(self) -> int:
+        return self.rows * self.width * self.dtype.itemsize
+
+
+@dataclass(frozen=True, slots=True)
 class BackendAttachmentSpec:
     """What a workload does to the model's step, one independent entry per kind of effect.
 
@@ -137,6 +155,7 @@ class BackendAttachmentSpec:
     # The @pllm.train methods (request rows or a host batch).
     training: tuple[TaskSymbol, ...] = ()
     exports: tuple[TaskSymbol, ...] = ()
+    decision: DecisionSpec | None = None
     # Every pllm.model.Adapter and @pllm.train_in_forward projection, each naming the state it reads.
     overlay_bindings: tuple[ParameterOverlayFieldBinding, ...] = ()
     # The @pllm.train_in_forward transition the projection hooks drive.
@@ -172,6 +191,7 @@ __all__ = [
     "AttachmentGraphMode",
     "AttachmentHiddenResource",
     "SamplerBinding",
+    "DecisionSpec",
     "SamplerStage",
     "ModelProbe",
 ]

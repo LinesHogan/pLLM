@@ -344,11 +344,11 @@ def test_video_session_failure_retains_owner_without_fallback():
 
     before_execute = VllmSession.before_execute
 
-    def preempt(session, scheduler_output):
+    def preempt(session, scheduler_output, *args, **kwargs):
         if session.driver.next_step_id == 1:
             assert session.diagnostics().update_count == 1
             scheduler_output.preempted_req_ids = set(session.driver.admitted)
-        return before_execute(session, scheduler_output)
+        return before_execute(session, scheduler_output, *args, **kwargs)
 
     with patch.object(VllmSession, "before_execute", preempt), pytest.raises(RuntimeError, match="preempt"):
         run_video(VideoWorkload(grid_size=2), ("publish", "publish"), 2, consumer_fails=True)

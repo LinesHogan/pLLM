@@ -8,16 +8,19 @@ state calls is the StepDriver's. Runners call its hooks; the worker and driver s
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import torch
 from vllm.v1.core.sched.output import SchedulerOutput
 
 from pllm.backends.vllm.activation import VllmActivationPatch
 from pllm.backends.vllm.architecture import Decoder, lm_head_module
-from pllm.backends.vllm.control import control_key
+from pllm.backends.vllm.control import DecisionBatch, DecisionRequest, control_key
 from pllm.backends.vllm.custom_attention import CustomAttention
 from pllm.backends.vllm.custom_forward import VllmCustomForward
+from pllm.backends.vllm.decisions import DecisionCollector
 from pllm.backends.vllm.hidden_taps import HiddenTaps
 from pllm.backends.vllm.layer_logits import LayerLogits
 from pllm.backends.vllm.model_sites import ModelSites
@@ -46,6 +49,7 @@ from pllm.execution.state_execution import StateDiagnostics
 from pllm.execution.step_capture import StepCapture
 from pllm.execution.step_driver import StepDriver, StepOpen
 from pllm.execution.step_input import StepInput, gather_input_tokens
+from pllm.execution.tensor_frame import StepResult
 
 if TYPE_CHECKING:
     from pllm.workload import BackendDeployment
@@ -178,6 +182,8 @@ class VllmSession:
             else None
         )
         self.driver = StepDriver(deployment.execution, attachment)
+        spec = attachment.spec.decision
+        self.decisions = None if spec is None else DecisionCollector(spec, deployment.execution.device)
         self.custom_forward: VllmCustomForward | None = None
         if custom_forward_task is not None:
             self.custom_forward = VllmCustomForward(
@@ -203,9 +209,15 @@ class VllmSession:
         completion: torch.Tensor | None = None,
         *,
         samples_per_prompt: int = 1,
+        generation: str = "",
     ) -> None:
         """Stage request inputs, already validated by generate, and their optional completion destination."""
+        entries = tuple((identity, generation, True) for identity in identities)
+        if self.decisions is not None:
+            self.decisions.check_admit(entries)
         self.driver.stage(identities, batch, samples_per_prompt)
+        if self.decisions is not None:
+            self.decisions.admit_batch(entries)
         self.completion_rows = None if completion is None else CompletionRows(identities, completion)
 
     @property
@@ -224,8 +236,10 @@ class VllmSession:
         return 0 if self.parameter_overlay is None else self.parameter_overlay.updated_apply_count
 
     @torch.inference_mode(False)
-    def before_execute(self, scheduler_output: SchedulerOutput) -> None:
+    def before_execute(self, scheduler_output: SchedulerOutput, completion_keys: Collection[str] = ()) -> None:
         new: list[str] = []
+        online_staged: list[tuple[RequestIdentity, str]] = []
+        decision_entries: list[tuple[RequestIdentity, str, bool]] = []
         for request in scheduler_output.scheduled_new_reqs:
             if request.req_id in self.driver.admitted:
                 continue
@@ -238,12 +252,20 @@ class VllmSession:
                     raise ValueError(
                         "online request lacks pLLM identity metadata; submit through AsyncVllmLlm or pllm serve"
                     )
-                self.driver.stage_online(
-                    RequestIdentity(request.req_id, online.prompt_index, online.sample_index, online.route),
-                    import_key=control_key(params),
-                )
+                identity = RequestIdentity(request.req_id, online.prompt_index, online.sample_index, online.route)
+                key = control_key(params)
+                online_staged.append((identity, key))
+                if self.decisions is not None:
+                    decision_entries.append((identity, key or uuid4().hex, key in completion_keys))
             new.append(request.req_id)
+        for identity, key in online_staged:
+            self.driver.stage_online(identity, import_key=key)
         self.driver.schedule(scheduler_output.finished_req_ids, scheduler_output.preempted_req_ids or set(), new)
+        # Commit collector lifecycle only after driver scheduling succeeds, avoiding half-admitted state.
+        if self.decisions is not None:
+            self.decisions.retire(scheduler_output.finished_req_ids)
+            if decision_entries:
+                self.decisions.admit_batch(decision_entries)
 
     def prepare_tokens(
         self, history: torch.Tensor, indices: tuple[int, ...], starts: torch.Tensor, positions: torch.Tensor, rows: int
@@ -388,7 +410,23 @@ class VllmSession:
     @torch.inference_mode(False)
     @torch.enable_grad()
     def commit_token(self) -> None:
-        self.driver.commit()
+        step = self.driver.step
+        collector = self.decisions
+        stream = None if collector is None else torch.cuda.current_stream(self.deployment.execution.device)
+        result = self.driver.commit(stream)
+        if collector is not None and step is not None:
+            expected = step.rows.row_batch.producer_rows(collector.spec.phase)
+            collector.record(expected, result.decision if isinstance(result, StepResult) else None)
+
+    def collect_decisions(self, requests: tuple[DecisionRequest, ...]) -> DecisionBatch:
+        """Read a generation without retiring it, so a resumable caller can advance its boundary."""
+        if self.decisions is None:
+            raise ValueError("no decision declared on this session")
+        return self.decisions.collect(requests)
+
+    def discard_decisions(self, request_ids: Collection[str], *, generation: str | None = None) -> None:
+        if self.decisions is not None:
+            self.decisions.discard(request_ids, generation=generation)
 
     @torch.inference_mode(False)
     def abort_active(self) -> None:
@@ -403,6 +441,8 @@ class VllmSession:
     def retire_all(self, *, wait: bool = False) -> None:
         if self.completion_rows is not None:
             self.completion_rows.synchronize()
+        if self.decisions is not None:
+            self.decisions.clear()
         self.driver.finish_call(wait=wait)
         self.completion_rows = None
 
