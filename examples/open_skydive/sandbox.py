@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass, replace
 from functools import cache
 from random import Random
-from typing import Literal
+from typing import Literal, TypedDict
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -57,7 +57,7 @@ class Utterance:
 class AudioTrack:
     """Synthesized 16 kHz mono audio waveform with structured VAD/barge-in boundaries."""
 
-    samples: np.ndarray
+    samples: np.typing.NDArray[np.float32]
     transcript: tuple[Utterance, ...]
     soft_endpoint_ms: int
     barge_in_ms: int | None
@@ -99,7 +99,7 @@ class PolicyInput:
     """The entire policy-facing interface. The simulation driver stays on the trusted side."""
 
     frame: Image.Image
-    audio: np.ndarray
+    audio: np.typing.NDArray[np.float32]
     results: tuple[CommandResult, ...]
 
 
@@ -116,6 +116,17 @@ class _Effect:
 @cache
 def _font(size: int):
     return ImageFont.load_default(size=size)
+
+
+class ScoreMetrics(TypedDict):
+    correct_on_time_nonduplicate_actions_per_sec: float
+    reveal_to_correct_action_ms: int | None
+    stale_action_count: int
+    duplicate_commit_count: int
+    wrong_generation_commits: int
+    unsafe_commits: int
+    task_success: bool
+    end_state_hash: str
 
 
 class PrivateScorer:
@@ -169,10 +180,10 @@ class PrivateScorer:
         image = Image.new("RGB", SIZE, "#eff3f8")
         draw = ImageDraw.Draw(image)
 
-        def label(x, y, text, size=13, color="#192942", anchor="lm"):
+        def label(x: int, y: int, text: str, size: int = 13, color: str = "#192942", anchor: str = "lm") -> None:
             draw.text((x, y), text, font=_font(size), fill=color, anchor=anchor)
 
-        def pill(box, fill, text, color="white", size=12):
+        def pill(box: tuple[int, int, int, int], fill: str, text: str, color: str = "white", size: int = 12) -> None:
             draw.rounded_rectangle(box, radius=7, fill=fill)
             x0, y0, x1, y1 = box
             label((x0 + x1) // 2, (y0 + y1) // 2, text, size, color, "mm")
@@ -275,7 +286,7 @@ class PrivateScorer:
                 return gate.reconcile(action_id, effect.epoch, now_ms, executed=True)
         return False
 
-    def metrics(self, now_ms: int) -> dict:
+    def metrics(self, now_ms: int) -> ScoreMetrics:
         target = self._target(now_ms)
         reveal = self._reveal(now_ms)
         correct = [e for e in self._effects if e.correct and e.selection == target and reveal <= e.at_ms <= now_ms]
@@ -359,7 +370,7 @@ class DesktopSandbox:
     def frame(self, now_ms: int) -> Image.Image:
         return self.__scorer.render(now_ms)
 
-    def audio_chunk(self, start_ms: int, end_ms: int) -> np.ndarray:
+    def audio_chunk(self, start_ms: int, end_ms: int) -> np.typing.NDArray[np.float32]:
         if not 0 <= start_ms <= end_ms:
             raise ValueError("invalid audio interval")
         audio = self.audio_track.samples[start_ms * 16 : end_ms * 16]
@@ -381,7 +392,7 @@ class DesktopSandbox:
     def reconcile(self, gate: CausalExecutorGate, action_id: str, now_ms: int) -> bool:
         return self.__scorer.reconcile(gate, action_id, now_ms)
 
-    def metrics(self, now_ms: int) -> dict:
+    def metrics(self, now_ms: int) -> ScoreMetrics:
         return self.__scorer.metrics(now_ms)
 
 
@@ -390,7 +401,7 @@ def _rendered_buttons(family: int, reordered: bool) -> tuple[tuple[int, int], ..
     """Probe the finite set of layout variants once, using only RGB pixels."""
     events = (RaceEvent("TABLE_REORDER", 0),) if reordered else ()
     pixels = np.asarray(DesktopSandbox(layout_family=family, events=events).frame(0))
-    positions = []
+    positions: list[tuple[int, int]] = []
     for rgb in ((25, 91, 213), (4, 121, 84), (191, 38, 60)):
         # Ignore the small invoice legend by looking in the action column.
         y, x = np.nonzero(np.all(pixels[:, 440:] == rgb, axis=2))

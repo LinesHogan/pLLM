@@ -12,16 +12,19 @@ from functools import cache
 from math import isfinite
 from threading import RLock
 from types import UnionType
-from typing import Literal, Self, Union, get_args, get_origin, get_type_hints
+from typing import Any, Literal, Self, TypeAlias, Union, get_args, get_origin, get_type_hints
 
 
 @cache
-def _schema(cls: type) -> dict[str, type]:
+def _schema(cls: type[_Message]) -> dict[str, type]:
     hints = get_type_hints(cls)
     return {field.name: hints[field.name] for field in fields(cls)}
 
 
-def _check(value, annotation, *, decoding=False):
+_Value: TypeAlias = Union[str, int, float, None, tuple[Any, ...], list[Any], dict[str, Any], "_Message"]
+
+
+def _check(value: _Value, annotation: type, *, decoding: bool = False) -> _Value:
     """JSON arrays become immutable tuples. Never coerce bool to int or strings to numbers."""
     origin = get_origin(annotation)
     args = get_args(annotation)
@@ -33,18 +36,19 @@ def _check(value, annotation, *, decoding=False):
         if any(type(value) is type(option) and value == option for option in args):
             return value
     elif origin is tuple:
-        if type(value) is (list if decoding else tuple):
+        if (decoding and type(value) is list) or (not decoding and type(value) is tuple):
             return tuple(_check(item, args[0], decoding=decoding) for item in value)
     elif decoding and issubclass(annotation, _Message):
-        return annotation.from_dict(value)
+        if type(value) is dict:
+            return annotation.from_dict(value)
     elif type(value) is annotation:
-        if annotation is float and not isfinite(value):
+        if type(value) is float and not isfinite(value):
             raise ValueError("non-finite score")
         return value
     raise ValueError(f"expected {annotation!r}, got {value!r}")
 
 
-def _encode(value):
+def _encode(value: _Value) -> _Value:
     if isinstance(value, _Message):
         return value.to_dict()
     if isinstance(value, tuple):
@@ -52,20 +56,21 @@ def _encode(value):
     return value
 
 
+@dataclass(frozen=True)
 class _Message:
     def __post_init__(self):
         for name, annotation in _schema(type(self)).items():
-            value = _check(getattr(self, name), annotation)
+            value = _check(vars(self)[name], annotation)
             if type(value) is int and value < 0 and name not in ("x", "y"):
                 raise ValueError(f"negative {name}")
             if name.endswith("_id") and value == "":
                 raise ValueError(f"empty {name}")
 
-    def to_dict(self) -> dict:
-        return {name: _encode(getattr(self, name)) for name in _schema(type(self))}
+    def to_dict(self) -> dict[str, _Value]:
+        return {name: _encode(vars(self)[name]) for name in _schema(type(self))}
 
     @classmethod
-    def from_dict(cls, data: dict) -> Self:
+    def from_dict(cls, data: dict[str, _Value]) -> Self:
         schema = _schema(cls)
         if type(data) is not dict or data.keys() != schema.keys():
             raise ValueError(f"expected exactly {tuple(schema)} for {cls.__name__}")
@@ -244,7 +249,10 @@ class ActionLedger:
     def __getitem__(self, action_id: str) -> LedgerEntry:
         return self._entries[action_id]
 
-    def _save(self, entry: LedgerEntry) -> None:
+    def items(self):
+        return self._entries.items()
+
+    def save(self, entry: LedgerEntry) -> None:
         key = entry.action.action_id
         if self._database is not None:
             raw = json.dumps({**vars(entry), "action": entry.action.to_dict()})
@@ -252,15 +260,15 @@ class ActionLedger:
                 self._database.execute("INSERT OR REPLACE INTO actions VALUES (?,?)", (key, raw))
         self._entries[key] = entry
 
-    def _advance(self, epoch: int) -> None:
+    def advance(self, epoch: int) -> None:
         if self._database is not None:
             with self._database:
                 self._database.execute("INSERT INTO session VALUES (?)", (epoch,))
         self.epoch = epoch
 
-    def _transition(self, key: str, state: ActionState, **changes) -> None:
+    def transition(self, key: str, state: ActionState, **changes: int | str | None) -> None:
         old = self[key]
-        self._save(replace(old, history=(*old.history, state), **changes))
+        self.save(replace(old, history=(*old.history, state), **changes))
 
 
 class CausalExecutorGate:
@@ -280,7 +288,7 @@ class CausalExecutorGate:
         if epoch is not None:
             if epoch < self.ledger.epoch:
                 raise ValueError("epoch rollback")
-            self.ledger._advance(epoch)
+            self.ledger.advance(epoch)
         self.session_id = session_id
         self.display_rev = display_rev
         self.max_aoi_ms = max_aoi_ms
@@ -297,7 +305,7 @@ class CausalExecutorGate:
         self._unknown: set[str] = set()
         self.held_modifiers: set[str] = set()
         self.held_buttons: set[str] = set()
-        for key, entry in self.ledger._entries.items():
+        for key, entry in self.ledger.items():
             if entry.state == ActionState.OBSERVED:
                 self._observed.add(key)
             elif entry.state in (ActionState.DISPATCHED, ActionState.UNKNOWN) or (
@@ -305,10 +313,10 @@ class CausalExecutorGate:
             ):
                 # A late ACK may be durable before its matching render arrives.
                 if entry.state == ActionState.DISPATCHED:
-                    self.ledger._transition(key, ActionState.UNKNOWN, timed_out_ms=entry.dispatched_ms)
+                    self.ledger.transition(key, ActionState.UNKNOWN, timed_out_ms=entry.dispatched_ms)
                 self._unknown.add(key)
             elif entry.state in (ActionState.GENERATED, ActionState.VALIDATED, ActionState.AUTHORIZED):
-                self.ledger._transition(key, ActionState.CANCELLED)
+                self.ledger.transition(key, ActionState.CANCELLED)
 
     @property
     def epoch(self) -> int:
@@ -352,7 +360,7 @@ class CausalExecutorGate:
             key = action.action_id
             if not self._open or epoch != self.epoch or key in self.ledger:
                 return False
-            self.ledger._save(LedgerEntry(action, epoch))
+            self.ledger.save(LedgerEntry(action, epoch))
             self._pending.add(key)
             return True
 
@@ -399,7 +407,7 @@ class CausalExecutorGate:
         return first.verdict == "allow" or (first.verdict == "review" and second is not None)
 
     def _reject(self, key: str, reason: str, state: ActionState = ActionState.REJECTED) -> bool:
-        self.ledger._transition(key, state, reason=reason)
+        self.ledger.transition(key, state, reason=reason)
         self._pending.remove(key)
         return False
 
@@ -429,13 +437,13 @@ class CausalExecutorGate:
             # uncertain external outcome has been positively reconciled.
             if self._unknown and action.verb not in ("screenshot", "wait"):
                 return self._reject(key, "unknown outcome")
-            self.ledger._transition(key, ActionState.VALIDATED)
+            self.ledger.transition(key, ActionState.VALIDATED)
             if not self._safe(key):
                 return self._reject(key, "safety")
             if action.requires_approval and (key, epoch, action.argument_digest) not in self._approvals:
                 return self._reject(key, "approval")
-            self.ledger._transition(key, ActionState.AUTHORIZED)
-            self.ledger._transition(key, ActionState.DISPATCHED, dispatched_ms=now_ms)
+            self.ledger.transition(key, ActionState.AUTHORIZED)
+            self.ledger.transition(key, ActionState.DISPATCHED, dispatched_ms=now_ms)
             self._pending.remove(key)
             try:
                 execute(action)
@@ -449,9 +457,10 @@ class CausalExecutorGate:
             if action_id not in self.ledger or self.ledger[action_id].state != ActionState.DISPATCHED:
                 return False
             at = self._clock_ms if now_ms is None else now_ms
-            if at < self.ledger[action_id].dispatched_ms:
+            sent = self.ledger[action_id].dispatched_ms
+            if sent is None or at < sent:
                 return False
-            self.ledger._transition(action_id, ActionState.UNKNOWN, timed_out_ms=at)
+            self.ledger.transition(action_id, ActionState.UNKNOWN, timed_out_ms=at)
             self._clock_ms = max(self._clock_ms, at)
             self._unknown.add(action_id)
             return True
@@ -472,7 +481,7 @@ class CausalExecutorGate:
             if entry.state == ActionState.UNKNOWN and state != ActionState.EXECUTED:
                 # A late cancellation cannot prove that the external effect never happened.
                 return False
-            self.ledger._transition(key, state, receipt=result.presented_receipt)
+            self.ledger.transition(key, state, receipt=result.presented_receipt)
             if state == ActionState.EXECUTED:
                 self._join(key)
             else:
@@ -502,7 +511,7 @@ class CausalExecutorGate:
             and presentations
             and (entry.receipt is None or entry.receipt in presentations)
         ):
-            self.ledger._transition(key, ActionState.OBSERVED)
+            self.ledger.transition(key, ActionState.OBSERVED)
             self._observed.add(key)
             self._unknown.discard(key)
             del self._presentations[key]
@@ -518,7 +527,7 @@ class CausalExecutorGate:
             if not executed:
                 if entry.state == ActionState.EXECUTED or action_id in self._presentations:
                     return False
-                self.ledger._transition(action_id, ActionState.REJECTED, reason="confirmed absent")
+                self.ledger.transition(action_id, ActionState.REJECTED, reason="confirmed absent")
                 self._unknown.remove(action_id)
                 return True
             if entry.state == ActionState.UNKNOWN:
@@ -533,7 +542,7 @@ class CausalExecutorGate:
                 return False
             self._open = False
             self._clock_ms = max(self._clock_ms, event.client_ts_ms)
-            self.ledger._advance(event.new_epoch)
+            self.ledger.advance(event.new_epoch)
             # A local interruption cannot undo an external click. Keep every
             # dispatch and its eventual ACK addressable by the original epoch.
             for key in tuple(self._pending):

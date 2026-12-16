@@ -26,6 +26,7 @@ from .sandbox import (
     synthesize_audio,
 )
 from .vision import ActiveVisionCropper, CropTransform, FrameDelta, TileDiffGate
+from .workload import PROBE_CLASSES, OpenSkydiveWorkload, ProbeCalibrationResult, fit_calibrated_probe
 
 __all__ = [
     "ActionLedger",
@@ -44,13 +45,17 @@ __all__ = [
     "InputTextAppend",
     "LedgerEntry",
     "MediaChunk",
+    "OpenSkydiveWorkload",
+    "PROBE_CLASSES",
     "PolicyInput",
     "PrivateScorer",
+    "ProbeCalibrationResult",
     "RaceEvent",
     "SafetyEvent",
     "SessionCreated",
     "TileDiffGate",
     "Utterance",
+    "fit_calibrated_probe",
     "run_fault_injection_suite",
     "synthesize_audio",
 ]

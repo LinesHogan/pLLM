@@ -88,7 +88,7 @@ class TileDiffGate:
                         gray.paste(prior.crop(clipped), clipped)
 
         def downsample(image: Image.Image) -> torch.Tensor:
-            return torch.from_numpy(np.array(image.resize((8 * grid, 8 * grid), Image.Resampling.BOX)))
+            return torch.as_tensor(np.array(image.resize((8 * grid, 8 * grid), Image.Resampling.BOX)))
 
         _, residual, motion, _ = frame_features(downsample(gray), downsample(prior), grid)
         heat = residual.numpy()
