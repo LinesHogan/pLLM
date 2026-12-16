@@ -59,17 +59,9 @@ impl RowLabeler {
         Self::default()
     }
 
-    fn admit(&mut self, words: PyReadonlyArray1<'_, i64>) -> PyResult<usize> {
-        let words = column(&words)?.to_vec();
-        if let Some(id) = self.free.pop() {
-            self.frontiers[id] = Some(0);
-            self.identities[id] = words;
-            return Ok(id);
-        }
-        let id = self.frontiers.len();
-        self.frontiers.push(Some(0));
-        self.identities.push(words);
-        Ok(id)
+    #[pyo3(signature = (words, frontier=0))]
+    fn admit(&mut self, words: PyReadonlyArray1<'_, i64>, frontier: i64) -> PyResult<usize> {
+        self.intern(column(&words)?.to_vec(), frontier)
     }
 
     fn retire(&mut self, id: usize) {
@@ -127,6 +119,21 @@ impl RowLabeler {
 }
 
 impl RowLabeler {
+    fn intern(&mut self, words: Vec<i64>, frontier: i64) -> PyResult<usize> {
+        if frontier < 0 {
+            return Err(PyValueError::new_err("frontier must be non-negative"));
+        }
+        if let Some(id) = self.free.pop() {
+            self.frontiers[id] = Some(frontier);
+            self.identities[id] = words;
+            return Ok(id);
+        }
+        let id = self.frontiers.len();
+        self.frontiers.push(Some(frontier));
+        self.identities.push(words);
+        Ok(id)
+    }
+
     fn label(
         &mut self,
         scheduled: &[i32],
@@ -219,4 +226,33 @@ pub(crate) fn column<'a, T: Element, D: Dimension>(
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RowLabeler>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_replay_never_lowers_the_seeded_frontier() {
+        let mut labeler = RowLabeler::new();
+        let id = labeler.intern(vec![1], 5).unwrap() as i64;
+        let prefix = labeler.label(&[3], &[3], &[0], &[id], true);
+        assert!(prefix.selected.iter().all(Vec::is_empty));
+        let crossing = labeler.label(&[4], &[3], &[3], &[id], true);
+        assert_eq!(&crossing.rows[RECOMPUTED * 4..], &[1, 1, 0, 0]);
+        assert_eq!(crossing.selected[3], [2, 3]);
+        assert_eq!(crossing.selected[0], [3]);
+    }
+
+    #[test]
+    fn recycled_identity_replaces_frontier_after_failed_admission() {
+        let mut labeler = RowLabeler::new();
+        let id = labeler.intern(vec![1], 9).unwrap();
+        labeler.retire(id);
+        assert!(labeler.intern(vec![2], -1).is_err());
+        assert_eq!(labeler.intern(vec![3], 1).unwrap(), id);
+        let labels = labeler.label(&[2], &[2], &[0], &[id as i64], true);
+        assert_eq!(labels.selected[1], [1]);
+        assert_eq!(labels.selected[3], [1]);
+    }
 }

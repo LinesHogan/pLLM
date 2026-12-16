@@ -3,11 +3,13 @@
 import os
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Literal
 
 from vllm import SamplingParams
 from vllm.config import VllmConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
+from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_utils import BlockHash, generate_block_hash_extra_keys, hash_block_tokens
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -96,7 +98,17 @@ class RequestBlockHasher:
 
     def __call__(self, request: Request) -> list[BlockHash]:
         start = len(request.block_hashes) * self.block_size
-        cursor = -1 if start else 0
+        if start and start + self.block_size > request.num_tokens:
+            return []
+        # vLLM stops at an unfinished span, so overlapping media can silently disappear from a block key.
+        for left, right in pairwise(request.mm_features):
+            if left.mm_position.offset + left.mm_position.length > right.mm_position.offset:
+                raise ValueError(
+                    "Overlapping multimodal placeholders produce incomplete cache keys. "
+                    "Use separate, non-overlapping media spans or disable prefix caching."
+                )
+        # A resumed block can still cover an earlier image even when audio follows it.
+        cursor = get_mm_features_in_window(request.mm_features, start, start + self.block_size)[0]
         parent = request.block_hashes[-1] if request.block_hashes else None
         hashes: list[BlockHash] = []
         for start in range(start, request.num_tokens - self.block_size + 1, self.block_size):
