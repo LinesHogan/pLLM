@@ -6,7 +6,6 @@ from dataclasses import dataclass, replace
 from math import prod
 
 import torch
-from torch.fx.experimental.symbolic_shapes import optimization_hint
 from torch.utils.flop_counter import FlopCounterMode
 
 from pllm.config import ExecutionOptions
@@ -131,6 +130,9 @@ def _estimate_ops(
     for role, program in (binding.custom_forward_programs or {}).items():
         for cell in (step for step in program.steps if isinstance(step, Cell)):
             with FakeTensorMode(), CustomOpTrace() as trace:
+                # Only custom-forward cost estimation needs this newer PyTorch API.
+                from torch.fx.experimental.symbolic_shapes import optimization_hint
+
                 args = tuple(
                     torch.empty(
                         # Span-traced TokenProgram cells have an unbacked row axis. int(n) would raise
