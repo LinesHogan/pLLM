@@ -352,6 +352,22 @@ class RequestStateDirectory:
         self._branches[child.route] = branch
         return branch
 
+    def bind_branch(self, branch: RouteBranch, child: RequestIdentity) -> RouteBranch:
+        """Exchange the provisional child for the engine-assigned identity before admission."""
+        if self._branches.get(branch.child.route) is not branch:
+            raise ValueError("route branch is not live in this directory")
+        if child.route != branch.child.route or child.request_id == branch.parent.request_id:
+            raise ValueError("expected a distinct child request on the private route")
+        addresses = self._route_addresses(child)
+        if any(self._identity_holds.get((address.resource, branch.child)) != address for address in addresses):
+            raise ValueError("binding the child would change a private route key")
+        for address in addresses:
+            del self._identity_holds[address.resource, branch.child]
+            self._identity_holds[address.resource, child] = address
+        rebound = replace(branch, child=child)
+        self._branches[child.route] = rebound
+        return rebound
+
     def _branch_roots(self, branch: RouteBranch) -> tuple[tuple[StateAddress, ...], StateRefs]:
         if self._branches.get(branch.child.route) is not branch:
             raise ValueError("route branch is not live in this directory")

@@ -8,7 +8,7 @@ from __future__ import annotations
 import gc
 import logging
 import os
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -20,6 +20,7 @@ from uuid import uuid4
 import torch
 from vllm import RequestOutput, SamplingParams
 from vllm.entrypoints.llm import LLM
+from vllm.inputs import MultiModalInput, TextPrompt, TokensInput, TokensPrompt
 
 from pllm.backends.vllm.admission import admit_workload
 from pllm.backends.vllm.checkpoint import load_options
@@ -96,6 +97,27 @@ _V2_RUNNER_ENV = "VLLM_USE_V2_MODEL_RUNNER"
 WORKER_CLASS = "pllm.worker.GPUWorker"
 
 
+PromptInput = str | TextPrompt | TokensPrompt
+AsyncPromptInput = PromptInput | TokensInput | MultiModalInput
+
+
+def validate_prompt(prompt: str | Mapping[str, Any]) -> None:
+    """Reject empty prompt payloads without testing the truth value of a tensor."""
+    if isinstance(prompt, str):
+        if prompt:
+            return
+    elif "prompt_token_ids" in prompt:
+        if isinstance(prompt["prompt_token_ids"], (list, tuple)) and prompt["prompt_token_ids"]:
+            return
+    elif "prompt_embeds" in prompt:
+        embeds = prompt["prompt_embeds"]
+        if isinstance(embeds, torch.Tensor) and embeds.ndim and embeds.numel():
+            return
+    elif isinstance(prompt.get("prompt"), str) and prompt["prompt"]:
+        return
+    raise ValueError("provide non-empty prompts with prompt, prompt_token_ids or prompt_embeds")
+
+
 class BackendCommand(StrEnum):
     PROBE = "probe"
     INSTALL = "install"
@@ -113,6 +135,10 @@ class BackendCommand(StrEnum):
     FEED = "feed"
     STAGE_COMPLETIONS = "stage_completions"
     FINISH_COMPLETIONS = "finish_completions"
+    SEQUENCE = "sequence"
+    BEGIN_TRIAL = "begin_trial"
+    PROMOTE_TRIAL = "promote_trial"
+    DISCARD_TRIAL = "discard_trial"
     COLLECT_DECISIONS = "collect_decisions"
 
 
@@ -312,7 +338,7 @@ class VllmLlm:
 
     def generate_feedback(
         self,
-        prompts: list[str],
+        prompts: PromptInput | Sequence[PromptInput],
         sampling_params: SamplingParams,
         *,
         feedback: Callable[[CompletionInput], FeedbackT | None],
@@ -347,7 +373,7 @@ class VllmLlm:
                 f"pllm.sample_index(limit={self._sample_limit}); lower max_rounds to at most "
                 f"{self._sample_limit // n} or raise the workload's limit"
             )
-        texts: list[str] = list(prompts)
+        texts = [prompts] if isinstance(prompts, (str, Mapping)) else prompts
         indices: tuple[int, ...] = self.resolve_prompt_indices(texts, prompt_indices)
         text_of = dict(zip(indices, texts, strict=True))
         first_samples: tuple[int, ...] = (0,) * len(texts)
@@ -398,7 +424,7 @@ class VllmLlm:
 
     def generate(
         self,
-        prompts: str | list[str],
+        prompts: PromptInput | Sequence[PromptInput],
         sampling_params: SamplingParams,
         *,
         use_tqdm: bool = False,
@@ -412,11 +438,15 @@ class VllmLlm:
         `batch` feeds the methods that read pllm.batch fields this call; `sample_index` numbers the first sample of
         each prompt; `routes` gives one routing value per prompt for request states keyed by "route".
         """
+        texts = [prompts] if isinstance(prompts, (str, Mapping)) else prompts
         if self.backend_attachment is None:
             if batch is not None or sample_index or prompt_indices is not None or routes is not None:
                 raise ValueError("batch, sample_index, prompt_indices and routes need workload= in make_llm")
+            if not prompts:
+                raise ValueError("provide non-empty prompts")
+            for prompt in texts:
+                validate_prompt(prompt)
             return self.require_llm().generate(prompts, sampling_params, use_tqdm=use_tqdm)
-        texts = [prompts] if isinstance(prompts, str) else prompts
         run = self._generate(
             texts, sampling_params, use_tqdm, batch, (sample_index,) * len(texts), prompt_indices, routes, None
         )
@@ -424,7 +454,7 @@ class VllmLlm:
 
     def generate_completions(
         self,
-        prompts: str | list[str],
+        prompts: PromptInput | Sequence[PromptInput],
         sampling_params: SamplingParams,
         *,
         group_id: str,
@@ -439,7 +469,7 @@ class VllmLlm:
         final hidden row (on `completion_device`, by default the model's device), the input host feedback reads."""
         if not group_id:
             raise ValueError("generate_completions needs a non-empty group_id")
-        texts = [prompts] if isinstance(prompts, str) else prompts
+        texts = [prompts] if isinstance(prompts, (str, Mapping)) else prompts
         device = self._completion_device(completion_device)
         run = self._generate(
             texts, sampling_params, use_tqdm, batch, (sample_index,) * len(texts), prompt_indices, routes, device
@@ -452,7 +482,7 @@ class VllmLlm:
 
     def _generate(
         self,
-        texts: list[str],
+        texts: Sequence[PromptInput],
         sampling_params: SamplingParams,
         use_tqdm: bool,
         batch: HostBatch[torch.Tensor] | None,
@@ -464,7 +494,9 @@ class VllmLlm:
         """Run one generate call; prompt p's samples get indices first_samples[p] + j. With a `completion_device`,
         also collect each sample's final hidden row there."""
         self.require_llm()
-        if not texts or any(not prompt for prompt in texts):
+        for prompt in texts:
+            validate_prompt(prompt)
+        if not texts:
             raise ValueError("provide non-empty prompts")
         if min(first_samples) < 0:
             raise ValueError("use a nonnegative sample index")
@@ -566,7 +598,7 @@ class VllmLlm:
                 lifetime.close()
 
     def _validate_inputs(
-        self, batch: HostBatch[torch.Tensor] | None, texts: list[str], routes: tuple[str, ...] | None
+        self, batch: HostBatch[torch.Tensor] | None, texts: Sequence[PromptInput], routes: tuple[str, ...] | None
     ) -> None:
         has_route = any(
             RequestKeyField.ROUTE in state.key_fields for state in self.attachment.plan.semantic_graph.states
@@ -580,7 +612,9 @@ class VllmLlm:
             batch, prompt_count=len(texts)
         )
 
-    def resolve_prompt_indices(self, texts: list[str], prompt_indices: tuple[int, ...] | None) -> tuple[int, ...]:
+    def resolve_prompt_indices(
+        self, texts: Sequence[PromptInput], prompt_indices: tuple[int, ...] | None
+    ) -> tuple[int, ...]:
         """Assign prompt indices when omitted and validate explicitly supplied indices."""
         indices = (
             tuple(range(self.next_prompt_index, self.next_prompt_index + len(texts)))
@@ -589,9 +623,17 @@ class VllmLlm:
         )
         if len(indices) != len(texts) or any(index < 0 for index in indices):
             raise ValueError("prompt indices must align with the original input prompts")
-        groups: dict[int, str] = {}
+        groups: dict[int, PromptInput] = {}
         for index, prompt in zip(indices, texts, strict=True):
-            if groups.setdefault(index, prompt) != prompt:
+            previous = groups.setdefault(index, prompt)
+            if previous is prompt:
+                continue
+            try:
+                same = previous == prompt
+            except (RuntimeError, ValueError):
+                # Tensor/array equality is elementwise. Require the same media object for a shared identity.
+                same = False
+            if not same:
                 raise ValueError("one prompt identity cannot name different input texts")
         return indices
 
@@ -785,6 +827,7 @@ def common_engine_kwargs(config: ModelConfig, *, cuda_graphs: bool) -> dict[str,
         trust_remote_code=config.trust_remote_code,
         enable_prefix_caching=config.enable_prefix_caching,
         enable_chunked_prefill=config.enable_chunked_prefill,
+        **config.multimodal_options(),
     )
 
 

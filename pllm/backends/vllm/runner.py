@@ -31,6 +31,7 @@ from pllm.backends.vllm.hidden_taps import (
     HiddenTaps,
 )
 from pllm.backends.vllm.kv_layout import LAYOUT_ENV, install_layouts, sink_first
+from pllm.backends.vllm.model_shape import minicpmo_version
 from pllm.backends.vllm.overlay_graph import (
     OverlayGraphRunner,
 )
@@ -70,6 +71,10 @@ class WorkloadModelRunner(OverlayGraphRunner):
     installs: int = 0
 
     def load_model(self, load_dummy_weights: bool = False) -> None:
+        if TAPS_ENV in os.environ and "MiniCPMO" in self.model_config.architectures:
+            # The stock factory only parses dotted strings and defaults a missing version to 2.6.
+            version = minicpmo_version(self.model_config)
+            self.model_config.hf_config.update({"version": version})
         super().load_model(load_dummy_weights)
         self.completion_targets: dict[str, CompletionRows] = {}
         self._completion_rows: dict[str, CompletionRows] = {}
@@ -275,7 +280,8 @@ class WorkloadModelRunner(OverlayGraphRunner):
                 target = self.completion_targets.get(control_key(request.sampling_params))
                 if target is not None:
                     target.request_id = request.req_id
-                    target.prompt_length = len(request.prompt_token_ids or ())
+                    slot = self.req_states.req_id_to_index[request.req_id]
+                    target.prompt_length = int(self.req_states.prompt_len.np[slot])
                     self._completion_rows[request.req_id] = target
         session = self.workload_session
         if session is not None:

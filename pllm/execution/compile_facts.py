@@ -71,6 +71,7 @@ class BackendRequirements:
     custom_value_site: bool = False
     custom_attention_facts: bool = False
     prefix_cache_unsafe_reason: str | None = None
+    trains_in_forward: bool = field(default=False, kw_only=True)
     trains_on_batch: bool = False
     imports: bool = False
     causal_training: bool = False
@@ -154,6 +155,7 @@ class BackendRequirements:
             prefix_cache_unsafe_reason=next(
                 (part.prefix_cache_unsafe_reason for part in parts if part.prefix_cache_unsafe_reason), None
             ),
+            trains_in_forward=any(part.trains_in_forward for part in parts),
             trains_on_batch=any(part.trains_on_batch for part in parts),
             imports=any(part.imports for part in parts),
             causal_training=any(part.causal_training for part in parts),

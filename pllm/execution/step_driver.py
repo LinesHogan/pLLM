@@ -27,7 +27,7 @@ from pllm.contracts.semantic_graph import StateScope, TaskId
 from pllm.execution.cuda_stream import CudaStreamReadiness
 from pllm.execution.model_sites import state_inputs
 from pllm.execution.preemption import preemption_policy
-from pllm.execution.ptts.request_state import RequestStateKey
+from pllm.execution.ptts.request_state import RequestStateKey, RouteBranch
 from pllm.execution.ptts.slot_pools import SlotPools, Slots
 from pllm.execution.state_execution import (
     HeldInput,
@@ -102,6 +102,14 @@ class TrainStep:
     parameters: Mapping[str, torch.Tensor]
 
 
+@dataclass(slots=True)
+class _Trial:
+    control_key: str
+    committed_prefix: int
+    branch: RouteBranch | None
+    child: RequestIdentity | None = None
+
+
 class StepDriver:
     """Requests and steps of one attached workload, in the order the engine runs them.
 
@@ -133,6 +141,9 @@ class StepDriver:
         self.labeler = RowLabeler()
         self.admitted: dict[str, RequestIdentity] = {}
         self._pending: dict[str, RequestIdentity] = {}
+        self._trials: dict[str, _Trial] = {}
+        self._trial_keys: dict[str, str] = {}
+        self._pending_frontiers: dict[str, int] = {}
         self._online_imports: dict[str, StateImport[torch.Tensor]] = {}
         self._host_batch: HostBatch[torch.Tensor] | None = None
         self._import_rows: dict[str, int] = {}
@@ -162,13 +173,91 @@ class StepDriver:
         """Whether `request_id` is staged and awaiting its first scheduled step."""
         return request_id in self._pending
 
-    def stage_online(self, identity: RequestIdentity, *, import_key: str = "") -> None:
+    def begin_trial(
+        self, trial_id: str, parent_route: str, child_route: str, committed_prefix: int, control_key: str
+    ) -> int:
+        """Reserve private route roots before the engine assigns the child request ID."""
+        self._require_live()
+        if self.step is not None:
+            raise RuntimeError("begin a trial between model steps")
+        if not trial_id or trial_id in self._trials or not control_key or control_key in self._trial_keys:
+            raise ValueError("trial ID and control key must be non-empty and unique")
+        if not parent_route or not child_route or parent_route == child_route:
+            raise ValueError("trial needs distinct non-empty parent and child routes")
+        # Promoting any trial restarts the parent at a non-zero frontier, which only preemption='keep' masks.
+        if type(committed_prefix) is not int or committed_prefix < 0 or self.preemption != "keep":
+            raise ValueError("trial needs a non-negative prefix and preemption='keep' for replay")
+        directory = self.execution.directory
+        branch = None
+        if any(RequestKeyField.ROUTE in state.key_fields for state in directory.request_states):
+            parent = RequestIdentity(f"__parent__:{trial_id}", 0, 0, parent_route)
+            child = RequestIdentity(f"__child__:{trial_id}", 0, 0, child_route)
+            branch = directory.fork_route(parent, child)
+        self._trials[trial_id] = _Trial(control_key, committed_prefix, branch)
+        self._trial_keys[control_key] = trial_id
+        return 0 if branch is None else len(branch.child_refs)
+
+    def promote_trial(self, trial_id: str) -> int:
+        """Commit every private route resource, returning the number of roots moved."""
+        self._require_live()
+        return self._finish_trial(trial_id, promote=True)
+
+    def discard_trial(self, trial_id: str) -> None:
+        self._finish_trial(trial_id, promote=False)
+
+    def _finish_trial(self, trial_id: str, *, promote: bool) -> int:
+        if self.step is not None:
+            raise RuntimeError("finish a trial between model steps")
+        trial = self._trials.get(trial_id)
+        if trial is None:
+            raise ValueError("trial is not live")
+        if trial.child is not None:
+            self.retire_online(trial.child.request_id)
+        branch = trial.branch
+        if branch is not None:
+            directory = self.execution.directory
+            if promote:
+                directory.promote(branch)
+            else:
+                directory.discard(branch)
+        del self._trials[trial_id]
+        del self._trial_keys[trial.control_key]
+        self.execution.arena.collect_completed()
+        return 0 if branch is None else len(branch.child_refs)
+
+    def retire_online(self, request_id: str) -> None:
+        """An idle engine may defer finished_req_ids until its next scheduled batch."""
+        if self.step is not None:
+            raise RuntimeError("retire a request between model steps")
+        if identity := self.admitted.get(request_id):
+            self._retire((identity,))
+        self._pending.pop(request_id, None)
+        self._pending_frontiers.pop(request_id, None)
+        self.discard_online_import(request_id)
+        if not self.admitted and not self._pending:
+            self.execution.release_history()
+            self.execution.arena.collect_completed()
+
+    def stage_online(self, identity: RequestIdentity, *, import_key: str = "", frontier: int = 0) -> None:
         """Stage one newly arriving online request without disturbing already running requests."""
         self._require_live()
         if identity.request_id in self._pending or identity.request_id in self.admitted:
             raise ValueError(f"duplicate online request {identity.request_id}")
+        if type(frontier) is not int or frontier < 0 or (frontier > 0 and self.preemption != "keep"):
+            raise ValueError("replay frontier needs a non-negative integer and preemption='keep'")
         for state in self.execution.directory.request_states:
             RequestStateKey.project(identity, state.key_fields)
+        trial_id = self._trial_keys.get(import_key)
+        if trial_id is not None:
+            trial = self._trials[trial_id]
+            if trial.child is not None:
+                raise ValueError("trial child already bound")
+            if trial.branch is not None:
+                trial.branch = self.execution.directory.bind_branch(trial.branch, identity)
+            trial.child = identity
+            frontier = trial.committed_prefix
+        if frontier or trial_id:
+            self._pending_frontiers[identity.request_id] = frontier
         if import_key and (update := self._online_imports.pop(import_key, None)) is not None:
             self._online_imports[identity.request_id] = update
         self._pending[identity.request_id] = identity
@@ -266,6 +355,7 @@ class StepDriver:
         self._retire(retired)
         for request in finished:
             self._pending.pop(request, None)
+            self._pending_frontiers.pop(request, None)
             self.discard_online_import(request)
         if self.preemption == "reset":
             self._preempt(preempted)
@@ -278,7 +368,7 @@ class StepDriver:
         if execution.directory.request_states:
             execution.admit(admitted, self._stream(), pin_instances=False)
         for identity in admitted:
-            self.labeler.admit(identity)
+            self.labeler.admit(identity, frontier=self._pending_frontiers.pop(identity.request_id, 0))
             self.admitted[identity.request_id] = identity
             self._pending.pop(identity.request_id)
         for identity in admitted:
@@ -319,12 +409,13 @@ class StepDriver:
         self.execution.release_history()
         self._retire(tuple(self.admitted[request] for request in sorted(self.admitted)))
         self._pending.clear()
+        self._pending_frontiers.clear()
         self._online_imports.clear()
         self.execution.arena.collect_completed(wait=wait)
 
     def require_idle(self) -> None:
         """Workload replacement cannot discard admitted or staged requests."""
-        if self.step is not None or self.admitted or self._pending:
+        if self.step is not None or self.admitted or self._pending or self._trials:
             raise RuntimeError("finish or abort active requests before replacing the workload")
 
     def feed(self, name: str) -> Feed:
@@ -336,6 +427,8 @@ class StepDriver:
     def release(self) -> None:
         """After the last call's `finish_call`: retire the instance and dormant states too."""
         execution = self.execution
+        for trial_id in tuple(self._trials):
+            self.discard_trial(trial_id)
         if execution.directory.instance_states:
             execution.retire((), wait=True)
         if execution.directory.request_states:

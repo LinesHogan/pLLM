@@ -1,0 +1,508 @@
+"""Streaming identity, per-unit delivery, and speculative state lifetimes on CPU."""
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+import torch
+from vllm import SamplingParams
+from vllm.inputs import mm_input
+from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.output_processor import OutputProcessor
+
+import pllm
+from pllm import testing
+from pllm.backends.vllm import compat
+from pllm.backends.vllm.control import BackendDecisions, DecisionBatch, control_key, reported_call
+from pllm.backends.vllm.prefix_cache import CachePolicy, OnlineRequest, read_online
+from pllm.backends.vllm.runtime import BackendCommand
+from pllm.backends.vllm.serving import AsyncVllmLlm
+from pllm.contracts.backend_attachment import DecisionSpec
+from pllm.contracts.codec import decode_boundary, encode_boundary
+from pllm.contracts.feedback import DecisionOutput
+from pllm.contracts.hidden_locator import HiddenPhase
+from pllm.contracts.request_identity import RequestIdentity
+from pllm.contracts.tensor_layout import TensorDType
+from pllm.execution.step_driver import StepDriver
+from test.boundary.test_online_admission import _StubWorkloadAsyncLLM
+from test.boundary.test_route_branch import PARENT, RouteTraining
+
+
+def test_version_gate(monkeypatch):
+    assert compat.VLLM_RESUMABLE_CAPABLE == (compat.VLLM_MINOR >= (0, 32))
+    monkeypatch.setattr(compat, "VLLM_RESUMABLE_CAPABLE", False)
+    with pytest.raises(ValueError, match="0.32"):
+        compat.admit_resumable("sequence")
+    monkeypatch.setattr(compat, "VLLM_RESUMABLE_CAPABLE", True)
+    compat.admit_resumable("sequence")
+
+
+def test_streaming_control_applied_once_including_terminal():
+    async def run():
+        states = {}
+        engine = _StubWorkloadAsyncLLM(
+            Mock(
+                spec=OutputProcessor,
+                request_states=states,
+                add_request=lambda request, *_: states.update({request.request_id: request}),
+            )
+        )
+        policy = CachePolicy(3, False, "reuse")
+        engine.bind_online_policy(policy=policy, sample_limit=None, requires_route=True, has_route_state=True)
+        async with engine.submission("external", 1, None, capture=False) as submission:
+            for i, resumable in enumerate((True, True, True, False)):
+                request = Mock(
+                    spec=EngineCoreRequest,
+                    request_id="internal",
+                    external_req_id="external",
+                    resumable=resumable,
+                    sampling_params=SamplingParams(extra_args={"pllm_route": "tenant"} if i == 0 else None),
+                )
+                engine.output_processor.add_request(request, None)
+                assert CachePolicy.read(request.sampling_params) == policy
+                assert read_online(request.sampling_params) == OnlineRequest("tenant", 0, 0)
+                assert control_key(request.sampling_params) == (submission.requests[0][0] if i == 0 else "")
+            assert not engine._pllm_stream_identities
+            assert submission.identities == {0: RequestIdentity("internal", 0, 0, "tenant")}
+
+    asyncio.run(run())
+
+
+class _Stateless(pllm.Workload):
+    @pllm.decision
+    def choose(self, h=pllm.final_hidden()):
+        return h.argmax(1).int()
+
+
+def _driver(workload):
+    facts = testing.backend_facts(
+        4, (testing.final_hidden_binding(2),), layer_count=2, max_lineages=4, memory_bytes=1 << 20
+    )
+    deployment = workload.compile_backend(facts, pllm.ExecutionOptions(publish_lag=0))
+    return StepDriver(deployment.execution, deployment.attachment)
+
+
+def _replay(driver, identity):
+    ids = np.array([driver.labeler.ids[identity.request_id]], dtype=np.int64)
+    counts = [np.array([n], dtype=np.int32) for n in (6, 6, 0)]
+    rows = driver.labeler.prepare(*counts, ids, 0, True).row_batch
+    assert [row.recomputed for row in rows.rows] == [True] * 4 + [False] * 2
+    assert rows.producer_rows(HiddenPhase.ALL).token_offsets.tolist() == [4, 5]
+
+
+@pytest.mark.parametrize("action", ["discard", "promote", "release"])
+@pytest.mark.parametrize("finished", [True, False])
+def test_transaction_rebinds_frontier_and_releases_pages(action, finished):
+    driver = _driver(RouteTraining())
+    execution = driver.execution
+    arena = execution.arena
+    free = arena.usage().free_field_pages
+    child = RequestIdentity("vllm-assigned", 103, 0, "private")
+    try:
+        driver.stage_online(PARENT)
+        driver.schedule((), (), (PARENT.request_id,))
+        (base,) = execution.latest((PARENT,))
+        driver.begin_trial("test", "tenant", "private", 4, "control")
+        with pytest.raises(RuntimeError, match="active requests"):
+            driver.require_idle()
+        with pytest.raises(ValueError, match="unique"):
+            driver.begin_trial("test", "tenant", "other", 4, "other")
+        with pytest.raises(ValueError, match="private route"):
+            driver.stage_online(RequestIdentity("bad", 3, 0, "other"), import_key="control")
+        driver.stage_online(child, import_key="control")
+        driver.schedule((), (), (child.request_id,))
+        _replay(driver, child)
+        (shared,) = execution.latest((child,))
+        assert arena.root(shared).pages == arena.root(base).pages
+        step = testing.step_input((child,), {testing.final_hidden_binding(2): torch.ones(1, 4)}, step_id=0)
+        execution.step(step)
+        (updated,) = execution.latest((child,))
+        assert updated.version_id == base.version_id + 1
+        assert arena.root(updated).pages != arena.root(base).pages
+        assert execution.latest((PARENT,)) == (base,)
+        if finished:
+            driver.schedule((child.request_id,), (), ())
+        if action == "promote":
+            assert driver.promote_trial("test") == 1
+        elif action == "discard":
+            driver.discard_trial("test")
+        if action != "release":
+            assert child.request_id not in driver.admitted
+            driver.schedule((child.request_id,), (), ())
+            assert execution.latest((PARENT,)) == ((updated if action == "promote" else base),)
+            assert arena.active_states == 1
+    finally:
+        driver.finish_call()
+        driver.release()
+        driver.require_idle()
+        assert arena.active_states == 0 and arena.usage().free_field_pages == free
+        driver.close()
+
+
+def test_trial_without_route_state_and_cancel_before_admission():
+    driver = _driver(_Stateless())
+    try:
+        for routes in (("", "child"), ("parent", ""), ("parent", "parent")):
+            with pytest.raises(ValueError, match="distinct"):
+                driver.begin_trial("test", *routes, 4, "key")
+        driver.preemption = "reset"
+        with pytest.raises(ValueError, match="keep"):
+            driver.begin_trial("test", "parent", "child", 4, "key")
+        driver.preemption = "keep"
+        for scheduled in (False, True):
+            assert driver.begin_trial("test", "parent", "child", 4, "key") == 0
+            child = RequestIdentity("child", 5, 0)
+            driver.stage_online(child, import_key="key")
+            if scheduled:
+                driver.schedule((), (), ("child",))
+                _replay(driver, child)
+            driver.discard_trial("test")
+            driver.require_idle()
+            assert not driver._pending_frontiers
+    finally:
+        driver.finish_call()
+        driver.release()
+        driver.close()
+
+
+class _StreamingEngine(_StubWorkloadAsyncLLM):
+    def __init__(self):
+        self.prompts = []
+        self.commands = []
+        self.closed = []
+        self.missing = False
+        super().__init__(Mock(spec=OutputProcessor, request_states={}, add_request=self.register))
+        self.bind_online_policy(
+            policy=CachePolicy(1, False, "isolate"), sample_limit=None, requires_route=True, has_route_state=True
+        )
+
+    def register(self, request, *args):
+        self.output_processor.request_states[request.request_id] = request
+
+    async def generate(self, stream, params, request_id):
+        try:
+            async for unit in stream:
+                request = Mock(
+                    spec=EngineCoreRequest,
+                    request_id=request_id + "-v1",
+                    external_req_id=request_id,
+                    resumable=True,
+                    sampling_params=unit.sampling_params,
+                )
+                self.output_processor.add_request(request, None)
+                self.prompts.append(unit.prompt)
+                for index in range(unit.sampling_params.max_tokens):
+                    yield SimpleNamespace(
+                        outputs=[
+                            SimpleNamespace(
+                                token_ids=[10 + index],
+                                text="a",
+                                finish_reason="length" if index + 1 == unit.sampling_params.max_tokens else None,
+                            )
+                        ]
+                    )
+        finally:
+            self.closed.append(request_id)
+
+    async def collective_rpc(self, method, *, args, timeout):
+        command, payload = args
+        self.commands.append(command)
+        if command == BackendCommand.COLLECT_DECISIONS:
+            (req,) = decode_boundary(payload, BackendDecisions).requests
+            output = DecisionOutput("token", (req.prompt_length - 1,), codes=(7,))
+            entries = () if self.missing else ((req.request_id, req.generation, output),)
+            return [reported_call(lambda: encode_boundary(DecisionBatch(entries)))]
+        return [
+            reported_call(lambda: 1 if command in (BackendCommand.BEGIN_TRIAL, BackendCommand.PROMOTE_TRIAL) else None)
+        ]
+
+
+def _handle(monkeypatch):
+    monkeypatch.setattr(compat, "VLLM_RESUMABLE_CAPABLE", True)
+    spec = DecisionSpec("token", TensorDType.INT32, 1, HiddenPhase.PREFILL, 2)
+    attachment = SimpleNamespace(spec=SimpleNamespace(decision=spec))
+    return AsyncVllmLlm(_StreamingEngine(), pllm.ModelConfig("fake"), backend_attachment=attachment, _started=True)
+
+
+def test_unit_lag_media_offsets_discard_and_promotion(monkeypatch):
+    async def run():
+        llm = _handle(monkeypatch)
+        async with llm.sequence(route="parent") as seq:
+            await seq.append_tokens([1, 2])
+            first = await seq.advance(max_new_tokens=2)
+            assert first.text == "aa" and first.committed_prefix == 3 and first.pending_tail_token == 11
+            assert first.decisions[0].positions == (1,)
+            media = mm_input(
+                [3, 4],
+                MultiModalKwargsItems({"image": [None]}),
+                {"image": ["hash"]},
+                {"image": [PlaceholderRange(0, 2)]},
+            )
+            await seq.append_media(media)
+            second = await seq.advance(max_new_tokens=1)
+            assert second.committed_prefix == 6 and second.decisions[0].positions == (5,)
+            assert llm.engine.prompts[-1]["prompt_token_ids"] == [11, 3, 4]
+            assert llm.engine.prompts[-1]["mm_placeholders"]["image"][0].offset == 1
+            async with seq.begin_trial(max_tokens=2) as trial:
+                with pytest.raises(RuntimeError, match="trial"):
+                    await seq.advance(max_new_tokens=1)
+                with pytest.raises(RuntimeError, match="trial"):
+                    seq.begin_trial()
+                await trial.append_tokens([9])
+                await trial.advance(max_new_tokens=2)
+                with pytest.raises(ValueError, match="budget"):
+                    await trial.advance(max_new_tokens=1)
+            assert llm.engine.commands[-1] == BackendCommand.DISCARD_TRIAL
+            assert seq.history.boundary == second
+            async with seq.begin_trial() as trial:
+                await trial.append_tokens([8])
+                shadow = await trial.advance(max_new_tokens=2)
+                assert llm.engine.prompts[-1]["prompt_token_ids"] == [1, 2, 10, 11, 3, 4, 10, 8]
+                assert llm.engine.prompts[-1]["mm_placeholders"]["image"][0].offset == 4
+                promoted = await trial.promote()
+                assert promoted.committed_prefix == shadow.committed_prefix == 9
+                assert promoted.sequence_id == first.sequence_id
+            last = await seq.advance(max_new_tokens=2)
+            assert llm.engine.prompts[-1]["prompt_token_ids"] == [1, 2, 10, 11, 3, 4, 10, 8, 10, 11]
+            assert last.committed_prefix == 11 and last.decisions[0].positions == (9,)
+        assert len(llm.engine.closed) == 4 and not llm.engine._pllm_stream_identities
+
+    asyncio.run(run())
+
+
+def test_missing_decision_fails_closed(monkeypatch):
+    async def run():
+        llm = _handle(monkeypatch)
+        llm.engine.missing = True
+        async with llm.sequence(route="parent") as seq:
+            await seq.append_tokens([1])
+            with pytest.raises(ValueError, match="missing decision"):
+                await seq.advance(max_new_tokens=1)
+            with pytest.raises(RuntimeError, match="failed"):
+                await seq.advance(max_new_tokens=1)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["sequence", "promote", "discard"])
+def test_session_retains_decisions_across_units_and_scheduler_retirement(mode):
+    from pllm.backends.vllm.control import CONTROL_KEY, BackendBeginTrial, BackendSequence, DecisionRequest
+    from pllm.backends.vllm.decisions import DecisionCollector
+    from pllm.backends.vllm.session import VllmSession
+    from pllm.execution.tensor_frame import DecisionRows
+
+    driver = _driver(_Stateless())
+    policy = CachePolicy(4, False, "isolate")
+    spec = DecisionSpec("choose", TensorDType.INT32, 1, HiddenPhase.DECODE, 1)
+    session = VllmSession.__new__(VllmSession)
+    session.driver = driver
+    session.decisions = DecisionCollector(spec, torch.device("cpu"))
+    session.cache_envelope = encode_boundary(policy)
+    session._frontiers, session._sequence_requests, session._trial_keys = {}, {}, {}
+    try:
+        if mode == "sequence":
+            session.sequence(BackendSequence("key", 4))
+        else:
+            session.begin_trial(BackendBeginTrial("test", "parent", "child", 4, "key"))
+        params = policy.online_sampling(SamplingParams(extra_args={CONTROL_KEY: "key"}), OnlineRequest())
+        request = SimpleNamespace(req_id="internal", sampling_params=params)
+        schedule = SimpleNamespace(scheduled_new_reqs=[request], finished_req_ids=set(), preempted_req_ids=set())
+        session.before_execute(schedule)
+        identity = driver.admitted["internal"]
+        _replay(driver, identity)
+        for position in (6, 10):
+            expected = testing.step_input((identity,), token_offset=position).rows.latest_decode_rows
+            session.decisions.record(
+                expected, DecisionRows((identity,), (position,), torch.tensor([position], dtype=torch.int32))
+            )
+            if position == 10:
+                session.before_execute(
+                    SimpleNamespace(scheduled_new_reqs=[], finished_req_ids={"internal"}, preempted_req_ids=set())
+                )
+            query = DecisionRequest("internal", "key", position, 2)
+            assert session.collect_decisions((query,)).entries[0][2].codes == (position,)
+        if mode == "sequence":
+            session.sequence(BackendSequence("key", close=True))
+        elif mode == "promote":
+            session.promote_trial("test")
+        else:
+            session.discard_trial("test")
+        with pytest.raises(ValueError, match="missing"):
+            session.collect_decisions((query,))
+        assert not session._frontiers and not session._sequence_requests and not session._trial_keys
+        driver.require_idle()
+    finally:
+        driver.finish_call()
+        driver.release()
+        driver.close()
+
+
+@pytest.mark.parametrize("cancel_at", [BackendCommand.BEGIN_TRIAL, BackendCommand.PROMOTE_TRIAL])
+def test_cancellation_waits_for_transaction_outcome(monkeypatch, cancel_at):
+    async def run():
+        llm = _handle(monkeypatch)
+        entered, resume = asyncio.Event(), asyncio.Event()
+        original = llm.engine.collective_rpc
+
+        async def pause(method, *, args, timeout):
+            if args[0] == cancel_at:
+                entered.set()
+                await resume.wait()
+            return await original(method, args=args, timeout=timeout)
+
+        monkeypatch.setattr(llm.engine, "collective_rpc", pause)
+        async with llm.sequence(route="parent") as seq:
+            await seq.append_tokens([1])
+            await seq.advance(max_new_tokens=1)
+
+            async def speculate():
+                async with seq.begin_trial() as trial:
+                    await trial.advance(max_new_tokens=2)
+                    await trial.promote()
+
+            task = asyncio.create_task(speculate())
+            await entered.wait()
+            task.cancel()
+            resume.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert seq.trial is None
+            after = await seq.advance(max_new_tokens=1)
+            if cancel_at == BackendCommand.BEGIN_TRIAL:
+                assert BackendCommand.DISCARD_TRIAL in llm.engine.commands
+                assert after.committed_prefix == 2
+            else:
+                assert BackendCommand.DISCARD_TRIAL not in llm.engine.commands
+                assert after.committed_prefix == 4
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(not compat.VLLM_RESUMABLE_CAPABLE, reason="requires native vLLM streaming")
+def test_stock_async_generator_parks_and_aborts_one_engine_request():
+    """Use the upstream streaming reader, delta accumulator and abort path without a GPU."""
+    from unittest.mock import AsyncMock
+
+    from vllm.v1.engine import EngineCoreOutput, FinishReason
+
+    async def run():
+        processor = OutputProcessor(None, log_stats=False)
+        engine = _StubWorkloadAsyncLLM(processor)
+        engine.log_requests = False
+        engine.output_handler = asyncio.current_task()
+        engine.model_config = SimpleNamespace(is_encoder_decoder=False)
+        engine.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_sharing_fast_prefill=False))
+        engine.scheduler_config = SimpleNamespace(max_num_queued_reqs=None, max_num_queued_tokens=None)
+        engine._supported_tasks = ("generate",)
+        received = []
+
+        def process_inputs(request_id, prompt, params, resumable=False, **kwargs):
+            return EngineCoreRequest(
+                request_id=request_id,
+                prompt_token_ids=prompt["prompt_token_ids"],
+                mm_features=None,
+                sampling_params=params,
+                pooling_params=None,
+                arrival_time=0.0,
+                lora_request=None,
+                cache_salt=None,
+                data_parallel_rank=None,
+                resumable=resumable,
+            )
+
+        def assign_id(request):
+            request.external_req_id = request.request_id
+            request.request_id = "internal"
+
+        async def submit(request):
+            received.append(tuple(request.prompt_token_ids))
+            for token in range(request.sampling_params.max_tokens):
+                reason = FinishReason.LENGTH if token + 1 == request.sampling_params.max_tokens else None
+                processor.process_outputs([EngineCoreOutput(request.request_id, [token + 20], finish_reason=reason)])
+
+        engine.input_processor = SimpleNamespace(process_inputs=process_inputs, assign_request_id=assign_id)
+        engine.engine_core = SimpleNamespace(
+            resources=SimpleNamespace(engine_dead=False), add_request_async=submit, abort_requests_async=AsyncMock()
+        )
+        llm = AsyncVllmLlm(engine, pllm.ModelConfig("fake"), _started=True)
+        async with llm.sequence(sampling_params=SamplingParams(detokenize=False)) as seq:
+            await seq.append_tokens([5, 6])
+            one = await seq.advance(max_new_tokens=3)
+            assert one.token_ids == (20, 21, 22)
+            assert processor.has_request("internal")
+            await seq.append_tokens([9])
+            two = await seq.advance(max_new_tokens=2)
+            assert two.token_ids == (20, 21) and two.committed_prefix == 7
+            assert received == [(5, 6), (22, 9)]
+        assert not processor.has_request("internal")
+        engine.engine_core.abort_requests_async.assert_awaited_once_with(["internal"])
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def test_reset_preemption_rejects_trial_and_replay_frontier():
+    driver = _driver(RouteTraining())
+    driver.preemption = "reset"
+    try:
+        with pytest.raises(ValueError, match="preemption='keep'"):
+            driver.begin_trial("t0", "parent", "child", 0, "k0")
+        with pytest.raises(ValueError, match="preemption='keep'"):
+            driver.stage_online(RequestIdentity("r0", 0, 0, "parent"), frontier=4)
+        with pytest.raises(ValueError, match="non-negative"):
+            driver.stage_online(RequestIdentity("r1", 0, 0, "parent"), frontier=-1)
+    finally:
+        driver.close()
+
+
+def test_stream_identity_map_cleans_up_on_mid_stream_abort_and_failed_registration():
+    processor = OutputProcessor(None, log_stats=False)
+    engine = _StubWorkloadAsyncLLM(processor)
+    policy = CachePolicy(3, False, "reuse")
+    engine.bind_online_policy(policy=policy, sample_limit=None, requires_route=False, has_route_state=False)
+
+    req_ok = EngineCoreRequest(
+        request_id="stream-1",
+        prompt_token_ids=[1, 2],
+        mm_features=None,
+        sampling_params=SamplingParams(max_tokens=2, detokenize=False),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        resumable=True,
+        external_req_id="ext-1",
+    )
+    processor.add_request(req_ok, None)
+    assert "stream-1" in engine._pllm_stream_identities
+    aborted = processor.abort_requests(["stream-1"], internal=True)
+    assert aborted == ["stream-1"]
+    assert not engine._pllm_stream_identities
+
+    # Failing register_request must not leave a leaked entry in _pllm_stream_identities.
+    class _FailingProcessor(OutputProcessor):
+        def add_request(self, request, prompt, parent_req=None, request_index=0, queue=None):
+            raise RuntimeError("boom")
+
+    failing_processor = _FailingProcessor(None, log_stats=False)
+    failing_engine = _StubWorkloadAsyncLLM(failing_processor)
+    failing_engine.bind_online_policy(policy=policy, sample_limit=None, requires_route=False, has_route_state=False)
+    req_bad = EngineCoreRequest(
+        request_id="stream-bad",
+        prompt_token_ids=[1, 2],
+        mm_features=None,
+        sampling_params=SamplingParams(max_tokens=2, detokenize=False),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        resumable=True,
+        external_req_id="ext-bad",
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        failing_processor.add_request(req_bad, None)
+    assert not failing_engine._pllm_stream_identities

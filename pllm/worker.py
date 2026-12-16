@@ -10,11 +10,14 @@ from vllm.v1.core.kv_cache_utils import get_max_concurrency_for_kv_cache_config
 
 from pllm.backends.vllm import compat
 from pllm.backends.vllm.control import (
+    BackendBeginTrial,
     BackendCompletions,
     BackendDecisions,
     BackendImport,
     BackendOnlineImport,
+    BackendSequence,
     BackendTrain,
+    BackendTrial,
     reported_call,
     run_import_state,
     run_train_batch,
@@ -75,6 +78,22 @@ class GPUWorker(compat.Worker):
                 case BackendCommand.FINISH_COMPLETIONS:
                     return reported_call(
                         lambda: runner.finish_completions(decode_boundary(payload, BackendCompletions), self.rank)
+                    )
+                case BackendCommand.SEQUENCE:
+                    return reported_call(
+                        lambda: runner.require_session().sequence(decode_boundary(payload, BackendSequence))
+                    )
+                case BackendCommand.BEGIN_TRIAL:
+                    return reported_call(
+                        lambda: runner.require_session().begin_trial(decode_boundary(payload, BackendBeginTrial))
+                    )
+                case BackendCommand.PROMOTE_TRIAL:
+                    return reported_call(
+                        lambda: runner.require_session().promote_trial(decode_boundary(payload, BackendTrial).trial_id)
+                    )
+                case BackendCommand.DISCARD_TRIAL:
+                    return reported_call(
+                        lambda: runner.require_session().discard_trial(decode_boundary(payload, BackendTrial).trial_id)
                     )
                 case BackendCommand.COLLECT_DECISIONS:
                     return reported_call(

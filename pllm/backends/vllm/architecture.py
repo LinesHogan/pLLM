@@ -200,6 +200,17 @@ class Decoder:
     # The norms between sublayers (see `sublayer_norms`), as their own forwards saved before any tap wraps them.
     norms: tuple[NormForward, ...]
 
+    wrapper_architecture: str | None = None
+    wrapper_class: type[nn.Module] | None = None
+
+    @property
+    def architecture(self) -> str:
+        return self.wrapper_architecture or type(self.model).__name__
+
+    @property
+    def is_multimodal_wrapper(self) -> bool:
+        return self.wrapper_architecture is not None
+
     def writable(self, feature: str) -> WritableLM:
         """The model for `feature`, which rewrites weights or reruns layers; read-only models reject it."""
         if self.read_only is not None:
@@ -219,7 +230,9 @@ class Decoder:
     def identity(self) -> str:
         """Concrete implementation identity for the model probe."""
         cls = type(self.model)
-        return f"{cls.__module__}.{cls.__qualname__}"
+        inner = f"{cls.__module__}.{cls.__qualname__}"
+        wrapper = self.wrapper_class
+        return inner if wrapper is None else f"{wrapper.__module__}.{wrapper.__qualname__}:{inner}"
 
     def projection(self, target: Projection) -> tuple[LinearBase, int, int, Mlp | None]:
         """Resolve the supported projection and its disjoint output slice; reject layouts pLLM cannot slice."""
@@ -305,9 +318,37 @@ def _architectures() -> tuple[type[CausalLM], ...]:
     return (*_BASE_ARCHITECTURES, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM)
 
 
+@dataclass(frozen=True, slots=True)
+class MultimodalWrapperSpec:
+    registry_name: str
+    inner_attr: str
+    backbones: dict[str, type[Qwen2ForCausalLM] | type[Qwen3ForCausalLM]]
+
+
+_OMNI = "Qwen2_5OmniThinkerForConditionalGeneration"
+MULTIMODAL_WRAPPERS = (
+    MultimodalWrapperSpec(_OMNI, "language_model", {_OMNI: Qwen2ForCausalLM}),
+    MultimodalWrapperSpec("MiniCPMO", "llm", {"MiniCPMO2_6": Qwen2ForCausalLM, "MiniCPMO4_5": Qwen3ForCausalLM}),
+)
+
+
+def multimodal_wrapper(name: str) -> MultimodalWrapperSpec | None:
+    return next((spec for spec in MULTIMODAL_WRAPPERS if name == spec.registry_name or name in spec.backbones), None)
+
+
+def is_multimodal_wrapper(name: str) -> bool:
+    return multimodal_wrapper(name) is not None
+
+
 def admit_architecture(name: str) -> str | None:
     """Admit a registry-inspected class name without importing CUDA-initializing hybrid modules."""
-    names = (*HYBRID_NAMES, *(cls.__name__ for cls in _BASE_ARCHITECTURES))
+    if wrapper := multimodal_wrapper(name):
+        return f"is unavailable on read-only multimodal wrapper {wrapper.registry_name}. Use decoder taps, sampler stages or post-forward dense state"
+    names = (
+        *HYBRID_NAMES,
+        *(cls.__name__ for cls in _BASE_ARCHITECTURES),
+        *(spec.registry_name for spec in MULTIMODAL_WRAPPERS),
+    )
     if name not in names:
         raise ValueError(f"{name}: choose one of the supported vLLM decoders: {', '.join(names)}")
     family = next((reason for cls, reason in READ_ONLY_ARCHITECTURES.items() if cls.__name__ == name), None)
@@ -331,7 +372,33 @@ def kv_rejection(name: str) -> str | None:
 
 def bind_model(model: nn.Module) -> Decoder:
     """Admit a concrete vLLM architecture at model load, before any instance wrapping."""
-    read_only = admit_architecture(type(model).__name__)
+    name = type(model).__name__
+    read_only = admit_architecture(name)
+    if wrapper := multimodal_wrapper(name):
+        inner: Qwen2ForCausalLM | Qwen3ForCausalLM
+        if name == _OMNI:
+            from vllm.model_executor.models.qwen2_5_omni_thinker import Qwen2_5OmniThinkerForConditionalGeneration
+
+            if type(model) is not Qwen2_5OmniThinkerForConditionalGeneration:
+                raise ValueError(f"expected the stock vLLM {name} wrapper")
+            inner = model.language_model
+        else:
+            from vllm.model_executor.models.minicpmo import MiniCPMO2_6, MiniCPMO4_5
+
+            if type(model) is not MiniCPMO2_6 and type(model) is not MiniCPMO4_5:
+                raise ValueError("expected a stock vLLM MiniCPMO2_6 or MiniCPMO4_5 wrapper")
+            inner = model.llm
+        expected = wrapper.backbones[name]
+        if type(inner) is not expected:
+            raise ValueError(f"{name}.{wrapper.inner_attr} must be the stock vLLM {expected.__name__}")
+        return Decoder(
+            inner,
+            inner.compute_logits,
+            read_only,
+            tuple(norm.forward for norm in sublayer_norms(inner)),
+            wrapper_architecture=wrapper.registry_name,
+            wrapper_class=type(model),
+        )
     architectures = _architectures() if type(model).__name__ in HYBRID_NAMES else _BASE_ARCHITECTURES
     if type(model) not in architectures:
         raise ValueError(

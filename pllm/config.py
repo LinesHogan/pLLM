@@ -1,7 +1,8 @@
 """User limits and model configuration, before backend specialization."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 # vLLM's names for the weight dtype; its aliases "half" and "float" are not accepted.
 ModelDType = Literal["bfloat16", "float16", "float32"]
@@ -126,8 +127,26 @@ class ModelConfig:
     tensor_parallel_size: int = 1
     pipeline_parallel_size: int = 1
     data_parallel_size: int = 1
+    limit_mm_per_prompt: Mapping[str, int] | None = None
+    mm_processor_kwargs: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
+        for name, options in (
+            ("limit_mm_per_prompt", self.limit_mm_per_prompt),
+            ("mm_processor_kwargs", self.mm_processor_kwargs),
+        ):
+            match options:
+                case None:
+                    continue
+                case Mapping():
+                    if any(type(key) is not str or not key.strip() for key in options):
+                        raise ValueError(f"{name} requires non-empty string keys")
+                case _:
+                    raise ValueError(f"{name} must be a mapping")
+        if self.limit_mm_per_prompt is not None and any(
+            type(value) is not int or value < 0 for value in self.limit_mm_per_prompt.values()
+        ):
+            raise ValueError("limit_mm_per_prompt requires non-negative integers")
         if type(self.tensor_parallel_size) is not int or self.tensor_parallel_size < 1:
             raise ValueError("tensor_parallel_size must be an integer >= 1")
         if self.multiprocessing != "auto" and type(self.multiprocessing) is not bool:
@@ -138,6 +157,15 @@ class ModelConfig:
             raise ValueError("kv_cache_memory_bytes must be positive, or None to let vLLM size the KV cache")
         if self.generated_kv not in ("reuse", "isolate"):
             raise ValueError('generated_kv must be "reuse" or "isolate"')
+
+    def multimodal_options(self) -> dict[str, Any]:
+        """Preserve vLLM's own defaults for omitted processor settings."""
+        options: dict[str, Any] = {}
+        if self.limit_mm_per_prompt is not None:
+            options["limit_mm_per_prompt"] = dict(self.limit_mm_per_prompt)
+        if self.mm_processor_kwargs is not None:
+            options["mm_processor_kwargs"] = dict(self.mm_processor_kwargs)
+        return options
 
     def uses_multiprocessing(self, *, async_engine: bool = False) -> bool:
         """Resolve 'auto' multiprocessing to False for TP=1 sync and True for TP>1 or async."""

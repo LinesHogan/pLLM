@@ -5,12 +5,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Coroutine, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from itertools import count
 from types import TracebackType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
 import torch
@@ -19,7 +19,11 @@ from uvicorn import Config as UvicornConfig, Server as UvicornServer
 from vllm import RequestOutput, SamplingParams
 from vllm.config import KVTransferConfig
 from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.engine.protocol import StreamingInput
 from vllm.entrypoints.cli.serve import ServeSubcommand
+from vllm.inputs import MultiModalInput, TokensInput, mm_input, tokens_input
+from vllm.multimodal.inputs import MultiModalKwargsItem, MultiModalKwargsItems, PlaceholderRange
+from vllm.renderers.inputs.preprocess import parse_model_prompt
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.engine import EngineCoreRequest
@@ -27,25 +31,30 @@ from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.output_processor import RequestOutputCollector
 from vllm.v1.engine.parallel_sampling import ParentRequest
 
-from pllm.backends.vllm.compat import admit_parallel, build_openai_server_app, init_openai_server_state
+from pllm.backends.vllm.compat import admit_parallel, admit_resumable, build_openai_server_app, init_openai_server_state
 from pllm.backends.vllm.control import (
     CONTROL_KEY,
+    BackendBeginTrial,
     BackendCompletions,
     BackendDecisions,
     BackendImport,
     BackendOnlineImport,
+    BackendSequence,
     BackendTrain,
+    BackendTrial,
     DecisionRequest,
     completion_hidden,
     decision_outputs,
     import_versions,
     reported_result,
     train_result,
+    trial_roots,
     unwrap_feeds,
 )
 from pllm.backends.vllm.prefix_cache import CachePolicy, OnlineRequest, read_online
 from pllm.backends.vllm.runtime import (
     WORKER_CLASS,
+    AsyncPromptInput,
     BackendCommand,
     agreed_install_result,
     agreed_worker_state,
@@ -54,12 +63,13 @@ from pllm.backends.vllm.runtime import (
     engine_environment,
     free_cuda_garbage,
     install_from_probes,
+    validate_prompt,
     workload_engine_setup,
 )
 from pllm.config import ModelConfig
 from pllm.contracts.backend_attachment import BackendAttachment
 from pllm.contracts.codec import encode_boundary
-from pllm.contracts.feedback import Completion, CompletionBatch, FinishReason
+from pllm.contracts.feedback import Completion, CompletionBatch, DecisionOutput, FinishReason
 from pllm.contracts.host_batch import HostBatch, StateImport
 from pllm.contracts.request_identity import RequestIdentity, RequestKeyField
 from pllm.contracts.semantic_graph import TaskId
@@ -106,12 +116,13 @@ class _WorkloadAsyncLLM(AsyncLLM):
     _pllm_prompt_counter: count[int] | None = None
     _pllm_parent_prompts: dict[str, tuple[int, str]] | None = None
     _pllm_hooked: bool = False
+    _pllm_stream_identities: dict[str, OnlineRequest]
 
     _submissions: dict[str, _Submission] | None = None
 
     @asynccontextmanager
     async def submission(
-        self, request_id: str, samples: int, update: BackendImport | None, *, capture: bool
+        self, request_id: str, samples: int, update: BackendImport | None, *, capture: bool, control_key: str = ""
     ) -> AsyncGenerator[_Submission]:
         """Stage each child's control input before vLLM allocates its internal request id."""
         self._hook_requests()
@@ -119,7 +130,7 @@ class _WorkloadAsyncLLM(AsyncLLM):
             self._submissions = {}
         if request_id in self._submissions:
             raise ValueError(f"duplicate online request {request_id}")
-        keys = tuple(uuid4().hex for _ in range(samples))
+        keys = (control_key,) if control_key else tuple(uuid4().hex for _ in range(samples))
         requests = tuple((key, 0) for key in keys)
         submission = _Submission(requests, self._allocate_prompt_index() if self.pllm_policy is None else 0)
         self._submissions[request_id] = submission
@@ -142,6 +153,8 @@ class _WorkloadAsyncLLM(AsyncLLM):
             raise
         finally:
             del self._submissions[request_id]
+            for identity in submission.identities.values():
+                self._pllm_stream_identities.pop(identity.request_id, None)
             if update is not None:
                 await self._stage_command(BackendCommand.STAGE_ONLINE_IMPORT, BackendOnlineImport(keys, None))
 
@@ -170,7 +183,9 @@ class _WorkloadAsyncLLM(AsyncLLM):
 
     def _hook_requests(self) -> None:
         if not self._pllm_hooked:
+            self._pllm_stream_identities = {}
             register_request = self.output_processor.add_request
+            abort_requests = self.output_processor.abort_requests
 
             def add_request(
                 request: EngineCoreRequest,
@@ -179,15 +194,40 @@ class _WorkloadAsyncLLM(AsyncLLM):
                 request_index: int = 0,
                 queue: RequestOutputCollector | None = None,
             ) -> None:
+                registered_online: OnlineRequest | None = None
+                retire_stream = False
                 if request.request_id not in self.output_processor.request_states:
                     self._stamp_request(request, parent_req, request_index)
+                    if request.resumable and self.pllm_policy is not None:
+                        registered_online = read_online(request.sampling_params)
+                        assert registered_online is not None
                     if self._submissions:
                         submission = self._submissions.get(request.external_req_id or request.request_id)
                         if submission is not None:
                             submission.stamp(request, request_index)
+                elif self.pllm_policy is not None and request.request_id in self._pllm_stream_identities:
+                    identity = self._pllm_stream_identities[request.request_id]
+                    params = self.pllm_policy.online_sampling(request.sampling_params, identity)
+                    if params.extra_args:
+                        params.extra_args.pop(CONTROL_KEY, None)
+                    request.sampling_params = params
+                    retire_stream = not request.resumable
                 register_request(request, prompt, parent_req, request_index, queue)
+                # Commit stream identity changes only after registration succeeds, avoiding leaks on failure.
+                if registered_online is not None:
+                    self._pllm_stream_identities[request.request_id] = registered_online
+                elif retire_stream:
+                    self._pllm_stream_identities.pop(request.request_id, None)
+
+            def hooked_abort(request_ids: Iterable[str], internal: bool = False) -> list[str]:
+                aborted = abort_requests(request_ids, internal)
+                # Aborted streaming requests never send a final resumable=False sentinel.
+                for request_id in aborted:
+                    self._pllm_stream_identities.pop(request_id, None)
+                return aborted
 
             self.output_processor.add_request = add_request
+            self.output_processor.abort_requests = hooked_abort
             self._pllm_hooked = True
 
     def _allocate_prompt_index(self) -> int:
@@ -333,9 +373,15 @@ class AsyncVllmLlm:
                 raise
             exc.add_note(f"model cleanup also failed: {cleanup}")
 
+    def sequence(self, *, route: str = "", sampling_params: SamplingParams | None = None) -> ResumableSequence:
+        """Open a single-sample streaming request with explicit unit boundaries."""
+        admit_resumable("sequence")
+        self.require_open()
+        return ResumableSequence(self, route, sampling_params or SamplingParams(), self._config)
+
     async def stream(
         self,
-        prompt: str,
+        prompt: AsyncPromptInput,
         sampling_params: SamplingParams | None = None,
         *,
         request_id: str | None = None,
@@ -343,8 +389,7 @@ class AsyncVllmLlm:
         state_import: StateImport[torch.Tensor] | None = None,
     ) -> AsyncIterator[RequestOutput]:
         """Submit one asynchronous request and yield RequestOutput chunks as tokens generate."""
-        if not prompt:
-            raise ValueError("provide non-empty prompts")
+        validate_prompt(prompt)
         await self.start()
         params = SamplingParams() if sampling_params is None else sampling_params.clone()
         if route:
@@ -359,7 +404,9 @@ class AsyncVllmLlm:
             async for output in self._outputs(prompt, params, req_id):
                 yield output
 
-    async def _outputs(self, prompt: str, params: SamplingParams, req_id: str) -> AsyncIterator[RequestOutput]:
+    async def _outputs(
+        self, prompt: AsyncPromptInput, params: SamplingParams, req_id: str
+    ) -> AsyncIterator[RequestOutput]:
         finished = False
         try:
             async for output in self.engine.generate(prompt, params, req_id):
@@ -371,7 +418,7 @@ class AsyncVllmLlm:
 
     async def generate(
         self,
-        prompt: str,
+        prompt: AsyncPromptInput,
         sampling_params: SamplingParams | None = None,
         *,
         request_id: str | None = None,
@@ -389,7 +436,7 @@ class AsyncVllmLlm:
 
     async def generate_completions(
         self,
-        prompts: str | list[str],
+        prompts: AsyncPromptInput | Sequence[AsyncPromptInput],
         sampling_params: SamplingParams,
         *,
         group_id: str,
@@ -397,8 +444,10 @@ class AsyncVllmLlm:
         completion_device: torch.device | None = None,
     ) -> CompletionInput:
         """Generate each prompt's samples and collect their final hidden rows in prompt order."""
-        texts = [prompts] if isinstance(prompts, str) else prompts
-        if not group_id or not texts or any(not text for text in texts):
+        texts = [prompts] if isinstance(prompts, (str, Mapping)) else prompts
+        for prompt in texts:
+            validate_prompt(prompt)
+        if not group_id or not texts:
             raise ValueError("provide non-empty prompts and a non-empty group_id")
         if routes is not None and len(routes) != len(texts):
             raise ValueError("provide one route per prompt")
@@ -413,7 +462,9 @@ class AsyncVllmLlm:
         hidden = torch.cat([batch.hidden for batch in batches])
         return CompletionInput(CompletionBatch(entries), hidden.to(completion_device or torch.device("cpu")))
 
-    async def _completion(self, prompt: str, params: SamplingParams, group_id: str, route: str) -> CompletionInput:
+    async def _completion(
+        self, prompt: AsyncPromptInput, params: SamplingParams, group_id: str, route: str
+    ) -> CompletionInput:
         key = f"pllm-{next(self._request_ids)}"
         async with self.engine.submission(key, params.n, None, capture=True) as submission:
             output = await self.generate(prompt, params, request_id=key, route=route)
@@ -512,6 +563,381 @@ class AsyncVllmLlm:
         finally:
             self.engine.shutdown()
             free_cuda_garbage()
+
+
+@dataclass(frozen=True, slots=True)
+class UnitBoundary:
+    """One completed turn. The final sample will be consumed with the next input."""
+
+    sequence_id: str
+    unit_id: int
+    prompt_tokens: int
+    committed_prefix: int
+    token_ids: tuple[int, ...]
+    pending_tail_token: int | None
+    text: str
+    finish_reason: str
+    decisions: tuple[DecisionOutput, ...] = ()
+
+
+_Part = TokensInput | MultiModalInput
+_Result = TypeVar("_Result")
+
+
+async def _settle(operation: Coroutine[Any, Any, _Result]) -> _Result:
+    """A cancelled caller must learn the outcome of a submitted transaction before unwinding."""
+    task = asyncio.create_task(operation)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
+
+
+def _join_inputs(parts: Sequence[_Part]) -> _Part:
+    """Make a fresh engine input. vLLM extends prompt IDs in place on subsequent turns."""
+    ids: list[int] = []
+    items: dict[str, list[MultiModalKwargsItem | None]] = {}
+    hashes: dict[str, list[str]] = {}
+    spans: dict[str, list[PlaceholderRange]] = {}
+    salts = {part["cache_salt"] for part in parts if "cache_salt" in part}
+    if len(salts) > 1:
+        raise ValueError("use a single cache salt throughout a sequence")
+    salt = next(iter(salts), None)
+    for part in parts:
+        if part["type"] == "multimodal":
+            for name, ranges in part["mm_placeholders"].items():
+                spans.setdefault(name, []).extend(replace(span, offset=span.offset + len(ids)) for span in ranges)
+                hashes.setdefault(name, []).extend(part["mm_hashes"][name])
+                items.setdefault(name, []).extend(part["mm_kwargs"][name])
+        ids.extend(part["prompt_token_ids"])
+    if not spans:
+        return tokens_input(ids, cache_salt=salt)
+    return mm_input(ids, MultiModalKwargsItems[MultiModalKwargsItem | None](items), hashes, spans, cache_salt=salt)
+
+
+@dataclass(slots=True)
+class _History:
+    parts: list[_Part] = field(default_factory=list[_Part])
+    boundary: UnitBoundary | None = None
+
+    @property
+    def prefix(self) -> int:
+        return 0 if self.boundary is None else self.boundary.committed_prefix
+
+    @property
+    def tail(self) -> int | None:
+        return None if self.boundary is None else self.boundary.pending_tail_token
+
+
+class _Sequence:
+    """A parked input generator and the committed inputs needed to replay it."""
+
+    def __init__(self, llm: AsyncVllmLlm, route: str, params: SamplingParams, config: ModelConfig) -> None:
+        self.llm, self.route, self.params, self.config = llm, route, params.clone(), config
+        self.sequence_id = uuid4().hex
+        self.history = _History()
+        self.control_key = uuid4().hex
+        self._pending: list[_Part] = []
+        self._pending_size = 0
+        self._queue: asyncio.Queue[StreamingInput]
+        self._stream: AsyncGenerator[RequestOutput, None] | None = None
+        self._submission: _Submission | None = None
+        self._stack = AsyncExitStack()
+        self.active = False
+        self.busy = False
+        self.failed = False
+        self.trial: SpeculativeTrial | None = None
+        self.remaining: int | None = None
+
+    def check_ready(self) -> None:
+        if not self.active or self.failed:
+            raise RuntimeError("sequence is closed or failed")
+        if self.trial is not None or self.busy:
+            raise RuntimeError("finish the active trial or unit before modifying its parent")
+
+    def _append(self, part: _Part) -> None:
+        size = len(part["prompt_token_ids"])
+        if (
+            not size
+            or self.history.prefix + int(self.history.tail is not None) + self._pending_size + size
+            >= self.config.max_model_len
+        ):
+            raise ValueError("append non-empty input leaving room for generation within max_model_len")
+        self._pending.append(part)
+        self._pending_size += size
+
+    async def append_tokens(self, token_ids: Sequence[int]) -> None:
+        self.check_ready()
+        if len(token_ids) > self.config.max_model_len or any(
+            type(token) is not int or token < 0 for token in token_ids
+        ):
+            raise ValueError("provide bounded non-negative integer token IDs")
+        self._append(tokens_input(list(token_ids)))
+
+    async def append_media(self, prompt: AsyncPromptInput) -> None:
+        """Render once so shadow replay uses identical tokens, hashes and placeholder positions."""
+        self.check_ready()
+        validate_prompt(prompt)
+        if not isinstance(prompt, str) and "type" in prompt:
+            if prompt["type"] != "token" and prompt["type"] != "multimodal":
+                raise ValueError("streaming requires token or multimodal decoder inputs")
+            self._append(_join_inputs([prompt]))
+            return
+        self.busy = True
+        try:
+            engine = self.llm.engine
+            parsed = parse_model_prompt(engine.model_config, prompt)
+            (part,) = await engine.renderer.render_cmpl_async([parsed], skip_mm_cache=True)
+            if part["type"] != "token" and part["type"] != "multimodal":
+                raise ValueError("streaming requires token or multimodal decoder inputs")
+            self._append(part)
+        finally:
+            self.busy = False
+
+    async def _inputs(self) -> AsyncGenerator[StreamingInput, None]:
+        while True:
+            yield await self._queue.get()
+
+    async def _register(self, command: BackendSequence) -> None:
+        replies = await self.llm.command(BackendCommand.SEQUENCE, encode_boundary(command))
+        if not replies:
+            raise ValueError("missing sequence acknowledgement")
+        for reply in replies:
+            reported_result(reply, type(None))
+
+    async def _start_stream(self, params: SamplingParams) -> None:
+        request_id = f"pllm-unit-{uuid4().hex}"
+        if self.llm.backend_attachment is not None and self.remaining is None:
+            command = BackendSequence(self.control_key, self.history.prefix)
+            self._stack.push_async_callback(self._register, replace(command, close=True))
+            await self._register(command)
+        engine = self.llm.engine
+        self._submission = await self._stack.enter_async_context(
+            engine.submission(request_id, 1, None, capture=False, control_key=self.control_key)
+        )
+        self._queue = asyncio.Queue(maxsize=1)
+        self._stream = engine.generate(self._inputs(), params, request_id)
+        self._stack.push_async_callback(self._stream.aclose)
+
+    async def stop_stream(self) -> None:
+        """Closing vLLM's output generator aborts its request and cancels the input reader."""
+        await self._stack.aclose()
+        self._stream = None
+        self._submission = None
+        self.control_key = uuid4().hex
+
+    async def _decisions(self, prompt_length: int, generated: int) -> tuple[DecisionOutput, ...]:
+        attachment = self.llm.backend_attachment
+        if attachment is None or attachment.spec.decision is None:
+            return ()
+        if self._submission is None or 0 not in self._submission.identities:
+            raise ValueError("missing admitted decision request")
+        request_id = self._submission.identities[0].request_id
+        command = BackendDecisions((DecisionRequest(request_id, self.control_key, prompt_length, generated),))
+        replies = await self.llm.command(BackendCommand.COLLECT_DECISIONS, encode_boundary(command))
+        return decision_outputs(replies, command, attachment.spec.decision)[request_id]
+
+    async def advance(self, *, max_new_tokens: int, sampling_params: SamplingParams | None = None) -> UnitBoundary:
+        """Consume the previous tail exactly once and park on the next finish reason."""
+        self.check_ready()
+        if (
+            type(max_new_tokens) is not int
+            or max_new_tokens < 1
+            or (self.remaining is not None and max_new_tokens > self.remaining)
+        ):
+            raise ValueError("max_new_tokens must be positive and fit the remaining trial budget")
+        history = self.history
+        delta = self._pending_size + int(history.tail is not None)
+        prompt_length = history.prefix + delta
+        if not delta or prompt_length + max_new_tokens > self.config.max_model_len:
+            raise ValueError("provide input and keep the unit within max_model_len")
+        params = (sampling_params or self.params).clone()
+        if params.n != 1 or params.stop or params.min_tokens > max_new_tokens:
+            raise ValueError("streaming needs n=1, no stop strings and min_tokens <= max_new_tokens")
+        params.max_tokens = max_new_tokens
+        params.output_kind = RequestOutputKind.DELTA
+        if self.llm.engine.pllm_has_route_state:
+            params.extra_args = {**(params.extra_args or {}), "pllm_route": self.route}
+        parts = self._pending.copy()
+        if history.tail is not None:
+            parts.insert(0, tokens_input([history.tail]))
+        prompt = _join_inputs(history.parts + parts if self._stream is None else parts)
+        self.busy = True
+        try:
+            if self._stream is None:
+                await self._start_stream(params)
+            assert self._stream is not None
+            self._queue.put_nowait(StreamingInput(prompt, params))
+            tokens: list[int] = []
+            text: list[str] = []
+            async for output in self._stream:
+                (sample,) = output.outputs
+                tokens.extend(sample.token_ids)
+                text.append(sample.text)
+                if sample.finish_reason is None:
+                    continue
+                if sample.finish_reason in ("abort", "error") or not tokens or len(tokens) > max_new_tokens:
+                    raise ValueError(f"invalid streaming completion ({sample.finish_reason})")
+                decisions = await self._decisions(prompt_length, len(tokens))
+                boundary = UnitBoundary(
+                    self.sequence_id,
+                    1 if history.boundary is None else history.boundary.unit_id + 1,
+                    delta,
+                    prompt_length + max(0, len(tokens) - 1),
+                    tuple(tokens),
+                    tokens[-1],
+                    "".join(text),
+                    sample.finish_reason,
+                    decisions,
+                )
+                history.parts.extend(parts)
+                if len(tokens) > 1:
+                    history.parts.append(tokens_input(tokens[:-1]))
+                history.boundary = boundary
+                self._pending.clear()
+                self._pending_size = 0
+                if self.remaining is not None:
+                    self.remaining -= len(tokens)
+                return boundary
+            raise RuntimeError("stream ended before a unit boundary")
+        except BaseException:
+            self.failed = True
+            await self.stop_stream()
+            raise
+        finally:
+            self.busy = False
+
+
+class ResumableSequence(_Sequence):
+    """An async context owning one logical history across stock vLLM streaming turns."""
+
+    async def __aenter__(self) -> ResumableSequence:
+        if self.active or self.failed:
+            raise RuntimeError("sequence already used")
+        await self.llm.start()
+        if self.llm.engine.pllm_requires_route and not self.route:
+            raise ValueError("a route-keyed sequence requires a route")
+        self.active = True
+        return self
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        try:
+            if self.trial is not None:
+                await self.trial.discard()
+        finally:
+            self.active = False
+            self.failed = True
+            await self.stop_stream()
+
+    def begin_trial(self, *, max_tokens: int = 32) -> SpeculativeTrial:
+        admit_resumable("speculative trials")
+        self.check_ready()
+        return SpeculativeTrial(self, max_tokens)
+
+
+class SpeculativeTrial(_Sequence):
+    """Private suffix. Only explicit promotion replaces the parent's committed history."""
+
+    def __init__(self, parent: ResumableSequence, max_tokens: int) -> None:
+        if type(max_tokens) is not int or max_tokens < 1:
+            raise ValueError("trial max_tokens must be positive")
+        super().__init__(parent.llm, f"trial-{uuid4().hex}", parent.params, parent.config)
+        self.parent = parent
+        self.remaining = max_tokens
+
+    async def __aenter__(self) -> SpeculativeTrial:
+        parent = self.parent
+        parent.check_ready()
+        if self.failed:
+            raise RuntimeError("trial already used")
+        if parent.config.max_num_seqs < 2 and parent.history.prefix:
+            raise ValueError("a parked parent and its trial need max_num_seqs >= 2")
+        parent.trial = self
+        self.history = _History(parent.history.parts.copy(), parent.history.boundary)
+        try:
+            await _settle(self._begin())
+            return self
+        except BaseException:
+            if self.active:
+                await self.discard()
+            else:
+                parent.trial = None
+            raise
+
+    async def _begin(self) -> None:
+        if self.llm.backend_attachment is not None:
+            command = BackendBeginTrial(
+                self.sequence_id,
+                self.parent.route or self.parent.sequence_id,
+                self.route,
+                self.history.prefix,
+                self.control_key,
+            )
+            trial_roots(await self.llm.command(BackendCommand.BEGIN_TRIAL, encode_boundary(command)))
+        self.active = True
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        if self.active:
+            await self.discard()
+
+    def _finish(self) -> None:
+        self.active = False
+        self.failed = True
+        self.parent.trial = None
+
+    async def discard(self) -> None:
+        if not self.active or self.busy:
+            raise RuntimeError("discard a live, parked trial")
+        self.busy = True
+        try:
+            await _settle(self._discard())
+        finally:
+            self.busy = False
+
+    async def _discard(self) -> None:
+        try:
+            await self.stop_stream()
+        finally:
+            if self.llm.backend_attachment is not None:
+                replies = await self.llm.command(
+                    BackendCommand.DISCARD_TRIAL, encode_boundary(BackendTrial(self.sequence_id))
+                )
+                if not replies:
+                    raise ValueError("missing trial discard acknowledgement")
+                for reply in replies:
+                    reported_result(reply, type(None))
+            self._finish()
+
+    async def promote(self) -> UnitBoundary:
+        self.check_ready()
+        boundary = self.history.boundary
+        if boundary is None or boundary.sequence_id != self.sequence_id or self._pending:
+            raise ValueError("advance the trial to a completed boundary before promotion")
+        self.busy = True
+        try:
+            return await _settle(self._promote(boundary))
+        finally:
+            self.busy = False
+
+    async def _promote(self, boundary: UnitBoundary) -> UnitBoundary:
+        await self.stop_stream()
+        if self.llm.backend_attachment is not None:
+            trial_roots(
+                await self.llm.command(BackendCommand.PROMOTE_TRIAL, encode_boundary(BackendTrial(self.sequence_id)))
+            )
+        self.history.boundary = replace(boundary, sequence_id=self.parent.sequence_id)
+        self.parent.history = self.history
+        try:
+            # Restart on the committed route. Its replay frontier skips every promoted writer.
+            await self.parent.stop_stream()
+        finally:
+            self._finish()
+        return self.history.boundary
 
 
 def _async_engine_args(
@@ -650,6 +1076,9 @@ async def serve_openai_llm(
 
 __all__ = [
     "AsyncVllmLlm",
+    "UnitBoundary",
+    "ResumableSequence",
+    "SpeculativeTrial",
     "build_openai_app",
     "create_async_llm",
     "serve_openai_llm",

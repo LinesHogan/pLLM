@@ -93,6 +93,29 @@ class BackendImport:
 
 
 @dataclass(frozen=True, slots=True)
+class BackendBeginTrial:
+    trial_id: str
+    parent_route: str
+    child_route: str
+    committed_prefix: int
+    control_key: str
+
+
+@dataclass(frozen=True, slots=True)
+class BackendTrial:
+    trial_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class BackendSequence:
+    """Reserve a decision generation and a replay frontier, or release both."""
+
+    control_key: str
+    committed_prefix: int = 0
+    close: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class BackendOnlineImport:
     """An import shared by these samples, or a cancellation of their staged input."""
 
@@ -227,6 +250,14 @@ def run_train_batch(driver: StepDriver, command: BackendTrain) -> TrainStep:
         None if result.loss is None else result.loss.detach().cpu(),
         {name: value.detach().cpu() for name, value in result.parameters.items()},
     )
+
+
+def trial_roots(replies: Sequence[str]) -> int:
+    """Require the same number of private route roots on every worker, including zero."""
+    counts = {reported_result(reply, int) for reply in replies}
+    if len(counts) != 1:
+        raise ValueError("missing or inconsistent trial acknowledgement")
+    return counts.pop()
 
 
 def import_versions(replies: Sequence[str]) -> None:
