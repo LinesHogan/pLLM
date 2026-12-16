@@ -160,6 +160,7 @@ with pllm.make_llm(esamp_cfg, workload=ESampLite()) as llm:
   )
   ```
 - **异步与同步 Python 句柄（`pllm.make_async_llm`、`pllm.make_llm`）**：共享统一控制面。默认 `ModelConfig(multiprocessing="auto")` 为在线服务自动启用独立 `EngineCore` 子进程隔离，支持 `stream()`、`generate()`、`abort()`、`diagnostics()`、并发期间热更新 `import_state()`、宿主批训练 `train_batch()`（含 `CausalTrainBatch`）、跨进程 `feed()` 与 `generate_feedback()`。
+- **可续接多模态会话、激活决策与事务性试算（`llm.sequence()`、`begin_trial()`、`@pllm.decision`）**：在 vLLM 0.32+ 上支持长驻音视频/token 交错序列（只读准入 `Qwen2.5-Omni` Thinker 与 `MiniCPM-o` 2.6/4.5）、零额外前向的按位置对齐激活探针决策，以及插话打断时可原子回滚的写时复制路由试算分支。详见 [实时多模态会话指南](doc/guides/realtime-multimodal-sessions.md) 与 [Open-Skydive 端到端示例](examples/open_skydive/README.md)。
 
 ---
 
@@ -174,6 +175,7 @@ with pllm.make_llm(esamp_cfg, workload=ESampLite()) as llm:
 | **编排层循环与按 token 自适应深度** | 循环深度 / 潜在推理（Ouro、Huginn）、连续思维（Coconut）、按 token 早退跳层 | [04](doc/tutorials/04_custom_forward.ipynb)、[12](doc/examples/12_adaptive_depth.ipynb) |
 | **接入自定义底层算子** | 通过 `torch.library.custom_op` 将 Triton / CUDA kernel 纳入静态图与契约检查 | [09](doc/examples/09_custom_kernels.ipynb) |
 | **控制生成—打分—更新闭环** | 测试时强化学习（TTRL）、GRPO 与多数投票奖励头宿主循环 | [05](doc/tutorials/05_host_feedback.ipynb) |
+| **实时多模态会话与可回滚试算** | 交错音视频流式序列、零额外前向 `@pllm.decision` 激活探针、插话打断写时复制回滚 | [指南](doc/guides/realtime-multimodal-sessions.md)、[Open-Skydive](examples/open_skydive/README.md) |
 
 **内置参考负载（`pllm.workloads`）**：包含 `ESampWorkload`、`DoLaWorkload`、`ReFTWorkload`、`OverRIDEWorkload`、`OutputLoRAWorkload`、`InPlaceTTTWorkload`、`PrefillAdaptersWorkload`、`RecirculationWorkload`、`StepLoopWorkload`、`RewardHeadWorkload`、`TLMWorkload`、`FTTTWorkload` 与 `DummyWorkload`，与用户编写负载走完全一致的编译与执行路径。
 

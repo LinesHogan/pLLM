@@ -41,6 +41,15 @@ pLLM 按 vLLM 的**具体模型类**准入，共覆盖 15 类解码器架构（1
 Kimi K2.x 的 INT4 文本塔可以切成六层的 DeepSeek V3 切片做结构测试，功能边界同 DeepSeek V3，见
 [在新模型家族上使用](../howto/new-model-families.md)。
 
+### 多模态包装模型（交错图像 / 音频输入）
+
+对于外层包含视觉或音频编码器、内层复用标准解码器的多模态包装类，pLLM 在外层保持只读、将观测与状态挂接在内层 `CausalLM` 上：
+
+| 包装模型类 | 内层解码器 | 支持范围 | 备注 |
+| --- | --- | --- | --- |
+| `Qwen2_5OmniThinkerForConditionalGeneration` | `Qwen2ForCausalLM` | 隐状态读取、`@pllm.export`、`@pllm.decision`、`RequestState`（含按路由分叉与 CoW 回滚）、`@pllm.write`、`@pllm.add_logits`、`@pllm.guide_sampling`、`@pllm.train` | 需通过 `ModelConfig(limit_mm_per_prompt=...)` 声明媒体上限；可配合 `AsyncVllmLlm.sequence()`（vLLM >= 0.32）推进交错音视频流，见 [实时多模态与可回滚会话](../guides/realtime-multimodal-sessions.md) |
+| `MiniCPMO`（2.6 / 4.5） | `Qwen2ForCausalLM` / `Qwen3ForCausalLM` | 同上 | 同上；外层多模态编码器保持原生执行，不开放整模型因果训练或层结构改写 |
+
 ## CUDA graph 与 eager
 
 默认 `ModelConfig(cuda_graphs="auto")`：能进 CUDA graph 就进，不能进时模型以 eager 运行，原因写在 `pllm.explain` 的
@@ -48,7 +57,7 @@ Kimi K2.x 的 INT4 文本塔可以切成六层的 DeepSeek V3 切片做结构测
 
 | 写法 | 模型 forward |
 | --- | --- |
-| 读取与导出、采样效果、请求状态训练（反向与 AdamW 一起捕获）、`@pllm.write` | vLLM 的 CUDA graph |
+| 读取与导出、`@pllm.decision`、采样效果、请求状态训练（反向与 AdamW 一起捕获）、`@pllm.write` | vLLM 的 CUDA graph |
 | `ActivationPatch`、基于 `RequestState` 或 `InstanceState` 的 `Adapter`、`@pllm.custom_residual`、`@pllm.custom_attention`、按 token 历史查表 | vLLM 的 CUDA graph（vLLM 捕获模型原本的算子与覆盖读表，不做 inductor 融合） |
 | `@pllm.custom_forward` | 不用 vLLM 的整模型 graph；pLLM 按层段调度并捕获自己的切片图 |
 | `cuda_graphs=False` | eager |

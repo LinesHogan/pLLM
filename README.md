@@ -160,6 +160,7 @@ A single `pllm.Workload` runs unchanged across batch processing, embedded async 
   )
   ```
 - **Embedded Async & Synchronous Python Handles (`pllm.make_async_llm`, `pllm.make_llm`):** share a unified runtime control plane. `ModelConfig(..., multiprocessing="auto")` isolates `EngineCore` in a dedicated worker subprocess for async/HTTP serving while running in-process for batch scripts, supporting `stream()`, `generate()`, `abort()`, `diagnostics()`, live `import_state()`, `train_batch()` (`CausalTrainBatch`, `WeightedRowBatch`), cross-process `feed()`, and `generate_feedback()`.
+- **Resumable Multimodal Sessions & Speculative Trials (`llm.sequence()`, `begin_trial()`, `@pllm.decision`):** on vLLM 0.32+, open persistent interleaved token/media sequences (with read-only multimodal wrapper admission for `Qwen2.5-Omni` Thinker and `MiniCPM-o` 2.6/4.5), attach mandatory position-correlated activation-probe decisions with zero extra LLM forwards, and fork/promote/discard private CoW route-state suffixes on barge-in. See the [Realtime Multimodal Sessions Guide](doc/guides/realtime-multimodal-sessions.md) and the [Open-Skydive showcase](examples/open_skydive/README.md).
 
 ---
 
@@ -174,6 +175,7 @@ A single `pllm.Workload` runs unchanged across batch processing, embedded async 
 | **Control layer loops & adaptive token depth** | Looped latent reasoning (Ouro / Huginn), continuous thought (Coconut), token-wise early exit | [04](doc/tutorials/04_custom_forward.ipynb), [12](doc/examples/12_adaptive_depth.ipynb) |
 | **Integrate custom GPU kernels** | Custom Triton / CUDA ops registered via `torch.library.custom_op` | [09](doc/examples/09_custom_kernels.ipynb) |
 | **Closed-loop rollouts, scoring & updates** | Test-Time Reinforcement Learning (TTRL), GRPO / majority-vote host feedback loops | [05](doc/tutorials/05_host_feedback.ipynb) |
+| **Realtime multimodal sessions & speculative trials** | Interleaved audio-visual sequences, zero-extra-pass `@pllm.decision` activation probes, transactional CoW rollback on barge-in | [Guide](doc/guides/realtime-multimodal-sessions.md), [Open-Skydive](examples/open_skydive/README.md) |
 
 **Built-in Reference Workloads (`pllm.workloads`):** `ESampWorkload`, `DoLaWorkload`, `ReFTWorkload`, `OverRIDEWorkload`, `OutputLoRAWorkload`, `InPlaceTTTWorkload`, `PrefillAdaptersWorkload`, `RecirculationWorkload`, `StepLoopWorkload`, `RewardHeadWorkload`, `TLMWorkload`, `FTTTWorkload`, and `DummyWorkload`—all compiled through the exact same public API as user-authored workloads.
 

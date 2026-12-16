@@ -165,5 +165,7 @@ asyncio.run(main())
 | `RequestState`（含 `request_id`、`prompt_index`、`route`）、`@pllm.write`、`@pllm.train`、`@pllm.train_in_forward` | ✓ | 请求独立到达与退出，状态页自动分配与回收 |
 | `ActivationPatch`、`Adapter`、`@pllm.custom_residual`、`@pllm.custom_attention`、`@pllm.custom_forward` | ✓ | `RequestState` 与共享 `InstanceState` 均保留在图内（`@pllm.custom_forward` 使用切片图） |
 | `init=pllm.Imported()`、`init=pllm.Fed(...)`、`pllm.causal_model`、`pllm.batch` 宿主批次 | ✓（`make_async_llm` 控制面） | 支持在途 `import_state()`、`feed()` 与 `train_batch()`（也可按单次调用随请求附带 `state_import`）；与模型能力边界同见[支持矩阵](../reference/support-matrix.md) |
+| `@pllm.decision` 可靠决策输出 | ✓ | 按位置顺序交付到 `Completion.decisions` / `UnitBoundary.decisions`，不丢弃、保持 CUDA graph |
+| `llm.sequence()` / `begin_trial()` 可续写会话与试探回滚 | ✓（`make_async_llm`，需 vLLM >= 0.32） | 支持交错文本/图像/音频增量推进与 CoW 路由状态分叉/晋升/丢弃，见 [实时多模态与可回滚会话](../guides/realtime-multimodal-sessions.md) |
 
 在线准入与运行期限制的报错原文、原因和改法，见报错目录的 [请求与运行时](../reference/errors.md#请求与运行时)。

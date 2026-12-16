@@ -17,6 +17,7 @@
 |---|---|---|---|
 | 激活引导（ActAdd、CAA）、ReFT / LoReFT | `pllm.model.ActivationPatch`；现成的 `pllm.workloads.ReFTWorkload`。激活补丁在模型的 CUDA graph 里运行 | 能写 | [00](../tutorials/00_quickstart.ipynb) |
 | 线性探针、SAE 监控 | `pllm.hidden` / `pllm.residual` + `@pllm.export`，模型留在 CUDA graph 里 | 能写 | [01](../tutorials/01_observe_probe.ipynb) |
+| 可靠激活探针 / 控制面门控（每步小向量无丢弃交付） | `@pllm.decision`（`int32[rows]` 或 `float32[rows, K]`，`1 <= K <= 16`），按位置绑定返回到 `Completion.decisions` / `UnitBoundary.decisions`，保持 CUDA graph | 能写 | [实时多模态会话](realtime-multimodal-sessions.md) |
 | logit lens、DoLa | `pllm.layer_logits`；现成的 DoLa 负载 | 能写 | [06](../examples/06_reading_inside.ipynb) |
 | value residual、超连接（hyper-connections / mHC 的推理结构）、LAuReL | `@pllm.custom_residual(site="value" / streams=n / site="both")`，在 CUDA graph 里运行；这些结构的参数需要按该结构训练过的检查点 | 能写 | [07](../examples/07_custom_residual.ipynb) |
 | 需要自写 kernel 的步骤（哈希、打分、扫描） | 用 `torch.library.custom_op` 包装后在方法里直接调用；explain 列出 FLOP/字节，check_on_gpu 比较 kernel 与 CPU 参考 | 能写 | [09](../examples/09_custom_kernels.ipynb) |
@@ -81,7 +82,7 @@
 
 | 算法（例子） | 今天怎么写 / 为什么不行 | 状态 | 教程 |
 |---|---|---|---|
-| MTP、投机解码、可回滚的解码 | 需要控制解码循环本身，是另一项路线图上的工作 | 不支持 | — |
+| 单位边界可续写会话与试探回滚（VAD 软端点推测、交错音视频流） | `AsyncVllmLlm.sequence()` + `begin_trial()`（需 vLLM >= 0.32），支持 CoW 分叉/晋升/丢弃 `RequestState`；多 token draft/MTP 仍不在当前范围 | 部分 | [实时多模态会话](realtime-multimodal-sessions.md) |
 | 从头预训练、改 MoE 路由、全新的 mixer | 需要新结构和预训练 | 不在范围 | — |
 | agent 驱动的算法搜索（AlphaEvolve 一类的循环） | pLLM 提供 explain、check 和契约，循环本身是 `examples/algorithm_search` 这个例子；这次演示的分数差别在噪声范围内 | 示例 | [13](../examples/13_algorithm_search.ipynb) |
 

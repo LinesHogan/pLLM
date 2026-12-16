@@ -51,7 +51,7 @@ value; every component must agree with the engine's ExecutionOptions.publish_lag
 ### `pllm.ModelConfig`
 
 ```text
-pllm.ModelConfig(model: str, dtype: Literal['bfloat16', 'float16', 'float32'] = 'bfloat16', max_model_len: int = 512, max_num_seqs: int = 8, max_num_batched_tokens: int = 512, gpu_memory_utilization: float = 0.5, kv_cache_memory_bytes: int | None = None, seed: int = 0, trust_remote_code: bool = False, enable_prefix_caching: bool = False, enable_chunked_prefill: bool = False, generated_kv: Literal['reuse', 'isolate'] = 'isolate', revision: str | None = None, multiprocessing: Union[Literal['auto'], bool] = 'auto', execution: pllm.config.ExecutionOptions = ..., cuda_graphs: Union[Literal['auto'], bool] = 'auto', kv_offload: pllm.config.KVOffload | None = None, tensor_parallel_size: int = 1, pipeline_parallel_size: int = 1, data_parallel_size: int = 1)
+pllm.ModelConfig(model: str, dtype: Literal['bfloat16', 'float16', 'float32'] = 'bfloat16', max_model_len: int = 512, max_num_seqs: int = 8, max_num_batched_tokens: int = 512, gpu_memory_utilization: float = 0.5, kv_cache_memory_bytes: int | None = None, seed: int = 0, trust_remote_code: bool = False, enable_prefix_caching: bool = False, enable_chunked_prefill: bool = False, generated_kv: Literal['reuse', 'isolate'] = 'isolate', revision: str | None = None, multiprocessing: Union[Literal['auto'], bool] = 'auto', execution: pllm.config.ExecutionOptions = ..., cuda_graphs: Union[Literal['auto'], bool] = 'auto', kv_offload: pllm.config.KVOffload | None = None, tensor_parallel_size: int = 1, pipeline_parallel_size: int = 1, data_parallel_size: int = 1, limit_mm_per_prompt: collections.abc.Mapping[str, int] | None = None, mm_processor_kwargs: collections.abc.Mapping[str, typing.Any] | None = None)
 ```
 
 ### `pllm.ExecutionOptions`
@@ -397,6 +397,17 @@ pllm.SGD(lr: 'float')
 ```
 
 ## 结果去哪：效果与时机
+
+### `pllm.decision`
+
+```text
+pllm.decision(fn: 'F', /) -> 'F'
+```
+
+Deliver int32[rows] codes or float32[rows, K] scores (1 <= K <= 16) in Completion.decisions.
+
+Runs after forward for each fresh prompt ending or decode row selected by the inputs.
+Positions identify consumed tokens, including the last prompt token for prefill.
 
 ### `pllm.export`
 
@@ -895,7 +906,7 @@ shared by host consumers; generate has finished writing `hidden` when it returns
 ### `pllm.host.Completion`
 
 ```text
-pllm.host.Completion(identity: pllm.contracts.request_identity.RequestIdentity, output_index: int, group_id: str, token_ids: tuple[int, ...], text: str, finish_reason: pllm.contracts.feedback.FinishReason)
+pllm.host.Completion(identity: pllm.contracts.request_identity.RequestIdentity, output_index: int, group_id: str, token_ids: tuple[int, ...], text: str, finish_reason: pllm.contracts.feedback.FinishReason, decisions: tuple[pllm.contracts.feedback.DecisionOutput, ...] = ())
 ```
 
 ### `pllm.host.CompletionBatch`
@@ -903,6 +914,14 @@ pllm.host.Completion(identity: pllm.contracts.request_identity.RequestIdentity, 
 ```text
 pllm.host.CompletionBatch(entries: tuple[pllm.contracts.feedback.Completion, ...])
 ```
+
+### `pllm.host.DecisionOutput`
+
+```text
+pllm.host.DecisionOutput(name: str, positions: tuple[int, ...], codes: tuple[int, ...] = (), scores: tuple[tuple[float, ...], ...] = ())
+```
+
+One decision's values in consumed token order for a single completion.
 
 ### `pllm.host.RewardOutcome`
 
@@ -1141,6 +1160,9 @@ pllm.testing.run_step(execution: 'StateExecution', value: 'StepInput', *, feedba
 ```
 
 Execute every anchor of one step, completing the sampler with `feedback` when the workload reads it.
+
+For @pllm.decision workloads, StepResult.decision pairs owned values with request identities and consumed
+token offsets. It is None on steps with no fresh rows of the requested phase.
 
 ### `pllm.testing.run_guided_step`
 

@@ -353,3 +353,20 @@ rounds = "微基准"
 [run.results]
 "单头：串行 / 并行前缀扫描" = "1.439 ms / 0.219 ms"
 "完整状态转移：串行 / 并行前缀扫描" = "5.879 ms / 1.759 ms"
+
+[[run]]
+what = "Open-Skydive 实时多模态竞态消融（6 组策略 × 6 个配对种子，含 3 组语音打断与 3 组确认）"
+date = "2026-12-16"
+model = "Qwen/Qwen2.5-Omni-3B"
+gpu = "RTX 4090 24 GiB，gpu_memory_utilization=0.49，eager + chunked prefill (max_num_batched_tokens=512)"
+vllm = "0.32.0"
+rows = "单会话（路由持久化状态 + 四分类 @pllm.decision 线性探针）"
+tokens = "2048 上下文上限，6 个配对种子，保留 2,466 个前缀 token"
+rounds = "12.89 GiB 进程树峰值显存；留出布局/音高/弹窗延迟集合探针校准准确率 100%"
+[run.results]
+"serial_fresh 揭示到正确动作 p50 / p95" = "192.32 ms / 250.55 ms"
+"resumable 揭示到正确动作 p50 / p95" = "182.89 ms / 268.98 ms"
+"resumable_tile_crop 揭示到正确动作 p50 / p95" = "163.66 ms / 230.67 ms"
+"resumable_probe 揭示到正确动作 p50 / p95" = "163.22 ms / 167.59 ms"
+"speculative_trial_no_apc 揭示到正确动作 p50 / p95；回滚 p95" = "2.29 ms / 182.75 ms；回滚 p95 1.88 ms"
+"speculative_trial_apc 揭示到正确动作 p50 / p95；回滚 p95" = "2.18 ms / 152.70 ms；回滚 p95 2.36 ms"

@@ -45,6 +45,8 @@ print(pllm.explain(DummyWorkload(), config).eager_reason == "")
 | `tensor_parallel_size` | `1` | 张量并行的卡数 | 需要 vLLM 0.32.0；哪些功能可以多卡见[支持矩阵](support-matrix.md) |
 | `pipeline_parallel_size` | `1` | 流水线并行 | 目前必须为 1，pLLM 只支持张量并行 |
 | `data_parallel_size` | `1` | 数据并行 | 目前必须为 1，pLLM 只支持张量并行 |
+| `limit_mm_per_prompt` | `None` | 单条 prompt 允许的各模态媒体数量上限（如 `{"image": 4, "audio": 4}`） | 透传给 vLLM 多模态处理器与显存剖析器；用于准入的多模态包装模型（如 `Qwen2_5OmniThinker`、`MiniCPMO`） |
+| `mm_processor_kwargs` | `None` | 透传给 vLLM 多模态预处理器的额外参数字典 | 用于设置采样率、图像分辨率上限等与模型绑定的多模态预处理选项 |
 <!-- end of generated ModelConfig fields -->
 
 ## ExecutionOptions：pLLM 的执行策略

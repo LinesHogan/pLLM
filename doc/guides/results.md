@@ -2,14 +2,15 @@
 
 在 pLLM 中，一个方法负责读取张量并完成数学运算。但大模型推理处于连续批处理（continuous batching）与 CUDA Graph 回放的高并发执行环境中：方法计算出的张量如果不做显式声明，框架无法获知应当将其发往何处、以何种生命周期保存、何时发布给后续步骤或外部进程。
 
-除通过梯度与优化器更新权重的在线训练（详见 [在线训练](training.md)）外，pLLM 提供了四种面向非训练结果的效果装饰器，分别对应四种不同的消费去向：
+除通过梯度与优化器更新权重的在线训练（详见 [在线训练](training.md)）外，pLLM 提供了五种面向非训练结果的效果装饰器，分别对应五种不同的消费去向：
 
 1. **`@pllm.export`**：将张量安全、有界地异步导出到宿主机 CPU，供监控、特征落盘与分析；
-2. **`@pllm.add_logits`**：在采样过滤前向模型 logits 注入逐 token 偏置（如 DoLa 对比解码）；
-3. **`@pllm.guide_sampling`**：输出隐藏状态预测，由 LM head 投影后引导 top-k / top-p 过滤后的采样分布（如 ESamp 在线蒸馏）；
-4. **`@pllm.write`**：使用自定义张量数学直接覆写状态字段并原子发布新版本，无需优化器与反向传播。
+2. **`@pllm.decision`**：将固定宽度的小向量（`int32[rows]` 或 `float32[rows, K]`，`1 <= K <= 16`）按位置顺序、无丢弃地同步交付到 `Completion.decisions` / `UnitBoundary.decisions`，供实时控制面门控与探针使用（详述见 [实时多模态与可回滚会话](realtime-multimodal-sessions.md)）；
+3. **`@pllm.add_logits`**：在采样过滤前向模型 logits 注入逐 token 偏置（如 DoLa 对比解码）；
+4. **`@pllm.guide_sampling`**：输出隐藏状态预测，由 LM head 投影后引导 top-k / top-p 过滤后的采样分布（如 ESamp 在线蒸馏）；
+5. **`@pllm.write`**：使用自定义张量数学直接覆写状态字段并原子发布新版本，无需优化器与反向传播。
 
-本文逐一解析这四种效果的语义、契约、运行成本与边界限制。
+本文重点解析 `@pllm.export`、`@pllm.add_logits`、`@pllm.guide_sampling` 与 `@pllm.write` 四种效果的语义、契约、运行成本与边界限制；`@pllm.decision` 的完整协议与端到端用法见 [实时多模态与可回滚会话](realtime-multimodal-sessions.md)。
 
 ```python
 from collections import defaultdict
@@ -413,6 +414,7 @@ print(testing.check(RunningMean(), CONFIG).passed)
 | 机制 | 驱动方式 | 是否反向求导 | 显存与优化器 | 典型场景 |
 | :--- | :--- | :--- | :--- | :--- |
 | **`@pllm.export`** | 前向张量传递 | 否 | 仅 32 KiB 宿主缓冲池 | 探针分析、SAE 特征监控、激活落盘 |
+| **`@pllm.decision`** | 位置关联的可靠 D2H 拷贝 | 否 | 仅固定宽度小槽位（≤ 16 列） | 实时激活探针、控制面门控、免二轮分类 |
 | **`@pllm.add_logits`** | 采样前张量累加 | 否 | 无额外持久显存 | 词表偏置、DoLa 对比解码、语法受限解码 |
 | **`@pllm.guide_sampling`** | 采样过滤后 LM head 投影加权 | 否 | LM head GEMM 显存 | ESamp 在线蒸馏引导 |
 | **`@pllm.write`** | 自定义张量数学计算 | 否 | 仅状态本身页面显存 | 运行均值、状态机流转、跨步计数器 |
