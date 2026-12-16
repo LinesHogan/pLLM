@@ -506,3 +506,97 @@ def test_stream_identity_map_cleans_up_on_mid_stream_abort_and_failed_registrati
     with pytest.raises(RuntimeError, match="boom"):
         failing_processor.add_request(req_bad, None)
     assert not failing_engine._pllm_stream_identities
+
+
+def test_trial_rejects_unisolated_mutable_state_scopes():
+    class _RequestScopedWrite(pllm.Workload):
+        mem = pllm.RequestState({"x": (4,)}, dtype=torch.float32)
+
+        @pllm.write(state="mem", fields=("x",))
+        def bump(
+            self,
+            h: torch.Tensor = pllm.final_hidden(),
+            x: torch.Tensor = pllm.parameter("mem", "x"),
+        ) -> tuple[torch.Tensor]:
+            return (x + h.float(),)
+
+        @pllm.decision
+        def probe(self, x: torch.Tensor = pllm.parameter("mem", "x")) -> torch.Tensor:
+            return x
+
+    class _InstanceScopedWrite(pllm.Workload):
+        shared = pllm.InstanceState({"x": (4,)}, dtype=torch.float32)
+
+        @pllm.write(state="shared", fields=("x",))
+        def bump(
+            self,
+            h: torch.Tensor = pllm.final_hidden(),
+            x: torch.Tensor = pllm.parameter("shared", "x"),
+        ) -> tuple[torch.Tensor]:
+            return (x + h.float().mean(dim=0),)
+
+        @pllm.decision
+        def probe(self, h: torch.Tensor = pllm.final_hidden()) -> torch.Tensor:
+            return h.float()
+
+    class _RouteWithImportedHead(pllm.Workload):
+        head = pllm.InstanceState({"w": (4,)}, dtype=torch.float32, init=pllm.Imported())
+        mem = pllm.RequestState({"x": (4,)}, dtype=torch.float32, key_fields=("route",))
+
+        @pllm.write(state="mem", fields=("x",))
+        def bump(
+            self,
+            h: torch.Tensor = pllm.final_hidden(),
+            w: torch.Tensor = pllm.parameter("head", "w"),
+            x: torch.Tensor = pllm.parameter("mem", "x"),
+        ) -> tuple[torch.Tensor]:
+            return (x + h.float() + w,)
+
+        @pllm.decision
+        def probe(self, x: torch.Tensor = pllm.parameter("mem", "x")) -> torch.Tensor:
+            return x
+
+    for bad_workload, pattern in (
+        (_RequestScopedWrite(), "route-keyed mutable RequestState"),
+        (_InstanceScopedWrite(), "step-written InstanceState"),
+    ):
+        driver = _driver(bad_workload)
+        try:
+            with pytest.raises(ValueError, match=pattern):
+                driver.begin_trial("t0", "parent", "child", 0, "k0")
+        finally:
+            driver.close()
+
+    ok_driver = _driver(_RouteWithImportedHead())
+    try:
+        ok_driver.execution.admit((), ok_driver._stream())
+        ok_driver.import_state(pllm.io.StateImport((torch.zeros(4),)))
+        parent = RequestIdentity("p0", 0, 0, "parent")
+        ok_driver.stage_online(parent)
+        ok_driver.schedule((), (), (parent.request_id,))
+        assert ok_driver.begin_trial("t0", "parent", "child", 0, "k0") == 1
+        ok_driver.discard_trial("t0")
+    finally:
+        ok_driver.finish_call()
+        ok_driver.release()
+        ok_driver.close()
+
+
+def test_begin_trial_rejects_unadvanced_pending_parent_inputs(monkeypatch):
+    llm = _handle(monkeypatch)
+
+    async def run():
+        async with llm.sequence(route="tenant") as seq:
+            await seq.append_tokens([1])
+            await seq.advance(max_new_tokens=1)
+            await seq.append_tokens([2])
+            with pytest.raises(RuntimeError, match="advance pending inputs"):
+                seq.begin_trial()
+            await seq.advance(max_new_tokens=1)
+            trial = seq.begin_trial()
+            await seq.append_tokens([3])
+            with pytest.raises(RuntimeError, match="advance pending inputs"):
+                async with trial:
+                    pass
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))

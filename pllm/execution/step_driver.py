@@ -23,7 +23,7 @@ from pllm.contracts.host_batch import HostBatch, HostBatchValidator, StateImport
 from pllm.contracts.packed_rows import PackedPhaseRowBatch, PackedSamplerRowBatch, RowLabeler
 from pllm.contracts.request_identity import RequestIdentity, RequestKeyField, prompt_rows
 from pllm.contracts.sampler import SamplerFeedback
-from pllm.contracts.semantic_graph import StateScope, TaskId
+from pllm.contracts.semantic_graph import HostServiceInputSource, StateEffectKind, StateScope, TaskId
 from pllm.execution.cuda_stream import CudaStreamReadiness
 from pllm.execution.model_sites import state_inputs
 from pllm.execution.preemption import preemption_policy
@@ -188,6 +188,25 @@ class StepDriver:
         if type(committed_prefix) is not int or committed_prefix < 0 or self.preemption != "keep":
             raise ValueError("trial needs a non-negative prefix and preemption='keep' for replay")
         directory = self.execution.directory
+        graph = self.attachment.plan.semantic_graph
+        written = {
+            effect.resource
+            for task in graph.tasks
+            if not any(isinstance(port.source, HostServiceInputSource) for port in task.inputs)
+            for effect in task.effects
+            if effect.kind not in (StateEffectKind.READ, StateEffectKind.PUBLISH)
+        }
+        # Only route-keyed RequestState is CoW-forked; non-route mutable or step-written instance state cannot roll back.
+        for state in directory.states:
+            if state.scope is StateScope.REQUEST:
+                if RequestKeyField.ROUTE not in state.key_fields and (not state.immutable or state.resource in written):
+                    raise ValueError(
+                        f"speculative trials only support route-keyed mutable RequestState; add 'route' to {state.resource}"
+                    )
+            elif state.resource in written:
+                raise ValueError(
+                    f"speculative trials cannot isolate step-written InstanceState {state.resource}; use route-keyed RequestState"
+                )
         branch = None
         if any(RequestKeyField.ROUTE in state.key_fields for state in directory.request_states):
             parent = RequestIdentity(f"__parent__:{trial_id}", 0, 0, parent_route)

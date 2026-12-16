@@ -835,6 +835,8 @@ class ResumableSequence(_Sequence):
     def begin_trial(self, *, max_tokens: int = 32) -> SpeculativeTrial:
         admit_resumable("speculative trials")
         self.check_ready()
+        if self._pending:
+            raise RuntimeError("advance pending inputs before beginning a speculative trial")
         return SpeculativeTrial(self, max_tokens)
 
 
@@ -851,6 +853,8 @@ class SpeculativeTrial(_Sequence):
     async def __aenter__(self) -> SpeculativeTrial:
         parent = self.parent
         parent.check_ready()
+        if parent._pending:
+            raise RuntimeError("advance pending inputs before beginning a speculative trial")
         if self.failed:
             raise RuntimeError("trial already used")
         if parent.config.max_num_seqs < 2 and parent.history.prefix:

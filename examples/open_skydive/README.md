@@ -72,7 +72,7 @@ Measured on a single shared RTX 4090 (`24 GiB`, BF16 Thinker-only, `enforce_eage
 - **Held-out probe calibration** (disjoint layouts, pitches, delays): accuracy **1.00**, macro-F1 **1.00**, ECE **0.00**, false-pass rate **0.00** (`temperature = 0.083`).
 - **Process-tree NVML peak VRAM**: **12.89 GiB** across every policy (`9.24 GiB` Thinker weights + `0.39 GiB` KV cache for `11,360` tokens + activation headroom).
 
-| Policy | Correct Actions/s | Reveal→Action p50/p95 (ms) | Task Success % | Stale/Dup Commits | Encoder Calls | Retained Prefix Tokens | Trial Promo/Discard | Rollback p95 (ms) | Peak VRAM (GiB) |
+| Policy | Correct Actions/s | Reveal→Action p50/p95 (ms) | Task Success % | Stale/Dup Commits | Submitted Images | Retained Prefix Tokens | Trial Promo/Discard | Rollback p95 (ms) | Peak VRAM (GiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `serial_fresh` | 3.15 | 192.32 / 250.55 | 100.0 | 0 / 0 | 12 | 0 | 0 / 0 | — | 12.89 |
 | `resumable` | 3.06 | 182.89 / 268.98 | 100.0 | 0 / 0 | 12 | 2466 | 0 / 0 | — | 12.89 |
@@ -83,6 +83,6 @@ Measured on a single shared RTX 4090 (`24 GiB`, BF16 Thinker-only, `enforce_eage
 
 ### Key Takeaways
 
-- **Tile gating + active-vision crop (`resumable_tile_crop`)** cuts Vision Encoder calls by **25%** (`12 → 9`), retains **2,466** KV prefix tokens, and lowers reveal→action p50 latency from **192.32 ms** to **163.66 ms** at **100% task success** and **0/0 stale or duplicate commits**.
-- **Speculative soft-endpoint trials (`speculative_trial_*`)** drop confirmed-utterance reveal→action p50 from **192.32 ms** to **2.18–2.29 ms** (promoting the already-computed suffix in ~2 ms) while rolling back interrupted trials in **1.88–2.36 ms p95** with **0/0 stale commits** and verified rollback parity against an independent non-speculative oracle.
+- **Tile gating + active-vision crop (`resumable_tile_crop`)** cuts submitted image inputs by **25%** (`12 → 9`), retains **2,466** KV prefix tokens, and lowers pooled reveal→action p50 latency from **192.32 ms** to **163.66 ms** at **100% task success** and **0/0 stale or duplicate commits**.
+- **Speculative soft-endpoint trials (`speculative_trial_*`)** lower pooled reveal→action p50 across successful episodes (3 confirmed + 3 barge-in) from **192.32 ms** to **2.18–2.29 ms** (confirmed episodes promote the already-computed suffix immediately, while barge-in episodes roll back in **1.88–2.36 ms p95** and re-encode, giving pooled p95 of **152.70–182.75 ms**), with **0/0 stale commits** and verified rollback parity against an independent non-speculative oracle.
 - **Honest calibration tradeoff**: because the linear `@pllm.decision` probe is calibrated on single-turn observations and fails closed on non-`ACT` verdicts, multi-turn residual shifts on 1–2 seeds cause conservative abstentions (`83.3%` / `66.7%` task success with `0` unsafe or stale commits). Training probes directly on multi-turn continuation hidden states is a clean next research experiment on this exact harness.
