@@ -150,7 +150,7 @@ pLLM 在构建负载时（`pllm.explain`、`pllm.make_llm`、`pllm.testing.check
 
 | 报错（原文） | 为什么 | 改法 |
 | --- | --- | --- |
-| `pLLM runs on vLLM 0.27 through 0.34; install a supported 0.27..0.34 release instead of vLLM ...` | pLLM 接入 vLLM V1 版本的 worker、runner 和调度器内部，只支持对齐范围内的版本 | 安装 0.27.0 到 0.34.0 之间的 vLLM 版本（及匹配的 PyTorch / CUDA 驱动） |
+| `pLLM runs on vLLM 0.27 through 0.35; install a supported 0.27..0.35 release instead of vLLM ...` | pLLM 接入 vLLM V1 版本的 worker、runner 和调度器内部，只支持对齐范围内的版本 | 安装 0.27.0 到 0.35.0 之间的 vLLM 版本（及匹配的 PyTorch / CUDA 驱动） |
 | `...: choose one of the supported vLLM decoders: ...` | pLLM 只接受已核对过归一化、残差、KV 与投影结构的 vLLM 解码器类 | 换成列出的解码器家族，见[支持矩阵](support-matrix.md) |
 | `pLLM runs vLLM's own model classes, not subclasses of them` | 子类可能改变投影布局或 logits | 用列出的模型类本身 |
 | `... needs separate KV projections (...); hidden taps, sampler stages, activation patches and sublayer residuals still run on this model` | DeepSeek V2/V3（MLA + MoE）和 gpt-oss 没有可按常规方式切片的独立 KV 或稠密 MLP 投影 | 在这些模型上使用读取、采样引导、激活补丁、子层 `@pllm.custom_residual` 或 MLA `@pllm.custom_attention`（DeepSeek V2/V3），或换稠密 / KV-MoE 模型 |
@@ -207,4 +207,32 @@ pLLM 在构建负载时（`pllm.explain`、`pllm.make_llm`、`pllm.testing.check
 | `[neutral] guide_sampling still declares a sampler stage; set its beta to zero.` | `neutral=` 的负载仍在引导采样，常见原因是装饰器写了 `beta=beta`，读到的是类的默认值 | 用设置方法：`beta=strength`，`def strength(self) -> float: return self.beta` |
 | `pLLM misrouted rows before ...: its per-request inputs already differ.` | 多半是自己的代码：原地写参数，或混用不同状态的行 | 先排除自己的代码；排除后这是框架的 bug，把报错报告给我们 |
 | `[device equivalence] ...: ...` | `check_on_gpu` 发现 GPU 算子与 CPU 参考实现的差异超出该 dtype 的容差 | 对照参考实现检查算子：累加精度（中间结果用 float32）和索引 |
+
+## 决策、可续接会话与 KV 压紧
+
+| 报错（原文） | 为什么 | 改法 |
+| --- | --- | --- |
+| `at most one @pllm.decision method is allowed per workload` | 一个负载只允许声明一个决策通道 | 将多个控制输出合并到一个 `@pllm.decision` 方法中 |
+| `@pllm.decision ... must return torch.int32[rows] or torch.float32[rows, K] with 1 <= K <= 16, got ...` | 决策返回值的 dtype 或形状不符合定宽契约 | 返回一维 `torch.int32[rows]` 编码或 1 至 16 列的 `torch.float32[rows, K]` 分数 |
+| `... is a read-only multimodal wrapper. Remove ... or choose a supported text decoder` | 当前多模态包装模型不开放该项模型改写 | 移除报错指出的功能，或改用支持该改写的纯文本解码器 |
+| `multimodal @pllm.custom_attention requires eager execution` | 多模态包装模型上的只读 `@pllm.custom_attention` 需要 eager 执行 | 设置 `ModelConfig(cuda_graphs="auto")` 或 `cuda_graphs=False` |
+| `... requires vLLM 0.32 or newer` | 可续接序列与试算分支依赖 vLLM 0.32 及以上版本的流式输入支持 | 升级到受支持的 vLLM 0.32 或更新版本 |
+| `streaming requires token or multimodal decoder inputs` | 渲染后的输入类型不能用于流式解码 | 向 `prepare_media()` 传入文本、token ID 或受支持的多模态提示 |
+| `prepared media belongs to a different engine` | `PreparedMedia` 绑定到创建它的引擎实例 | 在目标引擎上重新调用 `prepare_media()` |
+| `advance pending inputs before rebasing` | 序列中仍有追加后尚未推进的输入 | 先调用 `advance()` 消费待推进输入，再调用 `rebase()` |
+| `rebase only supports tail='drop' ` | 重建上下文当前只支持丢弃尚未消费的末尾 token | 省略 `tail` 或显式传入 `tail="drop"` |
+| `finish pending or admitted requests before releasing route ...` | 仍有排队或已准入的请求在使用该路由 | 先结束所有使用该路由的请求，再调用 `release_route()` |
+| `finish the active trial before releasing route ...` | 仍有活动试算分支持有该路由 | 先晋升或取消试算分支，再释放路由 |
+| `cannot cancel a ... trial` | 试算分支已开始或完成晋升，无法撤销 | 若需取消，请在调用 `promote()` 之前调用 `cancel()` |
+| `cancel a live trial after finishing any pending append` | 试算分支未激活，或正在执行输入追加 | 等待追加完成后再对活动分支调用 `cancel()` |
+| `install vLLM 0.35 to compact a parked sequence` | 停驻边界物理 KV 压紧依赖 vLLM 0.35 调度与执行接口 | 安装 vLLM 0.35，或改用 `rebase()` 重建上下文 |
+| `free_kv_blocks requires vLLM 0.35` | 查询调度器空闲物理 KV 块数需要 vLLM 0.35 | 在 vLLM 0.35 环境下调用 `free_kv_blocks()` |
+| `compact requires enable_prefix_caching=False and kv_offload=None` | KV 压紧要求请求独占可写物理块，不能与前缀缓存或 KV offload 同时开启 | 在 `ModelConfig` 中设置 `enable_prefix_caching=False` 且 `kv_offload=None` |
+| `keep_spans must be ordered, disjoint integer ranges within committed KV` | 保留区间无序、重叠或超出当前已提交的物理 KV 范围 | 传入严格有序、互不重叠且上界不超过 `seq.capacity.committed_tokens` 的整数半开区间 |
+| `keep_spans must retain and drop at least one committed token each` | 压紧区间必须是已提交 KV 的非空真子集 | 至少保留一个 token，同时至少删除一个 token |
+| `rebase before starting a trial after KV compaction` | KV 压紧后缺少试算分支重放所需的完整历史 | 先调用 `rebase()` 并 `advance()` 消费新锚点，再开启 `begin_trial()` |
+| `fork requires dense state fields` | 路由分叉依赖稠密状态页的写时复制 | 将需要参与分叉的状态字段声明为稠密字段 |
+| `cannot fork destructive in-place fields` | 破坏性原地覆写字段在试算期间无法保留父分支版本 | 配合试算使用时关闭原地破坏性覆写，保留写时复制 |
+| `page table capacity is held by live owners` | 状态页表容量仍被存活的请求或分支占用 | 结束不再使用的请求或试算分支，回收后重试 |
+| `PageBundle admission capacity is exhausted` | 并发状态分支数达到了页包准入上限 | 减少并发路由数，或用 `release_route()` 释放空闲路由状态 |
 <!-- end of generated errors -->

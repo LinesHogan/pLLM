@@ -1,43 +1,48 @@
-# Open-Skydive
+# Open-Skydive：实时全双工多模态服务示例
 
-Open-Skydive runs five controlled serving experiments with a shared monotonic trace format. The CPU backend uses synthesized observations, a simulated decoder, and the compiled pLLM workload and route ledger. The vLLM backend sends images, audio, and video to Qwen2.5-Omni-3B. Every trace identifies its mode as `assisted` or `native-media`.
+Open-Skydive 用一套可复现的受控实验与 10 秒多泳道剖析看板，演示如何基于 pLLM 的通用原语构建持续音视频会话、计算重叠、多会话协作调度与可打断试算运行时。
 
-## Run the experiments
+本目录按职责拆为三页：
+- **本页**：5 分钟在 CPU 或 RTX 4090 上跑通实验与可视化剖析器；
+- **[运行时架构](architecture.md)**：三任务全双工运行时、已确认帧 Delta-Vision、6 路 `@pllm.decision`、因果执行闸门与 pLLM / 应用层职责边界；
+- **[系统实验与实测](experiments.md)**：五组受控系统实验设计、RTX 4090 `Qwen/Qwen2.5-Omni-3B` 3 种子实测表与负面结果说明。
 
-From the repository root, run a short CPU check with the project environment active.
+---
+
+## 1. CPU 快速开始（无需 GPU）
+
+在仓库根目录激活虚拟环境后，先跑 2 种子 CPU 检查并启动本地剖析看板：
 
 ```bash
 python -m examples.open_skydive.benchmark --backend cpu --experiment all --seeds 2 --output-dir /tmp/skydive
 python -m examples.open_skydive.server --backend cpu --probe-weights /tmp/skydive/probe.safetensors
 ```
 
-Open <http://127.0.0.1:8000>. Select an experiment and hover over the bars to inspect measured timings. The time axis fits short traces and shows up to ten seconds. Select **10 s window** for a fixed scale. In Exp 5, select **Barge-In** during the live trial to stop audio and revoke queued effects. The server injects an interruption after five seconds if the client remains idle. **Download Trace JSON** saves both the active arm and its reference.
+浏览器打开 <http://127.0.0.1:8000>。CPU 模式在所有 trace 中显式标注 `execution_mode = "assisted"`：它使用合成观测、模拟解码器以及真实编译的 pLLM 负载与路由状态账本，用来核对协议不变量与泳道时间线，**不能用来推算 GPU 加速比**。
 
-For native execution, use the vLLM 0.35 environment and an available NVIDIA GPU 0.
+---
+
+## 2. 原生模型运行（vLLM 0.35 + RTX 4090）
+
+在装有 vLLM `0.35` 且 GPU 0 可用的环境中，使用 `Qwen/Qwen2.5-Omni-3B`（BF16 Thinker，256 MiB KV 预算，进程树显存门禁 13.0 GiB）：
 
 ```bash
 python -m test.gpu.vllm_open_skydive_smoke
-python -m examples.open_skydive.benchmark --backend vllm --experiment all --output-dir /tmp/skydive-native
+python -m examples.open_skydive.benchmark --backend vllm --experiment all --seeds 3 --output-dir /tmp/skydive-native
 python -m examples.open_skydive.server --backend vllm --probe-weights /tmp/skydive-native/probe.safetensors
 ```
 
-The CLI accepts `--experiment 1` through `5` or `all`. It defaults to four CPU seeds or twelve vLLM seeds. Use `--seeds 100` for longer paired runs. Each run produces a JSON trace per seed and experiment, plus `summary.json` and `summary.md`. Exp 5 also writes a calibration trace and the frozen head. Use a separate output directory per backend because the hidden widths differ.
+> [!NOTE]
+> CPU 模式与 `Qwen2.5-Omni-3B` 的隐藏宽度不同，请使用不同的 `--output-dir` 存放各自的 `probe.safetensors`。
 
-## What to inspect
+命令行支持 `--experiment 1`–`5` 或 `all`，默认 CPU 跑 4 种子、原生模式跑 12 种子（长对照可设 `--seeds 100`）。每次运行输出逐实验逐种子的 JSON trace、`summary.json` 与 `summary.md`；实验 5 额外写出 `calibration.json` 与冻结探针 `probe.safetensors`。
 
-| Experiment | Comparison | Evidence |
-| --- | --- | --- |
-| 1 | Full images, confirmed deltas, fresh-route control and native two-frame clips | KV sawtooth, observed route steps, visual positions and KV positions per media second |
-| 2 | Full or delta input with serial or pipelined preparation | Payload hashes, step times, measured preparation and advance intersections |
-| 3 | Serial, independent and dependent planning during 0, 150, 300 or 500 ms of rendering | Plan validity, verification success, hiding efficiency and the predicted knee at the measured planning time |
-| 4 | Non-yielding, round-robin and slack scheduling with quanta of 2, 4, 8 or 16 tokens | Urgent observation age, background throughput, fairness and Pareto points |
-| 5 | Held-out six-way control, interrupted trial and paired speculation costs | Local stop versus cancellation drain, parent continuation, break-even sweep and 10,000 fault schedules |
+---
 
-## Reading the results
+## 3. 使用 10 秒多泳道剖析看板
 
-- Exp 1 consumes consecutive half-second 16 kHz windows spanning 30 seconds of images and 15 seconds of video. Native CLI runs pace these windows on the wall clock. CPU and profiler runs replay the same media at processing speed. The actor rebases before crossing 75% of the context budget. A reset always carries a full visual anchor.
-- CPU visual positions are patch estimates. Native visual positions come from the rendered image and video placeholders. Audio is a separate waveform. The native prompt contains no interpreted voice answer. Color grounding and authorization still use the sandbox's independent checks.
-- Timings measure host wall time around engine operations, including scheduling and transport. CPU timings cannot establish GPU speedups. The VRAM gate samples NVIDIA process records for the current PID and descendants on GPU 0. Samples above 13 GiB fail the run. Sampling can miss peaks between readings.
-- Exp 3 uses the generated region order to search the revealed panel. Missing regions are inspected last and invalid plans remain visible. Hiding efficiency divides paired savings by the smaller of the requested delay and measured generation time. It is undefined at zero delay.
-- Exp 5 exports the pre-write `h - ema` and route counter, splits whole trajectories, fits temperature only on calibration rows and loads the frozen weights before evaluation. The browser plays synthetic 16 kHz PCM in chunks. The local stop metric covers the server's epoch fence, gate and playback queue. Network and physical speaker latency are separate.
-- The speculation sweep measures ten paired hits and ten paired misses per seed, with sufficient lead for a complete draft. It mixes the observed costs at each hit fraction and includes two common follow-up units. A positive denominator gives a threshold of `(L + H) / (B + L)`. Negative observed savings and thresholds outside the probability range are retained.
+1. 在顶部切换实验场景（`Exp 1`–`Exp 5`）并点击 **Run trace**，悬停任意色块查看单调时钟起止与元数据；
+2. 切换 **Overlap**、**Render Delay**（`0/150/300/500 ms`）与 **Quantum**（`2/4/8/16`），对比实验组与虚线 **Serial Reference** 参照条，并可点 **10 s window** 锁定 10 秒横轴；
+3. 下方同步三条曲线：KV 前缀锯齿（含 `rebase()` 重置标记）、路由 `RequestState` 步数与实时观测年龄（AoI）；
+4. 在 **Exp 5** 开启 Overlap 后，点击 **Barge-In** 体验即时本地停播 + 后台在途 `trial.cancel()`（若不手动点击，服务端约 5 秒后自动注入打断）；
+5. 点击 **Download Trace JSON** 导出当前实验组与参照组的完整原始 trace。

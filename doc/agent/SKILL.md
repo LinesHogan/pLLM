@@ -5,7 +5,7 @@ description: Write, inspect and check a pllm.Workload, an inference-time LLM alg
 
 # Writing a pLLM workload
 
-pLLM runs inference-time algorithms inside vLLM (0.27 through 0.34) under continuous batching and CUDA
+pLLM runs inference-time algorithms inside vLLM (0.27 through 0.35) under continuous batching and CUDA
 graphs, for both batch evaluation (`pllm.make_llm`) and continuous online / OpenAI-compatible HTTP serving
 (`pllm.make_async_llm`, `pllm serve`). You declare what to read, what state to own and what the result does,
 and write the tensor math; pLLM handles per-request state and memory, CUDA graph capture, overlap with the
@@ -72,7 +72,7 @@ CONFIG = pllm.ModelConfig("Qwen/Qwen2.5-0.5B-Instruct", max_num_seqs=8)
 | --- | --- | --- |
 | what a method reads | a parameter default | `pllm.hidden`, `pllm.residual`, `pllm.final_hidden`, `pllm.layer_logits`, `pllm.input_tokens`, `pllm.parameter`, `pllm.module`, `pllm.version`, `pllm.index`, `pllm.sample_index`, `pllm.result`, `pllm.base_logits`, `pllm.sampled_tokens`, `pllm.batch`, `pllm.operand`, `pllm.causal_model`, `pllm.depth`, `pllm.value`, `pllm.attention`, `pllm.carry`, `pllm.cfg` |
 | what the workload owns | a class attribute, or a property annotated with its type | `pllm.RequestState` (one copy per request), `pllm.InstanceState` (one shared copy), `pllm.PositionState`; starting values `init=pllm.Zeros()` / `Computed` / `Pretrained` / `ModelCheckpoint` / `FromModule` / `Fed` / `Imported`; optimizers `pllm.AdamW`, `pllm.SGD` |
-| what a result does | a method decorator, or a model-site attribute | `@pllm.export`, `@pllm.add_logits`, `@pllm.guide_sampling`, `@pllm.train`, `@pllm.write`, `@pllm.train_in_forward`, `@pllm.custom_residual`, `@pllm.custom_attention`, `@pllm.custom_forward`; `pllm.model.ActivationPatch`, `pllm.model.Adapter` |
+| what a result does | a method decorator, or a model-site attribute | `@pllm.export`, `@pllm.decision`, `@pllm.add_logits`, `@pllm.guide_sampling`, `@pllm.train`, `@pllm.write`, `@pllm.train_in_forward`, `@pllm.custom_residual`, `@pllm.custom_attention`, `@pllm.custom_forward`; `pllm.model.ActivationPatch`, `pllm.model.Adapter` |
 
 Everything else is your tensor math on row tensors: dimension 0 holds one row per request (or per sampled
 token), packed in an order you do not control, so compute along `dim=-1`. Inputs are read-only. A kernel of
@@ -116,6 +116,8 @@ Each rule names the choice, the tempting wrong one, and the reason.
 | the state the LM head reads (`last_hidden_state`) | `pllm.final_hidden()` | `pllm.residual(-1)` | The final norm is applied only in `final_hidden`. |
 | the model's logits to adjust before sampling | `pllm.layer_logits((-1,))` | `pllm.base_logits()` | `base_logits` exists only after the draw. |
 | to observe values without changing outputs | `@pllm.export` + `on_export` | `print`, `@pllm.write`, an `ActivationPatch` | Exports are bounded, asynchronous and keep CUDA graphs; nothing else leaves the GPU without a sync. |
+| mandatory, position-correlated control decisions on `Completion` / `UnitBoundary` | `@pllm.decision` (`int32[rows]` or `float32[rows, K]`, `1 <= K <= 16`) | `@pllm.export(overflow="block")` | Decisions never drop rows, fail closed on stale/nonfinite data, and stay inside CUDA graphs. |
+| interleaved multi-turn input, KV compaction/rebase, or rollbackable speculative suffixes | `llm.sequence()` + `prepare_media()` / `rebase()` / `compact()` / `begin_trial()` | manual re-prefill loops | Keeps KV live across turns, isolates trial state via CoW, and reclaims physical KV blocks cleanly (vLLM 0.32+; `compact()` requires 0.35). |
 | one row per prompt (prompt end), or every token | `tokens="prefill"`, or `tokens="all"` (exports only) | the default `"decode"` | The default reads only each request's latest decode token. |
 | memory per request | `pllm.RequestState` | dicts keyed by request id, `self.x` | Rows arrive packed and permuted, maybe in another process; pLLM admits, pages and frees request state. |
 | state shared by the `n` samples of a prompt, or by requests with a user key | `key_fields=("prompt_index",)`, or `("route",)` with `generate(routes=...)` | instance state plus bookkeeping | The key decides which requests share one copy; route copies survive between calls. |

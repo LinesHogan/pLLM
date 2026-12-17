@@ -67,6 +67,7 @@ print(report.eager_reason == "", report.workload_host_syncs, [export.rows for ex
 | `preemption`、`recompute_rejection` | `preempt` 行 |
 | `workload_host_syncs` | 同步次数；`None` 表示无法在 CPU 上确认 |
 | `exports` | 每个导出的行数、列数、字节、事件数 |
+| `decision` | `None` 或 `DecisionSpec(name, dtype, width, phase, rows)`（含 `.bytes` 每步载荷预算）；文本报告对应 `decision` 行 |
 | `escape_hatches` | `timing` 行：设置、取值、是否默认、后果 |
 | `custom_ops`、`attention`、`kv_capacity`、`kernels` | 对应的 `op`、`attention layer`、`KV layer`、`kernels` 行 |
 | `limitations` | `note` 行 |
@@ -108,3 +109,13 @@ print(report.eager_reason == "", report.workload_host_syncs, [export.rows for ex
 pLLM 内部的 `request_id`）、`positions`（每行在请求中的 token 位置）、`step_id`、`dropped_rows`（这一步因 `max_rows`
 被丢弃的行数）。`llm.trace_snapshot()` 返回 `pllm.io.TraceSnapshot`：保留的事件 `events`、缓冲满时丢掉的最旧事件数 `dropped`，
 以及导出投递队列满时丢掉的事件数 `export_dropped`。
+
+## 可续接会话容量、统计与回执
+
+| 对象 / 接口 | 字段与用途 |
+| :--- | :--- |
+| `seq.capacity`（`SequenceCapacity`） | `committed_tokens`（当前物理 KV 长度）、`pending_tail`、`pending_tokens`、`remaining_tokens`、`max_model_len`、`context_generation` |
+| `unit.stats`（`UnitStats`） | `input_positions`（含上轮尾 token，不含重放历史）、`media_positions`、`generated_tokens`、`first_token_ms`、`advance_ms`、`context_generation` |
+| `RebaseReceipt` | `sequence_id`、`previous_generation`、`context_generation`、`dropped_prefix_tokens`、`anchor_tokens`、`preserved_route_state`、`rebase_ms` |
+| `CompactReceipt` | `sequence_id`、`kept_tokens`、`dropped_tokens`、`old_blocks`、`new_blocks`、`freed_blocks`、`copied_tokens`、`compact_ms` |
+| `await llm.free_kv_blocks()` | vLLM 0.35 调度器当前空闲物理 KV 块数（区别于 `diagnostics().kv_cache_blocks` 表示的总分配容量） |

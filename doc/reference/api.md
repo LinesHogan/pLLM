@@ -81,6 +81,22 @@ pllm.KVOffload(connector: Literal['OffloadingConnector', 'SimpleCPUOffloadConnec
 
 Batched same-engine CPU offload of complete allocation pages.
 
+### `pllm.RebaseReceipt`
+
+```text
+pllm.RebaseReceipt(sequence_id: str, previous_generation: int, context_generation: int, dropped_prefix_tokens: int, anchor_tokens: int, preserved_route_state: bool, rebase_ms: float)
+```
+
+The committed prefix removed by a context reset, excluding its unconsumed tail.
+
+### `pllm.CompactReceipt`
+
+```text
+pllm.CompactReceipt(sequence_id: str, kept_tokens: int, dropped_tokens: int, old_blocks: int, new_blocks: int, freed_blocks: int, copied_tokens: int, compact_ms: float)
+```
+
+Physical token and allocation counts at the parked compaction barrier.
+
 ## 读什么：输入标记
 
 ### `pllm.hidden`

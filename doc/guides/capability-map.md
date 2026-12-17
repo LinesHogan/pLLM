@@ -3,11 +3,12 @@
 推理时的 LLM 算法正在变复杂：查表记忆（如 DeepSeek 的 Engram，按 n-gram 查一张大表）、稀疏 attention 的索引器以及把索引结果跨层复用（如 DeepSeek 的 DSA、IndexCache）、压缩或共享的 KV、循环与可变深度、推理时训练（如 TTT、In-Place TTT）。
 这一页逐个列出这些算法族：今天能不能用 pLLM 写、用什么 API 写、对应哪篇教程；对于写不了的算法，也直接把原因说清楚。文中的数字都来自教程和示例库的实测（RTX 4090），设置写在各自的 notebook 里。
 
-下表中的“状态”列使用三种标记：
+下表中的“状态”列区分四种情况，明确拆开“pLLM 架构上可做但当前未接通”与“架构上不适合放在 pLLM 中”两类边界：
 
-- **能写**：在已支持的模型上，用现有的公开 API 可以写，教程里有可运行的例子（或标明“无示例”）。
-- **部分**：能写其中一部分，另一部分写不了，表里写明哪部分。
-- **不支持 / 不在范围**：写不了，或者不属于 pLLM 要做的事（例如需要预训练一个新结构），表里写明原因。
+- **能写**：在已支持的模型上，用现有的公开 API 可以直接写出并运行。
+- **部分**：核心路径已支持，其余子场景受限（表内注明具体边界）。
+- **暂未实现（pLLM 可实现）**：属于 pLLM 的合理能力范围，当前尚未接通。
+- **不在范围（不适合 pLLM 实现）**：归属上游引擎内核、模型预训练、硬件驱动或应用运行时，不纳入 pLLM 底座。
 
 ## 在 forward 的某个位置读或加一点计算
 
@@ -17,7 +18,7 @@
 |---|---|---|---|
 | 激活引导（ActAdd、CAA）、ReFT / LoReFT | `pllm.model.ActivationPatch`；现成的 `pllm.workloads.ReFTWorkload`。激活补丁在模型的 CUDA graph 里运行 | 能写 | [00](../tutorials/00_quickstart.ipynb) |
 | 线性探针、SAE 监控 | `pllm.hidden` / `pllm.residual` + `@pllm.export`，模型留在 CUDA graph 里 | 能写 | [01](../tutorials/01_observe_probe.ipynb) |
-| 可靠激活探针 / 控制面门控（每步小向量无丢弃交付） | `@pllm.decision`（`int32[rows]` 或 `float32[rows, K]`，`1 <= K <= 16`），按位置绑定返回到 `Completion.decisions` / `UnitBoundary.decisions`，保持 CUDA graph | 能写 | [实时多模态会话](realtime-multimodal-sessions.md) |
+| 可靠激活探针 / 控制面门控（每步小向量无丢弃交付） | `@pllm.decision`（`int32[rows]` 或 `float32[rows, K]`，`1 <= K <= 16`），按位置绑定返回到 `Completion.decisions` / `UnitBoundary.decisions`，保持 CUDA graph | 能写 | [结果去哪](results.md) |
 | logit lens、DoLa | `pllm.layer_logits`；现成的 DoLa 负载 | 能写 | [06](../examples/06_reading_inside.ipynb) |
 | value residual、超连接（hyper-connections / mHC 的推理结构）、LAuReL | `@pllm.custom_residual(site="value" / streams=n / site="both")`，在 CUDA graph 里运行；这些结构的参数需要按该结构训练过的检查点 | 能写 | [07](../examples/07_custom_residual.ipynb) |
 | 需要自写 kernel 的步骤（哈希、打分、扫描） | 用 `torch.library.custom_op` 包装后在方法里直接调用；explain 列出 FLOP/字节，check_on_gpu 比较 kernel 与 CPU 参考 | 能写 | [09](../examples/09_custom_kernels.ipynb) |
@@ -31,16 +32,17 @@
 | 注意力统计 / 监控（落在最近位置上的注意力占比） | `@pllm.custom_attention` 返回 aux，`pllm.attention(layer, "aux")` 导出；输出与原生 vLLM 逐位相同 | 能写 | [10](../examples/10_custom_attention.ipynb) |
 | Lookback Lens 式（落在 prompt 上的注意力占比） | 需要知道每行的 prompt 长度；`PagedKV` 只在 `sink=True` 的布局下提供它（`kv.sink_lens`） | 部分 | — |
 | 训练无关的稀疏读取（Quest 按页挑选、retrieval heads 一类的固定模式） | `kv.attend(q, topk=...)`，每层、每个头可以有不同预算；省读不省显存；用 PyTorch 打分时吞吐很低（示例 10 在 7B 上实测为原生的 13%），提速要自定义 kernel | 能写 | [10](../examples/10_custom_attention.ipynb)、[09](../examples/09_custom_kernels.ipynb) |
-| 按分数驱逐 KV（H2O、SnapKV、PyramidKV） | 只读选择可以（按分数挑位置读，每层/每头预算）；按分数真正释放显存不支持，原因见[设计取舍](../explain/design-tradeoffs.md) | 部分 | [10](../examples/10_custom_attention.ipynb) |
+| 按分数驱逐 KV（H2O、SnapKV、PyramidKV） | 只读选择可用 `@pllm.custom_attention`；停驻边界的物理显存回收可用 vLLM 0.35 无空洞 Post-RoPE 压紧 `seq.compact(keep_spans=...)`（需显式传入保留区间、关闭前缀缓存）；逐步块内物理挖洞属于上游引擎/内核范围，自动按分数选区压紧暂未实现，详见[设计取舍](../explain/design-tradeoffs.md) | 部分 | [10](../examples/10_custom_attention.ipynb)、[可续接会话](resumable-sessions.md) |
+| 停驻边界物理无空洞 KV 压紧（保留指定历史段并回收物理块） | `seq.compact(keep_spans=...)`（vLLM 0.35，单全注意力组、未量化 KV、关闭 APC/offload），含整块零拷贝重映射与连续打包，保持 `stream_pos` / `kv_pos` / `rope_pos` 三坐标一致；扩展至混合/SWA/量化 KV 与共享块属于暂未实现 | 能写（0.35） | [可续接会话](resumable-sessions.md) |
 | 滑动窗口、局部/全局层交替 | `keep="window", window=N`，旧块由 vLLM 的滑动窗口机制释放；示例 10 中偶数层窗口 256 让 7B 每个 2048-token 请求的 KV 上限从 112.0 MiB 降到 70.4 MiB | 能写 | [10](../examples/10_custom_attention.ipynb) |
 | 保留 prompt 加最近窗口（R-SWA） | `sink=True`：保留整个 prompt 加最近 N 个生成的 token；按最坏情况算的上限不变，省的是长生成时的部分 | 能写 | [10](../examples/10_custom_attention.ipynb) |
 | StreamingLLM（开头几个 sink token + 最近窗口） | 读法可以用 `topk` 写成“只读前几个位置和最近窗口”；但显存只能按 R-SWA（整个 prompt + 窗口）释放，不能只留开头几个 token | 部分 | — |
 | 跨层共享 KV（CLA、YOCO 一类，以更低的层为源） | `keep="none", source=k`：这一层不分配 KV，读下面第 k 层的；示例 10 实测奇数层共享时 KV 上限减半；这些模型需要按共享结构训练过 | 能写（执行） | [10](../examples/10_custom_attention.ipynb) |
 | 以更深的层为源的 KV 共享（LCKV 一类） | 源层在当前 token 还没算到；报错信息建议改用 `@pllm.custom_forward` 的 `kv="peek"` | 部分 | [04](../tutorials/04_custom_forward.ipynb) |
-| 压缩的远端记忆（Activation Beacon、DeepSeek V4 的压缩 KV 一类、LastKV 一类） | 暂不支持，原因见[设计取舍](../explain/design-tradeoffs.md) | 不支持 | — |
-| 训练出来的稀疏 attention（DSA、NSA、MoBA） | 是模型结构本身；vLLM 原生支持 DSA，但需要 sm90 及以上的 GPU（H100 一类） | 不在范围 | — |
-| 跨层复用稀疏 attention 的选择（IndexCache、DeepSeek V4.1 的索引源层） | 需要 DSA 模型，而 vLLM 的 DSA 路径需要 sm90 及以上；pLLM 的 `pllm.attention(layer, "topk")` 留到那时，目前会报错说明尚未支持 | 不支持（需要硬件） | — |
-| KV 量化（KIVI 一类） | 属于 vLLM 的 `kv_cache_dtype`；`@pllm.custom_attention` 要求未量化的 KV | 不在范围 | — |
+| 压缩的远端记忆（Activation Beacon、DeepSeek V4 的压缩 KV 一类、LastKV 一类） | 需解决整页填充与分块确定性问题，详见[设计取舍](../explain/design-tradeoffs.md) | 暂未实现（pLLM 可实现） | — |
+| 训练出来的稀疏 attention（DSA、NSA、MoBA） | 是模型结构本身；vLLM 原生支持 DSA，但需要 sm90 及以上的 GPU（H100 一类） | 不在范围（不适合 pLLM 实现） | — |
+| 跨层复用稀疏 attention 的选择（IndexCache、DeepSeek V4.1 的索引源层） | 需要 DSA 模型，而 vLLM 的 DSA 路径需要 sm90 及以上；pLLM 的 `pllm.attention(layer, "topk")` 留到那时，目前会报错说明尚未支持 | 暂未实现（pLLM 可实现，依赖 sm90 硬件） | — |
+| KV 量化（KIVI 一类） | 属于 vLLM 的 `kv_cache_dtype`；`@pllm.custom_attention` 与 `seq.compact()` 要求未量化的 KV | 不在范围（不适合 pLLM 实现） | — |
 
 ## 查表记忆
 
@@ -51,7 +53,7 @@
 | Engram 式 n-gram 记忆（加在现有模型上） | `pllm.input_tokens(history=n)` 取 token 历史，`InstanceState(init=pllm.Pretrained(...))` 读表，`placement="device"/"host"` 由你决定，`@pllm.custom_residual` 把查到的向量加进残差流；表要在别处训练好，pLLM 不训练、不更新表 | 能写 | [11](../examples/11_lookup_memory.ipynb) |
 | n-gram 语言模型先验（按上下文给 logits 加分） | 同样的查表接 `@pllm.add_logits` | 能写 | [11](../examples/11_lookup_memory.ipynb) |
 | memory layers / product-key memory | 键由 hidden 算出再取 top-k、值从大表里按行取，可以在 `custom_residual` 里写成张量数学（大表可以放主机内存）；本仓库没有示例，未验证 | 应能写（未验证） | — |
-| 模型自带的 Engram（DeepSeek V4.1 等） | 由 vLLM 的模型代码实现；在 pLLM 里跑这些模型属于“模型准入”，且需要 sm90 及以上 | 不在范围 | — |
+| 模型自带的 Engram（DeepSeek V4.1 等） | 由 vLLM 的模型代码实现；在 pLLM 里跑这些模型属于“模型准入”，且需要 sm90 及以上 | 不在范围（不适合 pLLM 实现） | — |
 
 ## 深度与循环
 
@@ -61,8 +63,8 @@
 |---|---|---|---|
 | 循环深度（Ouro、Huginn 一类） | `@pllm.custom_forward` 里循环调用 `layers(...)`；每一遍都写 KV（Ouro 的“最后一遍复用”）；prompt 每一遍各留一份 KV 目前写不了 | 能写 | [04](../tutorials/04_custom_forward.ipynb) |
 | early exit、按 token 跳层（CALM 式饱和判据、MoD 的因果路由版、MoR 的 token-choice 路由） | `layers(..., active=mask)`；跳过的行由 pLLM 补 KV，决定留在 GPU 上，每步没有阻塞同步；只用于 decode token | 能写 | [12](../examples/12_adaptive_depth.ipynb) |
-| MoR 的 expert-choice（在整个 batch 里选 top-k）、原版 MoD（跳过的 token 不进 attention） | 前者让一个 token 的深度依赖同 batch 的其他请求，pLLM 故意不支持；后者要求 KV 中间留洞，和按分数驱逐同样的限制 | 不支持 | — |
-| prompt token 的提前退出 | `active=` 目前只用于 `tokens="decode"` | 不支持 | — |
+| MoR 的 expert-choice（在整个 batch 里选 top-k）、原版 MoD（跳过的 token 不进 attention） | 前者让一个 token 的深度依赖同 batch 的其他请求，破坏请求隔离；后者要求解码步内物理留洞，详见[设计取舍](../explain/design-tradeoffs.md) | 不在范围（不适合 pLLM 实现） | — |
+| prompt token 的提前退出 | `active=` 目前只用于 `tokens="decode"` | 暂未实现（pLLM 可实现） | — |
 | 连续思维 / token 级循环（Coconut 一类） | `custom_forward` + `pllm.PositionState` 把上一位置的状态带到下一位置；要有效果需要训练过的模型 | 部分 | [04](../tutorials/04_custom_forward.ipynb) |
 
 ## 状态与推理时学习
@@ -82,8 +84,9 @@
 
 | 算法（例子） | 今天怎么写 / 为什么不行 | 状态 | 教程 |
 |---|---|---|---|
-| 单位边界可续写会话与试探回滚（VAD 软端点推测、交错音视频流） | `AsyncVllmLlm.sequence()` + `begin_trial()`（需 vLLM >= 0.32），支持 CoW 分叉/晋升/丢弃 `RequestState`；多 token draft/MTP 仍不在当前范围 | 部分 | [实时多模态会话](realtime-multimodal-sessions.md) |
-| 从头预训练、改 MoE 路由、全新的 mixer | 需要新结构和预训练 | 不在范围 | — |
+| 单元边界可续接会话、媒体流水、上下文重建与可取消试算 | `AsyncVllmLlm.sequence()` + `prepare_media()` + `rebase()` + `release_route()` + `begin_trial()`/`cancel()`（需 vLLM >= 0.32），支持路由状态 CoW 分叉/晋升/取消；多分支并行试算与压紧后直接试算属于暂未实现，多 token 原生 MTP / 树状投机解码归属上游引擎 | 能写（单元边界） | [可续接会话](resumable-sessions.md) |
+| 实时全双工编解码、视觉差分与外部动作安全闸门 | 音视频采集/播放、Delta-Vision 像素差分、因果动作账本归属应用运行时；参考实现见 `examples/open_skydive` | 不在范围（不适合 pLLM 实现） | [Open-Skydive](../../examples/open_skydive/README.md) |
+| 从头预训练、改 MoE 路由、全新的 mixer | 需要新结构和预训练 | 不在范围（不适合 pLLM 实现） | — |
 | agent 驱动的算法搜索（AlphaEvolve 一类的循环） | pLLM 提供 explain、check 和契约，循环本身是 `examples/algorithm_search` 这个例子；这次演示的分数差别在噪声范围内 | 示例 | [13](../examples/13_algorithm_search.ipynb) |
 
 ## 现成的负载

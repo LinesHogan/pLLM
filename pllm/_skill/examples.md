@@ -53,6 +53,8 @@ Where each kind of example lives:
 | Let an agent search over workload variants | `examples/algorithm_search/`; example 13 | `pllm.explain`, `pllm.testing.check`, `pllm.benchmark` |
 | Migrate existing HF / PyTorch / vLLM hooks | [migration.md](migration.md) | Pre-flight audit table + CPU-verified translations |
 | Online streaming or OpenAI HTTP serving | [SKILL.md](SKILL.md); [migration.md: Runtime entry points](migration.md#3-wire-into-the-right-runtime-entry-point); [doc/howto/online-serving.md](../howto/online-serving.md) | `pllm.make_async_llm`, `pllm serve`, `extra_body={"vllm_xargs": {"pllm_route": ...}}` |
+| Reliable activation control decisions + full-duplex multimodal runtime | `examples/open_skydive/workload.py`, `examples/open_skydive/runtime.py`, `examples/open_skydive/protocol.py` | `@pllm.decision`, `RequestState(key_fields=("route",))`, `llm.sequence()`, `prepare_media()`, `rebase()`, `begin_trial()`/`cancel()` |
+| Hole-free post-RoPE KV compaction vs read-only attention oracle | `test/gpu/core/test_kv_compaction_gpu.py`, `test/gpu/core/test_resumable_multimodal_gpu.py` | `seq.compact(keep_spans=...)`, `pllm.CompactReceipt`, `llm.free_kv_blocks()`, read-only `@pllm.custom_attention` on Omni |
 
 ## Built-in workloads
 

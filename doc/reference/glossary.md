@@ -81,3 +81,15 @@
   版本可见性、中性设置。见[检查正确性](../guides/checking.md)。
 - **预算**：`ExecutionOptions` 里限制 pLLM 显存的三个值：`state_page_budget_bytes`、`execution_peak_budget_bytes`、
   `cuda_graph_pool_budget_bytes`。见[配置项](config.md)。
+
+## 可续接会话与 KV 压紧
+
+- **单元（unit）**：可续接序列上一次追加输入并推进有界生成形成的边界（`UnitBoundary`）。
+- **待消费尾 token（pending tail）**：上一单元最后采样的 token，尚未进入下一次模型前向；下一次 `advance()` 会自动将其排在新输入之前。
+- **路由（route）**：参与 `RequestState(key_fields=("route",))` 键构造的业务标识，允许状态跨请求与跨 `rebase()` 持久保留，直到 `release_route()` 显式回收。
+- **重放边界（replay frontier）**：历史前缀重算时用于跳过已提交状态更新的逻辑位置，防止重复写入或训练。
+- **写时复制（CoW）**：试算分支共享父序列已提交的状态根，仅在发生写入时分配私有页；取消或丢弃时父版本无损保留。
+- **无空洞 KV 压紧（hole-free KV compaction）**：在停驻边界上对保留的 Post-RoPE KV 执行整块零拷贝重映射或逐层连续打包，释放尾部物理块而不引入块内空洞（`seq.compact()`）。
+- **`stream_pos` / `kv_pos` / `rope_pos`**：压紧后解耦的三套坐标，分别对应单调逻辑消费位置、连续物理 KV 下标与旋转位置游标（1D RoPE / 3D M-RoPE）。
+- **上下文重建（rebase）**：丢弃当前 KV 与待消费尾 token、递增 `context_generation` 并以新锚点开启新一代上下文（`seq.rebase()`），默认保留路由状态。
+- **回执（receipt）**：`seq.rebase()` 返回的 `pllm.RebaseReceipt` 与 `seq.compact()` 返回的 `pllm.CompactReceipt`，记录本次上下文操作实际丢弃/保留的 token 数、物理块变化与耗时。

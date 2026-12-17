@@ -149,7 +149,7 @@ pLLM 把引擎的每一步划分为有序的时间轴**锚点（anchors）**。�
 | :--- | :--- | :--- |
 | `Phase.BEFORE_FORWARD` | `request.prepare` → `model.execute` | 只依赖 `pllm.input_tokens` 和只读状态的查表计算 |
 | `Phase.IN_FORWARD` | `model.execute` → `state.publish` | `@pllm.train_in_forward`（以及作用在模型内部的补丁、Adapter、残差与注意力改写） |
-| `Phase.AFTER_FORWARD` | `state.publish` → `sampler.pre_draw` | `@pllm.export`（默认在前向完成后导出） |
+| `Phase.AFTER_FORWARD` | `state.publish` → `sampler.pre_draw` | `@pllm.export`（默认窗口）、`@pllm.decision`（固定窗口，读取当前前向激活，不改写本步采样分布） |
 | `Phase.BEFORE_SAMPLE` | `model.execute` → `sampler.pre_draw` | `@pllm.add_logits`、`@pllm.guide_sampling` |
 | `Phase.AFTER_SAMPLE` | `token.commit` → `next.prepare` | 逐请求行 `@pllm.train`、宿主批次 `@pllm.train` |
 | `Phase.AUTOMATIC` | `request.prepare` → `next.prepare` | `@pllm.write` 与 `@pllm.train` 的默认声明窗口（由规划器按依赖自动定位） |
@@ -157,6 +157,9 @@ pLLM 把引擎的每一步划分为有序的时间轴**锚点（anchors）**。�
 ### 主流（`main`）与旁路流（`side`）的重叠
 
 除了决定“在哪个锚点触发”，规划器还会为每个任务选择执行车道（`lane`）：
+
+> [!NOTE]
+> 在可续接会话中，还存在三组相互正交的会话身份：`route` 标识跨请求/跨上下文持久化的状态键；`sequence_id` 与 `context_generation` 标识单条序列及其 `rebase()` 代次；`unit_id` 标识当前上下文中的单元序号。压紧物理 KV（`seq.compact()`）会缩短物理下标 `kv_pos`，而逻辑消费坐标 `stream_pos` 与旋转游标 `rope_pos` 保持独立递进，详见 [可续接会话与可回滚试算](../guides/resumable-sessions.md)。
 
 - **`main`（主流）**：运行模型前向（`model.execute`）和采样器的主 CUDA stream，以及必须赶在本步采样前出结果的任务（如第 1 节 `Distill` 中的 `predict`）。
 - **`side`（旁路流）**：与主流并发执行的辅助 CUDA stream。只要任务不阻塞当前步的采样，规划器就会把它放进 `side` 流，与主流的计算重叠：

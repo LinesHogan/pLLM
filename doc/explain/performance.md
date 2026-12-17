@@ -203,7 +203,7 @@ Dense 路径仍需额外的全词表 LM Head 投影和重加权：旧版 RTX 409
 
 FlashInfer 的 softmax 分母累加 BF16 舍入后的概率，LSE 再由底数 2 转成自然对数；FP32 返回类型不代表与 FA2 位相同。窗口回收的独立参考计算中，输出相对 FP32 的最大绝对误差约 0.0079，LSE 约 0.0017。同一组 query 上，FlashInfer 与 FA2 对 FP64 输出的最大误差都是约 0.0076；LSE 与按该 BF16 分母计算的 FP64 参考差异不超过 0.00005。若算法对很小的 LSE 差异敏感，应把这个舍入量级纳入质量验证。
 
-按注意力分数动态淘汰物理 KV 块（SnapKV、H2O 一类）做不到：vLLM 对每个请求只维护一个 `num_computed_tokens` 计数，位置编码与物理槽位都由它线性推出，块表只能追加、不能在中间挖洞。要省显存用静态布局，只想少读用 `kv.attend(q, topk=...)`。布局改的是模型数学：未经相应训练的模型换成窗口或跨层共享，回答质量可能明显变差，先在自己的任务上验证质量。
+解码步内按注意力分数动态在块中挖洞（SnapKV、H2O 一类）做不到：vLLM 在解码期间按连续物理槽位推进。若需要在停驻单元边界上精确保留指定历史段并真正释放物理 KV 块，可在 vLLM 0.35 上使用无空洞 Post-RoPE 压紧 `seq.compact(keep_spans=...)`（详见 [设计取舍：无空洞 KV 压紧](design-tradeoffs.md#1-按分数驱逐-kv-显存与无空洞-kv-压紧)）；只想在每步少读则用 `kv.attend(q, topk=...)`。静态几何布局改变的是模型数学：未经相应训练的模型换成窗口或跨层共享，回答质量可能明显变差，先在自己的任务上验证质量。
 
 ### 4.4 模型层内残差改写
 
@@ -245,6 +245,24 @@ FlashInfer 的 softmax 分母累加 BF16 舍入后的概率，LSE 再由底数 2
 * **上下文更长、batch 更大时情况不同。** 上面说的是短上下文的 decode：时间主要花在读权重上。上下文很长时（例如几 k 到几十 k），每行要读自己全部历史的 K/V，这部分可能超过读一层权重的量；被跳过的行不做这一层的 attention，这部分读取会按跳过的行数成比例省下（原理如此，尚未实测）。batch 很大或在 prefill 那样受算力限制时，压紧活跃行直接省下矩阵乘的计算量。
 
 prompt token 为什么不跳层：它唯一的作用是给后面所有 token 提供 K/V，深层 K/V 被近似后影响整段回答，还会经 prefix cache 和 n 个样本扩散出去（Ouro 论文中 prefill 用近似 K/V 会掉 10 个以上 GSM8K 点，decode 几乎不掉）；prompt 又是整块并行计算的，压紧后的行不连续，省下的矩阵乘大多被额外的 attention 开销抵消。所以 prompt 默认按完整深度运行。
+
+### 4.6 可续接会话、决策与无空洞压紧的成本模型
+
+在交互式多模态与多会话服务中，主要瓶颈从单步 decode 吞吐扩展为**宿主机准备、外部渲染、GPU 推进与会话边界同步**的耦合关系：
+
+| 操作 | 主要耗时与显存来源 | 核对指标 |
+| :--- | :--- | :--- |
+| **`@pllm.decision`** | 探针线性层计算、固定窄输出缓冲（至多 $64\text{ B}$/行）、异步 D2H 与边界收集 | `explain(...).decision.bytes`、单元边界延迟 |
+| **`llm.prepare_media()`** | 宿主机渲染、图像缩放与音频分帧；可与 `advance()` 并行重叠，但不涵盖 GPU 媒体编码器 | `prepared.prepare_ms`、与 `advance()` 的真实时间交集 |
+| **`seq.compact()` 整块重映射（2A）** | 调度器屏障、各 rank CUDA 同步与块表更新（`copied_tokens = 0`） | `receipt.compact_ms`、`receipt.freed_blocks` |
+| **`seq.compact()` 连续打包（2B）** | 屏障加逐层 Post-RoPE K/V 搬运（搬运 $C$ 个位置约 $2 C \cdot b_{\text{KV}}$ 读写流量与单层暂存） | `receipt.copied_tokens`、`receipt.compact_ms` |
+| **`seq.rebase()`** | 关闭旧流、准备锚点与下一次锚点 prefill | `receipt.rebase_ms` 加下一轮 `unit.stats.advance_ms` |
+| **`begin_trial()` / `cancel()`** | 分叉路由状态、私有草稿生成、晋升重放或取消排空；本地停播可与异步 `cancel()` 解耦 | 分开记录 `local_stop_ms` 与 `cancel_settle_ms` |
+
+在单张 RTX 4090 上以 `Qwen/Qwen2.5-Omni-3B`（vLLM 0.35.0，`kv_cache_memory_bytes=256 MiB`，3 组配对种子，进程树采样峰值 **12,678 MiB**）实测（详见 [Open-Skydive 实验报告](../../examples/open_skydive/experiments.md)）：
+- 300 ms 渲染延迟下，将独立 16-token 规划与环境渲染重叠使总耗时从 **604.1 ms** 降至 **422.5 ms**（隐藏效率 **0.991**）；
+- 双会话并发时，将后台 64-token 规划切为 2-token 协作量子并按剩余时间调度，使紧急观测年龄 p50 从 **769 ms** 降至 **95.68 ms**（代价是后台吞吐从 **90.86 tok/s** 降至 **61.91 tok/s**）；
+- 全双工打断中，本地闸门与播音停止仅需 **0.1167 ms**，在途 `trial.cancel()` 在后台用 **66.3 ms** 完整回收分支而不污染父序列。
 
 ---
 

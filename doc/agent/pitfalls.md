@@ -180,7 +180,7 @@ weights, so run it first. The tables are generated from [errors.toml](../referen
 
 | Message | Why | Fix |
 | --- | --- | --- |
-| `pLLM runs on vLLM 0.27 through 0.34; install a supported 0.27..0.34 release instead of vLLM ...` | pLLM integrates directly with vLLM's V1 worker, runner and scheduler internals within this tested range. | Install a vLLM release between 0.27.0 and 0.34.0 (with matching PyTorch / CUDA driver). |
+| `pLLM runs on vLLM 0.27 through 0.35; install a supported 0.27..0.35 release instead of vLLM ...` | pLLM integrates directly with vLLM's V1 worker, runner and scheduler internals within this tested range. | Install a vLLM release between 0.27.0 and 0.35.0 (with matching PyTorch / CUDA driver). |
 | `...: choose one of the supported vLLM decoders: ...` | pLLM admits exact vLLM decoder classes whose norm, residual, KV, and projection structure it has verified. | Use a listed decoder family (see [rules.md, Support matrix](rules.md#support-matrix)). |
 | `pLLM runs vLLM's own model classes, not subclasses of them` | A subclass may change the projection layout or the logits. | Use the listed model class itself. |
 | `... needs separate KV projections (...); hidden taps, sampler stages, activation patches and sublayer residuals still run on this model` | DeepSeek V2/V3 (MLA + MoE) and gpt-oss (sink attention + MXFP4 MoE) have no standard sliceable q/k/v or dense MLP projections. | Use hidden reads, sampler stages, activation patches, sublayer `@pllm.custom_residual`, or MLA `@pllm.custom_attention` (on DeepSeek V2/V3), or switch to a dense / KV-MoE model. |
@@ -237,6 +237,34 @@ weights, so run it first. The tables are generated from [errors.toml](../referen
 | `[neutral] guide_sampling still declares a sampler stage; set its beta to zero.` | The neutral workload still guides. Often the [setting trap](#silent-traps-code-that-runs-but-does-something-else): `beta=beta` reads the class default. | Make `beta` a method of the workload (`beta=strength`). |
 | `pLLM misrouted rows before ...: its per-request inputs already differ.` | Usually your code: tensor math that mixes different states' rows, or an index computed from `pllm.index` used across states. | Rule out your code first; if the method is row-local, report the message as a framework bug. |
 | `[device equivalence] ...: ...` | `check_on_gpu` found the GPU kernel's results outside the tolerance of its CPU reference for that dtype. | Compare the kernel with the reference: accumulation precision (float32 intermediates) and indexing. |
+
+### Decisions, resumable sessions and KV compaction
+
+| Message | Why | Fix |
+| --- | --- | --- |
+| `at most one @pllm.decision method is allowed per workload` | A workload has one decision channel. | Combine the outputs into one decision method. |
+| `@pllm.decision ... must return torch.int32[rows] or torch.float32[rows, K] with 1 <= K <= 16, got ...` | The decision result has an unsupported dtype or shape. | Return `torch.int32[rows]` codes or `torch.float32[rows, K]` scores with `1 <= K <= 16`. |
+| `... is a read-only multimodal wrapper. Remove ... or choose a supported text decoder` | The multimodal wrapper does not expose this model modification. | Remove the named feature or select a supported text decoder. |
+| `multimodal @pllm.custom_attention requires eager execution` | Read-only attention hooks on a multimodal wrapper require eager model execution. | Set `ModelConfig(cuda_graphs="auto")` or `cuda_graphs=False`. |
+| `... requires vLLM 0.32 or newer` | Resumable sequences and speculative trials require streaming input support from vLLM 0.32+. | Install a supported vLLM release from 0.32 onward. |
+| `streaming requires token or multimodal decoder inputs` | The rendered prompt has an unsupported decoder input type. | Pass text, token IDs or a supported multimodal prompt to `prepare_media()`. |
+| `prepared media belongs to a different engine` | A `PreparedMedia` object is bound to the engine that rendered it. | Call `prepare_media()` on the destination engine. |
+| `advance pending inputs before rebasing` | The sequence still holds unconsumed appended inputs. | Finish `advance()` before calling `rebase()`. |
+| `rebase only supports tail='drop' ` | Context reset discards the unconsumed trailing sample. | Omit `tail` or pass `tail="drop"`. |
+| `finish pending or admitted requests before releasing route ...` | Active or queued requests still hold this route. | Finish or close those requests before calling `release_route()`. |
+| `finish the active trial before releasing route ...` | An active speculative trial still owns the route. | Promote or cancel the trial before releasing the route. |
+| `cannot cancel a ... trial` | Promotion has already started or completed. | Call `cancel()` before `promote()`. |
+| `cancel a live trial after finishing any pending append` | The trial is inactive or an append call is still running. | Await the append and cancel an active trial. |
+| `install vLLM 0.35 to compact a parked sequence` | Physical KV compaction relies on vLLM 0.35 scheduler and worker seams. | Install vLLM 0.35, or use `rebase()` to reset the context. |
+| `free_kv_blocks requires vLLM 0.35` | Querying free physical KV blocks requires vLLM 0.35. | Use vLLM 0.35 when calling `free_kv_blocks()`. |
+| `compact requires enable_prefix_caching=False and kv_offload=None` | Compaction requires exclusive ownership of writable KV blocks. | Disable prefix caching and KV offload when constructing `ModelConfig`. |
+| `keep_spans must be ordered, disjoint integer ranges within committed KV` | A retained span is unsorted, overlapping, or out of committed KV bounds. | Pass ordered, disjoint half-open integer spans within `seq.capacity.committed_tokens`. |
+| `keep_spans must retain and drop at least one committed token each` | Compaction requires a nonempty proper subset of committed KV. | Keep at least one committed token and drop at least one committed token. |
+| `rebase before starting a trial after KV compaction` | Compaction removes token history required for trial replay. | Call `rebase()` and advance the anchor before starting a new trial. |
+| `fork requires dense state fields` | Route forks share dense state pages via copy-on-write. | Declare state that needs to be forked with dense fields. |
+| `cannot fork destructive in-place fields` | Destructive in-place writes cannot preserve the parent version during a trial. | Use non-destructive copy-on-write state fields when combining with trials. |
+| `page table capacity is held by live owners` | Live owners still hold page-table rows. | Retire unused requests or branches and retry after reclamation. |
+| `PageBundle admission capacity is exhausted` | Active state lineages reached the admission limit. | Reduce concurrent routes or release idle route state with `release_route()`. |
 <!-- end of generated errors -->
 
 ## Anti-patterns

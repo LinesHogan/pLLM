@@ -3,7 +3,7 @@
 [![Release: v0.6.0](https://img.shields.io/badge/Release-v0.6.0-e62b2b.svg)](https://github.com/LinesHogan/pLLM/releases/tag/v0.6.0)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
-[![vLLM 0.27–0.34](https://img.shields.io/badge/vLLM-0.27--0.34-111111.svg)](doc/reference/support-matrix.md)
+[![vLLM 0.27–0.35](https://img.shields.io/badge/vLLM-0.27--0.35-111111.svg)](doc/reference/support-matrix.md)
 
 > **[English README](README.md)** · **[项目主页与文档站](https://lineshogan.github.io/pllm/)** · **[文档首页](doc/README.md)** · **[技术随笔与机制拆解 (中/英)](blog/README.md)** · **[在线服务指南](doc/howto/online-serving.md)** · **[Agent 迁移指南](doc/agent/migration.md)**
 
@@ -13,7 +13,7 @@
 
 所以我们做了 pLLM，核心目标就一句话：**别再为了试个新想法去改 vLLM 源码。** 在 pLLM 里，你只需要用几十行纯 Python（`pllm.Workload`）声明三件事：**读哪一层的内部状态、每个请求维护什么私有状态或优化器、以及在哪里干预前向或采样。**
 
-它的底层就像 vLLM 上的 eBPF：运行前先在 CPU 上花不到 2 秒做静态契约校验，确保多租户状态隔离和抢占安全；然后自动把你的逻辑内联编译进原版未修改的 vLLM CUDA graph 里，独立的在线训练任务还会自动放到旁路 stream 并行重叠。零行引擎修改即可兼容 vLLM `0.27–0.34` 的 15 个主流模型家族——哪怕在 128 并发下给每个请求单独挂一个 MLP 边解码边跑 `AdamW` 在线训练，依然能跑出原版 vLLM **96.4%** 以上的吞吐；128 并发激活引导保持原版 **98.3%** 吞吐（TPOT `22.02 ms` 对 `21.97 ms`）；跑 4B 模型的 Test-Time Training 更是直接解锁并发批处理，默认 CoW 4 并发达 **185.11 token/s**（**3.38 倍**），开启单页原地覆写后 8 并发达 **234.38 token/s**（官方 `bs=1` 实现的 **4.28 倍**）。
+它的底层就像 vLLM 上的 eBPF：运行前先在 CPU 上花不到 2 秒做静态契约校验，确保多租户状态隔离和抢占安全；然后自动把你的逻辑内联编译进原版未修改的 vLLM CUDA graph 里，独立的在线训练任务还会自动放到旁路 stream 并行重叠。零行引擎修改即可兼容 vLLM `0.27–0.35` 的 15 个主流模型家族——哪怕在 128 并发下给每个请求单独挂一个 MLP 边解码边跑 `AdamW` 在线训练，依然能跑出原版 vLLM **96.4%** 以上的吞吐；128 并发激活引导保持原版 **98.3%** 吞吐（TPOT `22.02 ms` 对 `21.97 ms`）；跑 4B 模型的 Test-Time Training 更是直接解锁并发批处理，默认 CoW 4 并发达 **185.11 token/s**（**3.38 倍**），开启单页原地覆写后 8 并发达 **234.38 token/s**（官方 `bs=1` 实现的 **4.28 倍**）。
 
 ![pLLM 架构总览](doc/assets/pllm-architecture-zh.svg)
 
@@ -30,16 +30,16 @@
 
 ---
 
-## 安装与版本兼容（vLLM 0.27 – 0.34）
+## 安装与版本兼容（vLLM 0.27 – 0.35）
 
-需要 **Python 3.11+**、Rust 工具链（从源码构建时），支持 **vLLM 0.27 至 0.34**（`torch>=2.13,<2.16`、`triton>=3.7,<4`）。pLLM 不注册全局 vLLM 插件，不改动上游 vLLM 代码。
+需要 **Python 3.11+**、Rust 工具链（从源码构建时），支持 **vLLM 0.27 至 0.35**（`torch>=2.13,<2.16`、`triton>=3.7,<4`）。pLLM 不注册全局 vLLM 插件，不改动上游 vLLM 代码。
 
 - **使用 [`uv`](https://docs.astral.sh/uv/) 从零创建虚拟环境（推荐）**：
   ```bash
   uv venv --python 3.12 .venv && source .venv/bin/activate
   uv pip install -e ".[vllm032,test]"   # 亦可选 ".[vllm034,test]"、".[vllm027,test]" 或 ".[vllm,test]"
   ```
-- **装入已有的 vLLM 0.27–0.34 环境**：
+- **装入已有的 vLLM 0.27–0.35 环境**：
   ```bash
   uv pip install -e . --no-deps   # 若需补齐纯 Python 依赖可执行 uv pip install -e .（亦兼容 python -m pip）
   ```
@@ -48,7 +48,7 @@
   uv pip install -e ".[test]"   # 无需 GPU 即可运行 pllm.explain 与 pllm.testing.check
   ```
 
-**模型与硬件支持范围**：准入覆盖 15 类解码器架构——`Qwen2 / Qwen2.5`、`Llama`、`Mistral`、`Phi-3`、`GLM-4`、`Gemma 2 / 3`、`Mixtral`、`Qwen2-MoE`、`Qwen3 / Qwen3-MoE`、`Qwen3.5`（含混合 MoE）、`DeepSeek V2 / V3`（含 MLA 压缩潜空间 `@pllm.custom_attention` 与子层残差）与 `gpt-oss`，支持 GPTQ / AWQ / FP8 量化底座与单节点张量并行（`tensor_parallel_size > 1` 需 `vllm >= 0.32.0`）。其中 `0.27.1` 与 `0.32.0` 为仓库完整 GPU 回归基线；`0.33`–`0.34` 依赖的 PyTorch `2.14+cu130` 需要支持 CUDA 13 的 NVIDIA 驱动。各模型与特性的精确边界见 [支持矩阵](doc/reference/support-matrix.md)。
+**模型与硬件支持范围**：准入覆盖 15 类解码器架构——`Qwen2 / Qwen2.5`、`Llama`、`Mistral`、`Phi-3`、`GLM-4`、`Gemma 2 / 3`、`Mixtral`、`Qwen2-MoE`、`Qwen3 / Qwen3-MoE`、`Qwen3.5`（含混合 MoE）、`DeepSeek V2 / V3`（含 MLA 压缩潜空间 `@pllm.custom_attention` 与子层残差）与 `gpt-oss`，以及只读多模态包装模型（`Qwen2.5-Omni` Thinker、`MiniCPM-o` 2.6 / 4.5）、GPTQ / AWQ / FP8 量化底座与单节点张量并行（`tensor_parallel_size > 1` 需 `vllm >= 0.32.0`）。已在 `0.27.1`、`0.32.0` 与 `0.35.0` 上完成验证（`0.33`–`0.35` 依赖的 PyTorch `2.14+cu130` 需要支持 CUDA 13 的 NVIDIA 驱动）。各模型与特性的精确边界见 [支持矩阵](doc/reference/support-matrix.md)。
 
 ---
 
@@ -160,7 +160,7 @@ with pllm.make_llm(esamp_cfg, workload=ESampLite()) as llm:
   )
   ```
 - **异步与同步 Python 句柄（`pllm.make_async_llm`、`pllm.make_llm`）**：共享统一控制面。默认 `ModelConfig(multiprocessing="auto")` 为在线服务自动启用独立 `EngineCore` 子进程隔离，支持 `stream()`、`generate()`、`abort()`、`diagnostics()`、并发期间热更新 `import_state()`、宿主批训练 `train_batch()`（含 `CausalTrainBatch`）、跨进程 `feed()` 与 `generate_feedback()`。
-- **可续接多模态会话、激活决策与事务性试算（`llm.sequence()`、`begin_trial()`、`@pllm.decision`）**：在 vLLM 0.32+ 上支持长驻音视频/token 交错序列（只读准入 `Qwen2.5-Omni` Thinker 与 `MiniCPM-o` 2.6/4.5）、零额外前向的按位置对齐激活探针决策，以及插话打断时可原子回滚的写时复制路由试算分支。详见 [实时多模态会话指南](doc/guides/realtime-multimodal-sessions.md) 与 [Open-Skydive 端到端示例](examples/open_skydive/README.md)。
+- **可续接会话、无空洞 KV 压紧与可回滚试算（`llm.sequence()`、`seq.compact()`、`begin_trial()`、`@pllm.decision`）**：在 vLLM 0.32+ 上支持长驻交错 token/多模态序列、异步 `prepare_media()`、`seq.rebase()` 上下文重建、零额外前向 `@pllm.decision` 激活探针与在途可取消的写时复制试算；在 vLLM 0.35 上支持停驻边界无空洞 Post-RoPE KV 压紧并回收物理块。详见 [可续接会话指南](doc/guides/resumable-sessions.md) 与 [Open-Skydive 端到端示例](examples/open_skydive/README.md)。
 
 ---
 
@@ -175,7 +175,7 @@ with pllm.make_llm(esamp_cfg, workload=ESampLite()) as llm:
 | **编排层循环与按 token 自适应深度** | 循环深度 / 潜在推理（Ouro、Huginn）、连续思维（Coconut）、按 token 早退跳层 | [04](doc/tutorials/04_custom_forward.ipynb)、[12](doc/examples/12_adaptive_depth.ipynb) |
 | **接入自定义底层算子** | 通过 `torch.library.custom_op` 将 Triton / CUDA kernel 纳入静态图与契约检查 | [09](doc/examples/09_custom_kernels.ipynb) |
 | **控制生成—打分—更新闭环** | 测试时强化学习（TTRL）、GRPO 与多数投票奖励头宿主循环 | [05](doc/tutorials/05_host_feedback.ipynb) |
-| **实时多模态会话与可回滚试算** | 交错音视频流式序列、零额外前向 `@pllm.decision` 激活探针、插话打断写时复制回滚 | [指南](doc/guides/realtime-multimodal-sessions.md)、[Open-Skydive](examples/open_skydive/README.md) |
+| **可续接会话、无空洞压紧与试算** | 交错音视频流式序列、`@pllm.decision` 激活探针、无空洞 Post-RoPE KV 压紧（0.35）、CoW 试算取消/晋升 | [指南](doc/guides/resumable-sessions.md)、[Open-Skydive](examples/open_skydive/README.md) |
 
 **内置参考负载（`pllm.workloads`）**：包含 `ESampWorkload`、`DoLaWorkload`、`ReFTWorkload`、`OverRIDEWorkload`、`OutputLoRAWorkload`、`InPlaceTTTWorkload`、`PrefillAdaptersWorkload`、`RecirculationWorkload`、`StepLoopWorkload`、`RewardHeadWorkload`、`TLMWorkload`、`FTTTWorkload` 与 `DummyWorkload`，与用户编写负载走完全一致的编译与执行路径。
 

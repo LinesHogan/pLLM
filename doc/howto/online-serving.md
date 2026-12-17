@@ -144,6 +144,34 @@ asyncio.run(main())
 
 当调用方提前跳出 `async for ... in llm.stream(...)`（或上层协程因客户端断连被取消）时，`stream()` 会在退出时自动向引擎发出 `abort(request_id)`，释放该请求占用的 KV 块与非持久请求状态。对于不需要逐段流式消费的场景，可直接 `await llm.generate(prompt, params, route=...)`。
 
+### 在同一条请求上交替追加输入与推进生成（`llm.sequence()`）
+
+若需要在生成过程中不断追加新文本、工具返回或交错音视频帧，并在边界上读取 `@pllm.decision`、执行 `rebase()` / `compact()` 或发起 `begin_trial()`，改用 `llm.sequence()`（vLLM `>= 0.32`）：
+
+```python
+# check-docs: skip: runs async GPU sequence with route state
+from vllm import SamplingParams
+
+
+async def run_turns(llm, route: str, first_ids: list[int], next_prompt) -> tuple:
+    params = SamplingParams(n=1, temperature=0.0)
+    async with llm.sequence(route=route, sampling_params=params, release_route_on_exit=True) as seq:
+        await seq.append_tokens(first_ids)
+        first = await seq.advance(max_new_tokens=1)
+        prepared = await llm.prepare_media(next_prompt)
+        if prepared.token_count + 4 > seq.capacity.remaining_tokens:
+            await seq.rebase(anchor=prepared, preserve_route_state=True)
+        else:
+            await seq.append_prepared(prepared)
+        second = await seq.advance(max_new_tokens=4)
+        return first, second
+```
+
+- 仅需流式读取单次生成时用 `llm.stream()`；需要在单元之间继续喂入新输入或压紧/重建上下文时用 `llm.sequence()`。
+- 上游采集协程可提前调用 `await llm.prepare_media(prompt)`，再由唯一序列所有者检查 `seq.capacity` 后决定 `append_prepared()`、`compact()` 或 `rebase()`。
+- 客户端断连或收到打断信号时，先立刻关闭本地输出，再调用 `await trial.cancel()` 并退出序列；跨连接保留路由状态时保持默认的 `release_route_on_exit=False`，会话彻底结束后再调用 `await llm.release_route(route)`。
+- 完整生命周期、1-token 滞后、无空洞压紧与试算契约见 [可续接会话与可回滚试算](../guides/resumable-sessions.md)。
+
 ---
 
 ## 确认运行符合预期
@@ -166,6 +194,6 @@ asyncio.run(main())
 | `ActivationPatch`、`Adapter`、`@pllm.custom_residual`、`@pllm.custom_attention`、`@pllm.custom_forward` | ✓ | `RequestState` 与共享 `InstanceState` 均保留在图内（`@pllm.custom_forward` 使用切片图） |
 | `init=pllm.Imported()`、`init=pllm.Fed(...)`、`pllm.causal_model`、`pllm.batch` 宿主批次 | ✓（`make_async_llm` 控制面） | 支持在途 `import_state()`、`feed()` 与 `train_batch()`（也可按单次调用随请求附带 `state_import`）；与模型能力边界同见[支持矩阵](../reference/support-matrix.md) |
 | `@pllm.decision` 可靠决策输出 | ✓ | 按位置顺序交付到 `Completion.decisions` / `UnitBoundary.decisions`，不丢弃、保持 CUDA graph |
-| `llm.sequence()` / `begin_trial()` 可续写会话与试探回滚 | ✓（`make_async_llm`，需 vLLM >= 0.32） | 支持交错文本/图像/音频增量推进与 CoW 路由状态分叉/晋升/丢弃，见 [实时多模态与可回滚会话](../guides/realtime-multimodal-sessions.md) |
+| `llm.sequence()` / `prepare_media()` / `rebase()` / `compact()` / `begin_trial()` | ✓（`make_async_llm`，`sequence`/`trial` 需 vLLM >= 0.32，`compact` 需 vLLM 0.35） | 支持交错输入增量推进、异步媒体准备、无空洞 KV 压紧、上下文重建、路由显式释放与 CoW 试算取消，见 [可续接会话与可回滚试算](../guides/resumable-sessions.md) |
 
 在线准入与运行期限制的报错原文、原因和改法，见报错目录的 [请求与运行时](../reference/errors.md#请求与运行时)。

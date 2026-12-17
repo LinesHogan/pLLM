@@ -3,7 +3,7 @@
 [![Release: v0.6.0](https://img.shields.io/badge/Release-v0.6.0-e62b2b.svg)](https://github.com/LinesHogan/pLLM/releases/tag/v0.6.0)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
-[![vLLM 0.27–0.34](https://img.shields.io/badge/vLLM-0.27--0.34-111111.svg)](doc/reference/support-matrix.md)
+[![vLLM 0.27–0.35](https://img.shields.io/badge/vLLM-0.27--0.35-111111.svg)](doc/reference/support-matrix.md)
 
 > **[Project & Documentation Site](https://lineshogan.github.io/pllm/)** · **[Documentation (EN)](doc_en/README.md)** · **[Engineering Blog (EN/ZH)](blog/README.md)** · **[Agent Skill](doc/agent/SKILL.md)** · **[Migration Guide](doc/agent/migration.md)** · **[中文文档](README.zh.md)**
 
@@ -13,7 +13,7 @@ Building a new inference-time algorithm—cross-layer contrastive decoding, acti
 
 We built pLLM around one goal: **never modify vLLM source code just to try an algorithm.** In a few dozen lines of plain Python (`pllm.Workload`), you declare three things: **which layer's internal state to read, what private state or optimizer each request maintains, and where to intervene in the forward pass or sampler.**
 
-Under the hood, pLLM works like eBPF for vLLM: before touching a GPU, it statically checks multi-tenant state isolation and preemption safety on CPU in under two seconds, then compiles your logic inline into unmodified vLLM's CUDA graphs—automatically overlapping independent online training work on a side stream. Across 15 model families on vLLM `0.27–0.34`, 128-request concurrent `AdamW` online training retains **96.4%** of native vLLM throughput, activation steering retains **98.3%** (`22.02 ms` vs. `21.97 ms` TPOT), and 4B Test-Time Training unlocks batch concurrency up to **234.38 token/s** at `bs=8` (**4.28×** the official `bs=1` implementation; **185.11 token/s** at default CoW `bs=4`).
+Under the hood, pLLM works like eBPF for vLLM: before touching a GPU, it statically checks multi-tenant state isolation and preemption safety on CPU in under two seconds, then compiles your logic inline into unmodified vLLM's CUDA graphs—automatically overlapping independent online training work on a side stream. Across 15 model families on vLLM `0.27–0.35`, 128-request concurrent `AdamW` online training retains **96.4%** of native vLLM throughput, activation steering retains **98.3%** (`22.02 ms` vs. `21.97 ms` TPOT), and 4B Test-Time Training unlocks batch concurrency up to **234.38 token/s** at `bs=8` (**4.28×** the official `bs=1` implementation; **185.11 token/s** at default CoW `bs=4`).
 
 ![pLLM Architecture Overview](doc/assets/pllm-architecture-en.svg)
 
@@ -32,14 +32,14 @@ Under the hood, pLLM works like eBPF for vLLM: before touching a GPU, it statica
 
 ## Installation & Compatibility
 
-pLLM requires **Python 3.11+**, a Rust toolchain when building from source, and **vLLM 0.27 through 0.34** (`torch>=2.13,<2.16`, `triton>=3.7,<4`). pLLM registers no global vLLM plugins and leaves upstream vLLM untouched.
+pLLM requires **Python 3.11+**, a Rust toolchain when building from source, and **vLLM 0.27 through 0.35** (`torch>=2.13,<2.16`, `triton>=3.7,<4`). pLLM registers no global vLLM plugins and leaves upstream vLLM untouched.
 
 - **Create a fresh virtual environment with [`uv`](https://docs.astral.sh/uv/) (recommended):**
   ```bash
   uv venv --python 3.12 .venv && source .venv/bin/activate
   uv pip install -e ".[vllm032,test]"   # alternatives: ".[vllm034,test]", ".[vllm027,test]", ".[vllm,test]"
   ```
-- **Install into an existing vLLM 0.27–0.34 environment:**
+- **Install into an existing vLLM 0.27–0.35 environment:**
   ```bash
   uv pip install -e . --no-deps   # or `uv pip install -e .` (also works with `python -m pip install -e .`)
   ```
@@ -48,7 +48,7 @@ pLLM requires **Python 3.11+**, a Rust toolchain when building from source, and 
   uv pip install -e ".[test]"
   ```
 
-**Model & Hardware Matrix:** Supports 15 decoder families—`Qwen2 / Qwen2.5`, `Llama`, `Mistral`, `Phi-3`, `GLM-4`, `Gemma 2 / 3`, `Mixtral`, `Qwen2-MoE`, `Qwen3 / Qwen3-MoE`, `Qwen3.5` (including MoE), `DeepSeek V2 / V3` (including compressed latent MLA `@pllm.custom_attention` and sublayer residuals), and `gpt-oss`—alongside GPTQ / AWQ / FP8 quantized checkpoints and single-node tensor parallelism (`tensor_parallel_size > 1` requires `vllm >= 0.32.0`). `vLLM 0.27.1` and `0.32.0` serve as full GPU regression baselines (`0.33`–`0.34` pull PyTorch `2.14+cu130` and require a CUDA 13 driver). See the [Support Matrix](doc/reference/support-matrix.md) for exact per-feature coverage.
+**Model & Hardware Matrix:** Supports 15 decoder families—`Qwen2 / Qwen2.5`, `Llama`, `Mistral`, `Phi-3`, `GLM-4`, `Gemma 2 / 3`, `Mixtral`, `Qwen2-MoE`, `Qwen3 / Qwen3-MoE`, `Qwen3.5` (including MoE), `DeepSeek V2 / V3` (including compressed latent MLA `@pllm.custom_attention` and sublayer residuals), and `gpt-oss`—plus read-only multimodal wrappers (`Qwen2.5-Omni` Thinker, `MiniCPM-o` 2.6/4.5), GPTQ / AWQ / FP8 quantized checkpoints, and single-node tensor parallelism (`tensor_parallel_size > 1` requires `vllm >= 0.32.0`). Verified across `vLLM 0.27.1`, `0.32.0`, and `0.35.0` (`0.33`–`0.35` pull PyTorch `2.14+cu130` and require a CUDA 13 driver). See the [Support Matrix](doc/reference/support-matrix.md) for exact per-feature coverage.
 
 ---
 
@@ -160,7 +160,7 @@ A single `pllm.Workload` runs unchanged across batch processing, embedded async 
   )
   ```
 - **Embedded Async & Synchronous Python Handles (`pllm.make_async_llm`, `pllm.make_llm`):** share a unified runtime control plane. `ModelConfig(..., multiprocessing="auto")` isolates `EngineCore` in a dedicated worker subprocess for async/HTTP serving while running in-process for batch scripts, supporting `stream()`, `generate()`, `abort()`, `diagnostics()`, live `import_state()`, `train_batch()` (`CausalTrainBatch`, `WeightedRowBatch`), cross-process `feed()`, and `generate_feedback()`.
-- **Resumable Multimodal Sessions & Speculative Trials (`llm.sequence()`, `begin_trial()`, `@pllm.decision`):** on vLLM 0.32+, open persistent interleaved token/media sequences (with read-only multimodal wrapper admission for `Qwen2.5-Omni` Thinker and `MiniCPM-o` 2.6/4.5), attach mandatory position-correlated activation-probe decisions with zero extra LLM forwards, and fork/promote/discard private CoW route-state suffixes on barge-in. See the [Realtime Multimodal Sessions Guide](doc/guides/realtime-multimodal-sessions.md) and the [Open-Skydive showcase](examples/open_skydive/README.md).
+- **Resumable Sessions, Hole-Free KV Compaction & Speculative Trials (`llm.sequence()`, `seq.compact()`, `begin_trial()`, `@pllm.decision`):** open persistent interleaved token/media sequences (vLLM 0.32+), overlap host `prepare_media()` with GPU `advance()`, reclaim physical KV blocks without mid-block holes via post-RoPE `seq.compact()` (vLLM 0.35) or `seq.rebase()`, deliver position-correlated `@pllm.decision` signals, and cancel/promote CoW route-state trials cleanly. See the [Resumable Sessions Guide](doc/guides/resumable-sessions.md) and the [Open-Skydive showcase](examples/open_skydive/README.md).
 
 ---
 
@@ -175,7 +175,7 @@ A single `pllm.Workload` runs unchanged across batch processing, embedded async 
 | **Control layer loops & adaptive token depth** | Looped latent reasoning (Ouro / Huginn), continuous thought (Coconut), token-wise early exit | [04](doc/tutorials/04_custom_forward.ipynb), [12](doc/examples/12_adaptive_depth.ipynb) |
 | **Integrate custom GPU kernels** | Custom Triton / CUDA ops registered via `torch.library.custom_op` | [09](doc/examples/09_custom_kernels.ipynb) |
 | **Closed-loop rollouts, scoring & updates** | Test-Time Reinforcement Learning (TTRL), GRPO / majority-vote host feedback loops | [05](doc/tutorials/05_host_feedback.ipynb) |
-| **Realtime multimodal sessions & speculative trials** | Interleaved audio-visual sequences, zero-extra-pass `@pllm.decision` activation probes, transactional CoW rollback on barge-in | [Guide](doc/guides/realtime-multimodal-sessions.md), [Open-Skydive](examples/open_skydive/README.md) |
+| **Resumable sessions, KV compaction & trials** | Interleaved audio-visual streams, `@pllm.decision` control probes, hole-free post-RoPE KV compaction (`0.35`), CoW trial cancel/promote | [Guide](doc/guides/resumable-sessions.md), [Open-Skydive](examples/open_skydive/README.md) |
 
 **Built-in Reference Workloads (`pllm.workloads`):** `ESampWorkload`, `DoLaWorkload`, `ReFTWorkload`, `OverRIDEWorkload`, `OutputLoRAWorkload`, `InPlaceTTTWorkload`, `PrefillAdaptersWorkload`, `RecirculationWorkload`, `StepLoopWorkload`, `RewardHeadWorkload`, `TLMWorkload`, `FTTTWorkload`, and `DummyWorkload`—all compiled through the exact same public API as user-authored workloads.
 

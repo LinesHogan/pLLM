@@ -8,11 +8,11 @@
 
 | 项目 | 支持 | 说明 |
 | --- | --- | --- |
-| vLLM 版本 | 0.27 – 0.34 | 覆盖 `vllm>=0.27.0,<0.35`。其中 `0.27.1` 与 `0.32.0` 在本仓库跑过完整 GPU 回归；`0.33`–`0.34` 适配了上游接口变更（依赖 PyTorch 2.14 / CUDA 13 驱动） |
+| vLLM 版本 | 0.27 – 0.35 | 覆盖 `vllm>=0.27.0,<0.36`。`0.27.1`、`0.32.0` 与 `0.35.0` 均已通过完整类型检查与 CPU/GPU 验证（`0.33`–`0.35` 依赖 PyTorch 2.14 / CUDA 13 驱动，默认 KV 块大小在 `0.35` 中为 64） |
 | model runner | vLLM 的 MRv2 | pLLM 自己选定 MRv2（在 0.27 等版本自动设置 `VLLM_USE_V2_MODEL_RUNNER=1`），不支持 MRv1 |
-| 张量并行 | vLLM 0.32.0 及以上 | 见下文[张量并行](#张量并行) |
+| 张量并行 | vLLM 0.32.0 – 0.35.0 | 见下文[张量并行](#张量并行) |
 | 流水线并行、数据并行 | 不支持 | 必须为 1 |
-| 在线服务 | `pllm.make_async_llm` 与 `pllm serve` | `ModelConfig(multiprocessing="auto")` 默认自动为异步句柄与多卡隔离 EngineCore 子进程；支持连续准入、流式 SSE、断连取消、`pllm_route` 会话路由，以及在途 `import_state()` / `train_batch()` / `feed()` 与无负载运行，见 [在线服务指南](../howto/online-serving.md) |
+| 在线服务与可续接会话 | `pllm.make_async_llm` 与 `pllm serve` | `ModelConfig(multiprocessing="auto")` 自动为异步句柄与多卡隔离 EngineCore 子进程；`sequence()` / `prepare_media()` / `rebase()` / `release_route()` / `begin_trial()` 需 vLLM >= 0.32，`seq.compact()` 与 `free_kv_blocks()` 需 vLLM 0.35，见 [在线服务指南](../howto/online-serving.md) 与 [可续接会话](../guides/resumable-sessions.md) |
 
 ## 模型与功能
 
@@ -47,8 +47,10 @@ Kimi K2.x 的 INT4 文本塔可以切成六层的 DeepSeek V3 切片做结构测
 
 | 包装模型类 | 内层解码器 | 支持范围 | 备注 |
 | --- | --- | --- | --- |
-| `Qwen2_5OmniThinkerForConditionalGeneration` | `Qwen2ForCausalLM` | 隐状态读取、`@pllm.export`、`@pllm.decision`、`RequestState`（含按路由分叉与 CoW 回滚）、`@pllm.write`、`@pllm.add_logits`、`@pllm.guide_sampling`、`@pllm.train` | 需通过 `ModelConfig(limit_mm_per_prompt=...)` 声明媒体上限；可配合 `AsyncVllmLlm.sequence()`（vLLM >= 0.32）推进交错音视频流，见 [实时多模态与可回滚会话](../guides/realtime-multimodal-sessions.md) |
-| `MiniCPMO`（2.6 / 4.5） | `Qwen2ForCausalLM` / `Qwen3ForCausalLM` | 同上 | 同上；外层多模态编码器保持原生执行，不开放整模型因果训练或层结构改写 |
+| `Qwen2_5OmniThinkerForConditionalGeneration` | `Qwen2ForCausalLM` / `TransformersForCausalLM`（vLLM 0.35 亦兼容内置 Qwen2 注意力的 `Qwen3ForCausalLM`） | 隐状态读取、`@pllm.export`、`@pllm.decision`、`RequestState`（含按路由分叉与 CoW 回滚）、`@pllm.write`、`@pllm.add_logits`、`@pllm.guide_sampling`、`@pllm.train`、以及**只读 `@pllm.custom_attention`**（要求 `keep="all"`、`sink=False`、关闭 APC/offload、eager 执行） | 通过 `ModelConfig(limit_mm_per_prompt=..., mm_processor_kwargs=...)` 声明媒体上限与处理器选项；可配合 `sequence()`、`rebase()`、`compact()`（0.35）推进交错音视频流，见 [可续接会话](../guides/resumable-sessions.md) |
+| `MiniCPMO`（2.6 / 4.5） | `Qwen2ForCausalLM` / `Qwen3ForCausalLM` | 隐状态读取、`@pllm.export`、`@pllm.decision`、`RequestState`、`@pllm.write`、采样效果与 `@pllm.train`（**不开放** `@pllm.custom_attention`） | 需明确指定版本 `"2.6"` / `"4.5"` 或 `(2, 6)` / `(4, 5)`；外层多模态编码器保持原生执行 |
+
+在 vLLM 0.35 下，`TransformersForCausalLM`（精确匹配 `Qwen2Model` / `LlamaModel` / `Phi3Model`）与 `TransformersMoEForCausalLM`（`Qwen2MoeModel`）以单残差流路径准入，支持读取、决策、采样效果、请求训练与适配层投影，不开放依赖双流残差的 `@pllm.custom_residual`、`@pllm.custom_forward` 与 `PositionState`。
 
 ## CUDA graph 与 eager
 
@@ -60,6 +62,7 @@ Kimi K2.x 的 INT4 文本塔可以切成六层的 DeepSeek V3 切片做结构测
 | 读取与导出、`@pllm.decision`、采样效果、请求状态训练（反向与 AdamW 一起捕获）、`@pllm.write` | vLLM 的 CUDA graph |
 | `ActivationPatch`、基于 `RequestState` 或 `InstanceState` 的 `Adapter`、`@pllm.custom_residual`、`@pllm.custom_attention`、按 token 历史查表 | vLLM 的 CUDA graph（vLLM 捕获模型原本的算子与覆盖读表，不做 inductor 融合） |
 | `@pllm.custom_forward` | 不用 vLLM 的整模型 graph；pLLM 按层段调度并捕获自己的切片图 |
+| 多模态包装器上的只读 `@pllm.custom_attention` | eager（需 `cuda_graphs="auto"` 或 `False`） |
 | `cuda_graphs=False` | eager |
 
 ## 张量并行

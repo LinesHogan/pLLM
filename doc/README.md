@@ -29,12 +29,12 @@ pLLM 的文档按用途分成五类，每一页只做一件事：**教程**带�
 - [负载的组成](guides/workload-anatomy.md)：三类声明、方法体的规则、方法何时运行、选择器、开发循环
 - [读取模型内部](guides/reading.md)：hidden、残差流、逐层 logits、token 历史、采样结果
 - [状态](guides/state.md)：请求状态与实例状态、字段、初值来源、精度、carry 字段
-- [结果去哪](guides/results.md)：导出、logits 加法、采样引导、写状态
+- [结果去哪](guides/results.md)：导出、`@pllm.decision`、logits 加法、采样引导、写状态
 - [在线训练](guides/training.md)：`@pllm.train`、归约、选择器、`publish_lag`、梯度边
 - [改模型](guides/model-edits.md)：激活补丁、Adapter、前向内训练
 - [改 forward 结构](guides/forward-structure.md)：定制残差、定制 attention 与 KV 布局、custom forward
 - [宿主循环与批训练](guides/host-loops.md)：宿主批次、因果模型、`make_host`、`generate_feedback`
-- [实时多模态会话、激活决策与可回滚试算](guides/realtime-multimodal-sessions.md)：`@pllm.decision`、多模态包装器只读准入、`llm.sequence()` 可续接流与 `begin_trial()` 事务性试算
+- [可续接会话与可回滚试算](guides/resumable-sessions.md)：`llm.sequence()`、`prepare_media()`、`rebase()`、`compact()`（vLLM 0.35）、`release_route()` 与 `begin_trial()` / `cancel()`
 - [自写算子](guides/custom-ops.md)：用 `torch.library.custom_op` 接入 Triton / CUDA kernel
 - [组合负载](guides/composition.md)：把几个负载放进一个引擎
 - [看成本：pllm.explain](guides/explain.md)：启动前在 CPU 上读执行计划
@@ -89,4 +89,4 @@ pLLM 的文档按用途分成五类，每一页只做一件事：**教程**带�
 | [12 自适应深度](examples/12_adaptive_depth.ipynb) | 按 token 跳层（early exit） | `active=`；跳过的层怎么补 KV；什么时候真的省 |
 | [13 让 agent 搜索算法](examples/13_algorithm_search.ipynb) | agent 驱动的搜索循环 | explain + check + 打分 + 重放；怎样判断提升是不是噪声 |
 
-另见端到端服务端与可视化看板示例：[Open-Skydive 实时多模态桌面代理](../examples/open_skydive/README.md)（`Qwen/Qwen2.5-Omni-3B`、四分类 `@pllm.decision` 探针、`llm.sequence()`、`begin_trial()` 写时复制回滚与 10,000 组故障注入验证）。
+另见端到端实时交互服务端示例：[Open-Skydive](../examples/open_skydive/README.md)（全双工三任务运行时、Delta-Vision、6 路 `@pllm.decision`、五组 RTX 4090 系统实验与 10 秒多泳道剖析看板）。

@@ -1,16 +1,16 @@
-# 结果去哪：导出、logits、采样引导与写状态
+# 结果去哪：导出、决策、logits、采样引导与写状态
 
 在 pLLM 中，一个方法负责读取张量并完成数学运算。但大模型推理处于连续批处理（continuous batching）与 CUDA Graph 回放的高并发执行环境中：方法计算出的张量如果不做显式声明，框架无法获知应当将其发往何处、以何种生命周期保存、何时发布给后续步骤或外部进程。
 
 除通过梯度与优化器更新权重的在线训练（详见 [在线训练](training.md)）外，pLLM 提供了五种面向非训练结果的效果装饰器，分别对应五种不同的消费去向：
 
 1. **`@pllm.export`**：将张量安全、有界地异步导出到宿主机 CPU，供监控、特征落盘与分析；
-2. **`@pllm.decision`**：将固定宽度的小向量（`int32[rows]` 或 `float32[rows, K]`，`1 <= K <= 16`）按位置顺序、无丢弃地同步交付到 `Completion.decisions` / `UnitBoundary.decisions`，供实时控制面门控与探针使用（详述见 [实时多模态与可回滚会话](realtime-multimodal-sessions.md)）；
+2. **`@pllm.decision`**：将固定宽度的小向量（`int32[rows]` 或 `float32[rows, K]`，`1 <= K <= 16`）按位置顺序、无丢弃地同步交付到 `Completion.decisions` / `UnitBoundary.decisions`，供实时控制面门控与探针使用；
 3. **`@pllm.add_logits`**：在采样过滤前向模型 logits 注入逐 token 偏置（如 DoLa 对比解码）；
 4. **`@pllm.guide_sampling`**：输出隐藏状态预测，由 LM head 投影后引导 top-k / top-p 过滤后的采样分布（如 ESamp 在线蒸馏）；
 5. **`@pllm.write`**：使用自定义张量数学直接覆写状态字段并原子发布新版本，无需优化器与反向传播。
 
-本文重点解析 `@pllm.export`、`@pllm.add_logits`、`@pllm.guide_sampling` 与 `@pllm.write` 四种效果的语义、契约、运行成本与边界限制；`@pllm.decision` 的完整协议与端到端用法见 [实时多模态与可回滚会话](realtime-multimodal-sessions.md)。
+本文依次解析这五种效果的语义、契约、运行成本与边界限制；在可续接会话与试算分支中消费 `UnitBoundary.decisions` 的端到端用法另见 [可续接会话与可回滚试算](resumable-sessions.md)。
 
 ```python
 from collections import defaultdict
@@ -154,7 +154,62 @@ llm.select_trace(TraceSelection())
 
 ---
 
-## 2. 注入词表偏置：`@pllm.add_logits`
+## 2. 可靠交付小型决策：`@pllm.decision`
+
+### 概念与定义
+
+当宿主机控制面必须依据当前前向激活决定下一步动作（例如继续监听、立刻发言、触发动作、请求补拍或中断试算），异步丢弃式的 `@pllm.export` 无法提供完整性和位置对齐保证。`@pllm.decision` 复用当前步已计算的内部激活，按请求身份与消费位置严格收集定宽小向量，并在生成完成或单元边界上可靠交付给调用方，同时不打断模型的 CUDA Graph 捕获。
+
+### 最小可运行示例
+
+下面在 prefill 末行读取最终隐藏状态的前两维作为两路分数（实际使用时通常替换为离线校准后通过 `pllm.Pretrained` 载入的线性分类头）：
+
+```python
+class RouteGate(pllm.Workload):
+    @pllm.decision
+    def gate(self, h: torch.Tensor = pllm.final_hidden(tokens="prefill")) -> torch.Tensor:
+        return h[:, :2].float()
+
+
+spec = pllm.explain(RouteGate(), CONFIG).decision
+assert spec is not None and spec.width == 2
+assert testing.check(RouteGate(), CONFIG).passed
+```
+
+### 返回值契约与读取入口
+
+| 返回张量 | 宿主字段 | 含义 |
+| :--- | :--- | :--- |
+| `torch.int32[rows]` | `DecisionOutput.codes` | 每行一个离散整数决策码 |
+| `torch.float32[rows, K]` | `DecisionOutput.scores` | 每行一组有限浮点分数，`1 <= K <= 16` |
+
+- **严格定宽与有限性**：`rows` 必须覆盖当前阶段的全部有效行；分数必须全部有限（`isfinite`）。`float32[rows]`、`int64[rows]`、半精度分数或可变列宽均在编译或运行期拒绝。
+- **读取位置**：
+  - 批式接口 `llm.generate_completions(..., group_id="run")` 在 `result.completions.entries[i].decisions` 中交付；
+  - 可续接序列 `unit = await seq.advance(...)` 在 `unit.decisions` 中交付（详见 [可续接会话与可回滚试算](resumable-sessions.md)）；
+  - 普通 `generate()` / `stream()` 返回 vLLM 原生输出，不携带 `decisions` 字段。
+- **按消费位置对齐**：每个 `DecisionOutput` 包含 `name`、严格递增的逻辑消费位置 `positions`，以及与之一一对应的 `codes` 或 `scores`。设本轮采样前逻辑提示长度为 $P$、新生成 $G$ 个 token：
+  - `tokens="prefill"` 交付位置 $P - 1$（共 1 行）；
+  - `tokens="decode"`（默认）交付位置 $P, \ldots, P + G - 2$（共 $G - 1$ 行），因为最后采样的第 $G$ 个 token 尚未进入下一次前向，只生成 1 个 token 时 decode 决策为空。
+
+### 与 `@pllm.export` 怎么选
+
+| 维度 | `@pllm.export` | `@pllm.decision` |
+| :--- | :--- | :--- |
+| **消费去向** | 异步 `on_export` 回调 | `Completion.decisions` / `UnitBoundary.decisions` |
+| **单行上限** | 有界观测张量（至多 32 KiB） | 固定窄向量（至多 64 字节，16 列 FP32） |
+| **背压与过载** | 默认 `overflow="drop"` 丢弃旧事件并计数 | 预分配双缓冲槽位，满时施加背压等待交付 |
+| **完整性保证** | 依赖 `event.dropped_rows` 事后核对 | 缺行、重复位置、过期身份或非有限值直接报错 |
+
+### 成本与限制
+
+- **执行阶段**：固定锚定在 `Phase.AFTER_FORWARD`（`state.publish` 到 `sampler.pre_draw` 窗口），读取当前前向激活但不修改本步采样分布。
+- **单通道与静态结构**：整个负载（含嵌套组件）至多声明一个 `@pllm.decision` 方法；不支持 `tokens="all"`、行选择器 `rows=`、反向求导或宿主批次方法。
+- **搬运开销**：每步有效载荷为 $4R$ 或 $4RK$ 字节，不额外执行模型前向；成本仅为探针计算、输出缓冲、异步 D2H 与边界收集，可在 `pllm.explain(...).decision` 中提前查看 `bytes` 预算。
+
+---
+
+## 3. 注入词表偏置：`@pllm.add_logits`
 
 ### 概念与定义
 
@@ -239,7 +294,7 @@ print(testing.check(DoLaContrast(), CONFIG).passed)
 
 ---
 
-## 3. 采样引导：`@pllm.guide_sampling`
+## 4. 采样引导：`@pllm.guide_sampling`
 
 ### 概念与定义
 
@@ -315,7 +370,7 @@ print(testing.check(ShallowPredictor(), CONFIG, neutral=ShallowPredictor(beta=0.
 
 ---
 
-## 4. 自定义写状态：`@pllm.write`
+## 5. 自定义写状态：`@pllm.write`
 
 ### 概念与定义
 
@@ -400,7 +455,7 @@ print(testing.check(RunningMean(), CONFIG).passed)
 
 ---
 
-## 5. 选择器（`rows=`）与训练（`@pllm.train`）的边界
+## 6. 选择器（`rows=`）与训练（`@pllm.train`）的边界
 
 在设计算法的数据流向时，需要清晰区分**行选择器**与**训练效果**的职责边界：
 
@@ -424,13 +479,13 @@ print(testing.check(RunningMean(), CONFIG).passed)
 
 ---
 
-## 6. 常见错误与排查
+## 7. 常见错误与排查
 
-这一页的写法被拒绝时的报错原文、原因和改法，见报错目录的[效果与结果](../reference/errors.md#效果与结果)、[阶段](../reference/errors.md#阶段值什么时候存在)几节。
+这一页的写法被拒绝时的报错原文、原因和改法，见报错目录的[效果与结果](../reference/errors.md#效果与结果)、[阶段](../reference/errors.md#阶段值什么时候存在)与[决策、可续接会话与 KV 压紧](../reference/errors.md#决策可续接会话与-kv-压紧)几节。
 
 ---
 
-## 7. 自测小问题
+## 8. 自测小问题
 
 <details>
 <summary>1. 为什么 <code>@pllm.export</code> 默认采用 <code>overflow="drop"</code> 而非 <code>"block"</code>？为什么单行张量不能超过 32 KiB？</summary>
@@ -454,4 +509,16 @@ print(testing.check(RunningMean(), CONFIG).passed)
 <summary>4. 为什么一个负载中允许并存多个 <code>@pllm.add_logits</code>，却不要声明多个 <code>@pllm.guide_sampling</code>？</summary>
 
 偏置累加运算满足数学上的结合律与交换律，多个 <code>@pllm.add_logits</code> 的输出可以按声明顺序直接累加到模型 logits 上，最后统一进入采样器；而 <code>@pllm.guide_sampling</code> 在 top-k / top-p 截断后的候选集合上按一个预测重新加权，采样器每步只做这一次；两个预测怎样合成是算法的选择，应在一个方法里合成后返回。
+</details>
+
+<details>
+<summary>5. 只生成 1 个 token 时，为什么默认的 decode <code>@pllm.decision</code> 交付空结果？</summary>
+
+第 1 个生成的 token 由 prompt 最后一个位置预测产出，本身尚未作为输入再次进入模型前向；<code>positions</code> 只记录已被模型消费的 token。若希望在每轮输入处理完后立刻拿到决策，应读取 <code>tokens="prefill"</code>。
+</details>
+
+<details>
+<summary>6. 给 <code>@pllm.export</code> 设置 <code>overflow="block"</code> 能否替代 <code>@pllm.decision</code>？</summary>
+
+不能。<code>overflow="block"</code> 只是让导出队列在满时等待消费，但依然受 <code>max_rows</code> 截断与 <code>every</code> 步长限制，且没有按请求生成代次与消费位置严格核验、随 <code>UnitBoundary</code> 或 <code>Completion</code> 同步交付的契约。
 </details>
