@@ -18,7 +18,7 @@ from pllm.backends.vllm import compat
 from pllm.backends.vllm.architecture import Decoder
 from pllm.backends.vllm.model_shape import ModelShape
 from pllm.config import ModelConfig
-from pllm.contracts.kv_layout import KVCapacity, KVLayout, expand_layouts, storage_layout
+from pllm.contracts.kv_layout import KVCapacity, KVLayout, expand_layouts, read_only_layouts, storage_layout
 from pllm.contracts.tensor_layout import TensorDType
 
 LAYOUT_ENV = "PLLM_KV_LAYOUTS"
@@ -64,7 +64,7 @@ else:
 
 def install_layouts(decoder: Decoder, layouts: tuple[KVLayout, ...]) -> None:
     """Declare native cache ownership before profiling or allocation, including shared chains."""
-    if not layouts or all(layout.keep == "all" and not layout.sink for layout in layouts):
+    if read_only_layouts(layouts):
         return
     from pllm.backends.vllm.flashinfer_attention import install_window
 

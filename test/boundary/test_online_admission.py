@@ -170,7 +170,8 @@ def test_async_admits_host_control_workloads(monkeypatch, workload) -> None:
     def args(config, options, *, cuda_graphs):
         assert os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] == "1"
         assert options["worker_cls"] == "pllm.worker.GPUWorker"
-        assert ("scheduler_cls" in options) == (workload is not None)
+        assert options["scheduler_cls"] == "pllm.backends.vllm.prefix_cache.WorkloadScheduler"
+        assert options["async_scheduling"] is True
         return engine_args
 
     monkeypatch.setattr(serving, "_async_engine_args", args)

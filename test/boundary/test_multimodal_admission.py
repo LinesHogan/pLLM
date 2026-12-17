@@ -101,6 +101,15 @@ def test_config_and_loaded_wrapper_match(monkeypatch, cls, architecture, attr, i
     assert decoder.is_multimodal_wrapper and decoder.wrapper_class is cls
     assert cls.__name__ in decoder.identity and inner_cls.__name__ in decoder.identity
     assert len(decoder.norms) == 5
+    if architecture == OMNI:
+        assert decoder.dense_attention_model("attention", (KVLayout(-1),)) is inner
+    else:
+        with pytest.raises(ValueError, match="read-only"):
+            decoder.dense_attention_model("attention", (KVLayout(-1),))
+    with pytest.raises(ValueError, match="read-only"):
+        decoder.kv_writable("layout")
+    with pytest.raises(ValueError, match="read-only"):
+        decoder.dense_attention_model("attention", (KVLayout(0, sink=True),))
     assert decoder.read_only == admit_architecture(architecture) == admit_architecture(cls.__name__)
     planned = ModelShape.of_config(pllm.ModelConfig("fixture"))
     assert planned.hidden_size == 8 and planned.architecture == architecture
@@ -146,8 +155,7 @@ def test_allowed_taps_decision_and_post_forward_route_training(monkeypatch, arch
         (BackendRequirements(activation_layers=(0,)), "ActivationPatch"),
         (BackendRequirements(custom_forward=True), "custom_forward"),
         (BackendRequirements(custom_residual=True), "custom_residual"),
-        (BackendRequirements(custom_attention=True), "custom_attention"),
-        (BackendRequirements(kv_layouts=(KVLayout(0),)), "KVLayout"),
+        (BackendRequirements(kv_layouts=(KVLayout(0, keep="window", window=16),)), "KVLayout"),
         (BackendRequirements(position_states=(("position", 1.0),)), "PositionState"),
         (BackendRequirements(trains_in_forward=True), "train_in_forward"),
         (BackendRequirements(causal_training=True), "causal training"),

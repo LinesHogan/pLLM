@@ -47,6 +47,7 @@ from vllm.scalar_type import scalar_types
 from pllm.backends.vllm import compat
 from pllm.backends.vllm.marlin import dequantize
 from pllm.contracts.hidden_locator import HiddenLayerKind, HiddenSite
+from pllm.contracts.kv_layout import KVLayout, read_only_layouts
 from pllm.contracts.packed_hidden import PackedHiddenResourceBinding
 from pllm.contracts.parameter_overlay import Projection
 
@@ -225,6 +226,16 @@ class Decoder:
             raise ValueError(f"{feature} {reason}")
         assert isinstance(model, KvLM)
         return model
+
+    def dense_attention_model(self, feature: str, layouts: tuple[KVLayout, ...]) -> KvLM:
+        """Allow reads on the stock Thinker decoder without granting rewrite access."""
+        if (
+            self.is_multimodal_wrapper
+            and supports_attention_reads(self.architecture, layouts)
+            and isinstance(self.model, KvLM)
+        ):
+            return self.model
+        return self.kv_writable(feature)
 
     def replay_model(self, feature: str = "@pllm.custom_forward") -> NativeKvLM:
         """Two-stream layer replay and PositionState need the native (positions, hidden, residual) interface."""
@@ -418,6 +429,10 @@ def multimodal_wrapper(name: str) -> MultimodalWrapperSpec | None:
 
 def is_multimodal_wrapper(name: str) -> bool:
     return multimodal_wrapper(name) is not None
+
+
+def supports_attention_reads(name: str, layouts: tuple[KVLayout, ...]) -> bool:
+    return name == _OMNI and read_only_layouts(layouts)
 
 
 def admit_architecture(name: str) -> str | None:

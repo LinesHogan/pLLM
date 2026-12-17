@@ -17,6 +17,7 @@ from pllm.config import (
     KVOffload as KVOffload,
     ModelConfig as ModelConfig,
 )
+from pllm.contracts.feedback import CompactReceipt as CompactReceipt, RebaseReceipt as RebaseReceipt
 from pllm.execution.declaration import Dimensions as Dimensions
 from pllm.execution.scan import scan as scan
 from pllm.explanation import explain as explain
@@ -116,6 +117,8 @@ def make_async_llm(config: ModelConfig, *, workload: Workload | None = None) -> 
 __all__ = [
     "make_llm",
     "make_async_llm",
+    "CompactReceipt",
+    "RebaseReceipt",
     "explain",
     "scan",
     "custom_forward",

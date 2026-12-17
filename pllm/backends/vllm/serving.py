@@ -12,7 +12,7 @@ from enum import Enum, auto
 from itertools import count
 from time import perf_counter
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 from uuid import uuid4
 from weakref import ReferenceType, ref
 
@@ -34,6 +34,7 @@ from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.output_processor import RequestOutputCollector
 from vllm.v1.engine.parallel_sampling import ParentRequest
 
+from pllm.backends.vllm import compat
 from pllm.backends.vllm.compat import admit_parallel, admit_resumable, build_openai_server_app, init_openai_server_state
 from pllm.backends.vllm.control import (
     CONTROL_KEY,
@@ -55,9 +56,10 @@ from pllm.backends.vllm.control import (
     train_result,
     unwrap_feeds,
 )
+from pllm.backends.vllm.kv_compact import CompactRequest, PackedBlocks, validated_spans
 from pllm.backends.vllm.prefix_cache import CachePolicy, OnlineRequest, read_online
 from pllm.backends.vllm.runtime import (
-    WORKER_CLASS,
+    SCHEDULED_WORKER_OPTIONS,
     AsyncPromptInput,
     BackendCommand,
     agreed_install_result,
@@ -72,8 +74,15 @@ from pllm.backends.vllm.runtime import (
 )
 from pllm.config import ModelConfig
 from pllm.contracts.backend_attachment import BackendAttachment
-from pllm.contracts.codec import encode_boundary
-from pllm.contracts.feedback import Completion, CompletionBatch, DecisionOutput, FinishReason
+from pllm.contracts.codec import decode_boundary, encode_boundary
+from pllm.contracts.feedback import (
+    CompactReceipt,
+    Completion,
+    CompletionBatch,
+    DecisionOutput,
+    FinishReason,
+    RebaseReceipt,
+)
 from pllm.contracts.host_batch import HostBatch, StateImport
 from pllm.contracts.request_identity import RequestIdentity, RequestKeyField
 from pllm.contracts.semantic_graph import TaskId
@@ -110,9 +119,14 @@ class _Submission:
         request.sampling_params = params
 
 
+class _KvClient(Protocol):
+    async def call_utility_async(self, method: Literal["pllm_kv"], payload: str) -> str: ...
+
+
 class _WorkloadAsyncLLM(AsyncLLM):
     """AsyncLLM subclass stamping pLLM cache policy and online identity onto every outgoing request."""
 
+    engine_core: _KvClient
     pllm_policy: CachePolicy | None = None
     pllm_sample_limit: int | None = None
     pllm_requires_route: bool = False
@@ -394,6 +408,13 @@ class AsyncVllmLlm:
         replies = await self.command(BackendCommand.RELEASE_ROUTE, encode_boundary(BackendReleaseRoute(route)))
         return route_roots(replies)
 
+    async def free_kv_blocks(self) -> int:
+        """Read the scheduler's physical free block count between steps."""
+        if not compat.VLLM_035:
+            raise ValueError("free_kv_blocks requires vLLM 0.35")
+        result = await self.require_open().engine_core.call_utility_async("pllm_kv", "")
+        return decode_boundary(result, int)
+
     async def prepare_media(self, prompt: AsyncPromptInput) -> PreparedMedia:
         """Render a reusable decoder input independently of any sequence or trial."""
         started = perf_counter()
@@ -636,19 +657,6 @@ class PreparedMedia:
 
 
 @dataclass(frozen=True, slots=True)
-class RebaseReceipt:
-    """The committed prefix removed by a context reset, excluding its unconsumed tail."""
-
-    sequence_id: str
-    previous_generation: int
-    context_generation: int
-    dropped_prefix_tokens: int
-    anchor_tokens: int
-    preserved_route_state: bool
-    rebase_ms: float
-
-
-@dataclass(frozen=True, slots=True)
 class SequenceCapacity:
     """Positions in the current context. The sampled tail occupies zero or one position."""
 
@@ -742,6 +750,7 @@ def _join_inputs(parts: Sequence[_Part]) -> _Part:
 class _History:
     parts: list[_Part] = field(default_factory=list[_Part])
     boundary: UnitBoundary | None = None
+    dropped: int = 0
 
     @property
     def prefix(self) -> int:
@@ -782,7 +791,7 @@ class _Sequence:
 
     @property
     def capacity(self) -> SequenceCapacity:
-        prefix, tail = self.history.prefix, int(self.history.tail is not None)
+        prefix, tail = self.history.prefix - self.history.dropped, int(self.history.tail is not None)
         limit = self.config.max_model_len
         return SequenceCapacity(
             prefix, tail, self._pending_size, limit - prefix - tail - self._pending_size, limit, self.context_generation
@@ -908,9 +917,10 @@ class _Sequence:
                 await self._start_stream(params)
             self._queue.put_nowait(StreamingInput(prompt, params))
             boundary = await self._read_unit(delta, max_new_tokens, started)
-            self.history.parts.extend(parts)
-            if len(boundary.token_ids) > 1:
-                self.history.parts.append(tokens_input(list(boundary.token_ids[:-1])))
+            if not self.history.dropped:
+                self.history.parts.extend(parts)
+                if len(boundary.token_ids) > 1:
+                    self.history.parts.append(tokens_input(list(boundary.token_ids[:-1])))
             self.history.boundary = boundary
             self._pending.clear()
             self._pending_size = 0
@@ -1001,6 +1011,52 @@ class ResumableSequence(_Sequence):
                         raise
                     exc.add_note(f"route cleanup also failed: {cleanup}")
 
+    async def compact(self, *, keep_spans: Sequence[tuple[int, int]]) -> CompactReceipt:
+        """Keep ordered half-open spans of the committed KV, preserving the rotary cursor and pending tail."""
+        self.check_ready()
+        if not compat.VLLM_035:
+            raise ValueError("install vLLM 0.35 to compact a parked sequence")
+        if self.config.enable_prefix_caching or self.config.kv_offload is not None:
+            raise ValueError("compact requires enable_prefix_caching=False and kv_offload=None")
+        if self._pending:
+            raise RuntimeError("advance pending inputs before compacting")
+        started = perf_counter()
+        if self._submission is None or 0 not in self._submission.identities:
+            raise RuntimeError("advance to a parked streaming boundary before compacting")
+        old_len = self.capacity.committed_tokens
+        spans = validated_spans(old_len, keep_spans)
+        request_id = self._submission.identities[0].request_id
+        self.busy = True
+        try:
+            return await _settle(self._compact(CompactRequest(request_id, old_len, spans), started))
+        finally:
+            self.busy = False
+
+    async def _compact(self, command: CompactRequest, started: float) -> CompactReceipt:
+        try:
+            client = self.llm.require_open().engine_core
+            result = await client.call_utility_async("pllm_kv", encode_boundary(command))
+            blocks = decode_boundary(result, PackedBlocks)
+        except BaseException:
+            # A rank may have already written pages. Never resume an ambiguous commit.
+            self.failed = True
+            await self.stop_stream()
+            raise
+        kept = sum(end - start for start, end in command.spans)
+        dropped = command.old_len - kept
+        self.history.dropped += dropped
+        self.history.parts.clear()
+        return CompactReceipt(
+            self.sequence_id,
+            kept,
+            dropped,
+            blocks.old_blocks,
+            blocks.new_blocks,
+            blocks.old_blocks - blocks.new_blocks,
+            blocks.copied_tokens,
+            _elapsed_ms(started),
+        )
+
     async def rebase(
         self,
         *,
@@ -1015,7 +1071,7 @@ class ResumableSequence(_Sequence):
         if tail not in ("drop",):
             raise ValueError("rebase only supports tail='drop'")
         started = perf_counter()
-        previous, dropped = self.context_generation, self.history.prefix
+        previous, dropped = self.context_generation, self.capacity.committed_tokens
         self.busy = True
         try:
             if isinstance(anchor, PreparedMedia):
@@ -1056,10 +1112,15 @@ class ResumableSequence(_Sequence):
 
     def begin_trial(self, *, max_tokens: int = 32) -> SpeculativeTrial:
         admit_resumable("speculative trials")
+        self.check_trial()
+        return SpeculativeTrial(self, max_tokens)
+
+    def check_trial(self) -> None:
         self.check_ready()
+        if self.history.dropped:
+            raise RuntimeError("rebase before starting a trial after KV compaction")
         if self._pending:
             raise RuntimeError("advance pending inputs before beginning a speculative trial")
-        return SpeculativeTrial(self, max_tokens)
 
 
 class _TrialState(Enum):
@@ -1086,9 +1147,7 @@ class SpeculativeTrial(_Sequence):
 
     async def __aenter__(self) -> SpeculativeTrial:
         parent = self.parent
-        parent.check_ready()
-        if parent._pending:
-            raise RuntimeError("advance pending inputs before beginning a speculative trial")
+        parent.check_trial()
         if self.failed:
             raise RuntimeError("trial already used")
         if parent.config.max_num_seqs < 2 and parent.history.prefix:
@@ -1266,7 +1325,7 @@ def create_async_llm(
         requirements = None
         eager_reason = ""
         cuda_graphs = config.cuda_graphs is not False
-        engine_options: dict[str, Any] = {"worker_cls": WORKER_CLASS}
+        engine_options = SCHEDULED_WORKER_OPTIONS.copy()
         environment: dict[str, str] = {}
     else:
         requirements = workload.backend_requirements()
@@ -1365,6 +1424,7 @@ __all__ = [
     "AsyncVllmLlm",
     "PreparedMedia",
     "RebaseReceipt",
+    "CompactReceipt",
     "SequenceCapacity",
     "UnitStats",
     "UnitBoundary",

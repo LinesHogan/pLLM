@@ -23,6 +23,7 @@ from pllm.backends.vllm.control import (
     run_import_state,
     run_train_batch,
 )
+from pllm.backends.vllm.kv_compact import PackRequest
 from pllm.backends.vllm.runner import BackendInstall, BackendWorkerState, WorkloadModelRunner
 from pllm.backends.vllm.runtime import BackendCommand, BackendStage, probe_backend
 from pllm.contracts.codec import decode_boundary, encode_boundary
@@ -52,6 +53,11 @@ class GPUWorker(compat.Worker):
         runner = self.model_runner
         assert isinstance(runner, WorkloadModelRunner)
         return runner
+
+    if compat.VLLM_035:
+
+        def pack_kv(self, payload: str) -> str:
+            return reported_call(lambda: self.workload_runner.pack_kv(decode_boundary(payload, PackRequest)))
 
     def workload_command(self, command: str, payload: str) -> str:
         runner = self.workload_runner

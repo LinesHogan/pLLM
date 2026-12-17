@@ -153,9 +153,9 @@ class OverlayGraphRunner(compat.ModelRunner):
         super().load_model(load_dummy_weights)  # pyright: ignore[reportUnknownMemberType]
         if _BUDGET not in _additional_config(self.vllm_config):
             return
-        if self.decoder.is_multimodal_wrapper:
-            raise ValueError("multimodal wrappers do not support model rewrites or overlay graphs")
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+            if self.decoder.is_multimodal_wrapper:
+                raise ValueError("multimodal wrappers do not support model rewrites or overlay graphs")
             self.overlay_graph_mode = AttachmentGraphMode.CUDA_GRAPH
             self.projection_model = self.decoder.model.model
             self.projection_model.do_not_compile = True

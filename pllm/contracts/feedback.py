@@ -8,6 +8,33 @@ from typing import Protocol
 from pllm.contracts.request_identity import RequestIdentity
 
 
+@dataclass(frozen=True, slots=True)
+class RebaseReceipt:
+    """The committed prefix removed by a context reset, excluding its unconsumed tail."""
+
+    sequence_id: str
+    previous_generation: int
+    context_generation: int
+    dropped_prefix_tokens: int
+    anchor_tokens: int
+    preserved_route_state: bool
+    rebase_ms: float
+
+
+@dataclass(frozen=True, slots=True)
+class CompactReceipt:
+    """Physical token and allocation counts at the parked compaction barrier."""
+
+    sequence_id: str
+    kept_tokens: int
+    dropped_tokens: int
+    old_blocks: int
+    new_blocks: int
+    freed_blocks: int
+    copied_tokens: int
+    compact_ms: float
+
+
 class FinishReason(StrEnum):
     STOP = "stop"
     LENGTH = "length"
