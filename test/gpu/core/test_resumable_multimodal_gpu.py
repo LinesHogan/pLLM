@@ -1,6 +1,7 @@
 """Greedy streaming and isolated suffixes on Qwen, and real Omni decoder probes."""
 
 import asyncio
+from contextlib import aclosing
 from dataclasses import dataclass
 
 import numpy as np
@@ -134,15 +135,81 @@ def test_resumable_omni_interleaved_turns():
         async with pllm.make_async_llm(_omni_config(), workload=_OmniProbe()) as llm:
             async with llm.sequence(sampling_params=SamplingParams(temperature=0, ignore_eos=True)) as seq:
                 await seq.append_media(_media())
-                first = await seq.advance(max_new_tokens=2)
+                first, prepared = await asyncio.gather(seq.advance(max_new_tokens=2), llm.prepare_media(_media()))
+                assert prepared.model_id == OMNI
+                assert prepared.media_items == (("audio", 1), ("image", 1))
+                assert prepared.media_positions == first.stats.media_positions > 0
                 await seq.append_media("<|im_end|>\n")
-                await seq.append_media(_media())
+                await seq.append_prepared(prepared)
                 second = await seq.advance(max_new_tokens=2)
+                assert second.stats.media_positions == prepared.media_positions
+                assert second.stats.input_positions == second.prompt_tokens
+                assert second.stats.generated_tokens == 2
                 for unit in (first, second):
                     (decision,) = unit.decisions
                     assert decision.positions == (unit.committed_prefix - 2,)
                     assert torch.isfinite(torch.tensor(decision.scores)).all()
                 assert second.committed_prefix == first.committed_prefix + second.prompt_tokens + 1
                 assert second.prompt_tokens > first.prompt_tokens
+
+    asyncio.run(run())
+
+
+async def _cancel_after_first_token(llm, seq, monkeypatch):
+    first_token = asyncio.Event()
+    generate = llm.engine.generate
+
+    async def observed(*args):
+        async with aclosing(generate(*args)) as stream:
+            async for output in stream:
+                yield output
+                if output.outputs[0].token_ids:
+                    first_token.set()
+                    await asyncio.sleep(0)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(llm.engine, "generate", observed)
+        async with seq.begin_trial(max_tokens=64) as trial:
+            advance = asyncio.create_task(trial.advance(max_new_tokens=64))
+            await asyncio.wait_for(first_token.wait(), timeout=60)
+            assert not advance.done()
+            await trial.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await advance
+            assert seq.trial is None and not seq.failed
+            assert (await llm.diagnostics()).active_states == 1
+
+
+@resumable
+def test_live_rebase_retains_route_across_kv_reset_and_cancel(monkeypatch):
+    async def run():
+        config = pllm.ModelConfig(
+            TEXT,
+            max_model_len=128,
+            max_num_seqs=4,
+            max_num_batched_tokens=128,
+            gpu_memory_utilization=0.25,
+            execution=pllm.ExecutionOptions(publish_lag=0),
+        )
+        params = SamplingParams(temperature=0, ignore_eos=True)
+        async with pllm.make_async_llm(config, workload=_RouteVersion()) as llm:
+            async with llm.sequence(route="session", sampling_params=params) as seq:
+                await seq.append_tokens([151644, 872, 198, 16, 11, 220, 17])
+                first, anchor = await asyncio.gather(seq.advance(max_new_tokens=3), llm.prepare_media("Continue"))
+                assert _version(first) == 0
+                receipt = await seq.rebase(anchor=anchor, preserve_route_state=True)
+                assert receipt.dropped_prefix_tokens == first.committed_prefix
+                assert seq.capacity.committed_tokens == 0 and seq.capacity.pending_tail == 0
+                second = await seq.advance(max_new_tokens=2)
+                assert second.stats.context_generation == 1
+                assert second.committed_prefix == anchor.token_count + 1
+                assert _version(second) == 1
+                await _cancel_after_first_token(llm, seq, monkeypatch)
+                assert _version(await seq.advance(max_new_tokens=2)) == 2
+                await seq.rebase(anchor=[18, 11], preserve_route_state=False)
+                assert _version(await seq.advance(max_new_tokens=2)) == 0
+            assert await llm.release_route("session") == 1
+            assert await llm.release_route("session") == 0
+            assert (await llm.diagnostics()).active_states == 0
 
     asyncio.run(run())

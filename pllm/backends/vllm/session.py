@@ -279,6 +279,9 @@ class VllmSession:
         self.driver.discard_trial(trial_id)
         self._forget_sequence(self._trial_keys.pop(trial_id))
 
+    def release_route(self, route: str) -> int:
+        return self.driver.release_route(route)
+
     @torch.inference_mode(False)
     def before_execute(self, scheduler_output: SchedulerOutput, completion_keys: Collection[str] = ()) -> None:
         new: list[str] = []

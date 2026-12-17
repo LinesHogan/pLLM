@@ -106,6 +106,7 @@ class TrainStep:
 class _Trial:
     control_key: str
     committed_prefix: int
+    routes: tuple[str, str]
     branch: RouteBranch | None
     child: RequestIdentity | None = None
 
@@ -212,7 +213,7 @@ class StepDriver:
             parent = RequestIdentity(f"__parent__:{trial_id}", 0, 0, parent_route)
             child = RequestIdentity(f"__child__:{trial_id}", 0, 0, child_route)
             branch = directory.fork_route(parent, child)
-        self._trials[trial_id] = _Trial(control_key, committed_prefix, branch)
+        self._trials[trial_id] = _Trial(control_key, committed_prefix, (parent_route, child_route), branch)
         self._trial_keys[control_key] = trial_id
         return 0 if branch is None else len(branch.child_refs)
 
@@ -243,6 +244,23 @@ class StepDriver:
         del self._trial_keys[trial.control_key]
         self.execution.arena.collect_completed()
         return 0 if branch is None else len(branch.child_refs)
+
+    def release_route(self, route: str) -> int:
+        """Release a dormant route without draining unrelated requests."""
+        self._require_live()
+        if self.step is not None:
+            raise RuntimeError("release a route between model steps")
+        if not route:
+            raise ValueError("provide a non-empty route")
+        if any(route in trial.routes for trial in self._trials.values()):
+            raise RuntimeError(f"finish the active trial before releasing route {route!r}")
+        if any(
+            identity.route == route for requests in (self._pending, self.admitted) for identity in requests.values()
+        ):
+            raise RuntimeError(f"finish pending or admitted requests before releasing route {route!r}")
+        count = self.execution.directory.release_route(route)
+        self.execution.arena.collect_completed()
+        return count
 
     def retire_online(self, request_id: str) -> None:
         """An idle engine may defer finished_req_ids until its next scheduled batch."""

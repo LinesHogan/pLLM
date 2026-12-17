@@ -15,6 +15,7 @@ from pllm.backends.vllm.control import (
     BackendDecisions,
     BackendImport,
     BackendOnlineImport,
+    BackendReleaseRoute,
     BackendSequence,
     BackendTrain,
     BackendTrial,
@@ -82,6 +83,12 @@ class GPUWorker(compat.Worker):
                 case BackendCommand.SEQUENCE:
                     return reported_call(
                         lambda: runner.require_session().sequence(decode_boundary(payload, BackendSequence))
+                    )
+                case BackendCommand.RELEASE_ROUTE:
+                    return reported_call(
+                        lambda: runner.require_session().release_route(
+                            decode_boundary(payload, BackendReleaseRoute).route
+                        )
                     )
                 case BackendCommand.BEGIN_TRIAL:
                     return reported_call(

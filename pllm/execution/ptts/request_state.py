@@ -479,6 +479,24 @@ class RequestStateDirectory:
                 self._keys[resource] = keys
                 break
 
+    def release_route(self, route: str) -> int:
+        """Retire every dormant root on one route, including composite keys."""
+        if not route:
+            raise ValueError("provide a non-empty route")
+        if route in self._branches or any(branch.parent.route == route for branch in self._branches.values()):
+            raise RuntimeError(f"finish the live branch before releasing route {route!r}")
+        if any(identity.route == route for _, identity in self._identity_holds) or any(
+            identity.route == route for identity in self._inference_pins
+        ):
+            raise RuntimeError(f"retire active requests before releasing route {route!r}")
+        addresses = tuple(key for key in self._lineages if key.key is not None and key.key.route == route)
+        if addresses:
+            self.arena.retire(self._route_refs(addresses))
+            for address in addresses:
+                self._forget_key(address)
+        self._route_generations.pop(route, None)
+        return len(addresses)
+
     def retire_dormant(self) -> tuple[StateRef, ...]:
         held = set(self._identity_holds.values())
         dormant = tuple(

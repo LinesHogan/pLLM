@@ -107,6 +107,11 @@ class BackendTrial:
 
 
 @dataclass(frozen=True, slots=True)
+class BackendReleaseRoute:
+    route: str
+
+
+@dataclass(frozen=True, slots=True)
 class BackendSequence:
     """Reserve a decision generation and a replay frontier, or release both."""
 
@@ -252,11 +257,11 @@ def run_train_batch(driver: StepDriver, command: BackendTrain) -> TrainStep:
     )
 
 
-def trial_roots(replies: Sequence[str]) -> int:
-    """Require the same number of private route roots on every worker, including zero."""
+def route_roots(replies: Sequence[str]) -> int:
+    """Require the same number of route roots on every worker, including zero."""
     counts = {reported_result(reply, int) for reply in replies}
     if len(counts) != 1:
-        raise ValueError("missing or inconsistent trial acknowledgement")
+        raise ValueError("missing or inconsistent route acknowledgement")
     return counts.pop()
 
 

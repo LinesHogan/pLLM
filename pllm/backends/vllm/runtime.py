@@ -136,6 +136,7 @@ class BackendCommand(StrEnum):
     STAGE_COMPLETIONS = "stage_completions"
     FINISH_COMPLETIONS = "finish_completions"
     SEQUENCE = "sequence"
+    RELEASE_ROUTE = "release_route"
     BEGIN_TRIAL = "begin_trial"
     PROMOTE_TRIAL = "promote_trial"
     DISCARD_TRIAL = "discard_trial"

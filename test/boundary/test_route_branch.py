@@ -319,3 +319,74 @@ def test_mixed_scope_branch_requires_child_retire_before_promote_or_discard():
     directory.retire(())
     directory.retire_dormant()
     assert arena.active_states == directory.active_count == 0
+
+
+def test_scoped_release_guards_holders_and_branches_and_removes_only_its_bindings():
+    directory = route_directory(seats=3)
+    free = directory.arena.usage().free_field_pages
+    other = replace(PEER, route="other")
+    admit(directory, PARENT, other)
+    unchanged = selected(directory, other).refs
+    with pytest.raises(ValueError, match="non-empty"):
+        directory.release_route("")
+    with pytest.raises(RuntimeError, match="retire active"):
+        directory.release_route(PARENT.route)
+    branch = directory.fork_route(PARENT, CHILD)
+    update(directory, CHILD)
+    directory.retire((PARENT, CHILD))
+    for route in (PARENT.route, CHILD.route):
+        with pytest.raises(RuntimeError, match="live branch"):
+            directory.release_route(route)
+    directory.promote(branch)
+    assert directory._route_generations[PARENT.route] == 1
+    assert directory.release_route(PARENT.route) == 2
+    assert not directory._route_generations
+    assert directory.release_route(PARENT.route) == 0
+    with pytest.raises(KeyError):
+        selected(directory, PARENT)
+    assert_bindings(directory, {other: unchanged})
+    admit(directory, PEER)
+    assert selected(directory, PEER).refs.versions.tolist() == [0, 0]
+    directory.retire((PEER, other))
+    for route in (PEER.route, other.route):
+        assert directory.release_route(route) == 2
+    assert_bindings(directory, {})
+    assert directory.arena.usage().free_field_pages == free
+
+
+def test_driver_release_checks_pending_admitted_and_trial_routes():
+    from pllm.execution.step_driver import StepDriver
+
+    binding = testing.final_hidden_binding(2)
+    facts = testing.backend_facts(4, (binding,), layer_count=2, max_lineages=4, memory_bytes=1 << 20)
+    deployment = RouteTraining().compile_backend(facts, pllm.ExecutionOptions(publish_lag=0))
+    driver = StepDriver(deployment.execution, deployment.attachment)
+    arena = driver.execution.arena
+    free = arena.usage().free_field_pages
+    try:
+        with pytest.raises(ValueError, match="non-empty"):
+            driver.release_route("")
+        driver.stage_online(PARENT)
+        with pytest.raises(RuntimeError, match="pending"):
+            driver.release_route(PARENT.route)
+        driver.schedule((), (), (PARENT.request_id,))
+        with pytest.raises(RuntimeError, match="admitted"):
+            driver.release_route(PARENT.route)
+        driver.execution.step(testing.step_input((PARENT,), {binding: torch.ones(1, 4)}))
+        assert driver.execution.latest((PARENT,))[0].version_id == 1
+        driver.retire_online(PARENT.request_id)
+        driver.begin_trial("t", PARENT.route, CHILD.route, 1, "control")
+        for route in (PARENT.route, CHILD.route):
+            with pytest.raises(RuntimeError, match="active trial"):
+                driver.release_route(route)
+        driver.discard_trial("t")
+        assert driver.release_route(PARENT.route) == 1
+        assert driver.release_route(PARENT.route) == 0
+        assert arena.usage().free_field_pages == free
+        driver.stage_online(PEER)
+        driver.schedule((), (), (PEER.request_id,))
+        assert driver.execution.latest((PEER,))[0].version_id == 0
+    finally:
+        driver.finish_call()
+        driver.release()
+        driver.close()
