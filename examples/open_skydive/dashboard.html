@@ -1,243 +1,207 @@
 <!doctype html>
 <html lang="en">
-<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Open-Skydive · Invoice Race</title>
+<title>Open-Skydive · Serving profiler</title>
 <style>
-:root{color-scheme:dark;--bg:#090e15;--panel:#101923;--edge:#253344;--text:#edf5ff;--dim:#9aacc3;--mint:#51e5bc;--blue:#72afff;--rose:#ff899c;--mono:ui-monospace,"SFMono-Regular",Consolas,monospace}
+:root{color-scheme:dark;--bg:#0c121b;--panel:#101a28;--line:#273548;--text:#e5edf8;--dim:#96a9bf;--mint:#62ebc2}
 *{box-sizing:border-box}
-body{margin:0;background:radial-gradient(ellipse at 75% -50%,#123547,transparent 63%),var(--bg);color:var(--text);font:14px system-ui,sans-serif;min-height:100vh}
-main{max-width:1420px;margin:auto;padding:24px 4vw}
-header,.row,.tools,.caption{display:flex;align-items:center;gap:12px}
-header{padding-bottom:20px;border-bottom:1px solid var(--edge)}
-h1,h2,p{margin:0}
-h1{font-size:22px;letter-spacing:-.7px}
-h2{font-size:15px;font-weight:600}
-small,.label,.tag,.caption{font:12px var(--mono);color:var(--dim)}
-.tag{font-size:11px;text-transform:uppercase;letter-spacing:1px}
-.right{margin-left:auto}
-.status{color:var(--mint);border:1px solid #275448;background:#102c29;border-radius:20px;padding:6px 12px;font:12px var(--mono)}
-.tools{flex-wrap:wrap;gap:10px;padding:18px 0}
-button,input,select{font:inherit;font-weight:500;border:1px solid #344357;background:#192331;color:var(--text);border-radius:7px;padding:10px 13px;min-height:40px}
-input,select{font:13px var(--mono);background:#0b111b}
-input[type=number]{width:92px}
-label{display:flex;align-items:center;gap:6px;color:var(--dim);font-size:13px}
-input[type=checkbox]{accent-color:var(--mint);min-height:auto}
-button{cursor:pointer;transition:.16s}
-button:hover{border-color:var(--mint);transform:translateY(-1px)}
-button:disabled{opacity:.42;cursor:default}
-#run{background:var(--mint);border-color:transparent;color:#04231e;font-weight:700}
-#inject{border-color:#683b4d;color:var(--rose);background:#271c29}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-section,.metrics{background:var(--panel);border:1px solid var(--edge);border-radius:13px;overflow:hidden}
-.row,.caption{padding:14px 18px}
-.row b{color:var(--mint);font:13px var(--mono)}
-.screen{aspect-ratio:1.5;position:relative;display:grid;place-items:center;background:repeating-linear-gradient(135deg,#0c131d 0 12px,#0e1723 12px 13px)}
-.screen img,.screen canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
-.screen img:not([src]){display:none}
-.caption{min-height:43px;justify-content:space-between}
-.metrics{display:grid;grid-template-columns:repeat(6,1fr);margin:16px 0}
-.metrics div{padding:15px 18px;border-right:1px solid var(--edge)}
-.metrics strong{font:600 22px var(--mono);display:block;margin-top:6px}
-.metrics div:last-child strong{color:var(--mint)}
-.lower{grid-template-columns:1.3fr 1fr 1fr}
-.pad{padding:18px}
-.card{border:1px dashed #364456;border-radius:7px;padding:13px;display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:12px;font:14px var(--mono);color:var(--dim)}
-.blue{background:#142d51;border:1px solid #316baf;color:var(--blue);box-shadow:0 0 20px #276bc32b}
-.dead{background:#2a1d29;color:var(--rose);border-color:#753143}
-.dead span{text-decoration:line-through 2px}
-.good{border:1px solid #256956;background:#11332f;color:var(--mint)}
-.card small{color:inherit;font-size:11px}
-.probe{display:grid;grid-template-columns:52px 1fr 46px;gap:8px;align-items:center;margin-top:13px;font:12px var(--mono)}
-.track{height:8px;background:#293447;border-radius:4px;overflow:hidden}
-.fill{width:0;height:100%;background:var(--blue);transition:width .24s}
-.probe:nth-child(2) .fill{background:var(--mint)}
-.probe:nth-child(3) .fill{background:#ffc472}
-.probe:nth-child(4) .fill{background:var(--rose)}
-#log{margin-top:10px;max-height:132px;overflow:auto;font:12px/22px var(--mono);color:var(--dim)}
-#log div:first-child{color:var(--mint)}
-footer{padding:15px 0;color:var(--dim);font-size:12px}
-@media(max-width:980px){.metrics{grid-template-columns:repeat(3,1fr)}.lower{grid-template-columns:1fr 1fr}.tools .right{margin-left:0}}
-@media(max-width:690px){main{padding:14px}.grid{grid-template-columns:1fr}.metrics{grid-template-columns:1fr 1fr}header .tag{display:none}.tools{gap:7px}select{max-width:70vw}.row{flex-wrap:wrap}}
+body{margin:0;background:var(--bg);color:var(--text);font:14px system-ui,sans-serif}
+main{max-width:1500px;margin:auto;padding:24px 4vw 48px}
+header,nav,.row,footer{display:flex;align-items:center;flex-wrap:wrap;gap:14px}
+header{padding-bottom:22px;border-bottom:1px solid var(--line)}
+h1{font-size:22px;letter-spacing:-.7px;margin:0}
+h2{font-size:16px;font-weight:600;margin:0}
+small,.label,footer,output{color:var(--dim)}
+.label{font:11px ui-monospace,monospace;text-transform:uppercase;letter-spacing:1.3px}
+#mode{color:var(--mint);border:1px solid #275249;border-radius:18px;padding:5px 10px}
+.push{margin-left:auto}
+nav{padding:20px 0;gap:10px}
+button,select{font:inherit;background:#1a2637;color:var(--text);border:1px solid #34445a;border-radius:7px;padding:9px 12px;cursor:pointer}
+button:hover,select:hover{border-color:var(--mint)}
+button:disabled{opacity:.4;cursor:default}
+#run{background:var(--mint);color:#082a23;font-weight:650;border-color:transparent}
+#interrupt{background:#351e29;color:#ffaab4;border-color:#864658}
+label{color:var(--dim);display:flex;align-items:center;gap:7px}
+input{accent-color:var(--mint)}
+section{border:1px solid var(--line);border-radius:12px;background:var(--panel);overflow:hidden}
+.row{padding:14px 18px}
+#key{display:flex;flex-wrap:wrap;gap:12px;font:11px monospace}
+svg{display:block;width:100%;min-width:850px;font:12px ui-monospace,monospace}
+#scroll{overflow-x:auto}
+#inspect{border-top:1px solid var(--line);padding:14px 18px;min-height:48px;overflow-wrap:anywhere;font:12px/1.6 monospace}
+#metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:16px;margin:6px 0 20px}
+.metric{border-left:2px solid #39536b;padding-left:12px;min-width:0}
+.metric b{display:block;font:21px ui-monospace,monospace;margin-top:6px}
+footer{margin-top:14px;font-size:12px}
+@media(max-width:800px){main{padding:16px}nav{align-items:flex-end}header .push{margin-left:0}select{max-width:80vw}}
 </style>
-</head>
-<body>
 <main>
 <header>
-<svg width="36" height="36" viewBox="0 0 38 38" fill="none" stroke="#51e5bc" stroke-width="2.5" aria-hidden="true">
-<path d="M3 16a16 15 0 0 1 32 0L19 34Zm0 0q5-6 10 0 6-6 12 0 5-6 10 0M13 16l6 18 6-18M13 16q0-11 6-15 6 4 6 15"/></svg>
-<h1>Open-Skydive</h1><span class="tag">/ &nbsp; Invoice race</span>
-<span class="right label" id="backend"></span><span id="status" class="status" role="status">Ready</span>
+<svg style="min-width:0;width:36px" viewBox="0 0 40 40" aria-hidden="true"><path d="M3 9L20 33 37 9 20 17Z" fill="#62ebc2"/><path d="M3 4L20 12 37 4" fill="none" stroke="#7cb8ff" stroke-width="3"/></svg>
+<h1>Open-Skydive</h1><span class="label">Serving profiler</span><span id="mode">connecting</span>
+<button class="push" id="download" disabled>↓ Download Trace JSON</button>
 </header>
-<div class="tools">
-<label>Seed <input type="number" min="0" max="2147483647" id="seed" value="7"></label>
-<label>Policy <select id="policy"></select></label>
-<label><input type="checkbox" id="auto" checked>Auto barge-in</label>
-<button id="run">▶ &nbsp;Run Race</button>
-<button id="baseline">Replay Same Seed w/ Serial Baseline</button>
-<button class="right" id="freeze" disabled>Freeze</button>
-<button id="inject" disabled>Inject Barge-In</button>
-</div>
-<div class="grid">
-<section><div class="row"><b>01</b><h2>Live Desktop Capture</h2><small id="clock" class="right">0 ms</small></div>
-<div class="screen"><span class="label">Waiting for capture</span><img id="live" alt="Sandbox desktop"></div>
-<div class="caption"><span id="frame">672 × 448</span><span id="speech">Voice input</span></div></section>
-<section><div class="row"><b>02</b><h2>Model-Consumed Frame</h2><label class="right"><input type="checkbox" id="heat" checked>8×8 Tile-Diff Heatmap</label></div>
-<div class="screen"><span class="label">Waiting for model</span><img id="seen" alt="Model view"><canvas width="672" height="448" id="overlay"></canvas></div>
-<div class="caption"><span id="crop">Active-vision crop</span><span id="consumed"></span></div></section>
-</div>
-<div class="metrics">
-<div><small>Epoch</small><strong id="epoch">—</strong></div>
-<div><small>AoI (ms)</small><strong id="age">—</strong></div>
-<div><small>Retained Prefix Tokens</small><strong id="prefix">—</strong></div>
-<div><small>Encoder Calls Saved</small><strong id="saved">—</strong></div>
-<div><small>Rollback Latency (ms)</small><strong id="rollback">—</strong></div>
-<div><small>Stale / Duplicate Commits</small><strong id="stale">—</strong></div>
-</div>
-<div class="grid lower">
-<section class="pad"><h2>Speculative Execution &amp; Rollback</h2>
-<div class="card" id="draft"><span>Private suffix</span><small>Parked</small></div>
-<div class="card" id="commit"><span>Dispatch gate</span><small>Waiting</small></div></section>
-<section class="pad"><h2>Tier-1 <code>@pllm.decision</code></h2><div id="bars"></div></section>
-<section class="pad"><h2>Event timeline</h2><div id="log"></div></section>
-</div>
-<footer id="note">The desktop runs locally. Only a matching execution ACK and rendered effect verify a click.</footer>
+<nav>
+<select id="scenario" aria-label="Scenario">
+<option value="1">Exp 1 · KV rollover</option><option value="2">Exp 2 · Media preparation</option>
+<option value="3" selected>Exp 3 · Render overlap</option><option value="4">Exp 4 · Two sessions</option>
+<option value="5">Exp 5 · Duplex interruption</option>
+</select>
+<label><input id="overlap" type="checkbox" checked>Overlap</label>
+<label>Render delay<select id="delay"><option>0</option><option>150</option><option selected>300</option><option>500</option></select>ms</label>
+<label>Quantum<select id="quantum"><option>2</option><option selected>4</option><option>8</option><option>16</option></select></label>
+<button id="run">Run trace</button><button id="interrupt" disabled>Barge-In</button>
+</nav>
+<div id="metrics"></div>
+<section>
+<div class="row"><h2>Execution waterfall</h2><div id="key"></div><button class="push" id="fit">10 s window</button></div>
+<div id="scroll"><svg viewBox="0 0 1200 585" id="chart" aria-label="Wall clock execution lanes and synchronized session charts"></svg></div>
+<output id="inspect" style="display:block">Hover a span to inspect its timing and metadata.</output>
+</section>
+<footer><span id="status" role="status">Preparing trace…</span><span class="push">Monotonic wall clock · ms · hollow bars show the reference run</span></footer>
 </main>
 <script>
-const $ = id => document.getElementById(id)
-const put = (id,s) => $(id).textContent = s
-const classes = ["WAIT","ACT","ZOOM","REVIEW"]
-for (const name of classes) {
-  const bar = document.createElement("div")
-  bar.className = "probe"
-  bar.innerHTML = name + '<div class="track"><div class="fill"></div></div><span>—</span>'
-  $("bars").append(bar)
+const byId=id=>document.getElementById(id);
+const chart=byId('chart'), statusLine=byId('status');
+const lanes=['Capture/Audio','CPU Prep','Session A GPU','Session B GPU','Probe','Env Render','Gate','Trial','Serial Reference'];
+const palette=['#83d6eb','#bc9aff','#62ebc2','#73a9ff','#ddd','#f3bd76','#79cc9a','#ef8aa5','#889bb1'];
+const probes={LISTEN:'#7ebfff',SPEAK:'#62ebc2',ACT:'#ffcf78',INTERRUPT:'#ff7f9f',ZOOM:'#be9bff',REVIEW:'#fa9970'};
+let current,socket,audio,request=0,fit=true,playAt=0;
+function stopAudio(){
+  if(audio)audio.close();
+  audio=null;playAt=0;
 }
-function card(id,style,command,detail) {
-  const el=$(id)
-  el.className="card "+style
-  el.firstElementChild.textContent=command
-  el.lastElementChild.textContent=detail
+function playChunk(data){
+  if(!audio||!data)return;
+  const binary=Uint8Array.from(atob(data),c=>c.charCodeAt(0));
+  const buffer=audio.createBuffer(1,binary.length/4,16000);
+  buffer.copyToChannel(new Float32Array(binary.buffer),0);
+  const node=audio.createBufferSource();
+  node.buffer=buffer;node.connect(audio.destination);
+  playAt=Math.max(playAt,audio.currentTime);
+  node.start(playAt);playAt+=buffer.duration;
 }
-function heatmap(e) {
-  const g=$("overlay").getContext("2d")
-  g.clearRect(0,0,672,448)
-  if (!$("heat").checked || !e) return
-  const c=e.crop || {left:0,top:0,width:672,height:448}
-  const scale=Math.min(672/c.width,448/c.height)
-  g.save()
-  g.translate((672-c.width*scale)/2,(448-c.height*scale)/2)
-  g.scale(scale,scale)
-  g.beginPath()
-  g.rect(0,0,c.width,c.height)
-  g.clip()
-  g.translate(-c.left,-c.top)
-  e.tile_heatmap.forEach((row,y)=>row.forEach((v,x)=>{
-    g.fillStyle='rgba(255,123,47,'+(v===1 ? 0 : Math.min(.46,Math.sqrt(v)*2))+')'
-    g.fillRect(x*84,y*56,84,56)
-    g.strokeStyle="rgba(52,99,151,.22)"
-    g.strokeRect(x*84,y*56,84,56)
-  }))
-  g.restore()
+for(const [name,color] of Object.entries(probes)){
+  const key=document.createElement('span');
+  key.style.color=color;key.textContent='◆ '+name;byId('key').append(key);
 }
-let ws,last,paused=false,settings,draft
-function display(e) {
-  if(e.type==="complete") {
-    const mismatch=e.state_parity===false || e.greedy_parity===false
-    put("status",mismatch?"Parity failed":e.metrics.task_success?"Verified":"Blocked")
-    if (!e.metrics.task_success) card("commit","dead","Dispatch gate","No verified action")
-    put("stale",e.metrics.stale_action_count+" / "+e.metrics.duplicate_commit_count)
-    put("note",e.state_parity===false || e.greedy_parity===false ? "Parity check failed" :
-        e.state_parity && e.greedy_parity ? "Verified against a fresh replay · identical decisions and route bytes" :
-        "Episode complete · "+settings.policy)
-    $("inject").disabled=$("freeze").disabled=true
-    return
-  }
-  if(e.type==="error"){ put("status","Error"); put("note",e.detail); return }
-  last=e
-  const k=e.kind
-  put("status",k.replaceAll("_"," "))
-  put("clock",e.timestamp_ms+" ms")
-  put("epoch",e.epoch)
-  put("age",e.aoi_ms)
-  put("prefix",e.retained_prefix_tokens)
-  put("saved",e.encoder_calls_saved)
-  put("rollback",e.latency_ms.rollback?.toFixed(2) ?? "—")
-  put("frame","Frame "+e.live_frame.seq+" · Rev "+e.live_frame.display_rev)
-  put("speech",e.epoch?"“…actually, select green!”":"“Select the blue invoice…”")
-  put("crop",e.crop ? "Active-vision crop · "+e.crop.width+" × "+e.crop.height : "Full desktop")
-  put("consumed","Frame "+e.consumed_frame?.seq)
-  $("live").src="data:image/png;base64,"+e.desktop_png
-  if(e.consumed_png) $("seen").src="data:image/png;base64,"+e.consumed_png
-  heatmap(e)
-  Array.from($("bars").children).forEach((bar,i)=>{
-    const v=e.probe_probabilities[i]
-    bar.querySelector(".fill").style.width=(v||0)*100+"%"
-    bar.lastElementChild.textContent=v==null?"—":(100*v).toFixed(1)+"%"
-  })
-  const line=document.createElement("div")
-  line.textContent=e.timestamp_ms+" ms  ·  "+k.replaceAll("_"," ")
-  $("log").prepend(line)
-  if(k==="trial_tentative") {
-    draft=e.tentative_command ? "click("+e.tentative_command.action_id+")" : "No candidate"
-    card("draft","blue",draft,"Tentative · held")
-  }
-  if(k==="barge_in") card("commit","dead","Dispatch gate","Closed")
-  if(k==="trial_discard") card("draft","dead",draft,"PageLedger CoW Rollback · KV Retained")
-  if(k==="trial_promote") card("draft","good",draft,"Promoted")
-  if(k==="safety") card("commit","","Dispatch gate","Safety check")
-  if(e.committed_action) card("commit","good","click("+e.committed_action.action_id+")",k==="receipt"?"✓ Render receipt verified":"Dispatched")
-  if(e.epoch || k==="commit") $("inject").disabled=true
+function mark(tag,attrs,content=''){
+  const el=document.createElementNS('http://www.w3.org/2000/svg',tag);
+  for(const [k,v] of Object.entries(attrs))el.setAttribute(k,v);
+  el.textContent=content;chart.append(el);return el;
 }
-async function run(baseline=false) {
-  settings=baseline && settings ? {...settings,policy:"serial_fresh"} :
-      {policy:$("policy").value,seed:Number($("seed").value),barge_in:$("auto").checked}
-  if (!$("seed").checkValidity()) { $("seed").reportValidity(); return }
-  $("auto").checked=settings.barge_in
-  $("policy").value=settings.policy
-  $("seed").value=settings.seed
-  $("log").replaceChildren()
-  card("draft","","Private suffix",settings.policy.startsWith("speculative")?"Parked":"Disabled")
-  card("commit","","Dispatch gate","Waiting")
-  put("status","Starting")
-  put("stale","—")
-  paused=false
-  put("freeze","Freeze")
-  put("note", $("backend").textContent==="cpu-driver" ?
-    "CPU simulation · One logical prefix token per sensor row · Real pLLM decisions and route memory" :
-    "Greedy Qwen commands · Interruption closes the local dispatch gate")
-  if(ws?.readyState===1){
-    $("freeze").disabled=$("inject").disabled=false
-    ws.send(JSON.stringify({type:"replay",...settings}))
-    return
-  }
-  const response=await fetch("/realtime/sd",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(settings)})
-  if(!response.ok){put("status","Check seed");return}
-  ws=new WebSocket((await response.json()).ws_url)
-  ws.onopen=()=>{ $("freeze").disabled=$("inject").disabled=false }
-  ws.onmessage=event=>display(JSON.parse(event.data))
-  ws.onclose=()=>{
-    $("freeze").disabled=$("inject").disabled=true
-    put("status","Disconnected")
+function text(x,y,label,fill='#a4b6cc'){mark('text',{x,y,fill},label)}
+function line(x1,y1,x2,y2,stroke='#26364b'){mark('line',{x1,y1,x2,y2,stroke})}
+function track(arm){
+  const rows=current.spans.filter(s=>s.metadata.arm===arm).sort((a,b)=>a.start_ms-b.start_ms);
+  const zero=rows[0]?.start_ms||0;
+  return rows.map(s=>({...s,t:s.start_ms-zero,end:s.end_ms-zero}));
+}
+function stats(rows,ghost){
+  const duration=items=>Math.max(0,...items.map(s=>s.end));
+  const sum=kind=>rows.filter(s=>s.kind===kind).reduce((a,s)=>a+s.end-s.t,0);
+  const data={'Arm time':duration(rows),'Reference':duration(ghost),'CPU prep':sum('prep'),'Advance':sum('prefill_decode')};
+  if(current.experiment===5){data['Local stop']=sum('barge_in');data['Trial cancel']=sum('trial_cancel')}
+  else data['Render']=sum('render');
+  byId('metrics').replaceChildren();
+  for(const [name,value] of Object.entries(data)){
+    const card=document.createElement('div'),label=document.createElement('span'),number=document.createElement('b');
+    card.className='metric';label.className='label';label.textContent=name;
+    number.textContent=value.toFixed(2)+' ms';card.append(label,number);byId('metrics').append(card);
   }
 }
-$("heat").onchange=()=>heatmap(last)
-$("run").onclick=()=>run()
-$("baseline").onclick=()=>run(true)
-$("inject").onclick=()=>ws.send('{"type":"barge_in"}')
-$("freeze").onclick=()=>{
-  paused=!paused
-  ws.send(JSON.stringify({type:paused?"freeze":"resume"}))
-  put("freeze",paused?"Resume":"Freeze")
+function draw(){
+  if(!current)return;
+  chart.replaceChildren();
+  const rows=track(current.selected_arm),ghost=track(current.serial_reference);
+  const last=Math.max(1,...rows.concat(ghost).map(s=>s.end));
+  const width=fit?Math.min(10000,last*1.04):10000,start=Math.max(0,last-width);
+  const x=t=>166+1010*(t-start)/width;
+  stats(rows,ghost);
+  for(let i=0;i<=10;i++){
+    const t=start+width*i/10;
+    line(x(t),30,x(t),575);text(x(t)-12,20,t.toFixed(width<100?1:0));
+  }
+  lanes.forEach((name,i)=>{text(15,51+i*34,name,palette[i]);line(14,64+i*34,1176,64+i*34)});
+  function paint(s,ref=false){
+    const i=ref?8:lanes.indexOf(s.lane);
+    if(i<0||s.end<start)return;
+    const y=46+i*34,left=x(Math.max(start,s.t)),w=Math.max(2,x(s.end)-left);
+    const color=probes[s.metadata.choice]||palette[i];
+    let shape;
+    if(s.kind==='decision'&&!ref){
+      shape=mark('path',{d:'M'+left+' '+(y-7)+'l7 7-7 7-7-7Z',fill:color});
+    }else{
+      const stop=['trial_cancel','barge_in','rebase'].includes(s.kind);
+      shape=mark('rect',{x:left,y:y-8,width:w,height:16,rx:2,fill:ref?'none':stop?'#ff7598':color,stroke:ref?palette[8]:'none',opacity:.88});
+    }
+    shape.onpointerenter=()=>{
+      byId('inspect').textContent=[s.kind,'session '+s.session_id,'epoch '+s.epoch,(s.end-s.t).toFixed(3)+' ms',JSON.stringify(s.metadata)].join('  ·  ');
+    };
+  }
+  const gates=rows.filter(s=>s.metadata.state);
+  gates.forEach((s,i)=>{
+    const end=gates[i+1]?.t??last;
+    if(end<start)return;
+    const left=x(Math.max(start,s.t)),w=x(end)-left;
+    mark('rect',{x:left,y:240,width:w,height:20,fill:s.metadata.state==='OPEN'?'#20604a':'#86394e'});
+    if(w>60)text(left+6,254,s.metadata.state,'white');
+  });
+  for(const s of rows)paint(s);
+  for(const s of ghost)if(['prep','prefill_decode','render'].includes(s.kind))paint(s,true);
+  const plots=[['KV prefix','committed_prefix','#62ebc2'],['Route steps','steps','#bc9aff'],['AoI · ms','aoi_ms','#f3bd76']];
+  plots.forEach(([name,field,color],index)=>{
+    const base=412+index*80;
+    line(14,base,1176,base);
+    const samples=rows.filter(s=>Number.isFinite(s.metadata[field])&&s.end>=start).sort((a,b)=>a.end-b.end);
+    const max=Math.max(1,...samples.map(s=>s.metadata[field]));
+    text(15,base-40,name,color);
+    const tail=samples.at(-1)?.metadata;
+    text(15,base-17,tail?(field==='steps'?'gen '+tail.context_generation+' · ':'')+tail[field].toFixed(field==='aoi_ms'?2:0):'—');
+    const points=samples.map(s=>[x(s.end),base-3-s.metadata[field]*57/max]);
+    mark('polyline',{points:points.map(p=>p.join(',')).join(' '),fill:'none',stroke:color,'stroke-width':2});
+    for(const [cx,cy] of points)mark('circle',{cx,cy,r:2.5,fill:color});
+  });
+  for(const s of rows)if(s.kind==='rebase'&&s.t>=start)line(x(s.t),340,x(s.t),492,'#ff7598');
+  byId('mode').textContent=current.execution_mode;
+  byId('download').disabled=false;
+  statusLine.textContent=current.selected_arm+' · '+rows.length+' spans · '+(fit?'fit to trace':'10 s window')+(current.playing?' · playing PCM':'');
 }
-async function init(){
-  const policies=await (await fetch("/api/policies")).json()
-  for(const key in policies) $("policy").add(new Option(key,key))
-  $("policy").value="speculative_trial_apc"
-  put("backend",(await (await fetch("/health")).json()).backend)
-  await run()
+async function run(){
+  const id=++request,exp=Number(byId('scenario').value);
+  if(socket)socket.close();
+  stopAudio();
+  byId('interrupt').disabled=true;
+  statusLine.textContent='Running experiment '+exp+'…';
+  const settings={overlap:byId('overlap').checked,delay_ms:+byId('delay').value,quantum:+byId('quantum').value};
+  const live=exp===5&&settings.overlap;
+  if(live&&window.AudioContext)audio=new AudioContext();
+  const response=await fetch(live?'/realtime/sd':'/api/traces/'+exp+'?'+new URLSearchParams(settings),
+    live?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({delay_ms:settings.delay_ms,quantum:settings.quantum})}:{});
+  if(!response.ok)throw Error(await response.text());
+  const data=await response.json();
+  if(id!==request)return;
+  if(!live){current=data;draw();return}
+  socket=new WebSocket(data.ws_url);
+  socket.onmessage=event=>{
+    if(id!==request)return;
+    current=JSON.parse(event.data);playChunk(current.pcm);draw();
+    byId('interrupt').disabled=current.type==='complete'||!current.spans.some(s=>s.kind==='trial_fork')||current.spans.some(s=>s.kind==='barge_in');
+    if(current.type==='complete')socket.close();
+  };
+  socket.onerror=()=>{statusLine.textContent='WebSocket disconnected'};
 }
-init().catch(err=>put("note",err.message))
+function refresh(){run().catch(e=>{statusLine.textContent=e.message})}
+for(const id of ['scenario','overlap','delay','quantum'])byId(id).onchange=refresh;
+byId('run').onclick=refresh;
+byId('interrupt').onclick=()=>{stopAudio();if(socket&&socket.readyState===WebSocket.OPEN)socket.send(JSON.stringify({type:'barge_in'}));byId('interrupt').disabled=true};
+byId('fit').onclick=()=>{fit=!fit;byId('fit').textContent=fit?'10 s window':'Fit trace';draw()};
+byId('download').onclick=()=>{
+  const link=document.createElement('a');
+  link.href=URL.createObjectURL(new Blob([JSON.stringify(current,null,2)],{type:'application/json'}));
+  link.download='open-skydive-exp'+current.experiment+'.json';link.click();URL.revokeObjectURL(link.href);
+};
+refresh();
 </script>
-</body></html>
+</html>

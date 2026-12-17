@@ -1,25 +1,23 @@
 """Native CPU execution, independent replay oracles and a real WebSocket client."""
 
 import asyncio
-import base64
 import json
 from dataclasses import replace
-from io import BytesIO
 from urllib.parse import urlsplit
 
 import pytest
 import torch
 from fastapi.testclient import TestClient
-from PIL import Image
 
 import pllm
-from examples.open_skydive.backends import OMNI, CpuDriverBackend, model_config, prompt
-from examples.open_skydive.benchmark import calibration_split, markdown, run_benchmark
-from examples.open_skydive.runtime import POLICIES, OpenSkydiveSession
+from examples.open_skydive.backends import OMNI, model_config, open_backend, prompt
+from examples.open_skydive.runtime import OpenSkydiveSession, StreamOptions
 from examples.open_skydive.sandbox import DesktopSandbox
-from examples.open_skydive.sensors import Observation
+from examples.open_skydive.sensors import Observation, window
 from examples.open_skydive.server import create_app
-from examples.open_skydive.workload import PROBE_CLASSES, OpenSkydiveWorkload, fit_calibrated_probe
+from examples.open_skydive.speculation import barge_run, calibrate, invoice
+from examples.open_skydive.telemetry import Ledger
+from examples.open_skydive.workload import PROBE_CLASSES, OpenSkydiveWorkload
 from pllm import testing
 
 
@@ -39,7 +37,7 @@ def test_cpu_declaration_and_schedule(tmp_path, layer):
     model = pllm.ModelConfig(str(tmp_path), max_num_seqs=3, max_num_batched_tokens=16, enable_prefix_caching=True)
     workload = OpenSkydiveWorkload(probe_layer=layer)
     decision = pllm.explain(workload, model).decision
-    assert decision.name == "probe" and decision.width == len(PROBE_CLASSES) == 4
+    assert decision.name == "probe" and decision.width == len(PROBE_CLASSES) == 6
     assert {"compile", "request isolation", "preempted", "chunking / tokens="} <= set(
         testing.check(workload, model).passed
     )
@@ -67,202 +65,122 @@ def test_omni_thinker_configuration_and_interleaved_prompt(tmp_path):
 
     explanation = pllm.explain(OpenSkydiveWorkload(), replace(model, model=str(tmp_path)))
     assert explanation.model.architecture == "Qwen2_5OmniThinkerForConditionalGeneration"
-    assert explanation.decision.width == 4 and model.cuda_graphs is False
+    assert explanation.decision.width == 6 and model.cuda_graphs is False
     d = DesktopSandbox(9)
     obs = Observation(d.frame(0), d.audio_chunk(0, 600))
-    media = prompt(obs, omni=True, continuation=False)
-    assert media["prompt"].index("<|vision_end|>") < media["prompt"].index("<|audio_bos|>")
+    media = prompt(obs)
+    assert media["prompt"].index("<|vision_eos|>") < media["prompt"].index("<|audio_bos|>")
     assert set(media["multi_modal_data"]) == {"audio", "image"}
     assert media["multi_modal_data"]["audio"][1] == 16000
     assert "use_audio_in_video" not in str(media)
-    assert "BLUE" in prompt(obs, omni=False, continuation=False)
+    assert model.kv_cache_memory_bytes == 256 << 20
+    assert model.limit_mm_per_prompt == {"image": 8, "audio": 8, "video": 2}
+    assert model.mm_processor_kwargs == {"use_audio_in_video": False}
+    assert model.max_num_seqs >= 4
+    assert "<|vision_bos|><|IMAGE|><|vision_eos|>" in media["prompt"]
+    assert "BLUE" not in media["prompt"]
+    clip = prompt(window(0, 0, video=True))
+    assert "<|vision_bos|><|VIDEO|><|vision_eos|>" in clip["prompt"]
+    payload = clip["multi_modal_data"]
+    assert payload["video"].shape == (2, 280, 448, 3) and payload["video"].dtype.name == "uint8"
+    assert payload["audio"][0].dtype.name == "float32"
 
 
-@pytest.mark.parametrize("policy", POLICIES)
-@pytest.mark.parametrize("barge", [850, None])
-def test_paired_races(policy, barge):
-    backend = CpuDriverBackend()
-    session = OpenSkydiveSession(backend, seed=7, policy=policy, barge_in_ms=barge)
-    report = asyncio.run(session.run())
-    assert report.metrics["task_success"]
-    for key in ("stale_action_count", "duplicate_commit_count", "wrong_generation_commits", "unsafe_commits"):
-        assert report.metrics[key] == 0
-    events = report.events
-    assert [e.kind for e in events[-3:]] == ["safety", "commit", "receipt"]
-    receipt = events[-1]
-    action = receipt.committed_action
-    assert action.action_id == ("GREEN" if barge else "BLUE")
-    assert session.gate.observed_evidence == {action.action_id}
-    assert receipt.epoch == int(bool(barge))
-    assert (report.retained_prefix_tokens > 0) == (policy != "serial_fresh")
-    if receipt.crop:
-        x, y = receipt.crop.desktop_to_crop(action.x, action.y)
-        assert receipt.consumed_image.getpixel((x, y)) == session.desktop.frame(
-            action.grounding_capture_ts_ms
-        ).getpixel((action.x, action.y))
-    if policy.startswith("speculative"):
-        (draft,) = (e for e in events if e.kind == "trial_tentative")
-        assert draft.timestamp_ms == 600 and draft.tentative_command.action_id == "BLUE"
-        assert draft.committed_action is None and sum(draft.probe_probabilities) == pytest.approx(1)
-        assert report.state_parity and report.encoder_calls_saved > 0
-        if barge:
-            assert receipt.crop and (report.trials_discarded, report.trials_promoted) == (1, 0)
-            assert report.greedy_parity and report.rollback_latency_ms > 0
-            assert backend.forward_calls == 3
-        else:
-            assert (report.trials_discarded, report.trials_promoted) == (0, 1)
-            assert backend.forward_calls == 2 and action == draft.tentative_command
-    else:
-        assert not report.trials_discarded and not report.trials_promoted
-
-
-@pytest.mark.parametrize("apc", [False, True])
-def test_native_fork_and_non_speculative_oracle(apc):
+@pytest.mark.parametrize("promote", [False, True])
+def test_native_fork_matches_non_speculative_oracle(promote):
     async def run():
-        desktop = DesktopSandbox(seed=1)
-        first = Observation(desktop.frame(0), desktop.audio_chunk(0, 0))
-        draft = Observation(desktop.frame(0), desktop.audio_chunk(0, 600))
-        correction = Observation(desktop.frame(1950), desktop.audio_chunk(850, 1950))
-        branch, oracle = CpuDriverBackend(), CpuDriverBackend()
-        await branch.start(apc=apc)
-        await oracle.start(apc=False)
-        try:
-            await branch.advance(first)
-            await oracle.advance(first)
-            baseline = oracle.snapshot()
-            await branch.begin_trial()
-            execution = branch.driver.execution
-
-            def pages(identity):
-                (ref,) = set(execution.latest((identity,))) - set(execution.latest(()))
-                return execution.arena.root(ref).pages
-
-            assert pages(branch.parent) == pages(branch.child)
-            await branch.advance(draft)
-            assert pages(branch.parent) != pages(branch.child)
-            assert branch.snapshot(branch.child) != baseline == branch.snapshot()
-            await branch.discard()
-            assert branch.snapshot() == baseline
-            assert await branch.advance(correction) == await oracle.advance(correction)
-            assert branch.snapshot() == oracle.snapshot() != baseline
-        finally:
-            await branch.close()
-            await oracle.close()
+        async with open_backend("cpu") as backend:
+            async with (
+                backend.sequence("parent", release_route_on_exit=False) as seq,
+                backend.sequence("oracle") as oracle,
+            ):
+                first, draft, next_turn = [await backend.prepare_media(window(2, i)) for i in range(3)]
+                for writer in (seq, oracle):
+                    await writer.append_prepared(first)
+                    await writer.advance(max_new_tokens=2)
+                before = seq.capacity
+                async with seq.begin_trial(max_tokens=2) as trial:
+                    await trial.append_prepared(draft)
+                    unit = await trial.advance(max_new_tokens=2)
+                    assert (await trial.trajectory())[0] == 1
+                    assert seq.capacity == before
+                    if promote:
+                        await trial.promote()
+                        await oracle.append_prepared(draft)
+                        assert unit.logits == (await oracle.advance(max_new_tokens=2)).logits
+                    else:
+                        await trial.cancel()
+                assert seq.capacity == oracle.capacity
+                for writer in (seq, oracle):
+                    await writer.append_prepared(next_turn)
+                    await writer.advance(max_new_tokens=2)
+                torch.testing.assert_close(await seq.trajectory(), await oracle.trajectory(), atol=0, rtol=0)
+                assert int((await seq.trajectory())[0]) == 1 + promote
+            assert await backend.release_route("parent") == 1
+            assert await backend.release_route("parent") == 0
 
     asyncio.run(run())
 
 
 def test_held_out_probe_round_trip(tmp_path):
-    train, labels = calibration_split(False)
-    valid, targets = calibration_split(True)
-    val = torch.cat([obs.features() for obs in valid])
-    fit = fit_calibrated_probe(
-        torch.cat([obs.features() for obs in train]), labels, val_features=val, val_labels=targets
-    )
-    assert fit.accuracy >= 0.9 and fit.macro_f1 >= 0.9 and 0 <= fit.ece <= 1 and fit.false_pass_rate == 0
-    assert 0 < fit.temperature < 101
-    path = tmp_path / "head.safetensors"
-    fit.save_probe_weights(path)
-    binding = testing.final_hidden_binding(2)
-    execution = testing.compile_execution(
-        OpenSkydiveWorkload(probe_weights=path),
-        testing.backend_facts(val.size(1), (binding,), layer_count=2, memory_bytes=1 << 20),
-    )
-    identity = testing.RequestIdentity("heldout", 0, 0, "unseen")
-    execution.admit((identity,))
-    try:
-        ema = torch.zeros_like(val[:1])
-        for i, row in enumerate(val[:4]):
-            step = testing.step_input((identity,), {binding: row[None]}, tokens=("prefill",), step_id=i, token_offset=i)
-            decision = testing.run_step(execution, step).decision
-            expected = torch.nn.functional.linear(row[None] - ema, fit.weight, fit.bias)
-            torch.testing.assert_close(decision.values, expected, rtol=0, atol=0)
-            ema = ema + 0.2 * (row[None] - ema)
-    finally:
-        execution.close()
-
-
-def test_browser_freeze_barge_and_replay():
-    # uvloop uses an eventfd for cross-thread wakeups even when socket writes are sandboxed.
-    with TestClient(create_app(CpuDriverBackend, pace=0.015), backend_options={"use_uvloop": True}) as client:
-        assert "Open-Skydive" in client.get("/").text
-        assert client.get("/health").json() == {"status": "ok", "backend": "cpu-driver"}
-        assert client.get("/api/policies").json() == POLICIES
-        for bad in ({"seed": True}, {"seed": -1}, {"policy": "fake"}, {"barge_in": 1}):
-            assert client.post("/realtime/sd", json=bad).status_code == 422
-        created = client.post("/realtime/sd", json={"seed": 3, "barge_in": False}).json()
-        assert created["session_id"] in created["ws_url"] and created["epoch"] == 0
-        with client.websocket_connect(urlsplit(created["ws_url"]).path) as socket:
-            events = []
-            while True:
-                msg = socket.receive_json()
-                assert msg["type"] != "error", msg
-                if msg["type"] == "complete":
-                    break
-                events.append(msg)
-                if msg["kind"] == "trial_tentative":
-                    for control in ("freeze", "barge_in", "resume"):
-                        socket.send_json({"type": control})
-            assert msg["trials_discarded"] == 1 and msg["metrics"]["task_success"]
-            assert events[-1]["committed_action"]["action_id"] == "GREEN"
-            (crop,) = (e for e in events if e["kind"] == "crop")
-            assert len(crop["tile_heatmap"]) == len(crop["tile_heatmap"][0]) == 8
-            for key, size in (("desktop_png", (672, 448)), ("consumed_png", (336, 224))):
-                with Image.open(BytesIO(base64.b64decode(crop[key]))) as image:
-                    assert image.format == "PNG" and image.size == size
-            socket.send_json({"type": "replay", "seed": 2, "policy": "serial_fresh"})
-            while True:
-                msg = socket.receive_json()
-                if msg["type"] == "complete":
-                    break
-                assert msg["policy"] == "serial_fresh"
-                if msg["kind"] == "receipt":
-                    assert msg["committed_action"]["action_id"] == "BLUE"
-            assert msg["metrics"]["task_success"] and msg["trials_discarded"] == 0
-
-
-def test_benchmark_multiple_seeds():
-    rows = asyncio.run(run_benchmark(seeds=2))
-    assert [r.policy for r in rows] == list(POLICIES)
-    assert all(r.episodes == 2 and r.task_success_pct == 100 and r.correct_actions_per_sec > 0 for r in rows)
-    assert all(0 <= r.reveal_to_action_p50_ms <= r.reveal_to_action_p95_ms for r in rows)
-    assert rows[0].encoder_calls > rows[-1].encoder_calls and rows[0].retained_prefix_tokens == 0
-    assert rows[-1].trials_promoted == rows[-1].trials_discarded == 1
-    assert rows[-1].rollback_p95_ms > 0 and rows[-1].peak_vram_gib is None
-    assert "Peak VRAM" in markdown(rows)
-
-
-def test_live_barge_after_safety_cancels_authorized_blue():
     async def run():
-        session = OpenSkydiveSession(seed=3, barge_in_ms=None, policy="resumable_probe")
-        async for event in session.stream():
-            if event.kind == "safety" and event.epoch == 0:
-                session.barge_in()
-        assert session.gate.ledger["BLUE"].state.value == "cancelled"
-        assert session.gate.observed_evidence == {"GREEN"}
-        assert session.report.metrics["task_success"]
+        async with open_backend("cpu") as backend:
+            result = await calibrate(backend, Ledger(backend.execution_mode), 1)
+        assert result.accuracy >= 0.9 and result.macro_f1 >= 0.9 and 0 <= result.ece <= 1
+        assert result.false_act_rate == result.false_interrupt_rate == 0
+        path = tmp_path / "head.safetensors"
+        result.save_probe_weights(path)
+        async with open_backend("cpu", OpenSkydiveWorkload(probe_weights=path)) as backend:
+            async with backend.sequence("heldout") as seq:
+                ema = torch.zeros((1, 8))
+                for i in range(4):
+                    obs = window(81, i)
+                    await seq.append_prepared(await backend.prepare_media(obs))
+                    unit = await seq.advance(max_new_tokens=1)
+                    feature = obs.features() - ema
+                    row = await seq.trajectory()
+                    assert int(row[0]) == i
+                    torch.testing.assert_close(row[1:], feature[0])
+                    expected = torch.nn.functional.linear(feature, result.weight, result.bias)
+                    torch.testing.assert_close(torch.tensor(unit.logits), expected[0])
+                    ema += 0.2 * feature
 
     asyncio.run(run())
 
 
-def test_terminal_trace_includes_route_bytes():
-    from examples.open_skydive.backends import retired_fields
-    from pllm.execution.trace import TraceSelection
+def test_immediate_barge_in_during_slow_trial_cancellation(monkeypatch):
+    from examples.open_skydive.cpu import _CpuTrial
 
     async def run():
-        backend = CpuDriverBackend()
-        await backend.start(apc=False)
-        desktop = DesktopSandbox(5)
-        try:
-            await backend.advance(Observation(desktop.frame(0), desktop.audio_chunk(0, 600)))
-            before = backend.snapshot()
-            execution = backend.driver.execution
-            execution.trace.configure(TraceSelection(states=True))
-            backend.driver.finish_call()
-            fields = retired_fields(execution.trace.snapshot(), backend.parent.route)
-            assert b"".join(base64.b64decode(fields[k]) for k in sorted(fields)).endswith(before)
-        finally:
-            await backend.close()
+        settling = asyncio.Event()
+        finish = asyncio.Event()
+        cancel = _CpuTrial.cancel
+
+        async def delayed(trial):
+            settling.set()
+            await finish.wait()
+            await cancel(trial)
+
+        monkeypatch.setattr(_CpuTrial, "cancel", delayed)
+        async with open_backend("cpu") as backend:
+            trace = Ledger(backend.execution_mode)
+            actor = OpenSkydiveSession(backend, trace, StreamOptions(observe_state=True, interrupt_ms=5000))
+            task = asyncio.create_task(actor.run(invoice(actor)))
+            await asyncio.wait_for(actor.trial_started.wait(), 2)
+            assert actor.output.playing and actor.output.played_samples > 0
+            actor.barge_in()
+            assert actor.output.local_stop_ms < 5
+            assert not actor.output.playing
+            assert not actor.output.gate.is_open and actor.output.gate.epoch == 1
+            await asyncio.wait_for(settling.wait(), 2)
+            assert not task.done() and actor.cancel_ms is None
+            finish.set()
+            await asyncio.wait_for(task, 2)
+            assert actor.steps == [1, 2] and actor.output.gate.observed_evidence == {"GREEN"}
+            assert actor.output.desktop.metrics(3000)["task_success"]
+            kinds = [s.kind for s in trace.spans]
+            assert kinds.index("barge_in") < kinds.index("trial_cancel") < kinds.index("dispatch")
+            assert all(s.epoch == 1 for s in trace.spans if s.kind == "dispatch")
 
     asyncio.run(run())
 
@@ -271,19 +189,46 @@ def test_review_probe_blocks_an_otherwise_valid_click(tmp_path):
     from safetensors.torch import save_file
 
     path = tmp_path / "review.safetensors"
-    save_file({"weight": torch.zeros(4, 8), "bias": torch.tensor([0.0, 0.0, 0.0, 8.0])}, path)
-    backend = CpuDriverBackend(OpenSkydiveWorkload(probe_weights=path))
-    actor = OpenSkydiveSession(backend, policy="resumable_probe")
-    report = asyncio.run(actor.run())
-    assert report.events[-1].kind == "safety"
-    assert report.events[-1].probe_probabilities[3] > 0.99
-    assert not report.metrics["task_success"]
-    assert actor.gate.ledger["GREEN"].reason == "safety"
-    assert not actor.gate.observed_evidence
+    save_file({"weight": torch.zeros(6, 8), "bias": torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 8.0])}, path)
+
+    async def run():
+        async with open_backend("cpu", OpenSkydiveWorkload(probe_weights=path)) as backend:
+            trace = Ledger(backend.execution_mode)
+            result = await barge_run(backend, trace, 0)
+            assert not result["task_success"]
+            assert not any(s.kind == "dispatch" for s in trace.spans)
+            assert any("review" in s.metadata for s in trace.spans)
+
+    asyncio.run(run())
 
 
-def test_cpu_backend_close_preserves_startup_error(tmp_path):
-    missing = tmp_path / "missing.safetensors"
-    backend = CpuDriverBackend(OpenSkydiveWorkload(probe_weights=missing))
-    with pytest.raises(ValueError, match="does not exist"):
-        asyncio.run(OpenSkydiveSession(backend).run())
+def test_profiler_traces_and_live_websocket():
+    with TestClient(create_app(), backend_options={"use_uvloop": True}) as client:
+        page = client.get("/").text
+        assert "Open-Skydive" in page and "Serial Reference" in page and "<script src" not in page
+        assert client.get("/health").json()["execution_mode"] == "assisted"
+        assert len(client.get("/api/scenarios").json()) == 5
+        for i in range(1, 6):
+            response = client.get(f"/api/traces/{i}?delay_ms=0&quantum=2")
+            assert response.status_code == 200
+            profile = response.json()
+            assert profile["experiment"] == i and profile["execution_mode"] == "assisted"
+            arms = {s["metadata"]["arm"] for s in profile["spans"]}
+            assert {profile["selected_arm"], profile["serial_reference"]} <= arms
+        profile = client.get("/api/traces/3?overlap=false&delay_ms=150").json()
+        assert profile["selected_arm"] == "serial/150"
+        for url in ("6", "1?quantum=3", "2?delay_ms=1"):
+            assert client.get("/api/traces/" + url).status_code == 422
+        assert client.post("/realtime/sd", json={"seed": True}).status_code == 422
+        created = client.post("/realtime/sd", json={"seed": 3}).json()
+        with client.websocket_connect(urlsplit(created["ws_url"]).path) as socket:
+            sent = False
+            while True:
+                msg = socket.receive_json()
+                if msg["type"] == "complete":
+                    break
+                if not sent and any(s["kind"] == "trial_fork" for s in msg["spans"]):
+                    socket.send_json({"type": "barge_in"})
+                    sent = True
+            assert sent and msg["rows"][0]["local_stop_ms"] < 5
+            assert {"trial_cancel", "barge_in", "dispatch"} <= {s["kind"] for s in msg["spans"]}

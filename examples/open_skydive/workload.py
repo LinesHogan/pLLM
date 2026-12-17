@@ -1,4 +1,4 @@
-"""A four-way prefill decision and a forkable, route-local running baseline."""
+"""A six-way prefill decision and a forkable, route-local running baseline."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -10,9 +10,7 @@ import pllm
 from pllm.execution.method_inputs import InputMarker
 from pllm.execution.workload_lowering import WorkloadContext
 
-from .calibration import ProbeCalibrationResult as ProbeCalibrationResult, fit_calibrated_probe as fit_calibrated_probe
-
-PROBE_CLASSES = ("WAIT", "ACT", "ZOOM", "REVIEW")
+PROBE_CLASSES = ("LISTEN", "SPEAK", "ACT", "INTERRUPT", "ZOOM", "REVIEW")
 
 
 def hidden_shape(inputs: int, outputs: int) -> tuple[int]:
@@ -20,15 +18,15 @@ def hidden_shape(inputs: int, outputs: int) -> tuple[int]:
 
 
 def probe_weight_shape(inputs: int, outputs: int) -> tuple[int, int]:
-    return (4, inputs)
+    return (len(PROBE_CLASSES), inputs)
 
 
 def initialize(fields: Mapping[str, torch.Tensor], generator: torch.Generator) -> None:
-    """Match the first four CPU sensor channels. Use a small gain for arbitrary decoder activations."""
+    """Match the first six CPU sensor channels. Use a small gain for arbitrary decoder activations."""
     weight = fields["weight"]
     weight.zero_()
     weight.diagonal().fill_(0.125)
-    fields["bias"].copy_(weight.new_tensor([0.0, 1.0, 0.0, 0.0]))
+    fields["bias"].copy_(weight.new_tensor([0.0, 0.0, 1.0, 0.0, 0.0, 0.0]))
 
 
 class _Tap(InputMarker):
@@ -58,7 +56,7 @@ class OpenSkydiveWorkload(pllm.Workload):
     def head(self) -> pllm.InstanceState:
         init = pllm.Computed(initialize) if self.probe_weights is None else pllm.Pretrained(str(self.probe_weights))
         return pllm.InstanceState(
-            {"weight": pllm.Field(probe_weight_shape), "bias": (4,)}, dtype=torch.float32, init=init
+            {"weight": pllm.Field(probe_weight_shape), "bias": (len(PROBE_CLASSES),)}, dtype=torch.float32, init=init
         )
 
     session = pllm.RequestState(
@@ -85,3 +83,14 @@ class OpenSkydiveWorkload(pllm.Workload):
     ) -> torch.Tensor:
         assert isinstance(h, torch.Tensor)
         return torch.nn.functional.linear(h.float() - ema, weight, bias)
+
+    @pllm.export(name="trajectory", max_rows=1, max_cols=4096, overflow="block")
+    def trajectory(
+        self,
+        h: torch.Tensor | _Tap = _Tap(),
+        ema: torch.Tensor = pllm.parameter("session", "hidden_ema"),
+        steps: torch.Tensor = pllm.parameter("session", "steps"),
+    ) -> torch.Tensor:
+        """Sample the exact pre-write feature and counter for controlled trajectory runs."""
+        assert isinstance(h, torch.Tensor)
+        return torch.cat((steps, h.float() - ema), dim=-1)

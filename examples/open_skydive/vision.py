@@ -195,3 +195,183 @@ class ActiveVisionCropper:
             return self.crop(image, delta.hot_bbox, preview_size=preview_size)
         self._record(image, None)
         return None
+
+
+@dataclass(frozen=True)
+class Tile:
+    header: str
+    image: Image.Image
+    box: Box
+
+
+@dataclass(frozen=True)
+class EncodedFrame:
+    frame_id: int
+    anchor_id: int
+    full: bool
+    tiles: tuple[Tile, ...]
+    pixel_ratio: float
+    changed_ratio: float
+
+
+@dataclass(frozen=True)
+class _Reference:
+    frame_id: int
+    image: Image.Image
+    display_rev: int
+    cursor: Box | None
+    age: int
+
+
+def _components(active: np.ndarray) -> list[Box]:
+    cells = {(int(y), int(x)) for y, x in zip(*np.nonzero(active), strict=True)}
+    boxes: list[Box] = []
+    while cells:
+        stack = [cells.pop()]
+        top, left = stack[0]
+        bottom, right = top, left
+        while stack:
+            y, x = stack.pop()
+            left, top, right, bottom = min(left, x), min(top, y), max(right, x), max(bottom, y)
+            for neighbor in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
+                if neighbor in cells:
+                    cells.remove(neighbor)
+                    stack.append(neighbor)
+        boxes.append((left, top, right + 1, bottom + 1))
+    return sorted(boxes)
+
+
+def _merge(boxes: list[Box]) -> list[Box]:
+    merged: list[Box] = []
+    while boxes:
+        x, y, r, b = boxes.pop()
+        for other in merged:
+            left, top, right, bottom = other
+            if x < right and left < r and y < bottom and top < b:
+                merged.remove(other)
+                boxes.append((min(x, left), min(y, top), max(r, right), max(b, bottom)))
+                break
+        else:
+            merged.append((x, y, r, b))
+    return sorted(merged)
+
+
+class DeltaVisionEncoder:
+    """Only confirm delivered media. Canceled and superseded captures have no effect."""
+
+    def __init__(
+        self,
+        *,
+        patch_align: int = 28,
+        grid_size: int = 8,
+        anchor_interval: int = 30,
+        anchor_ratio_threshold: float = 0.45,
+        energy_threshold: float = 0.0001,
+    ):
+        if (
+            min(patch_align, grid_size, anchor_interval) < 1
+            or not 0 <= anchor_ratio_threshold <= 1
+            or energy_threshold < 0
+        ):
+            raise ValueError("invalid delta vision geometry or threshold")
+        self.patch = patch_align
+        self.grid = grid_size
+        self.interval = anchor_interval
+        self.threshold = anchor_ratio_threshold
+        self.energy = energy_threshold
+        self._confirmed: _Reference | None = None
+        self._pending: dict[int, _Reference] = {}
+
+    def confirm(self, frame_id: int) -> None:
+        ref = self._pending.pop(frame_id)
+        if self._confirmed and frame_id <= self._confirmed.frame_id:
+            raise ValueError("out-of-order visual confirmation")
+        self._confirmed = ref
+        self._pending.clear()
+
+    def drop(self, frame_id: int) -> None:
+        self._pending.pop(frame_id, None)
+
+    def _diff(self, prior: _Reference, image: Image.Image, cursor: Box | None) -> np.ndarray:
+        # Evaluate RGB residuals before any resize, including isoluminant changes.
+        delta = np.abs(np.asarray(image, dtype=np.int16) - np.asarray(prior.image))
+        for box in (prior.cursor, cursor):
+            if box:
+                x, y, r, b = box
+                delta[max(y, 0) : max(b, 0), max(x, 0) : max(r, 0)] = 0
+        g = min(self.grid, *image.size)
+        rows = np.arange(g + 1) * image.height // g
+        cols = np.arange(g + 1) * image.width // g
+        totals = np.add.reduceat(np.add.reduceat(delta.sum(axis=2), rows[:-1]), cols[:-1], axis=1)
+        return totals > np.outer(np.diff(rows), np.diff(cols)) * 765 * self.energy
+
+    def _boxes(self, active: np.ndarray, image: Image.Image) -> list[Box]:
+        g = len(active)
+        p = self.patch
+        w, h = image.size
+
+        def align(box: Box) -> Box:
+            x, y, r, b = box
+            return (
+                x * w // g // p * p,
+                y * h // g // p * p,
+                min(w, ceil((r * w // g) / p) * p),
+                min(h, ceil((b * h // g) / p) * p),
+            )
+
+        return _merge([align(box) for box in _components(active)])
+
+    def encode(
+        self,
+        frame: Image.Image | np.ndarray,
+        frame_id: int,
+        *,
+        display_rev: int = 0,
+        cursor_box: Box | None = None,
+        force_anchor: bool = False,
+    ) -> EncodedFrame:
+        image = _rgb(frame)
+        w, h = image.size
+        ref = self._confirmed
+        if ref and frame_id <= ref.frame_id:
+            raise ValueError("expected a newer capture")
+        full = True
+        ratio = 1.0
+        boxes: list[Box] = []
+        if ref and ref.image.size == image.size and ref.display_rev == display_rev:
+            active = self._diff(ref, image, cursor_box)
+            ratio = float(active.mean())
+            boxes = self._boxes(active, image)
+            area = sum((r - x) * (b - y) for x, y, r, b in boxes)
+            full = (
+                force_anchor
+                or ref.age + 1 >= self.interval
+                or ratio > self.threshold
+                or len(boxes) > 8
+                or area >= w * h
+            )
+        anchor = frame_id if full or ref is None else ref.frame_id
+        header = f"[screen={w}x{h} rev={display_rev} anchor={anchor}]"
+        if full or ref is None:
+            tiles = (Tile(header, image.copy(), (0, 0, w, h)),)
+            reference = image.copy()
+            age = 0
+        else:
+            tiles = tuple(
+                Tile(f"{header} [replace x={x} y={y} w={r - x} h={b - y}]", image.crop((x, y, r, b)), (x, y, r, b))
+                for x, y, r, b in boxes
+            )
+            reference = ref.image.copy()
+            for tile in tiles:
+                reference.paste(tile.image, tile.box)
+            # A masked pixel must not reappear as a residual two cursor moves later.
+            for box in (ref.cursor, cursor_box):
+                if box:
+                    left, top, right, bottom = box
+                    clipped = max(0, left), max(0, top), min(w, right), min(h, bottom)
+                    if clipped[0] < clipped[2] and clipped[1] < clipped[3]:
+                        reference.paste(image.crop(clipped), clipped)
+            age = ref.age + 1
+        self._pending[frame_id] = _Reference(frame_id, reference, display_rev, cursor_box, age)
+        pixels = sum(t.image.width * t.image.height for t in tiles)
+        return EncodedFrame(frame_id, anchor, full, tiles, pixels / (w * h), ratio)

@@ -377,7 +377,7 @@ def test_deterministic_replay_and_policy_firewall():
     observation = first.observation(600, 850)
     assert {f.name for f in fields(PolicyInput)} == {"frame", "audio", "results"}
     assert observation.frame.info == {} and observation.audio.base is None and observation.results == ()
-    assert not hasattr(first, "target") and not hasattr(first, "buttons")
+    assert {"target", "buttons"}.isdisjoint(dir(first))
     coordinates = []
     for family in range(4):
         image = np.asarray(DesktopSandbox(layout_family=family).frame(0))

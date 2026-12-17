@@ -12,7 +12,7 @@ from functools import cache
 from math import isfinite
 from threading import RLock
 from types import UnionType
-from typing import Any, Literal, Self, TypeAlias, Union, get_args, get_origin, get_type_hints
+from typing import Literal, Self, TypeAlias, Union, get_args, get_origin, get_type_hints
 
 
 @cache
@@ -21,7 +21,7 @@ def _schema(cls: type[_Message]) -> dict[str, type]:
     return {field.name: hints[field.name] for field in fields(cls)}
 
 
-_Value: TypeAlias = Union[str, int, float, None, tuple[Any, ...], list[Any], dict[str, Any], "_Message"]
+_Value: TypeAlias = Union[str, int, float, None, tuple["_Value", ...], list["_Value"], dict[str, "_Value"], "_Message"]
 
 
 def _check(value: _Value, annotation: type, *, decoding: bool = False) -> _Value:

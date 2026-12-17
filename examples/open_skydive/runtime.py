@@ -1,411 +1,311 @@
-"""A single-owner actor on the sandbox's monotonic media clock."""
+"""Bounded ingress, one sequence owner, and independently revocable egress."""
 
-import hashlib
-from collections.abc import AsyncGenerator, AsyncIterator
-from dataclasses import dataclass, replace
-from time import perf_counter
-from typing import Any, Literal
+from __future__ import annotations
 
-from PIL import Image
+import asyncio
+from collections.abc import Iterable
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 
-from .backends import (
-    CpuDriverBackend,
-    Decision,
-    PllmSequenceBackend as PllmSequenceBackend,
-    SequenceBackend,
-)
-from .protocol import BargeInEvent, CausalExecutorGate, CommandAction, MediaChunk, SafetyEvent
-from .sandbox import DesktopSandbox, RaceEvent, ScoreMetrics
+import torch
+
+from .effects import Egress, Intent
+from .sandbox import DesktopSandbox
 from .sensors import Observation, voice_cue
-from .vision import ActiveVisionCropper, CropTransform, FrameDelta, TileDiffGate
-
-PolicyMode = Literal[
-    "serial_fresh",
-    "resumable",
-    "resumable_tile_crop",
-    "resumable_probe",
-    "speculative_trial_no_apc",
-    "speculative_trial_apc",
-]
-POLICIES: dict[PolicyMode, str] = {
-    "serial_fresh": "Fresh request for every decision",
-    "resumable": "Keep the sequence and its route memory",
-    "resumable_tile_crop": "Skip identical frames and crop changed controls",
-    "resumable_probe": "Add the four-class prefill safety probe",
-    "speculative_trial_no_apc": "Fork at soft VAD and replay the prefix with seeded frontiers",
-    "speculative_trial_apc": "Fork at soft VAD with automatic prefix caching",
-}
-StepKind = Literal[
-    "frame",
-    "crop",
-    "probe",
-    "trial_begin",
-    "trial_tentative",
-    "barge_in",
-    "trial_discard",
-    "trial_promote",
-    "safety",
-    "commit",
-    "receipt",
-]
+from .telemetry import Ledger
+from .units import Backend, BackendSequence, Prepared, Unit, Writer
+from .vision import DeltaVisionEncoder
+from .workload import PROBE_CLASSES
 
 
-def _elapsed(start: float) -> float:
-    return (perf_counter() - start) * 1000
+def digest(obs: Observation) -> str:
+    data = sha256(obs.instruction.encode())
+    data.update(obs.audio.tobytes())
+    if obs.video is not None:
+        data.update(obs.video.tobytes())
+    elif obs.view:
+        for tile in obs.view.tiles:
+            data.update(tile.header.encode())
+            data.update(tile.image.tobytes())
+    else:
+        data.update(obs.frame.tobytes())
+    return data.hexdigest()
+
+
+async def prepare(
+    backend: Backend,
+    trace: Ledger,
+    obs: Observation,
+    session: str = "A",
+    epoch: int = 0,
+    encoder: DeltaVisionEncoder | None = None,
+    *,
+    force: bool = False,
+) -> Prepared:
+    with trace.span("prep", session, epoch, frame_id=obs.frame_id) as data:
+        if encoder and obs.video is None:
+
+            def encode():
+                return encoder.encode(
+                    obs.frame, obs.frame_id, display_rev=obs.display_rev, cursor_box=obs.cursor_box, force_anchor=force
+                )
+
+            view = await asyncio.to_thread(encode) if backend.execution_mode == "native-media" else encode()
+            data.update(
+                anchor=view.anchor_id, full=view.full, pixel_ratio=view.pixel_ratio, changed_ratio=view.changed_ratio
+            )
+            obs = replace(obs, view=view)
+        data["payload_hash"] = digest(obs)
+        media = await backend.prepare_media(obs)
+        data.update(
+            visual_tokens=media.visual_tokens, media_positions=media.media_positions, token_count=media.token_count
+        )
+        return media
+
+
+async def advance(
+    seq: Writer, trace: Ledger, tokens: int, session: str = "A", epoch: int = 0, *, capture: float | None = None
+) -> Unit:
+    with trace.span("prefill_decode", session, epoch, budget=tokens) as data:
+        unit = await seq.advance(max_new_tokens=tokens)
+        stats = unit.stats
+        data.update(
+            input_positions=stats.input_positions,
+            media_positions=stats.media_positions,
+            generated_tokens=stats.generated_tokens,
+            context_generation=stats.context_generation,
+            advance_ms=stats.advance_ms,
+            first_token_ms=stats.first_token_ms,
+            committed_prefix=unit.committed_prefix,
+        )
+    with trace.span("decision", session, epoch, choice=choice(unit), text=unit.text) as decision:
+        if capture is not None:
+            decision.update(capture_ms=capture, aoi_ms=trace.now() - capture)
+    return unit
+
+
+def choice(unit: Unit) -> str:
+    return PROBE_CLASSES[unit.logits.index(max(unit.logits))]
 
 
 @dataclass(frozen=True)
-class TelemetryEvent:
-    timestamp_ms: int
+class Stimulus:
+    observation: Observation
+    trial: bool = False
+    interrupt: bool = False
+    tokens: int = 1
+
+
+@dataclass(frozen=True)
+class Packet:
+    media: Prepared
+    capture: float
     epoch: int
-    policy: PolicyMode
-    kind: StepKind
-    live_frame: MediaChunk
-    consumed_frame: MediaChunk | None
-    crop: CropTransform | None
-    tile_heatmap: tuple[tuple[float, ...], ...]
-    aoi_ms: int
-    retained_prefix_tokens: int
-    encoder_calls_saved: int
-    probe_probabilities: tuple[float, ...]
-    tentative_command: CommandAction | None
-    committed_action: CommandAction | None
-    latency_ms: dict[str, float]
-    live_image: Image.Image
-    consumed_image: Image.Image | None
-
-    def to_dict(self) -> dict[str, Any]:
-        """Keep binary images off the JSON control plane."""
-        data = {k: v for k, v in vars(self).items() if not k.endswith("_image")}
-        for key in ("live_frame", "consumed_frame", "tentative_command", "committed_action"):
-            if data[key] is not None:
-                data[key] = data[key].to_dict()
-        data["crop"] = vars(self.crop).copy() if self.crop else None
-        return data
+    stimulus: Stimulus
+    delivered: asyncio.Event = field(default_factory=asyncio.Event)
+    started: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass(frozen=True)
-class EpisodeReport:
-    events: tuple[TelemetryEvent, ...]
-    metrics: ScoreMetrics
-    trials_discarded: int
-    trials_promoted: int
-    rollback_latency_ms: float
-    encoder_calls: int
-    encoder_calls_saved: int
-    retained_prefix_tokens: int
-    greedy_parity: bool | None
-    state_parity: bool | None
-    elapsed_ms: float
-
-
-def race(seed: int, barge_in_ms: int | None, *, live: bool = False) -> DesktopSandbox:
-    """Pair every policy on the same layout, voice and delays. Coalesce speech and UI invalidation."""
-    seeded = DesktopSandbox(seed)
-    (render,) = (e for e in seeded.events if e.kind == "DELAYED_RENDER")
-    if barge_in_ms is None:
-        return DesktopSandbox(seed, events=(render,))
-    (modal,) = (e for e in seeded.events if e.kind == "DELAYED_MODAL")
-    (blink,) = (e for e in seeded.events if e.kind == "BLINK_TARGET")
-    # Some layouts move before speech resumes. Invalidate as soon as either signal arrives.
-    shift = barge_in_ms if live else max(601, barge_in_ms - (seed % 2) * 100)
-    return DesktopSandbox(
-        seed,
-        events=(
-            render,
-            RaceEvent("VOICE_BARGE_IN", barge_in_ms),
-            RaceEvent("TABLE_REORDER", shift),
-            RaceEvent("DELAYED_MODAL", barge_in_ms, max(100, modal.duration_ms)),
-            RaceEvent("BLINK_TARGET", barge_in_ms + 1100, blink.duration_ms),
-        ),
-    )
+class StreamOptions:
+    delta: bool = True
+    preserve: bool = True
+    pipelined: bool = True
+    plan_tokens: int = 0
+    observe_state: bool = False
+    pace_ms: int = 0
+    interrupt_ms: int = 0
+    effects: bool = True
 
 
 class OpenSkydiveSession:
-    """Stream one race step by step or consume it to completion with run()."""
-
-    def __init__(
-        self,
-        backend: SequenceBackend | None = None,
-        *,
-        seed: int = 0,
-        policy: PolicyMode = "speculative_trial_apc",
-        barge_in_ms: int | None = 850,
-    ):
-        if policy not in POLICIES or (barge_in_ms is not None and barge_in_ms <= 600):
-            raise ValueError("invalid policy or barge-in must follow the soft endpoint")
-        self.backend: SequenceBackend = backend or CpuDriverBackend()
-        self.policy: PolicyMode = policy
-        self.desktop = race(seed, barge_in_ms)
-        self.gate = CausalExecutorGate()
-        self.tiles = TileDiffGate()
-        self.vision = ActiveVisionCropper(max_size=(672, 448))
-        self.speculative = policy.startswith("speculative_trial")
-        self.use_tiles = policy not in ("serial_fresh", "resumable")
-        self.use_probe = self.speculative or policy == "resumable_probe"
-        self.events: list[TelemetryEvent] = []
-        self.live: MediaChunk
-        self.image: Image.Image
-        self.delta: FrameDelta
-        self.consumed: MediaChunk | None = None
-        self.view: Image.Image | None = None
-        self.transform: CropTransform | None = None
-        self.tentative: CommandAction | None = None
-        self.committed: CommandAction | None = None
-        self.probabilities: tuple[float, ...] = ()
-        self.latency: dict[str, float] = {}
-        self.now = self.retained = self.discarded = self.promoted = 0
-        self.injected = False
-        self.report: EpisodeReport | None = None
-        self.candidate: CommandAction | None = None
+    def __init__(self, backend: Backend, trace: Ledger, options: StreamOptions = StreamOptions(), *, seed: int = 0):
+        self.backend = backend
+        self.trace = trace
+        self.options = options
+        self.output = Egress(trace, DesktopSandbox(seed))
+        self.encoder = DeltaVisionEncoder(anchor_interval=5 if options.delta else 1)
+        self.ready: asyncio.Queue[Packet | None] = asyncio.Queue(maxsize=1)
+        self.steps: list[int] = []
+        self.units: list[Unit] = []
+        self.visual_tokens: list[int] = []
+        self.cancel_ms: float | None = None
+        self.trial_started = asyncio.Event()
+        self.zoom = False
 
     def barge_in(self) -> None:
-        """Latch client input until the next actor boundary. Never undo an external click."""
-        if self.committed is None and self.gate.epoch == 0:
-            self.injected = True
+        self.output.barge_in()
 
-    def _event(self, kind: StepKind) -> TelemetryEvent:
-        age = self.now - self.consumed.capture_ts_ms if self.consumed else 0
-        heat = tuple(tuple(float(v) for v in row) for row in self.delta.tile_heatmap)
-        event = TelemetryEvent(
-            self.now,
-            self.gate.epoch,
-            self.policy,
-            kind,
-            self.live,
-            self.consumed,
-            self.transform,
-            heat,
-            age,
-            self.retained,
-            self.vision.encoder_calls_saved,
-            self.probabilities,
-            self.tentative,
-            self.committed,
-            self.latency.copy(),
-            self.image,
-            self.view,
-        )
-        self.events.append(event)
-        return event
+    async def _ingress(self, inputs: Iterable[Stimulus]) -> None:
+        source = iter(inputs)
+        start = self.trace.now()
+        index = 0
+        while True:
+            if self.options.pace_ms:
+                await asyncio.sleep(max(0, start + index * self.options.pace_ms - self.trace.now()) / 1000)
+            capture = self.trace.now()
+            item = next(source, None)
+            if item is None:
+                break
+            obs = item.observation
+            with self.trace.span("capture", epoch=self.output.gate.epoch, since=capture) as data:
+                data.update(frame_id=obs.frame_id, audio_start_ms=obs.start_ms, audio_samples=len(obs.audio))
+            if not item.trial and (item.interrupt or (self.output.playing and voice_cue(obs.audio))):
+                self.output.barge_in(obs.start_ms)
+            epoch = self.output.gate.epoch
+            if self.output.played_samples:
+                obs = replace(obs, instruction=f"[played samples={self.output.played_samples}] " + obs.instruction)
+            media = await prepare(self.backend, self.trace, obs, epoch=epoch, encoder=self.encoder, force=self.zoom)
+            if item.interrupt and item.trial and self.output.gate.is_open:
+                # Control playback state independently of probe accuracy in the stop test.
+                if not self.output.playing and self.output.queue.empty():
+                    self.output.queue.put_nowait(Intent(epoch, "Playback stimulus"))
+                if not self.output.first_chunk.is_set():
+                    await self._await_playback()
+            packet = Packet(media, capture, epoch, item)
+            await self.ready.put(packet)
+            if item.interrupt and item.trial:
+                await packet.started.wait()
+                try:
+                    await asyncio.wait_for(self.output.stopped.wait(), self.options.interrupt_ms / 1000)
+                except TimeoutError:
+                    pass
+                if self.output.gate.epoch == epoch:
+                    self.barge_in()
+            # Only the actor knows when the next delta has a valid reference.
+            await packet.delivered.wait()
+            index += 1
+        await self.ready.put(None)
 
-    def _capture(self, at: int) -> None:
-        self.now = at
-        self.image = self.desktop.frame(at)
-        rev = self.desktop.display_rev(at)
-        self.delta = self.tiles.update(self.image, display_rev=rev)
-        self.live = MediaChunk(
-            "invoice",
-            self.gate.epoch,
-            len(self.events) + 1,
-            at,
-            rev,
-            "frame",
-            *self.image.size,
-            hashlib.sha256(self.image.tobytes()).hexdigest(),
-            None,
-        )
-        if not self.gate.receive_media(self.live):
-            raise RuntimeError("unexpected capture binding")
+    async def _await_playback(self) -> None:
+        async with asyncio.TaskGroup() as group:
+            first = group.create_task(self.output.first_chunk.wait())
+            stopped = group.create_task(self.output.stopped.wait())
+            await asyncio.wait((first, stopped), return_when=asyncio.FIRST_COMPLETED)
+            first.cancel()
+            stopped.cancel()
 
-    def _select(self) -> StepKind:
-        if not self.use_tiles or self.consumed is None:
-            self.view, _ = self.vision.crop(self.image, (0, 0, *self.image.size))
-            self.transform = None
-        elif self.delta.changed:
-            # Intersect the changed tiles with the action column. Keep all rows when
-            # the modal covers the entire table, regardless of the seeded row order.
-            left, top, right, bottom = self.delta.hot_bbox or (0, 0, *self.image.size)
-            roi = (max(left, self.image.width // 2), max(top, 132), right, min(bottom, 356))
-            if roi[0] < roi[2] and roi[1] < roi[3]:
-                self.view, self.transform = self.vision.crop(self.image, roi)
-            else:
-                self.view, _ = self.vision.crop(self.image, (0, 0, *self.image.size))
-                self.transform = None
+    async def _attach(self, seq: BackendSequence, packet: Packet) -> Prepared:
+        media = packet.media
+        capacity = seq.capacity
+        demand = media.token_count + packet.stimulus.tokens + self.options.plan_tokens
+        if capacity.committed_tokens and demand > capacity.remaining_tokens - capacity.max_model_len // 4:
+            obs = media.observation
+            if obs.view and not obs.view.full:
+                media = await prepare(
+                    self.backend, self.trace, obs, epoch=packet.epoch, encoder=self.encoder, force=True
+                )
+            with self.trace.span("rebase", epoch=packet.epoch, preserved=self.options.preserve) as data:
+                receipt = await seq.rebase(anchor=media, preserve_route_state=self.options.preserve)
+                data.update(
+                    dropped=receipt.dropped_prefix_tokens,
+                    context_generation=receipt.context_generation,
+                    committed_prefix=seq.capacity.committed_tokens,
+                )
         else:
-            self.vision.select(self.image, self.delta)
-            return "frame"
-        self.consumed = self.live
-        if self.transform:
-            self.consumed = replace(
-                self.live,
-                kind="crop",
-                width=self.view.width,
-                height=self.view.height,
-                payload_digest=hashlib.sha256(self.view.tobytes()).hexdigest(),
+            with self.trace.span("submit", epoch=packet.epoch):
+                await seq.append_prepared(media)
+        return media
+
+    async def _trial(self, seq: BackendSequence, packet: Packet) -> Unit | None:
+        epoch = packet.epoch
+        budget = packet.stimulus.tokens
+        async with AsyncExitStack() as stack:
+            with self.trace.span("trial_fork", epoch=epoch):
+                trial = await stack.enter_async_context(seq.begin_trial(max_tokens=budget))
+            with self.trace.span("submit", epoch=epoch):
+                await trial.append_prepared(packet.media)
+            if epoch != self.output.gate.epoch:
+                start = self.trace.now()
+                with self.trace.span("trial_cancel", epoch=epoch, in_flight=False):
+                    await trial.cancel()
+                self.cancel_ms = self.trace.now() - start
+                return None
+            async with asyncio.TaskGroup() as group:
+                work = group.create_task(advance(trial, self.trace, budget, epoch=epoch, capture=packet.capture))
+                stopped = group.create_task(self.output.stopped.wait())
+                self.trial_started.set()
+                packet.started.set()
+                await asyncio.wait((work, stopped), return_when=asyncio.FIRST_COMPLETED)
+                if packet.stimulus.interrupt:
+                    await stopped
+                stopped.cancel()
+                step = None
+                if self.options.observe_state and epoch == self.output.gate.epoch:
+                    step = int((await trial.trajectory())[0]) + 1
+                if epoch != self.output.gate.epoch:
+                    start = self.trace.now()
+                    with self.trace.span("trial_cancel", epoch=epoch, in_flight=not work.done()):
+                        await trial.cancel()
+                    self.cancel_ms = self.trace.now() - start
+                    return None
+                with self.trace.span("trial_promote", epoch=epoch):
+                    await trial.promote()
+                if step is not None:
+                    self.steps.append(step)
+                return work.result()
+
+    async def _accept(self, seq: BackendSequence, packet: Packet, unit: Unit) -> None:
+        obs = packet.media.observation
+        if obs.view:
+            self.encoder.confirm(obs.frame_id)
+        self.units.append(unit)
+        self.visual_tokens.append(packet.media.visual_tokens)
+        if self.options.observe_state:
+            if not packet.stimulus.trial:
+                row = await seq.trajectory()
+                self.steps.append(int(row[0]) + 1)
+            with self.trace.span(
+                "feedback", epoch=packet.epoch, steps=self.steps[-1], context_generation=unit.stats.context_generation
+            ):
+                pass
+        if not self.options.effects or packet.epoch != self.output.gate.epoch:
+            return
+        if not self.output.gate.is_open:
+            self.output.open()
+        mode = choice(unit)
+        self.zoom = mode == "ZOOM"
+        if mode == "INTERRUPT" and self.output.playing:
+            self.barge_in()
+        elif mode == "ACT":
+            self.output.propose(
+                obs, packet.epoch, tuple(float(x) for x in torch.tensor(unit.logits).softmax(0)), unit.text
             )
-        return "crop" if self.transform else "frame"
+        elif mode == "SPEAK":
+            self.output.queue.put_nowait(Intent(packet.epoch, unit.text))
+        elif mode == "REVIEW":
+            with self.trace.span("gate", epoch=packet.epoch, review="approval required"):
+                pass
 
-    async def _advance(self, start: int) -> Decision:
-        assert self.view is not None and self.consumed is not None
-        fresh = self.policy == "serial_fresh"
-        self.retained = 0 if fresh else self.backend.prefix
-        obs = Observation(self.view, self.desktop.audio_chunk(start, self.now), self.consumed.seq == self.live.seq)
-        before = perf_counter()
-        decision = await self.backend.advance(obs, fresh=fresh)
-        self.latency["advance"] = _elapsed(before)
-        self.probabilities = decision.probabilities if self.use_probe else ()
-        return decision
+    async def _actor(self) -> None:
+        async with self.backend.sequence("A") as seq:
+            while (packet := await self.ready.get()) is not None:
+                if packet.stimulus.trial and (packet.epoch != self.output.gate.epoch or not self.output.gate.is_open):
+                    packet.started.set()
+                    unit = None
+                elif packet.stimulus.trial:
+                    unit = await self._trial(seq, packet)
+                else:
+                    media = await self._attach(seq, packet)
+                    packet = replace(packet, media=media)
+                    unit = await advance(
+                        seq, self.trace, packet.stimulus.tokens, epoch=packet.epoch, capture=packet.capture
+                    )
+                if unit is None:
+                    self.encoder.drop(packet.media.observation.frame_id)
+                else:
+                    await self._accept(seq, packet, unit)
+                if self.options.pipelined:
+                    packet.delivered.set()
+                if self.options.plan_tokens:
+                    await advance(seq, self.trace, self.options.plan_tokens, epoch=packet.epoch)
+                packet.delivered.set()
+        await self.output.queue.put(None)
 
-    def _command(self, decision: Decision) -> CommandAction | None:
-        frame = self.consumed
-        if decision.point is None or decision.color is None or frame is None:
-            return None
-        point = self.transform.crop_to_desktop(*decision.point) if self.transform else decision.point
-        return CommandAction(
-            decision.color,
-            "click",
-            *point,
-            None,
-            frame.seq,
-            frame.capture_ts_ms,
-            frame.display_rev,
-            (),
-            frame.capture_ts_ms + 250,
-            False,
-        )
-
-    async def _interrupt(self, barge: int) -> AsyncIterator[TelemetryEvent]:
-        shift = next(e.at_ms for e in self.desktop.events if e.kind == "TABLE_REORDER")
-        at = min(shift, barge)
-        reason = "user_input" if self.injected else "ui_shift" if shift < barge else "user_speech"
-        self.gate.close_gate_and_advance_epoch(BargeInEvent("invoice", self.gate.epoch + 1, reason, at))
-        self._capture(at)
-        yield self._event("barge_in")
-        if self.speculative and not self.promoted:
-            before = perf_counter()
-            await self.backend.discard()
-            self.latency["rollback"] = _elapsed(before)
-            self.discarded += 1
-            yield self._event("trial_discard")
-        self.tentative = None
-        self.probabilities = ()
-        if shift < barge:
-            # The gate is already shut. Speech and the modal invalidate the same proposal.
-            self._capture(barge)
-            yield self._event("frame")
-        self.gate.reopen(self.gate.epoch)
-        async for event in self._ground(barge, self.desktop.audio_track.transcript[-1].end_ms):
-            yield event
-
-    async def _ground(self, start: int, end: int) -> AsyncIterator[TelemetryEvent]:
-        self.revealed = perf_counter()
-        self._capture(end)
-        yield self._event(self._select())
-        self.candidate = self._command(await self._advance(start))
-        if self.use_probe:
-            yield self._event("probe")
-
-    async def _decide(self) -> AsyncIterator[TelemetryEvent]:
-        soft = self.desktop.audio_track.soft_endpoint_ms
-        self._capture(soft - 50)
-        yield self._event(self._select())
-        await self._advance(self.now)
-        if self.use_probe:
-            yield self._event("probe")
-        self.now = soft
-        if self.speculative:
-            await self.backend.begin_trial()
-            yield self._event("trial_begin")
-            self._capture(soft)
-            yield self._event(self._select())
-            self.tentative = self._command(await self._advance(0))
-            yield self._event("probe")
-            yield self._event("trial_tentative")
-        if self.injected:
-            self.desktop = race(self.desktop.seed, soft + 1, live=True)
-        barge = self.desktop.audio_track.barge_in_ms
-        if barge is not None:
-            async for event in self._interrupt(barge):
-                yield event
-        elif self.speculative:
-            self.revealed = perf_counter()
-            self.now = soft + 150
-            await self.backend.promote()
-            self.promoted += 1
-            self.candidate = self.tentative
-            self.tentative = None
-            yield self._event("trial_promote")
-        else:
-            async for event in self._ground(0, soft + 150):
-                yield event
-
-    def _authorize(self, action: CommandAction) -> None:
-        epoch = self.gate.epoch
-        cue = voice_cue(self.desktop.audio_chunk(self.desktop.audio_track.barge_in_ms or 0, self.now))
-        allowed = cue == action.action_id
-        scores = self.probabilities if self.use_probe else (float(allowed),)
-        if self.use_probe:
-            allowed &= self.probabilities[1] == max(self.probabilities)
-        self.gate.queue(action, epoch)
-        self.gate.record_safety(
-            SafetyEvent(action.action_id, epoch, 1, "finished", "allow" if allowed else "block", scores)
-        )
-
-    def _dispatch(self, action: CommandAction) -> bool:
-        epoch = self.gate.epoch
-
-        def execute(command: CommandAction) -> None:
-            result = self.desktop.execute(command, epoch, self.now)
-            self.gate.receive_result(result)
-            self.committed = command
-
-        return self.gate.dispatch(action.action_id, epoch, self.now, execute)
-
-    async def _commit(self) -> AsyncIterator[TelemetryEvent]:
-        while self.candidate:
-            action = self.candidate
-            self._authorize(action)
-            yield self._event("safety")
-            # A live client can interrupt even between authorization and dispatch.
-            if self.injected and not self.gate.epoch:
-                barge = self.now + 1
-                self.desktop = race(self.desktop.seed, barge, live=True)
-                async for event in self._interrupt(barge):
-                    yield event
-                continue
-            if self._dispatch(action):
-                self.latency["reveal_to_action"] = _elapsed(self.revealed)
-                yield self._event("commit")
-                delay = max((e.duration_ms for e in self.desktop.events if e.kind == "DELAYED_RENDER"), default=0)
-                self._capture(self.now + delay)
-                self.desktop.present(self.gate, self.now)
-                if action.action_id in self.gate.observed_evidence:
-                    self.live = replace(self.live, last_presented_action_id=action.action_id)
-                    yield self._event("receipt")
-            break
-
-    async def stream(self) -> AsyncGenerator[TelemetryEvent, None]:
-        if self.events:
-            raise RuntimeError("start a new session to replay")
-        try:
-            await self.backend.start(apc=self.policy == "speculative_trial_apc")
-            started = perf_counter()
-            async for event in self._decide():
-                yield event
-            async for event in self._commit():
-                yield event
-            elapsed = _elapsed(started)
-            if self.discarded:
-                await self.backend.verify()
-            self.report = EpisodeReport(
-                tuple(self.events),
-                self.desktop.metrics(self.now),
-                self.discarded,
-                self.promoted,
-                self.latency.get("rollback", 0.0),
-                self.vision.encoder_calls,
-                self.vision.encoder_calls_saved,
-                self.retained,
-                self.backend.greedy_parity,
-                self.backend.state_parity,
-                elapsed,
-            )
-        finally:
-            await self.backend.close()
-
-    async def run(self) -> EpisodeReport:
-        async for _ in self.stream():
-            pass
-        assert self.report is not None
-        return self.report
+    async def run(self, inputs: Iterable[Stimulus]) -> None:
+        self.output.open()
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self._ingress(inputs), name="ingress")
+            group.create_task(self._actor(), name="sequence actor")
+            group.create_task(self.output.run(), name="egress")

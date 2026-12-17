@@ -1,5 +1,6 @@
 """Open-Skydive, a real-time multimodal computer-use agent showcase built on pLLM."""
 
+from .calibration import ProbeCalibrationResult, fit_and_evaluate_probe
 from .protocol import (
     ActionLedger,
     ActionState,
@@ -25,8 +26,8 @@ from .sandbox import (
     run_fault_injection_suite,
     synthesize_audio,
 )
-from .vision import ActiveVisionCropper, CropTransform, FrameDelta, TileDiffGate
-from .workload import PROBE_CLASSES, OpenSkydiveWorkload, ProbeCalibrationResult, fit_calibrated_probe
+from .vision import ActiveVisionCropper, CropTransform, DeltaVisionEncoder, FrameDelta, TileDiffGate
+from .workload import PROBE_CLASSES, OpenSkydiveWorkload
 
 __all__ = [
     "ActionLedger",
@@ -40,6 +41,7 @@ __all__ = [
     "CommandResult",
     "CropTransform",
     "DesktopSandbox",
+    "DeltaVisionEncoder",
     "FrameDelta",
     "InputAccepted",
     "InputTextAppend",
@@ -55,7 +57,7 @@ __all__ = [
     "SessionCreated",
     "TileDiffGate",
     "Utterance",
-    "fit_calibrated_probe",
+    "fit_and_evaluate_probe",
     "run_fault_injection_suite",
     "synthesize_audio",
 ]
