@@ -395,7 +395,7 @@ def _stock_handle():
     engine = _StubWorkloadAsyncLLM(processor)
     engine.log_requests = False
     engine.output_handler = asyncio.current_task()
-    engine.model_config = SimpleNamespace(is_encoder_decoder=False, is_diffusion=False)
+    engine.model_config = SimpleNamespace(is_encoder_decoder=False, is_diffusion=False, get_vocab_size=lambda: 1000)
     engine.vllm_config = SimpleNamespace(
         is_mm_encoder_only=False,
         parallel_config=SimpleNamespace(enable_fault_tolerance=False),
@@ -659,7 +659,7 @@ def test_prepare_overlaps_advance_and_accounts_only_new_positions(monkeypatch):
     async def run():
         llm = _handle(monkeypatch)
         engine = llm.engine
-        engine.model_config = SimpleNamespace(is_encoder_decoder=False)
+        engine.model_config = SimpleNamespace(is_encoder_decoder=False, get_vocab_size=lambda: 1000)
         engine.renderer = SimpleNamespace(render_cmpl_async=AsyncMock(return_value=[_interleaved_media()]))
         entered, resume = asyncio.Event(), asyncio.Event()
         rpc = engine.collective_rpc
@@ -724,9 +724,9 @@ def test_invalid_anchor_or_append_preserves_the_live_context(monkeypatch):
                     await seq.append_prepared(invalid)
                 with pytest.raises(ValueError, match=reason):
                     await seq.rebase(anchor=invalid, preserve_route_state=False)
-            for anchor in ([], [False], [-1], [0] * 512, "", tokens_input([])):
+            for anchor in ([], [False], [-1], [1000], [0] * 512, "", tokens_input([]), tokens_input([1000])):
                 with pytest.raises(ValueError):
-                    await seq.rebase(anchor=anchor)
+                    await seq.rebase(anchor=anchor, preserve_route_state=False)
             with pytest.raises(ValueError, match="tail"):
                 await seq.rebase(anchor=[1], tail="keep")
             assert seq.capacity == before and not llm.engine.closed

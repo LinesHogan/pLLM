@@ -15,6 +15,7 @@ class Intent:
     epoch: int
     text: str
     action: CommandAction | None = None
+    enqueued_ms: float = 0.0
 
 
 class Egress:
@@ -77,7 +78,7 @@ class Egress:
         with self.trace.span("gate", epoch=epoch, proposal=cue):
             if self.gate.receive_media(frame) and self.gate.queue(action, epoch):
                 self.gate.record_safety(SafetyEvent(cue, epoch, 1, "finished", "allow", scores))
-                self.queue.put_nowait(Intent(epoch, text, action))
+                self.queue.put_nowait(Intent(epoch, text, action, self.trace.now()))
 
     async def _play(self, intent: Intent) -> None:
         # Clock 10 ms synthesized PCM chunks. The Thinker has no Talker.
@@ -107,15 +108,17 @@ class Egress:
         self.pcm.clear()
         return data
 
-    def _dispatch(self, action: CommandAction, epoch: int) -> None:
-        at = action.grounding_capture_ts_ms
+    def _dispatch(self, action: CommandAction, epoch: int, enqueued_ms: float) -> None:
+        # Advance the grounding clock by real host queue delay so max-age and deadlines fire.
+        elapsed_ms = int(max(0.0, self.trace.now() - enqueued_ms))
+        at = action.grounding_capture_ts_ms + elapsed_ms
 
         def execute(command: CommandAction) -> None:
             result = self.desktop.execute(command, epoch, at)
             with self.trace.span("ack", epoch=epoch, status=result.status):
                 self.gate.receive_result(result)
 
-        with self.trace.span("dispatch", epoch=epoch, action=action.action_id) as data:
+        with self.trace.span("dispatch", epoch=epoch, action=action.action_id, age_ms=elapsed_ms) as data:
             data["committed"] = self.gate.dispatch(action.action_id, epoch, at, execute)
         if data["committed"]:
             delay = max((e.duration_ms for e in self.desktop.events if e.kind == "DELAYED_RENDER"), default=0)
@@ -130,6 +133,6 @@ class Egress:
             with self.trace.span("feedback", epoch=intent.epoch, emit=intent.text):
                 pass
             if intent.action:
-                self._dispatch(intent.action, intent.epoch)
+                self._dispatch(intent.action, intent.epoch, intent.enqueued_ms)
             else:
                 await self._play(intent)

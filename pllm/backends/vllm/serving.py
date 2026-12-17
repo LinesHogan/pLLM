@@ -429,8 +429,9 @@ class AsyncVllmLlm:
             raise ValueError("streaming requires token or multimodal decoder inputs")
         part = _join_inputs([rendered])
         ids = part["prompt_token_ids"]
-        if not ids or any(type(token) is not int or token < 0 for token in ids):
-            raise ValueError("provide non-empty, non-negative integer token IDs")
+        vocab = self.vocab_size
+        if not ids or any(type(token) is not int or not 0 <= token < vocab for token in ids):
+            raise ValueError("provide non-empty, non-negative integer token IDs within vocab_size")
         items = ()
         if part["type"] == "multimodal":
             items = tuple(sorted((name, len(spans)) for name, spans in part["mm_placeholders"].items()))
@@ -807,10 +808,11 @@ class _Sequence:
             self._cache_salt = part["cache_salt"]
 
     def _tokens(self, token_ids: Sequence[int]) -> TokensInput:
+        vocab = self.llm.vocab_size
         if len(token_ids) > self.config.max_model_len or any(
-            type(token) is not int or token < 0 for token in token_ids
+            type(token) is not int or not 0 <= token < vocab for token in token_ids
         ):
-            raise ValueError("provide bounded non-negative integer token IDs")
+            raise ValueError("provide bounded non-negative integer token IDs within vocab_size")
         return tokens_input(list(token_ids))
 
     def _prepared_part(self, prepared: PreparedMedia) -> _Part:

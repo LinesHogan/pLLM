@@ -64,8 +64,8 @@ $$z_t = W(h_t - m_t) + b, \qquad m_{t+1} = 0.8\, m_t + 0.2\, h_t.$$
 
 | 归属层 | 承担能力 |
 | :--- | :--- |
-| **pLLM 通用原语（Bucket A 基座）** | `@pllm.decision` 可靠交付、`RequestState(key_fields=("route",))` 版本化与 CoW 分叉、`llm.prepare_media()`、`llm.sequence()`、`seq.rebase()`、`seq.compact()`（vLLM 0.35）、`llm.release_route()`、`trial.cancel()`、`seq.capacity` 与 `unit.stats` |
-| **Open-Skydive 应用运行时（Bucket B）** | 音视频采集与合成播放、Delta-Vision 像素差分与确认帧协议、6 路探针标定与业务路由策略、双会话协作调度器（[scheduler.py](scheduler.py)）、`CausalExecutorGate` / `ActionLedger` 与 WebSocket 剖析看板 |
+| **pLLM 通用原语（已落地底座）** | `@pllm.decision` 可靠交付、`RequestState(key_fields=("route",))` 版本化与 CoW 分叉、`llm.prepare_media()`、`llm.sequence()`、`seq.rebase()`、`seq.compact()`（vLLM 0.35）、`llm.release_route()`、`trial.cancel()`、`seq.capacity` 与 `unit.stats` |
+| **Open-Skydive 应用运行时（Bucket B：应用层职责）** | 音视频采集与合成播放、Delta-Vision 像素差分与确认帧协议、6 路探针标定与业务路由策略、双会话协作调度器（[scheduler.py](scheduler.py)）、`CausalExecutorGate` / `ActionLedger` 与 WebSocket 剖析看板 |
 
 > [!NOTE]
 > Open-Skydive 当前五组长流实验使用 `seq.rebase()` 演示跨 KV 重置的路由状态连续性；vLLM 0.35 停驻边界物理无空洞 KV 压紧（`seq.compact()` 对比只读 `@pllm.custom_attention` Oracle）由独立 GPU 契约测试 [test_kv_compaction_gpu.py](../../test/gpu/core/test_kv_compaction_gpu.py) 专项验证。

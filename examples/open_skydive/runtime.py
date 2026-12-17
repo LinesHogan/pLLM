@@ -217,6 +217,8 @@ class OpenSkydiveSession:
             with self.trace.span("submit", epoch=epoch):
                 await trial.append_prepared(packet.media)
             if epoch != self.output.gate.epoch:
+                # Unblock ingress wait even when barge-in arrived during trial setup.
+                packet.started.set()
                 start = self.trace.now()
                 with self.trace.span("trial_cancel", epoch=epoch, in_flight=False):
                     await trial.cancel()

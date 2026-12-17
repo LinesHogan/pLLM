@@ -1,5 +1,6 @@
 """Controlled stimuli for visual state, probe leakage, scheduling and reporting."""
 
+import asyncio
 import json
 import sys
 from dataclasses import replace
@@ -10,9 +11,17 @@ import torch
 from PIL import Image
 
 from examples.open_skydive import PROBE_CLASSES, DeltaVisionEncoder, telemetry
+from examples.open_skydive.backends import open_backend
 from examples.open_skydive.benchmark import main
 from examples.open_skydive.calibration import ProbeSplit, fit_and_evaluate_probe
+from examples.open_skydive.cpu import _CpuTrial
+from examples.open_skydive.effects import Egress
+from examples.open_skydive.runtime import OpenSkydiveSession, StreamOptions
+from examples.open_skydive.sandbox import DesktopSandbox
 from examples.open_skydive.scheduler import Arbiter
+from examples.open_skydive.sensors import Observation
+from examples.open_skydive.speculation import invoice
+from examples.open_skydive.telemetry import Ledger
 
 
 def test_deltas_use_last_confirmed_model_view():
@@ -206,3 +215,40 @@ def test_inactive_cursor_does_not_resurface_two_moves_later():
         if i:
             assert not delta.tiles
         encoder.confirm(i)
+
+
+def test_barge_in_during_trial_setup_does_not_deadlock_ingress(monkeypatch):
+    async def run():
+        trace = Ledger("assisted")
+        async with open_backend("cpu") as backend:
+            session = OpenSkydiveSession(backend, trace, StreamOptions(interrupt_ms=100), seed=0)
+            real_append = _CpuTrial.append_prepared
+
+            async def interrupt_during_setup(self, prepared):
+                await real_append(self, prepared)
+                session.barge_in()
+
+            monkeypatch.setattr(_CpuTrial, "append_prepared", interrupt_during_setup)
+            await asyncio.wait_for(session.run(invoice(session, follow_up=True)), timeout=5)
+            assert any(s.kind == "trial_cancel" and s.metadata["in_flight"] is False for s in trace.spans)
+
+    asyncio.run(run())
+
+
+def test_egress_dispatch_enforces_deadline_on_real_queue_delay(monkeypatch):
+    trace = Ledger("assisted")
+    desktop = DesktopSandbox(seed=0)
+    egress = Egress(trace, desktop)
+    egress.open()
+    obs = Observation(desktop.frame(1950), desktop.audio_chunk(850, 1950), 2, desktop.display_rev(1950), start_ms=850)
+    clock = [100.0]
+    monkeypatch.setattr(trace, "now", lambda: clock[0])
+    egress.propose(obs, egress.gate.epoch, (0.0,) * 6, "BLUE")
+    intent = egress.queue.get_nowait()
+    assert intent is not None and intent.action is not None
+    # Simulate 300 ms host queue delay exceeding the 250 ms action deadline.
+    clock[0] = 400.0
+    egress._dispatch(intent.action, intent.epoch, intent.enqueued_ms)
+    dispatch = next(s for s in trace.spans if s.kind == "dispatch")
+    assert dispatch.metadata["committed"] is False
+    assert dispatch.metadata["age_ms"] == 300

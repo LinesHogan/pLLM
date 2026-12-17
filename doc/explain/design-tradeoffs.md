@@ -17,10 +17,10 @@ pLLM 的定位不是一个收录海量现成算法的黑盒算法库，而是连
 ### pLLM 的选择
 
 - **不支持解码步内物理“挖洞”**：pLLM 不在 PagedAttention 物理块中间抠除零散槽位，也不在单步解码内按注意力分数动态重排块表；
-- **提供三类无空洞、数学等价的替代路径**：
-  1. **方法 1（逻辑稀疏读取 / 数值参照 Oracle）**：通过 `@pllm.custom_attention()` 与 `kv.attend(q, topk=indices)` 按需挑选历史位置（含 `Qwen2_5OmniThinker` 上的只读 eager 路径）；
-  2. **方法 2（停驻边界物理无空洞 Post-RoPE 压紧，`seq.compact(keep_spans=...)`，vLLM 0.35）**：在单元停驻边界上，以整块零拷贝重映射（2A）或逐层连续打包（2B）重新排实保留的 Post-RoPE KV，并把尾部整块归还调度器空闲池；
-  3. **方法 3（上下文重建 + 持久路由记忆，`seq.rebase()`）**：丢弃旧 KV 并以锚点开启新一代上下文，将长期记忆保留在按 `route` 隔离的 `RequestState` 中。
+- **提供两类无空洞、数学等价的替代路径，以及一类主动重置路径**：
+  1. **方法 1（数学等价的逻辑稀疏读取 / 数值参照 Oracle）**：通过 `@pllm.custom_attention()` 与 `kv.attend(q, topk=indices)` 按需挑选历史位置（含 `Qwen2_5OmniThinker` 上的只读 eager 路径）；
+  2. **方法 2（数学等价的停驻边界无空洞 Post-RoPE 压紧，`seq.compact(keep_spans=...)`，vLLM 0.35）**：在单元停驻边界上，以整块零拷贝重映射（2A）或逐层连续打包（2B）重新排实保留的 Post-RoPE KV，并把尾部整块归还调度器空闲池；
+  3. **方法 3（主动重建上下文 + 持久路由记忆，`seq.rebase()`）**：主动放弃旧 KV 并以锚点开启新一代上下文，将长期记忆保留在按 `route` 隔离的 `RequestState` 中（改变模型可见历史，不承诺与原注意力等价）。
 
 ### 为什么不在块内挖洞，以及方法 2 为何与方法 1 数学等价
 
@@ -399,7 +399,7 @@ disable prefix caching when using parameter overlays or activation patches
 | Bucket A | 单元边界自动选区压紧与压紧后直接试算 | `seq.compact()` 当前接收显式 `keep_spans`，压紧后需先 `rebase()` 再 `begin_trial()`；按注意力分数自动选区及基于块表的压紧分支尚待接通 |
 | Bucket A | 多分支并行试算与嵌套试算 | 当前每条序列仅允许一个活动 `SpeculativeTrial` |
 | Bucket A | 更多多模态包装器、改写与图捕获 | 当前准入 Omni 与 MiniCPMO 2.6/4.5；Omni 只读 `@pllm.custom_attention` 要求 eager，MiniCPMO 暂未开放该路径，包装器上的模型改写与更多 VLM 家族可逐步扩展 |
-| **Bucket B：不适合 pLLM 实现** | 逐步块内物理 KV 挖洞 | 归属上游 vLLM 块管理器与注意力内核；停驻边界的数学等价需求已由无空洞压紧（方法 1 / 2 / 3）覆盖 |
+| **Bucket B：不适合 pLLM 实现** | 逐步块内物理 KV 挖洞 | 归属上游 vLLM 块管理器与注意力内核；停驻边界的数学等价需求已由无空洞压紧（方法 1 / 2）覆盖，主动重置上下文则由方法 3（`seq.rebase()`）承担 |
 | Bucket B | 原生 MTP、草稿模型与树状投机解码 | 归属上游 vLLM 解码调度器与预训练模型架构；`begin_trial()` 解决的是应用单元边界试算 |
 | Bucket B | 实时音视频采集、编解码与音频播放队列 | 归属硬件驱动、媒体管线与应用运行时；pLLM 消费已准备好的媒体输入 |
 | Bucket B | 视觉差分策略（Delta-Vision）与屏幕语义 | 图像差分、光标遮罩、确认帧策略归属应用侧（参考 `examples/open_skydive/vision.py`） |
