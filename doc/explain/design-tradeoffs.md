@@ -24,24 +24,19 @@ pLLM 的定位不是一个收录海量现成算法的黑盒算法库，而是连
 
 ### 为什么不在块内挖洞，以及方法 2 为何与方法 1 数学等价
 
-设物理块大小为 $B$、请求块表为 $T$，原生分页注意力假设有效历史占据连续区间 $[0, N)$，逻辑下标 $i$ 映射到物理槽位 $\operatorname{slot}(i) = B \cdot T[\lfloor i / B \rfloor] + (i \bmod B)$。在块中间删除零散槽位既无法归还整块物理页，又迫使重写整个 FlashAttention / FlashInfer 内核与块表索引，并破坏 CUDA Graph 的静态内存契约。
+原生分页注意力假设每个请求的有效历史是一段从 `0` 开始的连续区间 `[0, N)`，凭线性公式直接算物理槽位（$\text{block} = \lfloor i / B \rfloor,\ \text{offset} = i \bmod B$）。如果在解码中途按分数在块中间零散挖洞：半空的物理块既无法归还显存池，又要重写整个 FlashAttention / FlashInfer 内核并破坏 CUDA Graph 的静态内存契约。
 
-在停驻边界上，物理挖洞**并不必要**。设保留集合为有序下标 $S = (s_0, \ldots, s_{M-1}) \subseteq [0, N)$，$K_i$ 为已施加 RoPE 的键向量。对后续任意查询 $q$，方法 1（屏蔽已删位置）的注意力输出为：
+**但在停驻单元边界上，“物理挖洞”其实根本没必要**——把保留下来的 KV 排实成连续区间，同时保留原来的旋转位置钟表，就能在**零空洞、不改注意力内核**的前提下取得与逻辑掩码完全等价的数学结果（直观块图解见 [跨轮会话与 KV 生命周期：无空洞压紧](sessions-and-kv.md#4-当长流撞上-max_model_len三种处理思路与无空洞-kv-压紧原理)）：
 
-$$A_S(q) = \frac{\sum_{i \in S} \exp(q^\top K_i / \sqrt{d})\, V_i}{\sum_{i \in S} \exp(q^\top K_i / \sqrt{d})}.$$
+1. **为什么保留的 Key 绝不能重新旋转 RoPE**：设保留位置为有序下标 $S = (s_0, \ldots, s_{M-1}) \subseteq [0, N)$，$K_i$ 是写入缓存时已施加过 RoPE 的键向量。对后续查询 $q$，方法 1（不搬内存，仅用掩码遮住已删位置）的注意力输出为：
 
-方法 2 将保留的已旋转键与值按原序打包至连续位置 $K'_j = K_{s_j},\, V'_j = V_{s_j}\ (0 \le j < M)$（**绝不重新施加 RoPE**，否则会破坏查询与历史键的相对旋转角）：
-- **方法 2A（整块零拷贝重映射）**：当合并后的各保留段起点均对齐块边界、且仅最后一段允许部分填充时，直接重排块表，`copied_tokens = 0`，将其余整块归还空闲池；
-- **方法 2B（通用连续打包）**：对任意 token 区间，跳过开头连续保留前缀，逐层先 gather 源槽再 scatter 至目标槽（避免原地覆盖竞态），并在全部 rank 同步后归还尾部 $\lceil N / B \rceil - \lceil M / B \rceil$ 个物理块。
+   $$A_S(q) = \frac{\sum_{i \in S} \exp(q^\top K_i / \sqrt{d})\, V_i}{\sum_{i \in S} \exp(q^\top K_i / \sqrt{d})}.$$
 
-为保持后续续写与方法 1 数学一致，运行时将三套坐标严格解耦（设删除 $D = N - M$ 个位置，累计逻辑偏移 $F$，旋转偏移 $\delta$）：
-
-$$N' = N - D, \qquad F' = F + D, \qquad \delta' = \delta + D.$$
-
-由此，下一次续写时物理写槽坐标 `kv_pos` $= N' = M$ 保持连续无洞；逻辑消费坐标 `stream_pos` $= N' + F' = N + F$ 单调递增（不与决策或状态重放边界冲突）；旋转位置游标 `rope_pos` $= N' + \delta' = N + \delta$ 延续原位置（对 3D M-RoPE 则仅对新后缀计算相对三维位置并叠加原游标）。只要可见集合、查询与位置编码一致，方法 2 与方法 1 在数学上完全等价（仅存在浮点归约顺序差异）。
+   方法 2 把保留下来的已旋转键与值按原序排实到连续槽位 $K'_j = K_{s_j},\, V'_j = V_{s_j}\ (0 \le j < M)$（整块对齐时走 **2A 零拷贝块表重映射**；非对齐时走 **2B 无竞态 gather→scatter 连续打包**），并归还尾部 $\lceil N / B \rceil - \lceil M / B \rceil$ 个整块。只要后续新 token 的 Query **继续沿用原来的旋转钟表**（而不是按压缩后的物理下标重新编号），$q$ 与每个保留下来的旧键之间的相对旋转角度就与方法 1 逐位一致。
+2. **三套坐标解耦守恒**：记删去 $D = N - M$ 个位置，累计逻辑偏移 $F$，旋转偏移 $\delta$，压紧后同步更新 $N' = N - D,\ F' = F + D,\ \delta' = \delta + D$，于是物理槽位 `kv_pos` $= N' = M$ 保持紧凑无洞，逻辑位置 `stream_pos` $= N' + F' = N + F$ 单调不撞号，旋转游标 `rope_pos` $= N' + \delta' = N + \delta$ 延续原钟表（3D M-RoPE 仅对新增后缀计算相对三维网格再叠加原游标）。
 
 > [!NOTE]
-> 对删减后的 token 序列重新做一次 prefill 通常**不等价**于方法 1/2，因为保留下来的历史 token 在最初计算时曾关注过后来被删掉的内容；同时，压紧当前要求关闭前缀缓存与 KV offload、单一全注意力组与独占可写块，详见 [可续接会话与可回滚试算](../guides/resumable-sessions.md#42-停驻边界物理无空洞-kv-压紧seqcompactvllm-035)。
+> 切勿把“把剩下的 token 重新 prefill 一遍”当成方法 1/2 的等价物：保留下来的历史 token 在最初计算时曾通过因果注意力看过后来被删掉的内容，重算得到的 KV 数值并不相同。同时，压紧当前要求关闭前缀缓存与 KV offload、单一全注意力组与独占可写块，详见 [可续接会话与可回滚试算：做法 A](../guides/resumable-sessions.md#做法-a无空洞物理压紧-seqcompactvllm-035) 与 [跨轮会话与 KV 生命周期](sessions-and-kv.md#4-当长流撞上-max_model_len三种处理思路与无空洞-kv-压紧原理)。
 
 ### 静态几何布局的适用场景
 
@@ -218,12 +213,23 @@ Use @pllm.custom_forward(tokens="decode") for active=: skipped prompt tokens wou
 
 ### 为什么这样选
 
-`SpeculativeTrial` 运行在应用定义的单元边界上，复用普通自回归解码与重放边界（replay frontier），不改变 vLLM 单步调度器的候选树验证与拒绝采样内核；而原生 MTP / 草稿树验证要求深度改写引擎内部的草稿前向、并行验证掩码与逐 token 接受状态机，归属上游服务引擎与预训练模型结构本身。
+这两种“投机”表面听起来相似，但在引擎里的位置完全不同：
+
+```text
+原生 MTP / 树状投机（归属上游 vLLM 解码循环）
+  └─ 发生在“单步 decode 内部”：改写草稿前向、树掩码并行验证、拒绝采样与逐 token 接受状态机
+
+单元边界试算 SpeculativeTrial（由 pLLM 提供）
+  └─ 发生在“应用单元边界上”：复用原生自回归解码，拉出一条独立后缀 + CoW 路由状态分支；
+     应用按真实外部事件（语音确认 / 打断）决定整段 promote() 或 cancel()
+```
+
+`SpeculativeTrial` 不试图取代 vLLM 内部的逐 token 加速引擎，而是解决交互式系统里“**外部世界还没确认、但我已经想先算一段草稿，又怕污染主干状态**”的问题（CoW 状态隔离与重放边界原理见 [跨轮会话与 KV 生命周期](sessions-and-kv.md#5-试算分支speculativetrial如何在抢跑与打断之间做到零污染)）。
 
 ### 替代方案
 
 - 需要逐 token 加速吞吐时，使用 vLLM 原生投机解码配置；
-- 需要在交互式边界提前生成候选后缀并保留可回滚状态时，使用 [`seq.begin_trial()`](../guides/resumable-sessions.md#5-单元边界试算与在途取消begin_trial)；
+- 需要在交互式边界提前生成候选后缀并保留可回滚状态时，使用 [`seq.begin_trial()`](../guides/resumable-sessions.md#第-4-步在不确定边界上抢跑与即时打断begin_trial)；
 - 需要按中间层预测在当前步修正候选分布时，使用 `@pllm.add_logits` 或 `@pllm.guide_sampling`；需要多轮采样与投票反馈时，使用宿主循环（[05 反馈循环](../tutorials/05_host_feedback.ipynb)）。
 
 ---

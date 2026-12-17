@@ -99,18 +99,18 @@ assert testing.check(ObserveResidual(), config).passed
 
 ### 多模态包装模型（`Qwen2_5OmniThinker` 与 `MiniCPMO`）
 
-多模态包装类把视觉/音频编码器放在外层、标准语言解码器放在内层。pLLM 保持外层媒体编码与 M-RoPE 原生执行，将观测与状态挂接在核验过的内层解码器上：
+多模态模型在 vLLM 中通常表现为**双层结构**：外层包装类负责视觉/音频编码器与多维位置编码（如 3D M-RoPE），内层嵌套一个标准语言解码器。为了既不破坏外层复杂的多模态预处理与融合，又能挂接激活探针与持久化路由状态，pLLM 对外层保持**原生只读执行**，只把观测、决策与状态通道挂接在经过核验的内层解码器上：
 
-| 包装模型类 | 解码器入口 | 已核验内层解码器 | 允许能力与限制 |
+| 包装模型类 | 内层入口 | 已核验内层解码器 | 开放能力与边界 |
 | :--- | :--- | :--- | :--- |
-| `Qwen2_5OmniThinkerForConditionalGeneration` | `.language_model` | `Qwen2ForCausalLM` / `TransformersForCausalLM`（vLLM 0.35 亦兼容内置 Qwen2 注意力的 `Qwen3ForCausalLM`） | 支持读取、`@pllm.export`、`@pllm.decision`、`RequestState`（含路由分叉/回滚）、采样效果与**只读 `@pllm.custom_attention`**（要求 `keep="all"`、`sink=False`、关闭 APC/offload、eager 执行） |
-| `MiniCPMO`（2.6 / 4.5） | `.llm` | 2.6 对应 Qwen2 系内层；4.5 对应 `Qwen3ForCausalLM` | 同上，但**不开放** `@pllm.custom_attention`；配置中的 `version` 必须明确为 `"2.6"` / `"4.5"` 或整数元组 `(2, 6)` / `(4, 5)`，缺失、浮点或其他版本均拒绝 |
+| `Qwen2_5OmniThinkerForConditionalGeneration` | `.language_model` | `Qwen2ForCausalLM` / `TransformersForCausalLM`（vLLM 0.35 亦兼容带 Qwen2 注意力的原生 `Qwen3ForCausalLM`） | 读取、`@pllm.export`、`@pllm.decision`、`RequestState`（含路由分叉/回滚）、采样效果；**额外开放只读 `@pllm.custom_attention`**（要求 `keep="all"`、`sink=False`、关闭 APC/offload、eager 执行，可作 KV 压紧数值参照） |
+| `MiniCPMO`（2.6 / 4.5） | `.llm` | 2.6 对应 Qwen2 系内层；4.5 对应 `Qwen3ForCausalLM` | 同上，但**不开放** `@pllm.custom_attention`；配置中的 `version` 必须明确写成 `"2.6"` / `"4.5"` 或 `(2, 6)` / `(4, 5)`，缺失或其它版本直接拒绝 |
 
-接入步骤：
+迁移一个多模态负载时按三步核对：
 
-1. 在 `ModelConfig` 中按需设置 `limit_mm_per_prompt`（例如 `{"image": 8, "audio": 8, "video": 2}`）与 `mm_processor_kwargs`（例如 `{"use_audio_in_video": False}`），省略时沿用 vLLM 默认值；
-2. 先在 CPU 上跑 `pllm.explain(workload, config)`，确认无架构准入错误及 `eager_reason` 符合预期；
-3. 开启前缀缓存时，多模态占位区间不能重叠；若使用 `seq.compact()`（vLLM 0.35）或 Omni 只读 `@pllm.custom_attention`，必须关闭前缀缓存与 KV offload。
+1. **声明媒体上限与处理器选项**：通过 `ModelConfig(limit_mm_per_prompt={"image": 8, "audio": 8, "video": 2}, mm_processor_kwargs={"use_audio_in_video": False})` 显式控住显存与音视频分离逻辑（省略则沿用 vLLM 默认值）；
+2. **先在 CPU 上跑 `pllm.explain(workload, config)`**：不占 GPU 即可提前确认包装器是否准入、以及是否因只读 `@pllm.custom_attention` 触发了预期的 `eager_reason`；
+3. **核对缓存前提**：开启前缀缓存时，多模态占位区间不能重叠；若使用 vLLM 0.35 的 `seq.compact()` 或 Omni 只读 `@pllm.custom_attention`，必须关闭前缀缓存与 KV offload。
 
 各算法与模型能力的系统梳理，见[能力地图](../guides/capability-map.md)。
 

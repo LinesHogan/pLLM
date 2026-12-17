@@ -156,13 +156,27 @@ llm.select_trace(TraceSelection())
 
 ## 2. 可靠交付小型决策：`@pllm.decision`
 
-### 概念与定义
+### 为什么不能直接拿 `@pllm.export` 做实时控制？
 
-当宿主机控制面必须依据当前前向激活决定下一步动作（例如继续监听、立刻发言、触发动作、请求补拍或中断试算），异步丢弃式的 `@pllm.export` 无法提供完整性和位置对齐保证。`@pllm.decision` 复用当前步已计算的内部激活，按请求身份与消费位置严格收集定宽小向量，并在生成完成或单元边界上可靠交付给调用方，同时不打断模型的 CUDA Graph 捕获。
+读完上一节你可能会问：既然 `@pllm.export` 已经能把隐藏状态送回 CPU，为什么还要单独设计一个 `@pllm.decision`？
+
+因为**观测（telemetry）**和**控制（control）**在系统契约上是两件完全不同的事：
+- **观测允许丢包、追求不拖慢主流**：`on_export` 是后台异步回调，队列满了默认丢弃最旧事件，也不保证某条请求的某一步一定在返回文本之前送达；
+- **控制闭环绝不能丢包、也不能张冠李戴**：假设你在做一个实时语音/桌面代理，每看完一帧画面都要根据隐藏状态决定“继续听、立刻开口、执行动作、还是中断试算”。哪怕丢了 1 行、或者把上一代请求的旧分数错当成这一步的结果，动作闸门就会做出致命误判。
+
+`@pllm.decision` 就是为这个控制闭环设计的同步窄通道——它复用了当前步已经算好的模型激活（**零额外 Transformer 前向**），在引擎内部走一条带背压、按位置严格对齐的专用通道：
+
+```text
+模型前向 (model.execute)
+  └─► Phase.AFTER_FORWARD：探针方法算 1..16 列窄向量（留在 CUDA Graph 内）
+        └─► 拷贝到预分配双缓冲主机槽位（槽位满时背压等待，绝不丢行）
+              └─► 按 (request_id, generation, 消费位置) 严格核验
+                    └─► 随 Completion.decisions / UnitBoundary.decisions 同步交付给宿主
+```
 
 ### 最小可运行示例
 
-下面在 prefill 末行读取最终隐藏状态的前两维作为两路分数（实际使用时通常替换为离线校准后通过 `pllm.Pretrained` 载入的线性分类头）：
+下面在每个 prompt 刚完成 prefill 时，读取最终隐藏状态的前两维作为二分类分数（实际部署时通常换成离线标定后通过 `pllm.Pretrained` 载入的线性头，如 [Open-Skydive 六路控制探针](../../examples/open_skydive/architecture.md#3-六路-pllmdecision-激活控制面为什么不让模型再生成一段-json)）：
 
 ```python
 class RouteGate(pllm.Workload):
@@ -176,36 +190,29 @@ assert spec is not None and spec.width == 2
 assert testing.check(RouteGate(), CONFIG).passed
 ```
 
-### 返回值契约与读取入口
+### 怎么选 `tokens="prefill"` 还是 `tokens="decode"`（以及去哪读结果）
 
-| 返回张量 | 宿主字段 | 含义 |
+`DecisionOutput` 里的 `positions` 记录的是**已经被模型消费的逻辑 token 位置**（原理见 [1-token 滞后](../explain/sessions-and-kv.md#2-停驻单元与-1-token-滞后它不是奇怪的规则而是自回归的物理事实)）。设本轮采样前逻辑提示长度为 $P$、新生成 $G$ 个 token：
+- **`tokens="prefill"`**：在 prompt 最后一个 token（位置 $P - 1$）刚写进 KV 时触发，每轮固定交付 **1 行**——适合“每看完一帧新画面 / 一段新工具输出，立刻决定下一步动作”的控制探针；
+- **`tokens="decode"`（默认）**：对本轮已喂回模型的生成 token（位置 $P, \ldots, P + G - 2$）触发，共交付 **$G - 1$ 行**；因为最后一个采样的 token 还没进过模型前向，只生成 1 个 token 时 decode 决策为空。
+
+结果在两处同步返回（普通 `generate()` / `stream()` 返回原生 vLLM 输出，不携带该字段）：
+- 批式调用：`llm.generate_completions(..., group_id="run")` 返回的 `result.completions.entries[i].decisions`；
+- 可续接会话：`unit = await seq.advance(...)` 返回的 `unit.decisions`（详见 [可续接会话与可回滚试算](resumable-sessions.md)）。
+
+### 一眼看清 `@pllm.export` vs `@pllm.decision`
+
+| 维度 | `@pllm.export`（监控 / 特征记录） | `@pllm.decision`（控制面门控 / 路由探针） |
 | :--- | :--- | :--- |
-| `torch.int32[rows]` | `DecisionOutput.codes` | 每行一个离散整数决策码 |
-| `torch.float32[rows, K]` | `DecisionOutput.scores` | 每行一组有限浮点分数，`1 <= K <= 16` |
+| **交付时机** | 后台异步 `on_export` 回调 | 随 `Completion` / `UnitBoundary` 同步交付 |
+| **宽度上限** | 有界观测张量（单事件至多 32 KiB） | 固定窄向量：`int32[rows]`（`codes`）或 `float32[rows, K]`（`scores`，`1 <= K <= 16`，至多 64 B/行） |
+| **过载行为** | 默认 `overflow="drop"` 丢弃旧事件并计数 | 双缓冲槽位满时施加背压等待，**绝不静默丢行** |
+| **完整性保证** | 由 `event.dropped_rows` 事后核对 | 缺行、重复位置、过期代次或非有限值（NaN/Inf）直接报错 |
 
-- **严格定宽与有限性**：`rows` 必须覆盖当前阶段的全部有效行；分数必须全部有限（`isfinite`）。`float32[rows]`、`int64[rows]`、半精度分数或可变列宽均在编译或运行期拒绝。
-- **读取位置**：
-  - 批式接口 `llm.generate_completions(..., group_id="run")` 在 `result.completions.entries[i].decisions` 中交付；
-  - 可续接序列 `unit = await seq.advance(...)` 在 `unit.decisions` 中交付（详见 [可续接会话与可回滚试算](resumable-sessions.md)）；
-  - 普通 `generate()` / `stream()` 返回 vLLM 原生输出，不携带 `decisions` 字段。
-- **按消费位置对齐**：每个 `DecisionOutput` 包含 `name`、严格递增的逻辑消费位置 `positions`，以及与之一一对应的 `codes` 或 `scores`。设本轮采样前逻辑提示长度为 $P$、新生成 $G$ 个 token：
-  - `tokens="prefill"` 交付位置 $P - 1$（共 1 行）；
-  - `tokens="decode"`（默认）交付位置 $P, \ldots, P + G - 2$（共 $G - 1$ 行），因为最后采样的第 $G$ 个 token 尚未进入下一次前向，只生成 1 个 token 时 decode 决策为空。
+### 成本与设计边界
 
-### 与 `@pllm.export` 怎么选
-
-| 维度 | `@pllm.export` | `@pllm.decision` |
-| :--- | :--- | :--- |
-| **消费去向** | 异步 `on_export` 回调 | `Completion.decisions` / `UnitBoundary.decisions` |
-| **单行上限** | 有界观测张量（至多 32 KiB） | 固定窄向量（至多 64 字节，16 列 FP32） |
-| **背压与过载** | 默认 `overflow="drop"` 丢弃旧事件并计数 | 预分配双缓冲槽位，满时施加背压等待交付 |
-| **完整性保证** | 依赖 `event.dropped_rows` 事后核对 | 缺行、重复位置、过期身份或非有限值直接报错 |
-
-### 成本与限制
-
-- **执行阶段**：固定锚定在 `Phase.AFTER_FORWARD`（`state.publish` 到 `sampler.pre_draw` 窗口），读取当前前向激活但不修改本步采样分布。
-- **单通道与静态结构**：整个负载（含嵌套组件）至多声明一个 `@pllm.decision` 方法；不支持 `tokens="all"`、行选择器 `rows=`、反向求导或宿主批次方法。
-- **搬运开销**：每步有效载荷为 $4R$ 或 $4RK$ 字节，不额外执行模型前向；成本仅为探针计算、输出缓冲、异步 D2H 与边界收集，可在 `pllm.explain(...).decision` 中提前查看 `bytes` 预算。
+- **为什么限死在 16 列以内且每个负载至多一个**：`@pllm.decision` 是带背压的同步通道，把宽度钉死在至多 64 字节/行，才能在全批次高并发下把 D2H 拷贝与边界收集开销压到微不足道，并且保持在模型的 CUDA Graph 内运行；整个负载（含组件）只需合并成一个决策方法。
+- **阶段与结构限制**：固定锚定在 `Phase.AFTER_FORWARD`（`state.publish` → `sampler.pre_draw`），读取当前激活但不改写本步采样分布；不支持 `tokens="all"`、行选择器 `rows=`、反向求导或宿主批次方法。静态字节预算可在 `pllm.explain(...).decision` 中提前查看。
 
 ---
 

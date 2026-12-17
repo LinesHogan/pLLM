@@ -1,12 +1,33 @@
 # 文档
 
-pLLM 的文档按用途分成五类，每一页只做一件事：**教程**带你从零学会写负载；**用户指南**按功能讲清每个声明怎么用、代价是什么；
-**操作指南**是解决一个具体问题的步骤；**参考**供逐条查证；**解释**讲规则背后的原因。另有一个**示例库**，每篇实现一个算法族、
-附带实测。
+pLLM 的文档按用途分成五类，每一页只做一件事：**教程**带你从零学会写负载；**用户指南**按功能讲清怎么选、怎么写；
+**操作指南**是解决一个具体问题的步骤；**参考**供逐条查证；**解释**讲底层机制与设计边界。另有一个**示例库**，每篇实现一个算法族、附带实测。
 
 ![pLLM 文档导航路线图](assets/doc-roadmap-zh.svg)
 
-让编码 agent 写负载或把已有项目迁到 pLLM，先安装 skill（`pllm skill --install claude` / `codex` / `cursor`），或直接交出 [agent skill](agent/SKILL.md)、[迁移指南](agent/migration.md) 和 [agent 参考](agent/reference.md)。
+## 先见森林：pLLM 的四层心智地图
+
+第一次接触 pLLM，不必从下方的十几篇指南挨个翻起。pLLM 的全部能力都建立在四层逐级叠加的概念之上：
+
+```text
+第 4 层 · 宿主闭环与在线服务     把引擎接入 HTTP 服务、连续多模态流或“生成→打分→训练”闭环
+          ├─ 指南：[宿主循环与批训练](guides/host-loops.md) · [可续接会话](guides/resumable-sessions.md)
+          └─ 操作：[在线服务](howto/online-serving.md) · [上生产](howto/production.md)
+
+第 3 层 · 跨轮会话与 KV 生命周期   单条流如何在多轮间停驻、压紧 KV、重建上下文并隔离 CoW 试算分支
+          └─ 先读：[跨轮会话、KV 生命周期与试算隔离](explain/sessions-and-kv.md)
+
+第 2 层 · 模型内部改写与前向编排   在不退回 eager 的前提下改残差流、改注意力读取、改 KV 布局或编排层循环
+          └─ 指南：[改模型](guides/model-edits.md) · [改 forward 结构](guides/forward-structure.md) · [自写算子](guides/custom-ops.md)
+
+第 1 层 · 单步声明模型（万物基石）  写清“读什么、存什么、结果去哪”，由框架规划行打包、版本发布与 CUDA Graph
+          ├─ 先读：[核心概念](explain/core-concepts.md)
+          └─ 指南：[负载的组成](guides/workload-anatomy.md) → [读取](guides/reading.md) / [状态](guides/state.md) / [结果去哪](guides/results.md) / [在线训练](guides/training.md)
+```
+
+- **第一次上手**：读 [核心概念](explain/core-concepts.md) → 跑 [00 快速上手](tutorials/00_quickstart.ipynb) → 查 [能力地图](guides/capability-map.md) 找与你算法最接近的入口。
+- **做实时多轮 / 多模态交互**：读 [跨轮会话、KV 生命周期与试算隔离](explain/sessions-and-kv.md) → [可续接会话](guides/resumable-sessions.md) → [Open-Skydive 示例](../examples/open_skydive/README.md)。
+- **让编码 agent 写负载或迁移现有项目**：先安装 skill（`pllm skill --install claude` / `codex` / `cursor`），或直接交出 [agent skill](agent/SKILL.md)、[迁移指南](agent/migration.md) 和 [agent 参考](agent/reference.md)。
 
 ## 教程
 
@@ -64,7 +85,8 @@ pLLM 的文档按用途分成五类，每一页只做一件事：**教程**带�
 
 ## 解释
 
-- [核心概念](explain/core-concepts.md)：为什么不是 hook、行、一步的时间线、状态版本与 `publish_lag`、为什么有边界
+- [核心概念](explain/core-concepts.md)：单步与批处理心智模型——为什么不是 hook、行、一步的时间线、状态版本与 `publish_lag`
+- [跨轮会话、KV 生命周期与试算隔离](explain/sessions-and-kv.md)：跨轮交互心智模型——两条正交连续性、1-token 滞后、无空洞三坐标 KV 压紧、CoW 试算与重放边界
 - [设计取舍](explain/design-tradeoffs.md)：为什么有些算法今天写不了，以及替代做法
 - [性能与显存](explain/performance.md)：decode 的瓶颈、pLLM 替你省了什么、各写法的实测代价
 

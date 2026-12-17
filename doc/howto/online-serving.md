@@ -146,7 +146,7 @@ asyncio.run(main())
 
 ### 在同一条请求上交替追加输入与推进生成（`llm.sequence()`）
 
-若需要在生成过程中不断追加新文本、工具返回或交错音视频帧，并在边界上读取 `@pllm.decision`、执行 `rebase()` / `compact()` 或发起 `begin_trial()`，改用 `llm.sequence()`（vLLM `>= 0.32`）：
+`llm.stream()` 适合“一次发完 prompt、流式收完回答”的传统对话。如果你的服务需要在生成中途持续喂入工具返回、新画面帧或音频段，同时不断开物理 KV、还要在上下文逼近上限时主动重建或压紧，就改用 `llm.sequence()`（vLLM `>= 0.32`；完整原理见 [跨轮会话与 KV 生命周期](../explain/sessions-and-kv.md)，完整选型与试算指南见 [可续接会话与可回滚试算](../guides/resumable-sessions.md)）：
 
 ```python
 # check-docs: skip: runs async GPU sequence with route state
@@ -155,9 +155,11 @@ from vllm import SamplingParams
 
 async def run_turns(llm, route: str, first_ids: list[int], next_prompt) -> tuple:
     params = SamplingParams(n=1, temperature=0.0)
+    # 若该路由只服务于这一条序列，可用 release_route_on_exit=True 在退出时自动回收路由状态
     async with llm.sequence(route=route, sampling_params=params, release_route_on_exit=True) as seq:
         await seq.append_tokens(first_ids)
         first = await seq.advance(max_new_tokens=1)
+        # 在序列锁外提前准备下一轮输入，并在写入前先核对剩余上下文容量
         prepared = await llm.prepare_media(next_prompt)
         if prepared.token_count + 4 > seq.capacity.remaining_tokens:
             await seq.rebase(anchor=prepared, preserve_route_state=True)
@@ -167,10 +169,10 @@ async def run_turns(llm, route: str, first_ids: list[int], next_prompt) -> tuple
         return first, second
 ```
 
-- 仅需流式读取单次生成时用 `llm.stream()`；需要在单元之间继续喂入新输入或压紧/重建上下文时用 `llm.sequence()`。
-- 上游采集协程可提前调用 `await llm.prepare_media(prompt)`，再由唯一序列所有者检查 `seq.capacity` 后决定 `append_prepared()`、`compact()` 或 `rebase()`。
-- 客户端断连或收到打断信号时，先立刻关闭本地输出，再调用 `await trial.cancel()` 并退出序列；跨连接保留路由状态时保持默认的 `release_route_on_exit=False`，会话彻底结束后再调用 `await llm.release_route(route)`。
-- 完整生命周期、1-token 滞后、无空洞压紧与试算契约见 [可续接会话与可回滚试算](../guides/resumable-sessions.md)。
+服务编排时记住三条实践原则：
+- **单写者 + 外置准备**：上游采集协程并发调用 `await llm.prepare_media(prompt)`，由唯一持有 `seq` 的协程按 `seq.capacity` 决定追加、`compact()` 或 `rebase()`；
+- **断连与打断先停本地、再清分支**：收到客户端断开或用户插话时，立刻停止向外推送音频/动作，再调用 `await trial.cancel()` 并退出序列；
+- **按业务生命周期管路由**：若同一用户断线重连后还要继承 `RequestState`，保持默认 `release_route_on_exit=False`，等业务会话彻底结束后显式调用 `await llm.release_route(route)`。
 
 ---
 
