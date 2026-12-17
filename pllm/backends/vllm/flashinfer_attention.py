@@ -35,7 +35,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from pllm.backends.vllm.compat import VLLM_027, VLLM_028_030, VLLM_MINOR
 
 
-@dataclass
+@dataclass(kw_only=True)
 class WindowMetadata(FlashInferMetadata):
     """Native FlashInfer execution plus FA2 metadata for authored alternative reads."""
 

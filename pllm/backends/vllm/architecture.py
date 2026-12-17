@@ -11,7 +11,7 @@ from vllm import _custom_ops as ops
 from vllm.model_executor.kernels.linear.mixed_precision.marlin import MarlinLinearKernel
 from vllm.model_executor.kernels.linear.scaled_mm.marlin import MarlinFP8ScaledMMLinearKernel
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
-from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.linear import LinearBase, QKVParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.auto_awq import AutoAWQLinearMethod, AutoAWQMarlinLinearMethod
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQLinearMethod
@@ -27,31 +27,19 @@ from vllm.model_executor.layers.quantization.online.fp8 import Fp8PerTensorOnlin
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_and_maybe_dequant_weights
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod, VocabParallelEmbedding
 from vllm.model_executor.models.deepseek_v2 import (
-    DeepseekV2DecoderLayer,
     DeepseekV2ForCausalLM,
-    DeepseekV2Model,
     DeepseekV3ForCausalLM,
 )
-from vllm.model_executor.models.gemma2 import Gemma2DecoderLayer, Gemma2ForCausalLM, Gemma2Model
-from vllm.model_executor.models.gemma3 import Gemma3DecoderLayer, Gemma3ForCausalLM, Gemma3Model
-from vllm.model_executor.models.glm4 import Glm4DecoderLayer, Glm4ForCausalLM, Glm4Model
-from vllm.model_executor.models.gpt_oss import GptOssForCausalLM, GptOssModel, TransformerBlock
-from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM, LlamaModel
-from vllm.model_executor.models.mistral import MistralDecoderLayer, MistralForCausalLM, MistralModel
-from vllm.model_executor.models.mixtral import MixtralDecoderLayer, MixtralForCausalLM, MixtralModel
-from vllm.model_executor.models.phi3 import Phi3ForCausalLM
-from vllm.model_executor.models.qwen2 import Qwen2DecoderLayer, Qwen2ForCausalLM, Qwen2Model
-from vllm.model_executor.models.qwen2_moe import (
-    Qwen2MoeDecoderLayer,
-    Qwen2MoeForCausalLM,
-    Qwen2MoeModel,
-    Qwen2MoeSparseMoeBlock,
-)
-from vllm.model_executor.models.qwen3 import Qwen3DecoderLayer, Qwen3ForCausalLM, Qwen3Model
+from vllm.model_executor.models.gemma2 import Gemma2DecoderLayer, Gemma2ForCausalLM
+from vllm.model_executor.models.gemma3 import Gemma3DecoderLayer, Gemma3ForCausalLM
+from vllm.model_executor.models.glm4 import Glm4DecoderLayer, Glm4ForCausalLM
+from vllm.model_executor.models.gpt_oss import GptOssForCausalLM
+from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
+from vllm.model_executor.models.mistral import MistralDecoderLayer, MistralForCausalLM
+from vllm.model_executor.models.mixtral import MixtralDecoderLayer, MixtralForCausalLM
+from vllm.model_executor.models.qwen3 import Qwen3DecoderLayer, Qwen3ForCausalLM
 from vllm.model_executor.models.qwen3_moe import (
-    Qwen3MoeDecoderLayer,
     Qwen3MoeForCausalLM,
-    Qwen3MoeModel,
     Qwen3MoeSparseMoeBlock,
 )
 from vllm.scalar_type import scalar_types
@@ -65,33 +53,49 @@ from pllm.contracts.parameter_overlay import Projection
 # Importing vLLM's qwen3_next (and qwen3_5, which builds on it) initializes CUDA, which the frontend
 # process of a multiprocess engine must not do; the worker-side methods below import them where used.
 if TYPE_CHECKING:
-    from vllm.model_executor.models.qwen3_5 import (
-        Qwen3_5DecoderLayer,
-        Qwen3_5ForCausalLM,
-        Qwen3_5Model,
-        Qwen3_5MoeForCausalLM,
-    )
+    if compat.VLLM_035:
+        from vllm.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
+    else:
+        from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
 
-DenseLM = (
-    Qwen2ForCausalLM | LlamaForCausalLM | Qwen3ForCausalLM | Glm4ForCausalLM | Gemma2ForCausalLM | Gemma3ForCausalLM
-)
-# Families whose layer state lives only in KV pages, so custom forwards and PositionState can recompute it.
-KvLM = DenseLM | MixtralForCausalLM | Qwen2MoeForCausalLM | Qwen3MoeForCausalLM
-WritableLM: TypeAlias = "KvLM | Qwen3_5ForCausalLM | Qwen3_5MoeForCausalLM"
-CausalLM: TypeAlias = "WritableLM | DeepseekV2ForCausalLM | GptOssForCausalLM"
-DecoderBody: TypeAlias = "Qwen2Model | LlamaModel | MistralModel | Glm4Model | Gemma2Model | Gemma3Model | MixtralModel | Qwen2MoeModel | Qwen3Model | Qwen3MoeModel | Qwen3_5Model | DeepseekV2Model | GptOssModel"
-DenseLayer = (
-    Qwen2DecoderLayer
-    | LlamaDecoderLayer
+_CommonDense = LlamaForCausalLM | Qwen3ForCausalLM | Glm4ForCausalLM | Gemma2ForCausalLM | Gemma3ForCausalLM
+_CommonLayer = (
+    LlamaDecoderLayer
     | MistralDecoderLayer
     | Qwen3DecoderLayer
     | Glm4DecoderLayer
     | Gemma2DecoderLayer
     | Gemma3DecoderLayer
 )
-DecoderLayer: TypeAlias = "DenseLayer | MixtralDecoderLayer | Qwen2MoeDecoderLayer | Qwen3MoeDecoderLayer | Qwen3_5DecoderLayer | DeepseekV2DecoderLayer | TransformerBlock"
+
+if compat.VLLM_035:
+    from vllm.model_executor.models.transformers import TransformersForCausalLM, TransformersMoEForCausalLM
+
+    TransformersLM = TransformersForCausalLM | TransformersMoEForCausalLM
+    Qwen2Backbone = TransformersForCausalLM
+    DenseLayer = _CommonLayer
+    NativeKvLM = _CommonDense | MixtralForCausalLM | Qwen3MoeForCausalLM
+    KvLM = NativeKvLM | TransformersLM
+else:
+    from vllm.model_executor.models.phi3 import Phi3ForCausalLM
+    from vllm.model_executor.models.qwen2 import Qwen2DecoderLayer, Qwen2ForCausalLM
+    from vllm.model_executor.models.qwen2_moe import Qwen2MoeForCausalLM, Qwen2MoeSparseMoeBlock
+
+    Qwen2Backbone = Qwen2ForCausalLM
+    DenseLayer = _CommonLayer | Qwen2DecoderLayer
+    NativeKvLM = _CommonDense | Qwen2ForCausalLM | MixtralForCausalLM | Qwen2MoeForCausalLM | Qwen3MoeForCausalLM
+    KvLM = NativeKvLM
+
+WritableLM: TypeAlias = "KvLM | Qwen3_5ForCausalLM | Qwen3_5MoeForCausalLM"
+CausalLM: TypeAlias = "WritableLM | DeepseekV2ForCausalLM | GptOssForCausalLM"
 Logits = Callable[[Tensor], Tensor | None]
 Norm: TypeAlias = "RMSNorm | GemmaRMSNorm"
+
+
+class DecoderBody(Protocol):
+    """vLLM's compilation control on the inner decoder, including HF PreTrainedModel."""
+
+    do_not_compile: bool
 
 
 class NormForward(Protocol):
@@ -199,17 +203,13 @@ class Decoder:
     read_only: str | None
     # The norms between sublayers (see `sublayer_norms`), as their own forwards saved before any tap wraps them.
     norms: tuple[NormForward, ...]
-
-    wrapper_architecture: str | None = None
+    # Registry family even when several checkpoints share a Transformers implementation.
+    architecture: str
     wrapper_class: type[nn.Module] | None = None
 
     @property
-    def architecture(self) -> str:
-        return self.wrapper_architecture or type(self.model).__name__
-
-    @property
     def is_multimodal_wrapper(self) -> bool:
-        return self.wrapper_architecture is not None
+        return self.wrapper_class is not None
 
     def writable(self, feature: str) -> WritableLM:
         """The model for `feature`, which rewrites weights or reruns layers; read-only models reject it."""
@@ -226,33 +226,55 @@ class Decoder:
         assert isinstance(model, KvLM)
         return model
 
+    def replay_model(self, feature: str = "@pllm.custom_forward") -> NativeKvLM:
+        """Two-stream layer replay and PositionState need the native (positions, hidden, residual) interface."""
+        model = self.kv_writable(feature)
+        if compat.VLLM_035 and isinstance(model, TransformersLM):
+            raise ValueError(f"{feature} requires native two-stream decoder layers. Choose Qwen3ForCausalLM")
+        return model
+
     @property
     def identity(self) -> str:
         """Concrete implementation identity for the model probe."""
         cls = type(self.model)
         inner = f"{cls.__module__}.{cls.__qualname__}"
+        if single_stream(self.model):
+            body = type(self.model.model)
+            inner += f":{body.__module__}.{body.__qualname__}"
         wrapper = self.wrapper_class
         return inner if wrapper is None else f"{wrapper.__module__}.{wrapper.__qualname__}:{inner}"
 
     def projection(self, target: Projection) -> tuple[LinearBase, int, int, Mlp | None]:
         """Resolve the supported projection and its disjoint output slice; reject layouts pLLM cannot slice."""
-        from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer
-        from vllm.model_executor.models.qwen3_next import Qwen3NextAttention, Qwen3NextSparseMoeBlock
+        from vllm.model_executor.models.qwen3_next import (
+            Qwen3NextAttention,
+            Qwen3NextDecoderLayer,
+            Qwen3NextSparseMoeBlock,
+        )
 
         assert target.layer is not None
-        layer = self.writable("a parameter overlay").model.layers[target.layer]
+        model = self.writable("a parameter overlay")
+        layer = model.model.layers[target.layer]
         if target.name in ("gate_proj", "up_proj", "down_proj"):
             if isinstance(layer, MixtralDecoderLayer):
                 raise moe_projection_error(target.layer, "MixtralDecoderLayer.block_sparse_moe")
             mlp = layer.mlp
-            if isinstance(mlp, (Qwen2MoeSparseMoeBlock, Qwen3MoeSparseMoeBlock, Qwen3NextSparseMoeBlock)):
+            if not compat.VLLM_035 and isinstance(mlp, Qwen2MoeSparseMoeBlock):
                 raise moe_projection_error(target.layer, type(mlp).__name__)
+            if isinstance(mlp, (Qwen3MoeSparseMoeBlock, Qwen3NextSparseMoeBlock)):
+                raise moe_projection_error(target.layer, type(mlp).__name__)
+            if compat.VLLM_035 and isinstance(model, TransformersLM):
+                children = dict(mlp.named_children())
+                if "experts" in children:
+                    raise moe_projection_error(target.layer, type(mlp).__name__)
+                if "gate_up_proj" not in children:
+                    raise ValueError("MLP overlays require vLLM's fused gate_up_proj. Choose an attention projection")
             if target.name == "down_proj":
                 return mlp.down_proj, 0, mlp.down_proj.output_size_per_partition, mlp
             width = mlp.gate_up_proj.output_size_per_partition // 2
             return mlp.gate_up_proj, 0 if target.name == "gate_proj" else width, width, None
         if target.name in ("q_proj", "k_proj", "v_proj", "o_proj"):
-            if isinstance(layer, Qwen3_5DecoderLayer) and layer.layer_type != "full_attention":
+            if isinstance(layer, Qwen3NextDecoderLayer) and layer.layer_type != "full_attention":
                 raise ValueError(
                     f"layer {target.layer} is a Gated DeltaNet layer without q/k/v/o projections; choose a full-attention "
                     "layer (see layer_types in the model config)"
@@ -260,6 +282,12 @@ class Decoder:
             attention = layer.self_attn
             if target.name == "o_proj":
                 return attention.o_proj, 0, attention.o_proj.output_size_per_partition, None
+            if single_stream(model) and "qkv_proj" not in dict(attention.named_children()):
+                raise ValueError("Attention overlays require vLLM's fused qkv_proj. Choose a model with QKV fusion")
+            projection = attention.qkv_proj
+            # Prepacked Phi3 projections borrow their local geometry from the attention kernel.
+            heads = projection if isinstance(projection, QKVParallelLinear) else attention.attn
+            query, kv = heads.num_heads * heads.head_size, heads.num_kv_heads * heads.head_size
             # Gated attention stores qkv_proj rows as [per-head (query, gate) pairs, key, value].
             gated = isinstance(attention, Qwen3NextAttention) and attention.attn_output_gate
             if target.name == "q_proj":
@@ -268,11 +296,11 @@ class Decoder:
                         "gated attention interleaves each head's query rows with its output-gate rows; "
                         "overlay the value projection instead"
                     )
-                return attention.qkv_proj, 0, attention.q_size, None
-            start = (2 if gated else 1) * attention.q_size
+                return projection, 0, query, None
+            start = query
             if target.name == "v_proj":
-                start += attention.kv_size
-            return attention.qkv_proj, start, attention.kv_size, None
+                start += kv
+            return projection, start, kv, None
         raise ValueError("parameter overlay requires an attention q/k/v/o or dense MLP gate/up/down projection")
 
     def value_rows(self, layer: int) -> tuple[LinearBase, int, int, int]:
@@ -286,17 +314,64 @@ class Decoder:
 # slice flows only through per-head q_norm (Qwen3 and Qwen3-MoE, or Qwen2 when enabled), RoPE and the
 # attention query; it cannot write same-layer K/V. Overlay corrections enter before that split.
 # These families share the decoder structure; logits dispatch remains native to each model.
-DENSE_ARCHITECTURES = (
-    Qwen2ForCausalLM,
+_NATIVE_DENSE = (
     LlamaForCausalLM,
     Qwen3ForCausalLM,
     MistralForCausalLM,
-    Phi3ForCausalLM,
     Glm4ForCausalLM,
     Gemma2ForCausalLM,
     Gemma3ForCausalLM,
 )
-KV_MOE_ARCHITECTURES = (MixtralForCausalLM, Qwen2MoeForCausalLM, Qwen3MoeForCausalLM)
+_NATIVE_MOE = (MixtralForCausalLM, Qwen3MoeForCausalLM)
+DENSE_NAMES = (*(cls.__name__ for cls in _NATIVE_DENSE), "Qwen2ForCausalLM", "Phi3ForCausalLM")
+KV_MOE_NAMES = (*(cls.__name__ for cls in _NATIVE_MOE), "Qwen2MoeForCausalLM")
+
+
+def uses_transformers(architecture: str) -> bool:
+    """Registry families implemented by the single-stream Transformers backend."""
+    return compat.VLLM_035 and architecture in (
+        "Qwen2ForCausalLM",
+        "LlamaForCausalLM",
+        "Phi3ForCausalLM",
+        "Qwen2MoeForCausalLM",
+    )
+
+
+if compat.VLLM_035:
+    DENSE_ARCHITECTURES = (*_NATIVE_DENSE, TransformersForCausalLM)
+    KV_MOE_ARCHITECTURES = _NATIVE_MOE
+
+    def _transformers_architecture(model: TransformersLM) -> str:
+        """The generic vLLM wrapper alone says nothing about residuals or projection layout."""
+        from transformers import (
+            LlamaModel as HFLlamaModel,
+            Phi3Model,
+            Qwen2Model as HFQwen2Model,
+            Qwen2MoeModel as HFQwen2MoeModel,
+        )
+
+        architectures: dict[tuple[type[nn.Module], type[nn.Module]], str] = {
+            (TransformersForCausalLM, HFQwen2Model): "Qwen2ForCausalLM",
+            (TransformersForCausalLM, HFLlamaModel): "LlamaForCausalLM",
+            (TransformersForCausalLM, Phi3Model): "Phi3ForCausalLM",
+            (TransformersMoEForCausalLM, HFQwen2MoeModel): "Qwen2MoeForCausalLM",
+        }
+        architecture = architectures.get((type(model), type(model.model)))
+        if architecture is None:
+            raise ValueError(
+                f"Unsupported Transformers decoder {type(model.model).__name__}. Choose Qwen2, Qwen2MoE, Llama or Phi3"
+            )
+        return architecture
+else:
+    DENSE_ARCHITECTURES = (*_NATIVE_DENSE, Qwen2ForCausalLM, Phi3ForCausalLM)
+    KV_MOE_ARCHITECTURES = (*_NATIVE_MOE, Qwen2MoeForCausalLM)
+
+
+def single_stream(model: nn.Module) -> bool:
+    """Whether the decoder performs its residual adds outside the norms."""
+    return compat.VLLM_035 and isinstance(model, TransformersLM)
+
+
 _MLA_MOE = "has MLA attention (no separate V projection, a latent KV cache) and per-expert MoE projections"
 # Their decoder layers return (fresh block output, residual) and end in model.norm like the dense
 # families, so hidden sites and activation patches mean the same; their projections and KV do not.
@@ -313,7 +388,10 @@ HYBRID_NAMES = ("Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM")
 
 def _architectures() -> tuple[type[CausalLM], ...]:
     # The hybrid imports initialize CUDA; only workers need the concrete classes.
-    from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
+    if compat.VLLM_035:
+        from vllm.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
+    else:
+        from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
 
     return (*_BASE_ARCHITECTURES, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM)
 
@@ -322,13 +400,15 @@ def _architectures() -> tuple[type[CausalLM], ...]:
 class MultimodalWrapperSpec:
     registry_name: str
     inner_attr: str
-    backbones: dict[str, type[Qwen2ForCausalLM] | type[Qwen3ForCausalLM]]
+    backbones: dict[str, tuple[type[Qwen2Backbone | Qwen3ForCausalLM], ...]]
 
 
 _OMNI = "Qwen2_5OmniThinkerForConditionalGeneration"
+# 0.35's init_vllm_registered_model also builds nested Qwen2 as native Qwen3 with Qwen2 attention.
+_QWEN2_INNER = (Qwen2Backbone, Qwen3ForCausalLM) if compat.VLLM_035 else (Qwen2Backbone,)
 MULTIMODAL_WRAPPERS = (
-    MultimodalWrapperSpec(_OMNI, "language_model", {_OMNI: Qwen2ForCausalLM}),
-    MultimodalWrapperSpec("MiniCPMO", "llm", {"MiniCPMO2_6": Qwen2ForCausalLM, "MiniCPMO4_5": Qwen3ForCausalLM}),
+    MultimodalWrapperSpec(_OMNI, "language_model", {_OMNI: _QWEN2_INNER}),
+    MultimodalWrapperSpec("MiniCPMO", "llm", {"MiniCPMO2_6": _QWEN2_INNER, "MiniCPMO4_5": (Qwen3ForCausalLM,)}),
 )
 
 
@@ -346,7 +426,9 @@ def admit_architecture(name: str) -> str | None:
         return f"is unavailable on read-only multimodal wrapper {wrapper.registry_name}. Use decoder taps, sampler stages or post-forward dense state"
     names = (
         *HYBRID_NAMES,
-        *(cls.__name__ for cls in _BASE_ARCHITECTURES),
+        *DENSE_NAMES,
+        *KV_MOE_NAMES,
+        *(cls.__name__ for cls in READ_ONLY_ARCHITECTURES),
         *(spec.registry_name for spec in MULTIMODAL_WRAPPERS),
     )
     if name not in names:
@@ -373,9 +455,12 @@ def kv_rejection(name: str) -> str | None:
 def bind_model(model: nn.Module) -> Decoder:
     """Admit a concrete vLLM architecture at model load, before any instance wrapping."""
     name = type(model).__name__
+    if compat.VLLM_035 and isinstance(model, TransformersLM):
+        name = _transformers_architecture(model)
+        return Decoder(model, model.compute_logits, None, tuple(norm.forward for norm in sublayer_norms(model)), name)
     read_only = admit_architecture(name)
     if wrapper := multimodal_wrapper(name):
-        inner: Qwen2ForCausalLM | Qwen3ForCausalLM
+        inner: Qwen2Backbone | Qwen3ForCausalLM
         if name == _OMNI:
             from vllm.model_executor.models.qwen2_5_omni_thinker import Qwen2_5OmniThinkerForConditionalGeneration
 
@@ -389,24 +474,25 @@ def bind_model(model: nn.Module) -> Decoder:
                 raise ValueError("expected a stock vLLM MiniCPMO2_6 or MiniCPMO4_5 wrapper")
             inner = model.llm
         expected = wrapper.backbones[name]
-        if type(inner) is not expected:
-            raise ValueError(f"{name}.{wrapper.inner_attr} must be the stock vLLM {expected.__name__}")
+        if type(inner) not in expected:
+            names = " or ".join(cls.__name__ for cls in expected)
+            raise ValueError(f"{name}.{wrapper.inner_attr} must be the stock vLLM {names}")
         return Decoder(
             inner,
             inner.compute_logits,
             read_only,
             tuple(norm.forward for norm in sublayer_norms(inner)),
-            wrapper_architecture=wrapper.registry_name,
+            architecture=wrapper.registry_name,
             wrapper_class=type(model),
         )
-    architectures = _architectures() if type(model).__name__ in HYBRID_NAMES else _BASE_ARCHITECTURES
+    architectures = _architectures() if name in HYBRID_NAMES else _BASE_ARCHITECTURES
     if type(model) not in architectures:
         raise ValueError(
             f"pLLM runs vLLM's own model classes, not subclasses of them; got {type(model).__name__}. "
             "Load the checkpoint with its stock vLLM architecture"
         )
     assert isinstance(model, architectures)
-    return Decoder(model, model.compute_logits, read_only, tuple(norm.forward for norm in sublayer_norms(model)))
+    return Decoder(model, model.compute_logits, read_only, tuple(norm.forward for norm in sublayer_norms(model)), name)
 
 
 def moe_projection_error(layer: int, module: str) -> ValueError:

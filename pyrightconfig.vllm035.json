@@ -1,0 +1,12 @@
+{
+  "extends": "./pyrightconfig.json",
+  "defineConstant": {
+    "VLLM_027": false,
+    "VLLM_028_030": false,
+    "VLLM_031": false,
+    "VLLM_033_PLUS": true,
+    "VLLM_034_PLUS": true,
+    "VLLM_035": true
+  },
+  "venv": ".venv-vllm035"
+}

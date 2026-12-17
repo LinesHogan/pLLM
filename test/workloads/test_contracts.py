@@ -351,9 +351,10 @@ def model_config(tmp_path):
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
-                "architectures": ["Qwen2ForCausalLM"],
-                "model_type": "qwen2",
+                "architectures": ["Qwen3ForCausalLM"],
+                "model_type": "qwen3",
                 "hidden_size": 8,
+                "head_dim": 4,
                 "num_hidden_layers": 10,
                 "vocab_size": 32,
                 "intermediate_size": 8,

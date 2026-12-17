@@ -20,13 +20,14 @@ from vllm.model_executor.model_loader.weight_utils import get_quant_config
 from vllm.model_executor.models import ModelRegistry
 
 from pllm.backends.vllm.architecture import (
-    DENSE_ARCHITECTURES,
+    DENSE_NAMES,
     HYBRID_NAMES,
-    KV_MOE_ARCHITECTURES,
+    KV_MOE_NAMES,
     hidden_binding,
     moe_projection_error,
     multimodal_wrapper,
     post_attention_norm_name,
+    uses_transformers,
 )
 from pllm.config import ModelConfig
 from pllm.contracts.hidden_locator import (
@@ -41,10 +42,6 @@ from pllm.contracts.parameter_overlay import Projection, ProjectionName, Project
 
 if TYPE_CHECKING:
     from pllm.backends.vllm.architecture import Decoder
-
-
-_DENSE_NAMES = tuple(cls.__name__ for cls in DENSE_ARCHITECTURES)
-_KV_MOE_NAMES = tuple(cls.__name__ for cls in KV_MOE_ARCHITECTURES)
 
 
 @dataclass(frozen=True)
@@ -86,7 +83,7 @@ class _ConfigShape:
         if name == "MixtralForCausalLM":
             return "MixtralDecoderLayer.block_sparse_moe"
         if (
-            name in _KV_MOE_NAMES
+            name in KV_MOE_NAMES
             and (self.num_experts or self.num_local_experts)
             and layer not in self.mlp_only_layers
             and (layer + 1) % self.decoder_sparse_step == 0
@@ -96,7 +93,7 @@ class _ConfigShape:
 
     def forward_flops(self) -> int | None:
         """Dense projection matmuls per token, excluding attention over the growing KV history."""
-        if self.architectures[0] not in _DENSE_NAMES:
+        if self.architectures[0] not in DENSE_NAMES:
             return None
         head = self.head_dim or self.hidden_size // self.num_attention_heads
         query = head * self.num_attention_heads
@@ -105,7 +102,7 @@ class _ConfigShape:
         return 2 * (parameters + self.hidden_size * pad_vocab_size(self.vocab_size))
 
     def projections(self, targets: tuple[Projection, ...], size: int) -> tuple[ProjectionShape, ...]:
-        if targets and self.architectures[0] not in (*_DENSE_NAMES, *_KV_MOE_NAMES, *HYBRID_NAMES):
+        if targets and self.architectures[0] not in (*DENSE_NAMES, *KV_MOE_NAMES, *HYBRID_NAMES):
             raise ValueError(
                 "projection shapes for this architecture are decided at make_llm; use a dense or KV MoE config for CPU checks"
             )
@@ -267,16 +264,21 @@ class ModelShape:
             **config.multimodal_options(),
         )
         # vLLM inspects lazy model classes in a subprocess; importing hybrids here would initialize CUDA.
-        info, _ = ModelRegistry.inspect_model_cls(model.architectures, model)
-        if info.architecture == "MiniCPMO":
+        info, resolved_arch = ModelRegistry.inspect_model_cls(model.architectures, model)
+        architecture = info.architecture
+        if architecture in ("TransformersForCausalLM", "TransformersMoEForCausalLM") and uses_transformers(
+            resolved_arch
+        ):
+            architecture = resolved_arch
+        if architecture == "MiniCPMO":
             minicpmo_version(model)
-        wrapper = multimodal_wrapper(info.architecture)
-        arch = wrapper.registry_name if wrapper else info.architecture
+        wrapper = multimodal_wrapper(architecture)
+        arch = wrapper.registry_name if wrapper else architecture
         read_only = admit_architecture(arch)
         if (targets or routed_targets) and read_only:
             raise ValueError(f"a parameter overlay {read_only}")
         if shared_layer_groups:
-            if arch not in _DENSE_NAMES:
+            if arch not in DENSE_NAMES:
                 raise ValueError(f"pllm.model.SharedLayers needs a dense decoder architecture; got {arch}")
             if model.quantization is not None:
                 raise ValueError(

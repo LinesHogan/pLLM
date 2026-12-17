@@ -10,6 +10,7 @@ from PIL import Image
 from vllm import SamplingParams
 
 import pllm
+from pllm.backends.vllm import compat
 from pllm.backends.vllm.compat import VLLM_RESUMABLE_CAPABLE
 
 pytestmark = pytest.mark.gpu
@@ -116,7 +117,8 @@ def test_omni_decoder_matches_pytorch_on_interleaved_media():
     config = _omni_config()
     assert pllm.explain(_OmniProbe(), config).model.architecture == "Qwen2_5OmniThinkerForConditionalGeneration"
     with pllm.make_llm(config, workload=_OmniProbe()) as llm:
-        assert type(llm.runner.decoder.model).__name__ == "Qwen2ForCausalLM"
+        expected_inner = "Qwen3ForCausalLM" if compat.VLLM_035 else "Qwen2ForCausalLM"
+        assert type(llm.runner.decoder.model).__name__ == expected_inner
         result = llm.generate_completions(_media(), SamplingParams(temperature=0, max_tokens=1), group_id="media")
         (sample,) = result.completions.entries
         (decision,) = sample.decisions

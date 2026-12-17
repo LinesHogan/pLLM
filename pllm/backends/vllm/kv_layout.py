@@ -9,10 +9,10 @@ from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator, KVCacheCoordin
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
+    RSWAManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheSpec, RSWASpec, SlidingWindowSpec
 
 from pllm.backends.vllm import compat
 from pllm.backends.vllm.architecture import Decoder
@@ -20,35 +20,46 @@ from pllm.backends.vllm.model_shape import ModelShape
 from pllm.config import ModelConfig
 from pllm.contracts.kv_layout import KVCapacity, KVLayout, expand_layouts, storage_layout
 from pllm.contracts.tensor_layout import TensorDType
-from pllm.execution.attention import PAGE_SIZE
 
 LAYOUT_ENV = "PLLM_KV_LAYOUTS"
 
 
-class SinkSpec(RSWASpec):
-    """Keep R-SWA allocation separate from full attention; the native RSWAManager owns blocks."""
+if compat.VLLM_035:
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
-    def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
-        """Only layers with the same prompt-sink window may share allocation decisions."""
-        return all(
-            isinstance(spec, RSWASpec) and spec.rswa_window == self.rswa_window for spec in kv_cache_specs.values()
+    def sink_config(attention: Attention, window: int, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        spec = AttentionSpec(
+            block_size=vllm_config.cache_config.block_size,
+            num_kv_heads=attention.num_kv_heads,
+            head_size=attention.head_size,
+            dtype=attention.kv_cache_torch_dtype,
         )
+        return RSWAManager.layer_config(spec, rswa_window=window)
+else:
+    from vllm.v1.kv_cache_interface import KVCacheSpec, RSWASpec, SlidingWindowSpec
 
+    class SinkSpec(RSWASpec):
+        """Keep R-SWA allocation separate from full attention; the native RSWAManager owns blocks."""
 
-def sink_first(specs: dict[str, KVCacheSpec]) -> dict[str, KVCacheSpec]:
-    """vLLM asks the first spec about compatibility; full specs would absorb R-SWA subclasses."""
-    return dict(sorted(specs.items(), key=lambda item: not isinstance(item[1], RSWASpec)))
+        def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
+            """Only layers with the same prompt-sink window may share allocation decisions."""
+            return all(
+                isinstance(spec, RSWASpec) and spec.rswa_window == self.rswa_window for spec in kv_cache_specs.values()
+            )
 
+    def sink_first(specs: dict[str, KVCacheSpec]) -> dict[str, KVCacheSpec]:
+        """vLLM asks the first spec about compatibility; full specs would absorb R-SWA subclasses."""
+        return dict(sorted(specs.items(), key=lambda item: not isinstance(item[1], RSWASpec)))
 
-def sink_spec(attention: Attention, window: int, vllm_config: VllmConfig) -> RSWASpec:
-    """Use vLLM's prompt-plus-window manager, retaining ordinary unquantized page geometry."""
-    return SinkSpec(
-        block_size=vllm_config.cache_config.block_size,
-        num_kv_heads=attention.num_kv_heads,
-        head_size=attention.head_size,
-        dtype=attention.kv_cache_torch_dtype,
-        rswa_window=window,
-    )
+    def sink_spec(attention: Attention, window: int, vllm_config: VllmConfig) -> RSWASpec:
+        """Use vLLM's prompt-plus-window manager, retaining ordinary unquantized page geometry."""
+        return SinkSpec(
+            block_size=vllm_config.cache_config.block_size,
+            num_kv_heads=attention.num_kv_heads,
+            head_size=attention.head_size,
+            dtype=attention.kv_cache_torch_dtype,
+            rswa_window=window,
+        )
 
 
 def install_layouts(decoder: Decoder, layouts: tuple[KVLayout, ...]) -> None:
@@ -74,7 +85,10 @@ def install_layouts(decoder: Decoder, layouts: tuple[KVLayout, ...]) -> None:
             attention.kv_sharing_target_layer_name = target.layer_name
         elif layout.keep == "window":
             if layout.sink:
-                attention.get_kv_cache_spec = partial(sink_spec, attention, layout.window)
+                if compat.VLLM_035:
+                    attention.get_kv_cache_config = partial(sink_config, attention, layout.window)
+                else:
+                    attention.get_kv_cache_spec = partial(sink_spec, attention, layout.window)
             else:
                 install_window(attention, layout.window)
 
@@ -82,39 +96,44 @@ def install_layouts(decoder: Decoder, layouts: tuple[KVLayout, ...]) -> None:
 def layout_capacity(shape: ModelShape, config: ModelConfig, layouts: tuple[KVLayout, ...]) -> tuple[KVCapacity, ...]:
     """Use vLLM's sliding-window admission formula, with FA2's allocation page geometry."""
     owners = {layout.layer: layout for layout in expand_layouts(layouts, shape.layer_count)}
+    block_size = compat.DEFAULT_BLOCK_SIZE
+    itemsize = TensorDType(config.dtype).torch.itemsize
+    block_bytes = (
+        block_size * (shape.kv_lora_rank + shape.qk_rope_head_dim) * itemsize
+        if shape.kv_lora_rank
+        else 2 * block_size * shape.kv_heads * shape.head_dim * itemsize
+    )
     result: list[KVCapacity] = []
     for layer in range(shape.layer_count):
         layout = owners.get(layer, KVLayout(layer))
-        blocks = (config.max_model_len + PAGE_SIZE - 1) // PAGE_SIZE
+        blocks = (config.max_model_len + block_size - 1) // block_size
         if layout.keep == "none":
             blocks = 0
         elif layout.keep == "window" and not layout.sink:
-            spec = SlidingWindowSpec(
-                block_size=PAGE_SIZE,
-                num_kv_heads=shape.kv_heads,
-                head_size=shape.head_dim,
-                dtype=TensorDType(config.dtype).torch,
-                sliding_window=layout.window,
-            )
-            blocks = spec.max_admission_blocks_per_request(
-                # Async scheduling keeps a second step in flight.
-                max_in_flight_tokens=2 * config.max_num_batched_tokens,
-                max_model_len=config.max_model_len,
-            )
-        itemsize = TensorDType(config.dtype).torch.itemsize
-        block_bytes = (
-            PAGE_SIZE * (shape.kv_lora_rank + shape.qk_rope_head_dim) * itemsize
-            if shape.kv_lora_rank
-            else 2 * PAGE_SIZE * shape.kv_heads * shape.head_dim * itemsize
-        )
-        result.append(
-            KVCapacity(
-                layout,
-                PAGE_SIZE,
-                blocks,
-                block_bytes,
-            )
-        )
+            # Async scheduling keeps a second step in flight.
+            in_flight = 2 * config.max_num_batched_tokens
+            if compat.VLLM_035:
+                cap = SlidingWindowManager.max_admission_blocks(
+                    SlidingWindowManager.config(sliding_window=layout.window),
+                    block_size,
+                    in_flight,
+                    config.max_model_len,
+                )
+                if cap is not None:
+                    blocks = cap
+            else:
+                spec = SlidingWindowSpec(
+                    block_size=block_size,
+                    num_kv_heads=shape.kv_heads,
+                    head_size=shape.head_dim,
+                    dtype=TensorDType(config.dtype).torch,
+                    sliding_window=layout.window,
+                )
+                blocks = spec.max_admission_blocks_per_request(
+                    max_in_flight_tokens=in_flight,
+                    max_model_len=config.max_model_len,
+                )
+        result.append(KVCapacity(layout, block_size, blocks, block_bytes))
     return tuple(result)
 
 
@@ -172,7 +191,7 @@ def streamline_allocation(coordinator: KVCacheCoordinator) -> None:
         coordinator.allocate_new_blocks = partial(allocate_pages, coordinator, coordinator.allocate_new_blocks)
         coordinator.remove_skipped_blocks = partial(
             reclaim_pages,
-            tuple(item for item in managers if isinstance(item.kv_cache_spec, (SlidingWindowSpec, RSWASpec))),
+            tuple(item for item in managers if isinstance(item, (SlidingWindowManager, RSWAManager))),
         )
 
 

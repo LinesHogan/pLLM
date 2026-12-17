@@ -30,6 +30,8 @@ from pllm.execution.step_driver import StepDriver
 from test.boundary.test_online_admission import _StubWorkloadAsyncLLM
 from test.boundary.test_route_branch import PARENT, RouteTraining
 
+_STATS_OFF = {"collect_stats" if compat.VLLM_035 else "log_stats": False}
+
 
 def test_version_gate(monkeypatch):
     assert compat.VLLM_RESUMABLE_CAPABLE == (compat.VLLM_MINOR >= (0, 32))
@@ -389,12 +391,16 @@ def test_stock_async_generator_parks_and_aborts_one_engine_request():
     from vllm.v1.engine import EngineCoreOutput, FinishReason
 
     async def run():
-        processor = OutputProcessor(None, log_stats=False)
+        processor = OutputProcessor(None, **_STATS_OFF)
         engine = _StubWorkloadAsyncLLM(processor)
         engine.log_requests = False
         engine.output_handler = asyncio.current_task()
-        engine.model_config = SimpleNamespace(is_encoder_decoder=False)
-        engine.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_sharing_fast_prefill=False))
+        engine.model_config = SimpleNamespace(is_encoder_decoder=False, is_diffusion=False)
+        engine.vllm_config = SimpleNamespace(
+            is_mm_encoder_only=False,
+            parallel_config=SimpleNamespace(enable_fault_tolerance=False),
+            cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
+        )
         engine.scheduler_config = SimpleNamespace(max_num_queued_reqs=None, max_num_queued_tokens=None)
         engine._supported_tasks = ("generate",)
         received = []
@@ -458,7 +464,7 @@ def test_reset_preemption_rejects_trial_and_replay_frontier():
 
 
 def test_stream_identity_map_cleans_up_on_mid_stream_abort_and_failed_registration():
-    processor = OutputProcessor(None, log_stats=False)
+    processor = OutputProcessor(None, **_STATS_OFF)
     engine = _StubWorkloadAsyncLLM(processor)
     policy = CachePolicy(3, False, "reuse")
     engine.bind_online_policy(policy=policy, sample_limit=None, requires_route=False, has_route_state=False)
@@ -487,7 +493,7 @@ def test_stream_identity_map_cleans_up_on_mid_stream_abort_and_failed_registrati
         def add_request(self, request, prompt, parent_req=None, request_index=0, queue=None):
             raise RuntimeError("boom")
 
-    failing_processor = _FailingProcessor(None, log_stats=False)
+    failing_processor = _FailingProcessor(None, **_STATS_OFF)
     failing_engine = _StubWorkloadAsyncLLM(failing_processor)
     failing_engine.bind_online_policy(policy=policy, sample_limit=None, requires_route=False, has_route_state=False)
     req_bad = EngineCoreRequest(

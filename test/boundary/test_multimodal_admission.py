@@ -10,15 +10,14 @@ from torch import nn
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.models.minicpmo import MiniCPMO2_6, MiniCPMO4_5
-from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
 from vllm.model_executor.models.qwen2_5_omni_thinker import Qwen2_5OmniThinkerForConditionalGeneration
 from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 
 import pllm
 from pllm import testing
-from pllm.backends.vllm import model_shape
+from pllm.backends.vllm import compat, model_shape
 from pllm.backends.vllm.admission import admit_architecture_requirements
-from pllm.backends.vllm.architecture import admit_architecture, bind_model
+from pllm.backends.vllm.architecture import Qwen2Backbone, admit_architecture, bind_model
 from pllm.backends.vllm.model_shape import ModelShape
 from pllm.backends.vllm.runtime import VllmLlm, common_engine_kwargs, validate_prompt
 from pllm.contracts.kv_layout import KVLayout
@@ -66,11 +65,19 @@ def _config(monkeypatch, architecture, version):
 @pytest.mark.parametrize(
     "cls,architecture,attr,inner_cls,version",
     [
-        (Qwen2_5OmniThinkerForConditionalGeneration, OMNI, "language_model", Qwen2ForCausalLM, None),
-        (MiniCPMO2_6, "MiniCPMO", "llm", Qwen2ForCausalLM, "2.6"),
+        (Qwen2_5OmniThinkerForConditionalGeneration, OMNI, "language_model", Qwen2Backbone, None),
+        (MiniCPMO2_6, "MiniCPMO", "llm", Qwen2Backbone, "2.6"),
         (MiniCPMO4_5, "MiniCPMO", "llm", Qwen3ForCausalLM, "4.5"),
-        (MiniCPMO2_6, "MiniCPMO", "llm", Qwen2ForCausalLM, (2, 6)),
+        (MiniCPMO2_6, "MiniCPMO", "llm", Qwen2Backbone, (2, 6)),
         (MiniCPMO4_5, "MiniCPMO", "llm", Qwen3ForCausalLM, (4, 5)),
+        *(
+            [
+                (Qwen2_5OmniThinkerForConditionalGeneration, OMNI, "language_model", Qwen3ForCausalLM, None),
+                (MiniCPMO2_6, "MiniCPMO", "llm", Qwen3ForCausalLM, "2.6"),
+            ]
+            if compat.VLLM_035
+            else []
+        ),
     ],
 )
 def test_config_and_loaded_wrapper_match(monkeypatch, cls, architecture, attr, inner_cls, version):
@@ -98,7 +105,7 @@ def test_config_and_loaded_wrapper_match(monkeypatch, cls, architecture, attr, i
     planned = ModelShape.of_config(pllm.ModelConfig("fixture"))
     assert planned.hidden_size == 8 and planned.architecture == architecture
     assert ModelShape.of_model(decoder, (), torch.bfloat16) == planned
-    wrapper.add_module(attr, _module(Qwen3ForCausalLM if inner_cls is Qwen2ForCausalLM else Qwen2ForCausalLM))
+    wrapper.add_module(attr, _module(Qwen2Backbone) if cls is MiniCPMO4_5 else nn.Identity())
     with pytest.raises(ValueError, match=inner_cls.__name__):
         bind_model(wrapper)
 
@@ -149,7 +156,7 @@ def test_allowed_taps_decision_and_post_forward_route_training(monkeypatch, arch
 )
 def test_wrapper_rejects_model_rewrites(req, feature):
     combined = BackendRequirements.combine((BackendRequirements(), req))
-    admit_architecture_requirements("Qwen2ForCausalLM", combined)
+    admit_architecture_requirements("Qwen3ForCausalLM", combined)
     for arch in (OMNI, "MiniCPMO", "MiniCPMO4_5", "MiniCPMO2_6"):
         with pytest.raises(ValueError, match=feature):
             admit_architecture_requirements(arch, combined)

@@ -31,3 +31,6 @@ class RowParallelLinear(LinearBase): ...
 
 class QKVParallelLinear(LinearBase):
     num_kv_head_replicas: int
+    num_heads: int
+    num_kv_heads: int
+    head_size: int

@@ -21,9 +21,9 @@ from vllm.model_executor.models.gemma2 import Gemma2Attention, Gemma2DecoderLaye
 from vllm.model_executor.models.gemma3 import Gemma3Attention, Gemma3DecoderLayer
 from vllm.model_executor.models.glm4 import Glm4DecoderLayer
 from vllm.model_executor.models.mistral import MistralAttention, MistralDecoderLayer
-from vllm.model_executor.models.qwen2 import Qwen2Attention
 from vllm.model_executor.models.qwen3 import Qwen3Attention
 
+from pllm.backends.vllm import compat
 from pllm.backends.vllm.architecture import (
     DENSE_ARCHITECTURES,
     Decoder,
@@ -35,6 +35,13 @@ from pllm.backends.vllm.architecture import (
 from pllm.contracts.parameter_overlay import ParameterOverlayFieldBinding
 from pllm.execution.causal_batch import LMHead
 from pllm.execution.parameter_projection import parameter_correction
+
+if compat.VLLM_035:
+    from vllm.model_executor.models.transformers import TransformersForCausalLM
+
+    from pllm.contracts.parameter_overlay import Projection
+else:
+    from vllm.model_executor.models.qwen2 import Qwen2Attention
 
 Project = Callable[[LinearBase, torch.Tensor], torch.Tensor]
 
@@ -194,11 +201,53 @@ def bind_qk_norms(layer: DenseLayer) -> tuple[Norm, Norm] | None:
     attention = layer.self_attn
     if (
         isinstance(attention, (Qwen3Attention, Gemma3Attention))
-        or isinstance(attention, Qwen2Attention)
+        or not compat.VLLM_035
+        and isinstance(attention, Qwen2Attention)
         and attention.qk_norm
     ):
         return attention.q_norm, attention.k_norm
     return None
+
+
+if compat.VLLM_035:
+
+    def _rotate(hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """Apply the HF model's shared rotary embedding, including Phi3's partial rotary width."""
+        width = cos.shape[-1]
+        part = hidden[..., :width]
+        left, right = part.chunk(2, -1)
+        rotated = part * cos[:, None] + torch.cat((-right, left), -1) * sin[:, None]
+        return torch.cat((rotated, hidden[..., width:]), -1) if width < hidden.shape[-1] else rotated
+
+    def _transformers_hidden(
+        model: TransformersForCausalLM,
+        tokens: torch.Tensor,
+        positions: torch.Tensor,
+        mask: torch.Tensor | None,
+        project: Project,
+    ) -> torch.Tensor:
+        """Replay the admitted HF layers with differentiable attention and the borrowed fused projections."""
+        body = model.model
+        hidden = body.embed_tokens(tokens)
+        cos, sin = body.rotary_emb(hidden, positions)
+        for layer in body.layers:
+            attention = layer.self_attn
+            kernel = attention.attn
+            dim = kernel.head_size
+            query, kv = kernel.num_heads * dim, kernel.num_kv_heads * dim
+            packed = project(attention.qkv_proj, norm(layer.input_layernorm, hidden))
+            q, k, v = (
+                part.view(*tokens.shape, -1, dim).transpose(1, 2)
+                for part in torch.split(packed, [query, kv, kv], dim=-1)
+            )
+            attended = causal_attention(
+                _rotate(q, cos, sin), _rotate(k, cos, sin), v, mask, kernel.sliding_window, None, dim**-0.5
+            )
+            hidden = hidden + project(attention.o_proj, attended.transpose(1, 2).flatten(2))
+            mlp = layer.mlp
+            gate, up = project(mlp.gate_up_proj, norm(layer.post_attention_layernorm, hidden)).chunk(2, -1)
+            hidden = hidden + project(mlp.down_proj, F.silu(gate) * up)
+        return norm(body.norm, hidden)
 
 
 class CausalTraining:
@@ -223,7 +272,15 @@ class CausalTraining:
             end = start + len(binding.fields)
             self.projections.setdefault(projection, []).append((offset, size, binding, slice(start, end)))
             start = end
-        self.qk_norms = tuple(bind_qk_norms(layer) for layer in self.model.model.layers)
+        if compat.VLLM_035 and isinstance(model, TransformersForCausalLM):
+            if model.config.hidden_act != "silu":
+                raise ValueError("Causal training on Transformers decoders requires a SiLU-gated MLP")
+            for index in range(len(model.model.layers)):
+                decoder.projection(Projection("q_proj", index))
+                decoder.projection(Projection("gate_proj", index))
+            self.qk_norms = ()
+        else:
+            self.qk_norms = tuple(bind_qk_norms(layer) for layer in model.model.layers)
         self.head = LMHead(
             head.weight, model.config.vocab_size, model.logits_processor.scale, model.logits_processor.soft_cap
         )
@@ -252,8 +309,10 @@ class CausalTraining:
         if attention_mask is not None:
             causal = torch.ones(length, length, device=tokens.device, dtype=torch.bool).tril()
             mask = causal[None, None] & attention_mask[:, None, None, :].bool()
-        hidden = self.model.model.embed_input_ids(tokens)
         project = partial(self.project, factors=factors)
+        if compat.VLLM_035 and isinstance(self.model, TransformersForCausalLM):
+            return _transformers_hidden(self.model, tokens, positions, mask, project)
+        hidden = self.model.model.embed_input_ids(tokens)
         residual = None
         for index, layer in enumerate(self.model.model.layers):
             if residual is None:

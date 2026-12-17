@@ -16,7 +16,13 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from pllm.backends.vllm.architecture import CausalLM, hidden_binding, lm_head_module, post_attention_norm_name
+from pllm.backends.vllm.architecture import (
+    CausalLM,
+    hidden_binding,
+    lm_head_module,
+    post_attention_norm_name,
+    single_stream,
+)
 from pllm.config import ModelConfig
 from pllm.contracts.hidden_locator import (
     HiddenPhase,
@@ -264,6 +270,20 @@ def _tapped(
     return tapped
 
 
+def _single_stream_tap(tap: Tap, forward: Callable[[Tensor], Tensor], index: int) -> Callable[[Tensor], Tensor]:
+    """HF norms receive the completed residual and return only the normalized stream."""
+
+    def tapped(hidden: Tensor) -> Tensor:
+        if index == 1:
+            tap.copy(hidden.squeeze(0))
+        output = forward(hidden)
+        if index == 0:
+            tap.copy(output.squeeze(0))
+        return output
+
+    return tapped
+
+
 class HiddenTaps:
     """Selective model-dtype copies of tapped rows into stable PTTS pools, keyed by module output or LayerRoute."""
 
@@ -291,7 +311,19 @@ class HiddenTaps:
         self._staging = PinnedStaging()
         # The taps wrapping module outputs; a model-site hook that takes over a module copies through them itself.
         self.taps: dict[tuple[str, int], Tap] = {}
-        wrapped: set[tuple[str, int]] = set()
+        single = single_stream(model)
+
+        def bind(tap: tuple[str, int], site: HiddenSite) -> tuple[torch.nn.Module, Tap]:
+            path, index = tap
+            # HF returns the sum from the layer. Only its MLP exposes the fresh block output.
+            if single and site is HiddenSite.BLOCK_OUTPUT:
+                path += ".mlp"
+            module = model.get_submodule(path)
+            if tap not in self.taps:
+                entry = self.taps[tap] = Tap()
+                module.forward = (_single_stream_tap if single else _tapped)(entry, module.forward, index)
+            return module, self.taps[tap]
+
         offset = 0
         for channel, layout in enumerate(layouts):
             size = 2 * layout.tap_rows
@@ -304,21 +336,17 @@ class HiddenTaps:
             if layout.site is HiddenSite.LAYER_LOGITS:
                 continue
             if layout.route is None:
-                path, index = layout.tap
-                module = model.get_submodule(path)
+                _, index = layout.tap
+                module, tap_entry = bind(layout.tap, layout.site)
                 module.register_buffer(f"pllm_hidden_slots_{index}", pools[layout.tap].dense_pool(0), persistent=False)
                 module.register_buffer(f"pllm_hidden_indices_{index}", indices, persistent=False)
-                tap_entry = self.taps.setdefault(layout.tap, Tap())
                 tap_entry.static = (pools[layout.tap], indices)
-                if layout.tap not in wrapped:
-                    module.forward = _tapped(tap_entry, module.forward, index)
-                    wrapped.add(layout.tap)
             else:
                 row_layers = self._route_layers[layout.tap]
                 slot_layers = self._slot_layers[layout.tap]
                 for layer_id, cand_tap in layout.candidates:
-                    cand_path, cand_index = cand_tap
-                    module = model.get_submodule(cand_path)
+                    _, cand_index = cand_tap
+                    module, tap_entry = bind(cand_tap, layout.site)
                     module.register_buffer(
                         f"pllm_routed_slots_{cand_index}_{channel}",
                         pools[layout.tap].dense_pool(0),
@@ -329,11 +357,7 @@ class HiddenTaps:
                     module.register_buffer(
                         f"pllm_routed_slot_layers_{cand_index}_{channel}", slot_layers, persistent=False
                     )
-                    tap_entry = self.taps.setdefault(cand_tap, Tap())
                     tap_entry.routed.append((layer_id, pools[layout.tap], indices, row_layers, slot_layers))
-                    if cand_tap not in wrapped:
-                        module.forward = _tapped(tap_entry, module.forward, cand_index)
-                        wrapped.add(cand_tap)
 
     @property
     def read_buffers(self) -> list[Tensor]:

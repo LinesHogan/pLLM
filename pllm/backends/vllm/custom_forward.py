@@ -14,7 +14,7 @@ from vllm.sequence import IntermediateTensors
 
 from pllm.backends.vllm.activation import VllmActivationPatch
 from pllm.backends.vllm.adaptive_depth import AdaptiveSlice
-from pllm.backends.vllm.architecture import KvLM
+from pllm.backends.vllm.architecture import NativeKvLM
 from pllm.backends.vllm.custom_forward_attention import (
     BatchAttentionBuffers,
     attention_mode,
@@ -170,7 +170,7 @@ class VllmCustomForward(CustomForwardPrimitive):
 
     def __init__(
         self,
-        model: KvLM,
+        model: NativeKvLM,
         task: SemanticTask,
         driver: StepDriver,
         anchor: AnchorId,

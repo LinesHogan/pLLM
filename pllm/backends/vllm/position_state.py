@@ -12,7 +12,12 @@ from vllm.model_executor.models.extract_hidden_states import (
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec
 
+from pllm.backends.vllm import compat
 from pllm.execution.position_state import PositionBuffers
+
+if compat.VLLM_035:
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 POSITION_ENV = "PLLM_POSITION_STATES"
 
@@ -56,7 +61,16 @@ class PositionCacheLayer(CacheOnlyAttentionLayer):
     def get_attn_backend(self) -> type[PositionBackend]:
         return PositionBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> HiddenStateCacheSpec:
+    if compat.VLLM_035:
+
+        def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+            return FullAttentionManager.layer_config(self._position_spec(vllm_config))
+    else:
+
+        def get_kv_cache_spec(self, vllm_config: VllmConfig) -> HiddenStateCacheSpec:
+            return self._position_spec(vllm_config)
+
+    def _position_spec(self, vllm_config: VllmConfig) -> HiddenStateCacheSpec:
         allocation = vllm_config.cache_config.block_size
         if self.head_size % allocation:
             raise ValueError("PositionState needs hidden_size divisible by the KV allocation block size")

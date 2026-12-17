@@ -5,7 +5,8 @@
     "VLLM_028_030": false,
     "VLLM_031": false,
     "VLLM_033_PLUS": false,
-    "VLLM_034": false
+    "VLLM_034_PLUS": false,
+    "VLLM_035": false
   },
   "venv": ".venv-vllm032"
 }

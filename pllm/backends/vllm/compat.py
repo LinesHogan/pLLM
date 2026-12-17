@@ -1,4 +1,4 @@
-"""Every difference between supported vLLM releases (0.27 through 0.34) behind a common runner/sampler seam.
+"""Every difference between supported vLLM releases (0.27 through 0.35) behind a common runner/sampler seam.
 
 The worker, runner, graph and sampler modules subclass the four classes below and program against one uniform
 interface (`ModelRunner`, `CudaGraphManager`, `Worker`, `Sampler`). When a release shifts upstream signatures,
@@ -45,16 +45,17 @@ def _vllm_minor(version: str) -> tuple[int, int]:
 
 
 VLLM_MINOR = _vllm_minor(__version__)
-if not ((0, 27) <= VLLM_MINOR <= (0, 34)):
+if not ((0, 27) <= VLLM_MINOR <= (0, 35)):
     raise ImportError(
-        f"pLLM runs on vLLM 0.27 through 0.34; install a supported 0.27..0.34 release instead of vLLM {__version__}"
+        f"pLLM runs on vLLM 0.27 through 0.35; install a supported 0.27..0.35 release instead of vLLM {__version__}"
     )
 
 VLLM_027 = VLLM_MINOR == (0, 27)
 VLLM_028_030 = (0, 28) <= VLLM_MINOR <= (0, 30)
 VLLM_031 = VLLM_MINOR == (0, 31)
 VLLM_033_PLUS = VLLM_MINOR >= (0, 33)
-VLLM_034 = VLLM_MINOR == (0, 34)
+VLLM_034_PLUS = VLLM_MINOR >= (0, 34)
+VLLM_035 = VLLM_MINOR >= (0, 35)
 VLLM_RESUMABLE_CAPABLE = VLLM_MINOR >= (0, 32)
 VLLM_TP_CAPABLE = VLLM_MINOR >= (0, 32)
 GUMBEL_MODE = 0 if VLLM_MINOR <= (0, 28) else 1 if VLLM_MINOR <= (0, 31) else 2 if VLLM_MINOR <= (0, 33) else 3
@@ -101,10 +102,15 @@ def admit_parallel(config: ModelConfig, requirements: BackendRequirements = Back
             raise ValueError(f"{feature} runs on one GPU only; set tensor_parallel_size=1")
 
 
-if VLLM_034:
+if VLLM_034_PLUS:
+    from vllm.config import CacheConfig
     from vllm.config.utils import SupportsCompileFactors as AdditionalConfigFactor
+
+    DEFAULT_BLOCK_SIZE: int = CacheConfig.DEFAULT_BLOCK_SIZE
 else:
     from vllm.config.utils import SupportsHash as AdditionalConfigFactor
+
+    DEFAULT_BLOCK_SIZE: int = 16
 
 __all__ = [
     "VLLM_MINOR",
@@ -112,7 +118,9 @@ __all__ = [
     "VLLM_028_030",
     "VLLM_031",
     "VLLM_033_PLUS",
-    "VLLM_034",
+    "VLLM_034_PLUS",
+    "VLLM_035",
+    "DEFAULT_BLOCK_SIZE",
     "VLLM_TP_CAPABLE",
     "GUMBEL_MODE",
     "AdditionalConfigFactor",
@@ -159,7 +167,7 @@ if VLLM_027:
     from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 
     class ModelRunner(GPUModelRunner):
-        """MRv2 runner normalized to 0.34's initialize_kv_cache / capture_model / execute_model signatures."""
+        """MRv2 runner normalized to 0.35's initialize_kv_cache / capture_model / execute_model signatures."""
 
         def initialize_kv_cache(
             self,
@@ -218,7 +226,7 @@ elif VLLM_028_030:
         from vllm.model_executor.determinism import batch_invariant
 
     class ModelRunner(GPUModelRunner):
-        """MRv2 runner normalizing 0.28..0.30 signatures to the 0.34 interface."""
+        """MRv2 runner normalizing 0.28..0.30 signatures to the 0.35 interface."""
 
         def initialize_kv_cache(
             self,
@@ -290,7 +298,7 @@ else:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsContext
 
-    if VLLM_034:
+    if VLLM_034_PLUS:
         ModelRunner = GPUModelRunner
     else:
 
@@ -319,13 +327,13 @@ def clone_graph_manager(
     manager: ModelCudaGraphManager,
 ) -> GraphManagerT:
     """Construct a CudaGraphManager subclass copying its decode-case configuration from `manager`."""
-    if VLLM_034:
+    if VLLM_034_PLUS:
         return cls(config, device, manager.cudagraph_mode, manager.decode_max_reqs)
     return cls(config, device, manager.cudagraph_mode, manager.decode_query_len)
 
 
 class Sampler(VllmSampler):
-    """Upstream parameter pipelines with sampler-input copy and `_draw_random` seams across 0.27..0.34."""
+    """Upstream parameter pipelines with sampler-input copy and `_draw_random` seams across 0.27..0.35."""
 
     def _requires_logits_processing(self, idx_mapping_np: np.ndarray) -> bool:
         if VLLM_027 or VLLM_028_030:
@@ -670,6 +678,9 @@ def release_offload_pins(config: VllmConfig) -> None:
     shutdown leaves the copy thread running. When the tensors are freed, CUDA still treats those host addresses as
     pinned, so a later non-blocking upload reads reused memory. Delete once upstream unpins cleanly.
     """
+    if VLLM_035:
+        # Upstream shutdown now unregisters the single host buffer backing all layer views.
+        return
     transfer = config.kv_transfer_config
     if transfer is None or transfer.kv_connector != "SimpleCPUOffloadConnector" or not has_kv_transfer_group():
         return
@@ -692,7 +703,7 @@ def build_openai_server_app(
     supported_tasks: tuple[SupportedTask, ...],
     model_config: VllmModelConfig,
 ) -> FastAPI:
-    """Construct vLLM's OpenAI FastAPI app across 0.27..0.34 without triggering deprecation warnings."""
+    """Construct vLLM's OpenAI FastAPI app across 0.27..0.35 without triggering deprecation warnings."""
     if VLLM_027 or VLLM_028_030 or VLLM_031:
         from vllm.entrypoints.openai.api_server import build_app
     else:
@@ -706,7 +717,7 @@ async def init_openai_server_state(
     args: Namespace,
     supported_tasks: tuple[SupportedTask, ...],
 ) -> None:
-    """Initialize vLLM's OpenAI app state across 0.27..0.34."""
+    """Initialize vLLM's OpenAI app state across 0.27..0.35."""
     if VLLM_027 or VLLM_028_030 or VLLM_031:
         from vllm.entrypoints.openai.api_server import init_app_state
     else:

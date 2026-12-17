@@ -508,7 +508,7 @@ def test_on_layer_rejects_value_input_and_skipped_custom_forward_segments() -> N
             active = hidden[:, :1] > 0
             return layers(start=2, hidden=hidden, active=active)[-1]
 
-    config = pllm.ModelConfig("Qwen/Qwen2.5-0.5B-Instruct", max_num_seqs=2)
+    config = pllm.ModelConfig("Qwen/Qwen3-0.6B", max_num_seqs=2)
     with pytest.raises(ValueError, match="layers tokens skip"):
         pllm.explain(AdaptiveSkipLookahead(), config)
 
