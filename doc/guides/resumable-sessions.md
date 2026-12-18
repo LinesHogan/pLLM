@@ -17,7 +17,7 @@
         │
         ├─ CPU 图像/音频预处理拖慢了 GPU ──► 上游并发调 llm.prepare_media()，序列所有者调 append_prepared()
         │
-        ├─ 历史越积越长，快撞上 max_model_len：
+        ├─ 历史持续增长，接近 max_model_len：
         │    ├─ 要精确保留系统提示词 + 关键历史 KV、真正退还物理块 ──► seq.compact(keep_spans=...)（vLLM 0.35）
         │    └─ 可用新锚点重开上下文，长期记忆留在 RequestState     ──► seq.rebase(anchor=...)
         │
@@ -119,8 +119,8 @@ if kv_len > 128:
     )
 ```
 
-使用 `compact()` 时，把握两个最核心的心智锚点：
-1. **选区永远用物理长度 `seq.capacity.committed_tokens`，不要用 `unit.committed_prefix`**：压紧之后物理槽位缩短了，但逻辑流位置 `unit.committed_prefix` 与 `@pllm.decision` 的 `positions` 会继续单调向前走（详见 [三套坐标分离](../explain/sessions-and-kv.md#由此自然长出的三套坐标分离)）。
+使用 `compact()` 时需注意两点：
+1. **选区以物理长度 `seq.capacity.committed_tokens` 为准，而非 `unit.committed_prefix`**：压紧后物理槽位缩短，但逻辑流位置 `unit.committed_prefix` 与 `@pllm.decision` 的 `positions` 仍保持单调递增（详见 [三套位置坐标的解耦](../explain/sessions-and-kv.md#三套位置坐标的解耦)）。
 2. **块对齐时自动零拷贝**：如果保留区间的边界刚好对齐物理块大小（仅最后一段可不满块），`receipt.copied_tokens == 0`，引擎直接重映射块表；任意非对齐区间则自动走无竞态连续打包。
 
 ### 做法 B：重建上下文并保留长期路由记忆 `seq.rebase()`
@@ -181,7 +181,7 @@ async with seq.begin_trial(max_tokens=16) as trial:
 
 ## 第 5 步：看清容量账本与干净释放路由
 
-长会话上线前，最容易踩的两个运营坑是“不知不觉撞上 `max_model_len`”和“客户端断开后路由状态泄漏占满 `max_num_seqs`”。用好下面三个接口即可闭环：
+长会话上线前，最容易疏漏的两类运行时风险是“静默触及 `max_model_len`”与“客户端断开后路由状态泄漏占满 `max_num_seqs`”。配合以下三个接口即可闭环：
 
 - **事前看容量（`seq.capacity`）**：每次准备追加输入前，读取 `seq.capacity.remaining_tokens`（等于 `max_model_len - committed_tokens - pending_tail - pending_tokens`），快触及安全水位时主动触发 `compact()` 或 `rebase()`，而不是等引擎报错。
 - **事后看成本（`unit.stats`）**：每次 `advance()` 返回的 `unit.stats` 把本轮**真正新增的** `input_positions`、`media_positions`、`generated_tokens` 以及 `first_token_ms` / `advance_ms` 与历史重放严格拆开，方便把耗时归因到 CPU 准备、GPU 首字还是续写。
