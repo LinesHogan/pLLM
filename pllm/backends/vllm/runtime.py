@@ -95,6 +95,11 @@ _V2_RUNNER_ENV = "VLLM_USE_V2_MODEL_RUNNER"
 
 
 WORKER_CLASS = "pllm.worker.GPUWorker"
+SCHEDULED_WORKER_OPTIONS: dict[str, str | bool] = {
+    "worker_cls": WORKER_CLASS,
+    "scheduler_cls": "pllm.backends.vllm.prefix_cache.WorkloadScheduler",
+    "async_scheduling": True,
+}
 
 
 PromptInput = str | TextPrompt | TokensPrompt
@@ -792,10 +797,7 @@ def workload_engine_setup(
             checkpoint_rename=requirements.checkpoint_rename,
             checkpoint_exclude=requirements.checkpoint_exclude,
         ),
-        "worker_cls": WORKER_CLASS,
-        # The supported uni-process, non-speculative decoder enables async by default.
-        "async_scheduling": True,
-        "scheduler_cls": "pllm.backends.vllm.prefix_cache.WorkloadScheduler",
+        **SCHEDULED_WORKER_OPTIONS,
     }
     return eager_reason, engine_options, environment
 

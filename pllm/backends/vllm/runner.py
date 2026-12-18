@@ -53,7 +53,13 @@ from pllm.execution.position_state import PositionAnnouncement
 from pllm.execution.ptts.slot_pools import SlotPools
 from pllm.execution.state_execution import StateDiagnostics
 
-if not compat.VLLM_035:
+if compat.VLLM_035:
+    from vllm.v1.kv_cache_interface import AttentionSpec
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    from pllm.backends.vllm.kv_compact import PackRequest, pack_pages
+    from pllm.backends.vllm.stream_positions import StreamPositions
+else:
     from vllm.v1.kv_cache_interface import KVCacheSpec
 
     from pllm.backends.vllm.kv_layout import sink_first
@@ -82,6 +88,18 @@ class WorkloadModelRunner(OverlayGraphRunner):
             version = minicpmo_version(self.model_config)
             self.model_config.hf_config.update({"version": version})
         super().load_model(load_dummy_weights)
+        if compat.VLLM_035:
+            state = self.model_state
+            self.stream_positions = (
+                StreamPositions(state)
+                if type(state) is DefaultModelState
+                and state.mm_prefix_ranges is None
+                and state.mm_pruner is None
+                and state.prompt_embeds_state is None
+                and not self.cache_config.enable_prefix_caching
+                and self.vllm_config.kv_transfer_config is None
+                else None
+            )
         self.completion_targets: dict[str, CompletionRows] = {}
         self._completion_rows: dict[str, CompletionRows] = {}
         if TAPS_ENV not in os.environ:
@@ -280,8 +298,32 @@ class WorkloadModelRunner(OverlayGraphRunner):
             self.workload_session.parameter_overlay.deactivate_decode()
         return super().capture_model(profile_only=profile_only)
 
+    if compat.VLLM_035:
+
+        @torch.inference_mode()
+        def pack_kv(self, command: PackRequest) -> None:
+            positions = self.stream_positions
+            (group,) = self.kv_cache_config.kv_cache_groups
+            if positions is None or not all(
+                type(spec) is AttentionSpec and spec.tokens_per_state == 1 and spec.dtype == self.dtype
+                for spec in group.kv_cache_specs.values()
+            ):
+                raise ValueError("KV compaction requires dense MRv2 attention without pruning or prefix reuse")
+            slot = self.req_states.req_id_to_index[command.request_id]
+            # A stopped async turn can still have stale decode work on the GPU.
+            torch.cuda.synchronize(self.device)
+            try:
+                # KV sharing can expose the same pages under multiple layer names.
+                caches = {cache.data_ptr(): cache for cache in self.kv_caches}
+                pack_pages(tuple(caches.values()), command.plan, command.block_ids)
+            finally:
+                torch.cuda.synchronize(self.device)
+            positions.compact(slot, command.plan.dropped_tokens)
+
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
         """Bind interned identities to vLLM slots only when requests enter its persistent state."""
+        if compat.VLLM_035 and self.stream_positions is not None:
+            self.stream_positions.before_add(scheduler_output.scheduled_new_reqs, self.req_states.req_id_to_index)
         super().add_requests(scheduler_output)
         if self.completion_targets:
             for request in scheduler_output.scheduled_new_reqs:
@@ -313,6 +355,9 @@ class WorkloadModelRunner(OverlayGraphRunner):
                 driver.labeler,
                 step_id=driver.next_step_id,
                 keep=driver.preemption == "keep",
+                stream_shift=self.stream_positions.stream_shift[input_batch.idx_mapping_np]
+                if compat.VLLM_035 and self.stream_positions is not None
+                else None,
             )
             with driver.step_scope(rows.row_batch):
                 if session.input_tokens is not None:

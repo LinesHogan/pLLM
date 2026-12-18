@@ -239,7 +239,7 @@ weights, so run it first. The tables are generated from [errors.toml](../referen
 | `pLLM misrouted rows before ...: its per-request inputs already differ.` | Usually your code: tensor math that mixes different states' rows, or an index computed from `pllm.index` used across states. | Rule out your code first; if the method is row-local, report the message as a framework bug. |
 | `[device equivalence] ...: ...` | `check_on_gpu` found the GPU kernel's results outside the tolerance of its CPU reference for that dtype. | Compare the kernel with the reference: accumulation precision (float32 intermediates) and indexing. |
 
-### Decisions
+### Decisions, resumable sessions and KV compaction
 
 | Message | Why | Fix |
 | --- | --- | --- |
@@ -253,6 +253,13 @@ weights, so run it first. The tables are generated from [errors.toml](../referen
 | `fork requires dense state fields` | Route forks share dense state pages via copy-on-write. | Declare state that needs to be forked with dense fields. |
 | `cannot fork destructive in-place fields` | Destructive in-place writes cannot preserve the parent version during a trial. | Use non-destructive copy-on-write state fields when combining with trials. |
 | `PageBundle admission capacity is exhausted` | Active state lineages reached the admission limit. | Reduce concurrent routes or release idle route state with `release_route()`. |
+| `multimodal @pllm.custom_attention requires eager execution` | Read-only attention hooks on a multimodal wrapper require eager model execution. | Set `ModelConfig(cuda_graphs="auto")` or `cuda_graphs=False`. |
+| `install vLLM 0.35 to compact a parked sequence` | Physical KV compaction relies on vLLM 0.35 scheduler and worker seams. | Install vLLM 0.35, or use `rebase()` to reset the context. |
+| `free_kv_blocks requires vLLM 0.35` | Querying free physical KV blocks requires vLLM 0.35. | Use vLLM 0.35 when calling `free_kv_blocks()`. |
+| `compact requires enable_prefix_caching=False and kv_offload=None` | Compaction requires exclusive ownership of writable KV blocks. | Disable prefix caching and KV offload when constructing `ModelConfig`. |
+| `keep_spans must be ordered, disjoint integer ranges within committed KV` | A retained span is unsorted, overlapping, or out of committed KV bounds. | Pass ordered, disjoint half-open integer spans within `seq.capacity.committed_tokens`. |
+| `keep_spans must retain and drop at least one committed token each` | Compaction requires a nonempty proper subset of committed KV. | Keep at least one committed token and drop at least one committed token. |
+| `rebase before starting a trial after KV compaction` | Compaction removes token history required for trial replay. | Call `rebase()` and advance the anchor before starting a new trial. |
 <!-- end of generated errors -->
 
 ## Anti-patterns

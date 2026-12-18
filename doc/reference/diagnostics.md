@@ -117,3 +117,5 @@ pLLM 内部的 `request_id`）、`positions`（每行在请求中的 token 位�
 | `seq.capacity`（`SequenceCapacity`） | `committed_tokens`、`pending_tail`、`pending_tokens`、`remaining_tokens`、`max_model_len`、`context_generation` |
 | `unit.stats`（`UnitStats`） | `input_positions`（含上轮尾 token，不含重放历史）、`media_positions`、`generated_tokens`、`first_token_ms`、`advance_ms`、`context_generation` |
 | `RebaseReceipt` | `sequence_id`、`previous_generation`、`context_generation`、`dropped_prefix_tokens`、`anchor_tokens`、`preserved_route_state`、`rebase_ms` |
+| `CompactReceipt` | `sequence_id`、`kept_tokens`、`dropped_tokens`、`old_blocks`、`new_blocks`、`freed_blocks`、`copied_tokens`、`compact_ms` |
+| `await llm.free_kv_blocks()` | vLLM 0.35 调度器当前空闲物理 KV 块数（区别于 `diagnostics().kv_cache_blocks` 表示的总分配容量） |

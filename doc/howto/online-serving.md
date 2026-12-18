@@ -146,7 +146,7 @@ asyncio.run(main())
 
 ### 在同一条请求上交替追加输入与推进生成（`llm.sequence()`）
 
-`llm.stream()` 适合单次请求后流式返回回答的场景。如果需要在生成中途持续喂入工具返回、新画面帧或音频段，同时保留物理 KV 并在上下文逼近上限时主动重建，可使用 `llm.sequence()`（vLLM `>= 0.32`）：
+`llm.stream()` 适合“一次发完 prompt、流式收完回答”的传统对话。如果你的服务需要在生成中途持续喂入工具返回、新画面帧或音频段，同时不断开物理 KV、还要在上下文逼近上限时主动重建或压紧，就改用 `llm.sequence()`（vLLM `>= 0.32`；完整原理见 [跨轮会话与 KV 生命周期](../explain/sessions-and-kv.md)，完整选型与试算指南见 [可续接会话与可回滚试算](../guides/resumable-sessions.md)）：
 
 ```python
 # check-docs: skip: runs async GPU sequence with route state
@@ -155,9 +155,11 @@ from vllm import SamplingParams
 
 async def run_turns(llm, route: str, first_ids: list[int], next_prompt) -> tuple:
     params = SamplingParams(n=1, temperature=0.0)
+    # 若该路由只服务于这一条序列，可用 release_route_on_exit=True 在退出时自动回收路由状态
     async with llm.sequence(route=route, sampling_params=params, release_route_on_exit=True) as seq:
         await seq.append_tokens(first_ids)
         first = await seq.advance(max_new_tokens=1)
+        # 在序列锁外提前准备下一轮输入，并在写入前先核对剩余上下文容量
         prepared = await llm.prepare_media(next_prompt)
         if prepared.token_count + 4 > seq.capacity.remaining_tokens:
             await seq.rebase(anchor=prepared, preserve_route_state=True)
@@ -166,6 +168,11 @@ async def run_turns(llm, route: str, first_ids: list[int], next_prompt) -> tuple
         second = await seq.advance(max_new_tokens=4)
         return first, second
 ```
+
+服务编排时记住三条实践原则：
+- **单写者 + 外置准备**：上游采集协程并发调用 `await llm.prepare_media(prompt)`，由唯一持有 `seq` 的协程按 `seq.capacity` 决定追加、`compact()` 或 `rebase()`；
+- **断连与打断先停本地、再清分支**：收到客户端断开或用户插话时，立刻停止向外推送音频/动作，再调用 `await trial.cancel()` 并退出序列；
+- **按业务生命周期管路由**：若同一用户断线重连后还要继承 `RequestState`，保持默认 `release_route_on_exit=False`，等业务会话彻底结束后显式调用 `await llm.release_route(route)`。
 
 ---
 
@@ -189,6 +196,6 @@ async def run_turns(llm, route: str, first_ids: list[int], next_prompt) -> tuple
 | `ActivationPatch`、`Adapter`、`@pllm.custom_residual`、`@pllm.custom_attention`、`@pllm.custom_forward` | ✓ | `RequestState` 与共享 `InstanceState` 均保留在图内（`@pllm.custom_forward` 使用切片图） |
 | `init=pllm.Imported()`、`init=pllm.Fed(...)`、`pllm.causal_model`、`pllm.batch` 宿主批次 | ✓（`make_async_llm` 控制面） | 支持在途 `import_state()`、`feed()` 与 `train_batch()`（也可按单次调用随请求附带 `state_import`）；与模型能力边界同见[支持矩阵](../reference/support-matrix.md) |
 | `@pllm.decision` 可靠决策输出 | ✓ | 按位置顺序交付到 `Completion.decisions` / `UnitBoundary.decisions`，不丢弃、保持 CUDA graph |
-| `llm.sequence()` / `prepare_media()` / `rebase()` / `begin_trial()` / `release_route()` | ✓（`make_async_llm`，需 vLLM >= 0.32） | 支持交错输入增量推进、异步媒体准备、上下文重建、路由显式释放与 CoW 试算取消 |
+| `llm.sequence()` / `prepare_media()` / `rebase()` / `compact()` / `begin_trial()` | ✓（`make_async_llm`，`sequence`/`trial` 需 vLLM >= 0.32，`compact` 需 vLLM 0.35） | 支持交错输入增量推进、异步媒体准备、无空洞 KV 压紧、上下文重建、路由显式释放与 CoW 试算取消，见 [可续接会话与可回滚试算](../guides/resumable-sessions.md) |
 
 在线准入与运行期限制的报错原文、原因和改法，见报错目录的 [请求与运行时](../reference/errors.md#请求与运行时)。

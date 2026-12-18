@@ -1035,8 +1035,8 @@ why_zh = '''`check_on_gpu` 发现 GPU 算子与 CPU 参考实现的差异超出�
 fix_zh = '''对照参考实现检查算子：累加精度（中间结果用 float32）和索引'''
 
 [[section]]
-en = "Decisions"
-zh = "决策输出"
+en = "Decisions, resumable sessions and KV compaction"
+zh = "决策、可续接会话与 KV 压紧"
 
 [[section.error]]
 message = '''at most one @pllm.decision method is allowed per workload'''
@@ -1107,3 +1107,52 @@ why = '''Active state lineages reached the admission limit.'''
 fix = '''Reduce concurrent routes or release idle route state with `release_route()`.'''
 why_zh = '''并发状态分支数达到了页包准入上限'''
 fix_zh = '''减少并发路由数，或用 `release_route()` 释放空闲路由状态'''
+
+[[section.error]]
+message = '''multimodal @pllm.custom_attention requires eager execution'''
+why = '''Read-only attention hooks on a multimodal wrapper require eager model execution.'''
+fix = '''Set `ModelConfig(cuda_graphs="auto")` or `cuda_graphs=False`.'''
+why_zh = '''多模态包装模型上的只读 `@pllm.custom_attention` 需要 eager 执行'''
+fix_zh = '''设置 `ModelConfig(cuda_graphs="auto")` 或 `cuda_graphs=False`'''
+
+[[section.error]]
+message = '''install vLLM 0.35 to compact a parked sequence'''
+why = '''Physical KV compaction relies on vLLM 0.35 scheduler and worker seams.'''
+fix = '''Install vLLM 0.35, or use `rebase()` to reset the context.'''
+why_zh = '''停驻边界物理 KV 压紧依赖 vLLM 0.35 调度与执行接口'''
+fix_zh = '''安装 vLLM 0.35，或改用 `rebase()` 重建上下文'''
+
+[[section.error]]
+message = '''free_kv_blocks requires vLLM 0.35'''
+why = '''Querying free physical KV blocks requires vLLM 0.35.'''
+fix = '''Use vLLM 0.35 when calling `free_kv_blocks()`.'''
+why_zh = '''查询调度器空闲物理 KV 块数需要 vLLM 0.35'''
+fix_zh = '''在 vLLM 0.35 环境下调用 `free_kv_blocks()`'''
+
+[[section.error]]
+message = '''compact requires enable_prefix_caching=False and kv_offload=None'''
+why = '''Compaction requires exclusive ownership of writable KV blocks.'''
+fix = '''Disable prefix caching and KV offload when constructing `ModelConfig`.'''
+why_zh = '''KV 压紧要求请求独占可写物理块，不能与前缀缓存或 KV offload 同时开启'''
+fix_zh = '''在 `ModelConfig` 中设置 `enable_prefix_caching=False` 且 `kv_offload=None`'''
+
+[[section.error]]
+message = '''keep_spans must be ordered, disjoint integer ranges within committed KV'''
+why = '''A retained span is unsorted, overlapping, or out of committed KV bounds.'''
+fix = '''Pass ordered, disjoint half-open integer spans within `seq.capacity.committed_tokens`.'''
+why_zh = '''保留区间无序、重叠或超出当前已提交的物理 KV 范围'''
+fix_zh = '''传入严格有序、互不重叠且上界不超过 `seq.capacity.committed_tokens` 的整数半开区间'''
+
+[[section.error]]
+message = '''keep_spans must retain and drop at least one committed token each'''
+why = '''Compaction requires a nonempty proper subset of committed KV.'''
+fix = '''Keep at least one committed token and drop at least one committed token.'''
+why_zh = '''压紧区间必须是已提交 KV 的非空真子集'''
+fix_zh = '''至少保留一个 token，同时至少删除一个 token'''
+
+[[section.error]]
+message = '''rebase before starting a trial after KV compaction'''
+why = '''Compaction removes token history required for trial replay.'''
+fix = '''Call `rebase()` and advance the anchor before starting a new trial.'''
+why_zh = '''KV 压紧后缺少试算分支重放所需的完整历史'''
+fix_zh = '''先调用 `rebase()` 并 `advance()` 消费新锚点，再开启 `begin_trial()`'''

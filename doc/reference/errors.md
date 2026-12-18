@@ -209,7 +209,7 @@ pLLM 在构建负载时（`pllm.explain`、`pllm.make_llm`、`pllm.testing.check
 | `pLLM misrouted rows before ...: its per-request inputs already differ.` | 多半是自己的代码：原地写参数，或混用不同状态的行 | 先排除自己的代码；排除后这是框架的 bug，把报错报告给我们 |
 | `[device equivalence] ...: ...` | `check_on_gpu` 发现 GPU 算子与 CPU 参考实现的差异超出该 dtype 的容差 | 对照参考实现检查算子：累加精度（中间结果用 float32）和索引 |
 
-## 决策输出
+## 决策、可续接会话与 KV 压紧
 
 | 报错（原文） | 为什么 | 改法 |
 | --- | --- | --- |
@@ -223,4 +223,11 @@ pLLM 在构建负载时（`pllm.explain`、`pllm.make_llm`、`pllm.testing.check
 | `fork requires dense state fields` | 路由分叉依赖稠密状态页的写时复制 | 将需要参与分叉的状态字段声明为稠密字段 |
 | `cannot fork destructive in-place fields` | 破坏性原地覆写字段在试算期间无法保留父分支版本 | 配合试算使用时关闭原地破坏性覆写，保留写时复制 |
 | `PageBundle admission capacity is exhausted` | 并发状态分支数达到了页包准入上限 | 减少并发路由数，或用 `release_route()` 释放空闲路由状态 |
+| `multimodal @pllm.custom_attention requires eager execution` | 多模态包装模型上的只读 `@pllm.custom_attention` 需要 eager 执行 | 设置 `ModelConfig(cuda_graphs="auto")` 或 `cuda_graphs=False` |
+| `install vLLM 0.35 to compact a parked sequence` | 停驻边界物理 KV 压紧依赖 vLLM 0.35 调度与执行接口 | 安装 vLLM 0.35，或改用 `rebase()` 重建上下文 |
+| `free_kv_blocks requires vLLM 0.35` | 查询调度器空闲物理 KV 块数需要 vLLM 0.35 | 在 vLLM 0.35 环境下调用 `free_kv_blocks()` |
+| `compact requires enable_prefix_caching=False and kv_offload=None` | KV 压紧要求请求独占可写物理块，不能与前缀缓存或 KV offload 同时开启 | 在 `ModelConfig` 中设置 `enable_prefix_caching=False` 且 `kv_offload=None` |
+| `keep_spans must be ordered, disjoint integer ranges within committed KV` | 保留区间无序、重叠或超出当前已提交的物理 KV 范围 | 传入严格有序、互不重叠且上界不超过 `seq.capacity.committed_tokens` 的整数半开区间 |
+| `keep_spans must retain and drop at least one committed token each` | 压紧区间必须是已提交 KV 的非空真子集 | 至少保留一个 token，同时至少删除一个 token |
+| `rebase before starting a trial after KV compaction` | KV 压紧后缺少试算分支重放所需的完整历史 | 先调用 `rebase()` 并 `advance()` 消费新锚点，再开启 `begin_trial()` |
 <!-- end of generated errors -->

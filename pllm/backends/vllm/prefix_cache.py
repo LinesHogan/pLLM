@@ -5,6 +5,7 @@ from collections.abc import Callable, Hashable
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Literal
+from weakref import WeakSet
 
 from vllm import SamplingParams
 from vllm.config import VllmConfig
@@ -22,6 +23,18 @@ from pllm.backends.vllm.kv_layout import LAYOUT_ENV, streamline_allocation
 from pllm.contracts.backend_attachment import BackendAttachment
 from pllm.contracts.codec import decode_boundary, encode_boundary
 from pllm.contracts.kv_layout import KVLayout
+
+if compat.VLLM_035:
+    from vllm.v1.engine.core import EngineCoreProc
+    from vllm.v1.request import RequestStatus
+
+    from pllm.backends.vllm.kv_compact import (
+        CompactRequest,
+        PackedBlocks,
+        PackRequest,
+        compact_parked_request,
+        kv_utility,
+    )
 
 POLICY_KEY = "pllm.prefix_cache"
 IDENTITY_KEY = "pllm.online_identity"
@@ -160,6 +173,19 @@ class WorkloadScheduler(AsyncScheduler):
                 collect_stats,
             )
             self._configure_layouts(vllm_config)
+            self._compacted: WeakSet[Request] = WeakSet()
+            # vLLM dispatches named utilities on EngineCoreProc. Register only in
+            # the process that constructs this scheduler, without retaining an instance.
+            EngineCoreProc.pllm_kv = kv_utility  # pyright: ignore[reportAttributeAccessIssue]
+
+        def _request_blocks_can_be_freed(self, request: Request) -> bool:
+            # Replaying the selected token IDs would recompute different K/V.
+            if request.status == RequestStatus.RUNNING and request in self._compacted:
+                return False
+            return super()._request_blocks_can_be_freed(request)
+
+        def compact(self, command: CompactRequest, pack: Callable[[PackRequest], None]) -> PackedBlocks:
+            return compact_parked_request(self, command, pack)
     else:
 
         def __init__(
@@ -186,12 +212,18 @@ class WorkloadScheduler(AsyncScheduler):
             )
             self._configure_layouts(vllm_config)
 
+    _has_workload = True
+
     def _configure_layouts(self, vllm_config: VllmConfig) -> None:
+        self._has_workload = LAYOUT_ENV in os.environ
         layouts = decode_boundary(os.environ.get(LAYOUT_ENV, "[]"), tuple[KVLayout, ...])
         if layouts and self.connector is None and vllm_config.speculative_config is None:
             streamline_allocation(self.kv_cache_manager.coordinator)
 
     def add_request(self, request: Request) -> None:
+        if not self._has_workload:
+            super().add_request(request)
+            return
         policy = CachePolicy.read(request.sampling_params)
         if self.cache_config.enable_prefix_caching or self.connector is not None:
             request._block_hasher = RequestBlockHasher(  # pyright: ignore[reportPrivateUsage]

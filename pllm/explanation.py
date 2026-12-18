@@ -802,7 +802,7 @@ def explain_facts(
         context = read_workload(workload)
     if requirements is None:
         requirements = backend_requirements_of(context)
-    reason = admit_workload(config, requirements)
+    reason = admit_workload(config, requirements, architecture=shape.architecture)
     facts = replace(facts, probe=replace(facts.probe, blas_workspace_bytes=0, device_index=0))
     facts, binding, specialization_errors = _specialize(workload, facts, config, context)
     attachment, threshold, inline_peak, errors = _plans(workload, facts, binding, config)
@@ -832,7 +832,11 @@ def explain_facts(
         config.tensor_parallel_size,
         reason,
         _members(
-            binding, costs, dict(eager_reasons(config, requirements)), config.execution.max_host_training_rows, sites
+            binding,
+            costs,
+            dict(eager_reasons(config, requirements, architecture=shape.architecture)),
+            config.execution.max_host_training_rows,
+            sites,
         ),
         tuple(cost for symbol, cost in costs.items() if symbol not in binding.task_members),
         _states(plan, binding, config.max_num_seqs),

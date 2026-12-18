@@ -21,6 +21,20 @@ class RebaseReceipt:
     rebase_ms: float
 
 
+@dataclass(frozen=True, slots=True)
+class CompactReceipt:
+    """Physical token and allocation counts at the parked compaction barrier."""
+
+    sequence_id: str
+    kept_tokens: int
+    dropped_tokens: int
+    old_blocks: int
+    new_blocks: int
+    freed_blocks: int
+    copied_tokens: int
+    compact_ms: float
+
+
 class FinishReason(StrEnum):
     STOP = "stop"
     LENGTH = "length"

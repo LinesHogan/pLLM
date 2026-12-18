@@ -23,6 +23,14 @@ pllm.make_async_llm(config: 'ModelConfig', *, workload: 'Workload | None' = None
 
 An async continuous-batching vLLM engine handle (`async with make_async_llm(...) as llm:`).
 
+### `pllm.CompactReceipt`
+
+```text
+pllm.CompactReceipt(sequence_id: str, kept_tokens: int, dropped_tokens: int, old_blocks: int, new_blocks: int, freed_blocks: int, copied_tokens: int, compact_ms: float)
+```
+
+Physical token and allocation counts at the parked compaction barrier.
+
 ### `pllm.RebaseReceipt`
 
 ```text
