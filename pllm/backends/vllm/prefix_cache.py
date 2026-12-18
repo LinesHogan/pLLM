@@ -15,6 +15,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
+from pllm.backends.vllm import compat
 from pllm.backends.vllm.kv_layout import LAYOUT_ENV, streamline_allocation
 from pllm.contracts.backend_attachment import BackendAttachment
 from pllm.contracts.codec import decode_boundary, encode_boundary
@@ -118,28 +119,58 @@ class WorkloadScheduler(AsyncScheduler):
     The rehash also covers the initial hashes EngineCore computes before admission.
     """
 
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        kv_cache_config: KVCacheConfig,
-        structured_output_manager: StructuredOutputManager,
-        block_size: int,
-        hash_block_size: int | None = None,
-        mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
-        include_finished_set: bool = False,
-        log_stats: bool = False,
-    ) -> None:
-        # AsyncScheduler forwards Scheduler's arguments through untyped *args.
-        super().__init__(  # pyright: ignore[reportUnknownMemberType]
-            vllm_config,
-            kv_cache_config,
-            structured_output_manager,
-            block_size,
-            hash_block_size,
-            mm_registry,
-            include_finished_set,
-            log_stats,
-        )
+    if compat.VLLM_035:
+
+        def __init__(
+            self,
+            vllm_config: VllmConfig,
+            kv_cache_config: KVCacheConfig,
+            structured_output_manager: StructuredOutputManager,
+            block_size: int,
+            hash_block_size: int | None = None,
+            mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
+            include_finished_set: bool = False,
+            collect_stats: bool = False,
+        ) -> None:
+            # AsyncScheduler forwards Scheduler's arguments through untyped *args.
+            super().__init__(  # pyright: ignore[reportUnknownMemberType]
+                vllm_config,
+                kv_cache_config,
+                structured_output_manager,
+                block_size,
+                hash_block_size,
+                mm_registry,
+                include_finished_set,
+                collect_stats,
+            )
+            self._configure_layouts(vllm_config)
+    else:
+
+        def __init__(
+            self,
+            vllm_config: VllmConfig,
+            kv_cache_config: KVCacheConfig,
+            structured_output_manager: StructuredOutputManager,
+            block_size: int,
+            hash_block_size: int | None = None,
+            mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
+            include_finished_set: bool = False,
+            log_stats: bool = False,
+        ) -> None:
+            # AsyncScheduler forwards Scheduler's arguments through untyped *args.
+            super().__init__(  # pyright: ignore[reportUnknownMemberType]
+                vllm_config,
+                kv_cache_config,
+                structured_output_manager,
+                block_size,
+                hash_block_size,
+                mm_registry,
+                include_finished_set,
+                log_stats,
+            )
+            self._configure_layouts(vllm_config)
+
+    def _configure_layouts(self, vllm_config: VllmConfig) -> None:
         layouts = decode_boundary(os.environ.get(LAYOUT_ENV, "[]"), tuple[KVLayout, ...])
         if layouts and self.connector is None and vllm_config.speculative_config is None:
             streamline_allocation(self.kv_cache_manager.coordinator)

@@ -13,7 +13,8 @@ from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMetho
 from vllm.model_executor.model_loader import register_model_loader
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 
-from pllm.backends.vllm.architecture import DenseLayer, bind_model
+from pllm.backends.vllm.architecture import DENSE_NAMES, bind_model
+from pllm.contracts.parameter_overlay import Projection, ProjectionName
 from pllm.execution.checkpoint import checkpoint_directory, checkpoint_files
 
 _LINEAR_SUFFIXES = (
@@ -75,20 +76,16 @@ def tie_shared_layers(model: torch.nn.Module, groups: tuple[tuple[int, ...], ...
     """Share dense linear weights across each declared group while keeping norms and KV caches per layer."""
     if not groups:
         return
-    decoder = bind_model(model).writable("pllm.model.SharedLayers")
-    layers = decoder.model.layers
+    decoder = bind_model(model)
+    if decoder.architecture not in DENSE_NAMES:
+        raise ValueError(f"pllm.model.SharedLayers needs dense decoder layers; got {decoder.architecture}")
+    # One slice per fused projection suffices to tie the complete parameter.
+    names: tuple[ProjectionName, ...] = ("q_proj", "o_proj", "gate_proj", "down_proj")
     for group in groups:
-        leader = layers[group[0]]
-        if not isinstance(leader, DenseLayer):
-            raise ValueError(f"pllm.model.SharedLayers needs dense decoder layers; got {type(leader).__name__}")
-        for follower_index in group[1:]:
-            follower = layers[follower_index]
-            if not isinstance(follower, DenseLayer):
-                raise ValueError(f"pllm.model.SharedLayers needs dense decoder layers; got {type(follower).__name__}")
-            _tie_linear(leader.self_attn.qkv_proj, follower.self_attn.qkv_proj)
-            _tie_linear(leader.self_attn.o_proj, follower.self_attn.o_proj)
-            _tie_linear(leader.mlp.gate_up_proj, follower.mlp.gate_up_proj)
-            _tie_linear(leader.mlp.down_proj, follower.mlp.down_proj)
+        for name in names:
+            leader = decoder.projection(Projection(name, group[0]))[0]
+            for index in group[1:]:
+                _tie_linear(leader, decoder.projection(Projection(name, index))[0])
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 

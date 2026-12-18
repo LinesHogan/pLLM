@@ -27,6 +27,8 @@ _VLLM_VERSION = version("vllm")
 PROJECT = (
     "pyrightconfig.json"
     if _VLLM_VERSION.startswith("0.27.")
+    else "pyrightconfig.vllm035.json"
+    if _VLLM_VERSION.startswith("0.35.")
     else "pyrightconfig.vllm034.json"
     if _VLLM_VERSION.startswith(("0.33.", "0.34."))
     else "pyrightconfig.vllm032.json"

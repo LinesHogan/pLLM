@@ -19,8 +19,8 @@ def cpu_model_config(tmp_path: Path) -> pllm.ModelConfig:
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
-                "architectures": ["Qwen2ForCausalLM"],
-                "model_type": "qwen2",
+                "architectures": ["Qwen3ForCausalLM"],
+                "model_type": "qwen3",
                 "hidden_size": 8,
                 "num_hidden_layers": 2,
                 "vocab_size": 32,

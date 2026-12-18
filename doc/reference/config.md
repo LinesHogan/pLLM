@@ -45,6 +45,8 @@ print(pllm.explain(DummyWorkload(), config).eager_reason == "")
 | `tensor_parallel_size` | `1` | 张量并行的卡数 | 需要 vLLM 0.32.0；哪些功能可以多卡见[支持矩阵](support-matrix.md) |
 | `pipeline_parallel_size` | `1` | 流水线并行 | 目前必须为 1，pLLM 只支持张量并行 |
 | `data_parallel_size` | `1` | 数据并行 | 目前必须为 1，pLLM 只支持张量并行 |
+| `limit_mm_per_prompt` | `None` |  |  |
+| `mm_processor_kwargs` | `None` |  |  |
 <!-- end of generated ModelConfig fields -->
 
 ## ExecutionOptions：pLLM 的执行策略

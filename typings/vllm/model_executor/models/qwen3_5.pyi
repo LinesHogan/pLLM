@@ -8,10 +8,10 @@ from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from vllm.model_executor.models.qwen3_next import Qwen3NextAttention, Qwen3NextMLP, Qwen3NextSparseMoeBlock
+from vllm.model_executor.models.qwen3_next import Qwen3NextAttention, Qwen3NextDecoderLayer, Qwen3NextMLP, Qwen3NextSparseMoeBlock
 from vllm.sequence import IntermediateTensors
 
-class Qwen3_5DecoderLayer(Module):
+class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
     # "linear_attention" layers own linear_attn instead of self_attn.
     layer_type: str
     self_attn: Qwen3NextAttention

@@ -1,6 +1,6 @@
 """@pllm.custom_residual on vLLM: hooks on the norms between sublayers and on the value projections.
 
-Every admitted family adds each sublayer's output into the residual stream inside the next norm, a fused in-place
+Native two-stream decoders add each sublayer's output into the residual stream inside the next norm, a fused in-place
 kernel that returns (normalized branch input, stream). A hook on that norm completes the sublayer with the owning
 method's write instead of the plain add, keeps copies the methods read later in the forward, forms the next
 branch input with a read method, and normalizes with the kernel the model uses. Boundaries nothing applies to are
@@ -22,6 +22,7 @@ from torch import Tensor
 from torch.utils._pytree import tree_leaves, tree_map
 from vllm.model_executor.layers.linear import LinearBase
 
+from pllm.backends.vllm import compat
 from pllm.backends.vllm.activation import VllmActivationPatch
 from pllm.backends.vllm.architecture import (
     Decoder,
@@ -55,6 +56,9 @@ from pllm.execution.ptts.request_state import RequestStateDirectory
 from pllm.execution.residual_state_schedule import StepMemorySchedule
 from pllm.execution.state_execution import StateTaskContext
 from pllm.execution.tensor_declaration import TensorDeclaration
+
+if compat.VLLM_035:
+    from pllm.backends.vllm.architecture import TransformersLM
 
 Forward = Callable[..., Tensor | tuple[Tensor, ...]] | Callable[[Tensor], LinearOutput]
 
@@ -117,6 +121,16 @@ def _identity(value: Tensor) -> Tensor:
     return value
 
 
+def _patched_mlp(forward: Callable[[Tensor], Tensor], patch: Callable[[Tensor], Tensor]) -> Callable[[Tensor], Tensor]:
+    """HF adds the MLP result itself. Edit the packed rows after any fresh-output tap, before that add."""
+
+    def patched(hidden: Tensor) -> Tensor:
+        output = forward(hidden)
+        return patch(output.squeeze(0)).unsqueeze(0)
+
+    return patched
+
+
 class ModelSites:
     """One session's installed rewrites, the step's copies of the states they read and the earlier values of the
     forward they read. Every copy lives in a stable buffer, so custom-forward graph replays see the step's values."""
@@ -139,6 +153,17 @@ class ModelSites:
         self.taps, self._activation = taps, activation
         layouts = {resource: pool.layout for resource, pool in arena.pools.items()}
         self._init_buffers(rewrites, weight, rows, requests, layouts, arena, attention_program)
+        if compat.VLLM_035 and isinstance(decoder.model, TransformersLM):
+            if any(not rewrite.patch for rewrite in rewrites):
+                raise ValueError(
+                    "@pllm.custom_residual needs native two-stream layers. Choose Qwen3ForCausalLM or use ActivationPatch"
+                )
+            if activation is not None:
+                for binding in activation.bindings:
+                    mlp = decoder.model.model.layers[binding.layer].mlp
+                    patch = activation.patch(binding.resource, binding.layer, None)
+                    self._install(mlp, _patched_mlp(mlp.forward, patch))
+            return
         self._bind_hooks(
             rewrites,
             weight,

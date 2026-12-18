@@ -734,11 +734,11 @@ en = "Engine settings, models and parallelism"
 zh = "引擎设置、模型与并行"
 
 [[section.error]]
-message = '''pLLM runs on vLLM 0.27 through 0.34; install a supported 0.27..0.34 release instead of vLLM ...'''
+message = '''pLLM runs on vLLM 0.27 through 0.35; install a supported 0.27..0.35 release instead of vLLM ...'''
 why = '''pLLM integrates directly with vLLM's V1 worker, runner and scheduler internals within this tested range.'''
-fix = '''Install a vLLM release between 0.27.0 and 0.34.0 (with matching PyTorch / CUDA driver).'''
+fix = '''Install a vLLM release between 0.27.0 and 0.35.0 (with matching PyTorch / CUDA driver).'''
 why_zh = '''pLLM 接入 vLLM V1 版本的 worker、runner 和调度器内部，只支持对齐范围内的版本'''
-fix_zh = '''安装 0.27.0 到 0.34.0 之间的 vLLM 版本（及匹配的 PyTorch / CUDA 驱动）'''
+fix_zh = '''安装 0.27.0 到 0.35.0 之间的 vLLM 版本（及匹配的 PyTorch / CUDA 驱动）'''
 
 [[section.error]]
 message = '''...: choose one of the supported vLLM decoders: ...'''
@@ -753,6 +753,13 @@ why = '''A subclass may change the projection layout or the logits.'''
 fix = '''Use the listed model class itself.'''
 why_zh = '''子类可能改变投影布局或 logits'''
 fix_zh = '''用列出的模型类本身'''
+
+[[section.error]]
+message = '''... is a read-only multimodal wrapper. Remove ... or choose a supported text decoder'''
+why = '''The multimodal wrapper does not expose this model modification.'''
+fix = '''Remove the named feature or select a supported text decoder.'''
+why_zh = '''当前多模态包装模型不开放该项模型改写'''
+fix_zh = '''移除报错指出的功能，或改用支持该改写的纯文本解码器'''
 
 [[section.error]]
 message = '''... needs separate KV projections (...); hidden taps, sampler stages, activation patches and sublayer residuals still run on this model'''

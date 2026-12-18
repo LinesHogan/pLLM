@@ -1,10 +1,11 @@
 """Strict supported subset of the vLLM 0.27.1 offline LLM boundary."""
 
-from collections.abc import Callable
-from typing import Literal, TypeVar, overload
+from collections.abc import Callable, Sequence
+from typing import Any, Literal, TypeVar, overload
 
 from vllm import RequestOutput, SamplingParams
 from vllm.config import CompilationConfig
+from vllm.inputs import PromptType
 from vllm.tokenizers import TokenizerLike
 from vllm.v1.engine.llm_engine import LLMEngine
 
@@ -30,6 +31,8 @@ class LLM:
         max_num_batched_tokens: int,
         gpu_memory_utilization: float,
         kv_cache_memory_bytes: int | None = None,
+        limit_mm_per_prompt: dict[str, int] = ...,
+        mm_processor_kwargs: dict[str, Any] = ...,
         seed: int,
         trust_remote_code: bool,
         enable_prefix_caching: bool,
@@ -44,13 +47,17 @@ class LLM:
     def get_tokenizer(self) -> TokenizerLike: ...
     def generate(
         self,
-        prompts: str | list[str],
+        prompts: PromptType | Sequence[PromptType],
         sampling_params: SamplingParams | list[SamplingParams],
         *,
         use_tqdm: bool,
     ) -> list[RequestOutput]: ...
     def enqueue(
-        self, prompts: str | list[str], sampling_params: SamplingParams | list[SamplingParams], *, use_tqdm: bool
+        self,
+        prompts: PromptType | Sequence[PromptType],
+        sampling_params: SamplingParams | list[SamplingParams],
+        *,
+        use_tqdm: bool,
     ) -> list[str]: ...
     def wait_for_completion(self, output_type: type[RequestOutput], *, use_tqdm: bool) -> list[RequestOutput]: ...
     @overload

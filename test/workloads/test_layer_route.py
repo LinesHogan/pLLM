@@ -475,7 +475,28 @@ def test_in_forward_routed_tap_observes_both_decode_steps():
         assert [ev.layers for ev in in_fwd_events[-2:]] == [(6,), (6,)]
 
 
-def test_custom_forward_route_writer_dependencies():
+def _qwen3_config(tmp_path) -> pllm.ModelConfig:
+    import json
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["Qwen3ForCausalLM"],
+                "model_type": "qwen3",
+                "hidden_size": 32,
+                "head_dim": 8,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "num_hidden_layers": 24,
+                "intermediate_size": 64,
+                "vocab_size": 64,
+            }
+        )
+    )
+    return pllm.ModelConfig(str(tmp_path), max_num_seqs=4, max_num_batched_tokens=32, cuda_graphs="auto")
+
+
+def test_custom_forward_route_writer_dependencies(tmp_path):
     class CustomForwardNextStepRoute(pllm.Workload):
         ctrl = pllm.InstanceState({"layer": pllm.Field((), torch.int64)})
         bank = pllm.InstanceState(
@@ -495,7 +516,7 @@ def test_custom_forward_route_writer_dependencies():
             choice = torch.where(h.float().sum() >= 0, torch.tensor(2), torch.tensor(6)).to(torch.int64)
             return (choice,)
 
-    cf_cfg = pllm.ModelConfig("Qwen/Qwen2.5-0.5B-Instruct", cuda_graphs="auto")
+    cf_cfg = _qwen3_config(tmp_path)
     cf_report = pllm.explain(CustomForwardNextStepRoute(), cf_cfg)
     assert "custom_forward" in cf_report.eager_reason
 
@@ -524,7 +545,7 @@ def test_custom_forward_route_writer_dependencies():
     assert any(inp.name == "published_0" for inp in fwd_task.inputs)
 
 
-def test_truncated_custom_forward_reports_skipped_layers():
+def test_truncated_custom_forward_reports_skipped_layers(tmp_path):
     skipped_events: list[pllm.io.TraceEvent] = []
 
     class TruncatedCustomForwardTap(pllm.Workload):
@@ -545,7 +566,7 @@ def test_truncated_custom_forward_reports_skipped_layers():
         def on_export(self, event: pllm.io.TraceEvent) -> None:
             skipped_events.append(event)
 
-    skipped_check = check(TruncatedCustomForwardTap(), CPU_CONFIG)
+    skipped_check = check(TruncatedCustomForwardTap(), _qwen3_config(tmp_path))
     assert "request isolation" in skipped_check.passed
     assert skipped_events
     assert all(layer == -1 for ev in skipped_events for layer in ev.layers)

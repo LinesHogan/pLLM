@@ -8,9 +8,9 @@
 
 | 项目 | 支持 | 说明 |
 | --- | --- | --- |
-| vLLM 版本 | 0.27 – 0.34 | 覆盖 `vllm>=0.27.0,<0.35`。其中 `0.27.1` 与 `0.32.0` 在本仓库跑过完整 GPU 回归；`0.33`–`0.34` 适配了上游接口变更（依赖 PyTorch 2.14 / CUDA 13 驱动） |
+| vLLM 版本 | 0.27 – 0.35 | 覆盖 `vllm>=0.27.0,<0.36`。`0.27.1`、`0.32.0` 与 `0.35.0` 均已通过完整类型检查与 CPU/GPU 验证（`0.33`–`0.35` 依赖 PyTorch 2.14 / CUDA 13 驱动，默认 KV 块大小在 `0.35` 中为 64） |
 | model runner | vLLM 的 MRv2 | pLLM 自己选定 MRv2（在 0.27 等版本自动设置 `VLLM_USE_V2_MODEL_RUNNER=1`），不支持 MRv1 |
-| 张量并行 | vLLM 0.32.0 及以上 | 见下文[张量并行](#张量并行) |
+| 张量并行 | vLLM 0.32.0 – 0.35.0 | 见下文[张量并行](#张量并行) |
 | 流水线并行、数据并行 | 不支持 | 必须为 1 |
 | 在线服务 | `pllm.make_async_llm` 与 `pllm serve` | `ModelConfig(multiprocessing="auto")` 默认自动为异步句柄与多卡隔离 EngineCore 子进程；支持连续准入、流式 SSE、断连取消、`pllm_route` 会话路由，以及在途 `import_state()` / `train_batch()` / `feed()` 与无负载运行，见 [在线服务指南](../howto/online-serving.md) |
 
@@ -40,6 +40,17 @@ pLLM 按 vLLM 的**具体模型类**准入，共覆盖 15 类解码器架构（1
 
 Kimi K2.x 的 INT4 文本塔可以切成六层的 DeepSeek V3 切片做结构测试，功能边界同 DeepSeek V3，见
 [在新模型家族上使用](../howto/new-model-families.md)。
+
+### 多模态包装模型（交错图像 / 音频输入）
+
+对于外层包含视觉或音频编码器、内层复用标准解码器的多模态包装类，pLLM 在外层保持只读、将观测与状态挂接在内层 `CausalLM` 上：
+
+| 包装模型类 | 内层解码器 | 支持范围 | 备注 |
+| :--- | :--- | :--- | :--- |
+| `Qwen2_5OmniThinkerForConditionalGeneration` | `Qwen2ForCausalLM` / `TransformersForCausalLM`（vLLM 0.35 亦兼容 `Qwen3ForCausalLM`） | 隐状态读取、`@pllm.export`、`RequestState`、`@pllm.write`、`@pllm.add_logits`、`@pllm.guide_sampling`、`@pllm.train` | 通过 `ModelConfig(limit_mm_per_prompt=..., mm_processor_kwargs=...)` 声明媒体上限与处理器选项 |
+| `MiniCPMO`（2.6 / 4.5） | `Qwen2ForCausalLM` / `Qwen3ForCausalLM` | 同上 | 需明确指定版本 `"2.6"` / `"4.5"` 或 `(2, 6)` / `(4, 5)` |
+
+在 vLLM 0.35 下，`TransformersForCausalLM`（精确匹配 `Qwen2Model` / `LlamaModel` / `Phi3Model`）与 `TransformersMoEForCausalLM`（`Qwen2MoeModel`）以单残差流路径准入，支持读取、采样效果、请求训练与适配层投影，不开放依赖双流残差的 `@pllm.custom_residual`、`@pllm.custom_forward` 与 `PositionState`。
 
 ## CUDA graph 与 eager
 

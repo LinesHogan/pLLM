@@ -18,11 +18,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# pllm runs on vLLM 0.27 through 0.34; pllm/backends/vllm/compat.py holds release differences.
+# pllm runs on vLLM 0.27 through 0.35; pllm/backends/vllm/compat.py holds release differences.
 vllm027 = ["vllm==0.27.1"]
 vllm032 = ["vllm==0.32.0"]
 vllm034 = ["vllm==0.34.0"]
-vllm = ["vllm>=0.27.0,<0.35"]
+vllm035 = ["vllm==0.35.0"]
+vllm = ["vllm>=0.27.0,<0.36"]
 test = [
     "pytest==9.0.3",
     "maturin>=1.14,<2.0",

@@ -1,5 +1,6 @@
 """CPU evidence for selective hashes, stock admission, and role sensitivity."""
 
+import inspect
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,6 +14,7 @@ from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 from vllm.v1.request import Request
 
 import pllm
+from pllm.backends.vllm import compat
 from pllm.backends.vllm.prefix_cache import CachePolicy, RequestBlockHasher, WorkloadScheduler
 from pllm.config import ExecutionOptions
 from pllm.workloads.recirculation import RecirculationWorkload
@@ -67,7 +69,9 @@ def test_admission_rehashes_before_connector(enabled, offload):
         False,
         "none",
     )
-    scheduler.scheduler_config = SimpleNamespace(max_num_inflight_kv_loads=0)
+    scheduler.scheduler_config = SimpleNamespace(max_num_inflight_kv_loads=0, max_async_kv_loads_per_step=0)
+    scheduler.collect_stats = False
+    scheduler.ec_connector = None
     scheduler.connector = Mock() if offload else None
     incoming = Request(
         "test",
@@ -88,6 +92,19 @@ def test_admission_rehashes_before_connector(enabled, offload):
     assert scheduler.requests["test"] is incoming and scheduler.waiting.peek_request() is incoming
     if offload:
         scheduler.connector.on_new_request.assert_called_once_with(incoming)
+
+
+def test_scheduler_forwards_stats_keyword(monkeypatch):
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    init = Mock(return_value=None)
+    monkeypatch.setattr(AsyncScheduler, "__init__", init)
+    stats = {"collect_stats" if compat.VLLM_035 else "log_stats": True}
+    WorkloadScheduler(Mock(), Mock(), Mock(), 64, **stats)
+
+    bound = inspect.signature(Scheduler.__init__).bind(None, *init.call_args.args, **init.call_args.kwargs)
+    assert bound.arguments.items() >= stats.items()
 
 
 def test_namespace_caller_extras_and_envelope():

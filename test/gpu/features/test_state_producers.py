@@ -260,9 +260,9 @@ def test_composed_readers_replay_model_graphs(workload, monkeypatch):
                 session = handle.runner.require_session()
                 before_execute = session.before_execute
 
-                def preempt(scheduler_output):
+                def preempt(scheduler_output, *args, **kwargs):
                     scheduler_output.preempted_req_ids = set(session.driver.admitted)
-                    return before_execute(scheduler_output)
+                    return before_execute(scheduler_output, *args, **kwargs)
 
                 with monkeypatch.context() as replay:
                     replay.setattr(session, "before_execute", preempt)

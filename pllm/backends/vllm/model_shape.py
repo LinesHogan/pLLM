@@ -20,12 +20,14 @@ from vllm.model_executor.model_loader.weight_utils import get_quant_config
 from vllm.model_executor.models import ModelRegistry
 
 from pllm.backends.vllm.architecture import (
-    DENSE_ARCHITECTURES,
+    DENSE_NAMES,
     HYBRID_NAMES,
-    KV_MOE_ARCHITECTURES,
+    KV_MOE_NAMES,
     hidden_binding,
     moe_projection_error,
+    multimodal_wrapper,
     post_attention_norm_name,
+    uses_transformers,
 )
 from pllm.config import ModelConfig
 from pllm.contracts.hidden_locator import (
@@ -40,10 +42,6 @@ from pllm.contracts.parameter_overlay import Projection, ProjectionName, Project
 
 if TYPE_CHECKING:
     from pllm.backends.vllm.architecture import Decoder
-
-
-_DENSE_NAMES = tuple(cls.__name__ for cls in DENSE_ARCHITECTURES)
-_KV_MOE_NAMES = tuple(cls.__name__ for cls in KV_MOE_ARCHITECTURES)
 
 
 @dataclass(frozen=True)
@@ -85,7 +83,7 @@ class _ConfigShape:
         if name == "MixtralForCausalLM":
             return "MixtralDecoderLayer.block_sparse_moe"
         if (
-            name in _KV_MOE_NAMES
+            name in KV_MOE_NAMES
             and (self.num_experts or self.num_local_experts)
             and layer not in self.mlp_only_layers
             and (layer + 1) % self.decoder_sparse_step == 0
@@ -95,7 +93,7 @@ class _ConfigShape:
 
     def forward_flops(self) -> int | None:
         """Dense projection matmuls per token, excluding attention over the growing KV history."""
-        if self.architectures[0] not in _DENSE_NAMES:
+        if self.architectures[0] not in DENSE_NAMES:
             return None
         head = self.head_dim or self.hidden_size // self.num_attention_heads
         query = head * self.num_attention_heads
@@ -104,7 +102,7 @@ class _ConfigShape:
         return 2 * (parameters + self.hidden_size * pad_vocab_size(self.vocab_size))
 
     def projections(self, targets: tuple[Projection, ...], size: int) -> tuple[ProjectionShape, ...]:
-        if targets and self.architectures[0] not in (*_DENSE_NAMES, *_KV_MOE_NAMES, *HYBRID_NAMES):
+        if targets and self.architectures[0] not in (*DENSE_NAMES, *KV_MOE_NAMES, *HYBRID_NAMES):
             raise ValueError(
                 "projection shapes for this architecture are decided at make_llm; use a dense or KV MoE config for CPU checks"
             )
@@ -173,6 +171,16 @@ def _head_partitions(name: str, heads: int, size: int) -> int:
     return min(heads, size)
 
 
+def minicpmo_version(model: VllmModelConfig) -> str:
+    """Do not inherit the upstream factory's implicit fallback or truncated version."""
+    version: str | tuple[int, ...] | None = model.hf_config.to_dict().get("version")
+    if isinstance(version, str) and version in ("2.6", "4.5"):
+        return version
+    if type(version) is tuple and version in ((2, 6), (4, 5)) and all(type(part) is int for part in version):
+        return f"{version[0]}.{version[1]}"
+    raise ValueError("MiniCPMO requires an explicit version of 2.6 or 4.5")
+
+
 def _head_rejection(model: VllmModelConfig, shape: _ConfigShape, architecture: str) -> str | None:
     from pllm.backends.vllm.architecture import guidance_head_rejection
 
@@ -189,6 +197,8 @@ def _head_rejection(model: VllmModelConfig, shape: _ConfigShape, architecture: s
         quantization = get_quant_config(model, LoadConfig())
         quantization.maybe_update_config(model.model, hf_config=model.hf_config, revision=model.revision)
         prefix = "model.embed_tokens" if tied_embedding else "lm_head"
+        if wrapper := multimodal_wrapper(architecture):
+            prefix = f"{wrapper.inner_attr}.{prefix}"
         if isinstance(quantization, AutoGPTQConfig):
             # Let vLLM apply its per-layer quantization rules. A selected GPTQ head only needs
             # a marker here: constructing AutoGPTQLinearMethod checks the GPU's Marlin support.
@@ -251,20 +261,30 @@ class ModelShape:
             dtype=config.dtype,
             max_model_len=config.max_model_len,
             trust_remote_code=config.trust_remote_code,
+            **config.multimodal_options(),
         )
         # vLLM inspects lazy model classes in a subprocess; importing hybrids here would initialize CUDA.
-        info, _ = ModelRegistry.inspect_model_cls(model.architectures, model)
-        read_only = admit_architecture(info.architecture)
+        info, resolved_arch = ModelRegistry.inspect_model_cls(model.architectures, model)
+        architecture = info.architecture
+        if architecture in ("TransformersForCausalLM", "TransformersMoEForCausalLM") and uses_transformers(
+            resolved_arch
+        ):
+            architecture = resolved_arch
+        if architecture == "MiniCPMO":
+            minicpmo_version(model)
+        wrapper = multimodal_wrapper(architecture)
+        arch = wrapper.registry_name if wrapper else architecture
+        read_only = admit_architecture(arch)
         if (targets or routed_targets) and read_only:
             raise ValueError(f"a parameter overlay {read_only}")
         if shared_layer_groups:
-            if info.architecture not in _DENSE_NAMES:
-                raise ValueError(f"pllm.model.SharedLayers needs a dense decoder architecture; got {info.architecture}")
+            if arch not in DENSE_NAMES:
+                raise ValueError(f"pllm.model.SharedLayers needs a dense decoder architecture; got {arch}")
             if model.quantization is not None:
                 raise ValueError(
                     "pllm.model.SharedLayers requires unquantized linear layers; quantized checkpoints are unsupported"
                 )
-        shape = structure({**model.hf_text_config.to_dict(), "architectures": [info.architecture]}, _ConfigShape)
+        shape = structure({**model.hf_text_config.to_dict(), "architectures": [arch]}, _ConfigShape)
         if any(layer >= shape.num_hidden_layers for group in shared_layer_groups for layer in group):
             raise ValueError(f"SharedLayers layer index is outside the model's {shape.num_hidden_layers} layers")
         resolved_routed = tuple(
@@ -274,7 +294,7 @@ class ModelShape:
         )
         all_targets = tuple(dict.fromkeys((*targets, *resolved_routed)))
         return cls(
-            info.architecture,
+            arch,
             shape.hidden_size,
             shape.num_hidden_layers,
             shape.vocab_size,
@@ -286,7 +306,7 @@ class ModelShape:
             max(1, (shape.num_key_value_heads or shape.num_attention_heads) // config.tensor_parallel_size),
             shape.query_width,
             shape.intermediate_size,
-            _head_rejection(model, shape, info.architecture),
+            _head_rejection(model, shape, arch),
             v_head_dim=shape.v_head_dim or 0,
             kv_lora_rank=shape.kv_lora_rank or 0,
             qk_nope_head_dim=shape.qk_nope_head_dim or 0,
@@ -314,9 +334,10 @@ class ModelShape:
         )
         all_targets = tuple(dict.fromkeys((*expand_targets(targets, layers), *resolved_routed)))
         shapes = inspect_parameter_targets(decoder, all_targets, dtype)
-        config = structure({**model.config.to_dict(), "architectures": [type(model).__name__]}, _ConfigShape)
+        arch = decoder.architecture
+        config = structure({**model.config.to_dict(), "architectures": [arch]}, _ConfigShape)
         return cls(
-            type(model).__name__,
+            arch,
             model.config.hidden_size,
             layers,
             model.config.vocab_size,

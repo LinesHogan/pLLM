@@ -23,7 +23,7 @@ from test.workloads.attention_workloads import Monitor, WindowAttention
 from test.workloads.kernel_workloads import Residual
 
 
-def config(path, family="Qwen2", model_type="qwen2", **settings):
+def config(path, family="Qwen3", model_type="qwen3", **settings):
     (path / "config.json").write_text(
         json.dumps(
             {
@@ -296,7 +296,7 @@ class Sublayers(pllm.Workload):
         return stream + branch * 0.5
 
 
-@pytest.mark.parametrize("family", ["DeepseekV2", "DeepseekV3", "GptOss", "Mixtral", "Qwen2Moe"])
+@pytest.mark.parametrize("family", ["DeepseekV2", "DeepseekV3", "GptOss", "Mixtral", "Qwen3Moe"])
 def test_sublayer_hooks_do_not_require_value_projections(family):
     from pllm.backends.vllm.architecture import KV_MOE_ARCHITECTURES, READ_ONLY_ARCHITECTURES, bind_model
     from pllm.backends.vllm.model_sites import ModelSites
