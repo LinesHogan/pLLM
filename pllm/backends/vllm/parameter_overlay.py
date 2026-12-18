@@ -65,7 +65,6 @@ def inspect_parameter_targets(
         module, offset, size, _ = decoder.projection(target)
         if (
             target in targets[:index]
-            or not module.return_bias
             or module.params_dtype is not dtype
             or offset + size > module.output_size_per_partition
         ):
@@ -89,6 +88,12 @@ def inspect_parameter_targets(
 def _row_parallel(module: LinearBase) -> bool:
     """Whether the projection computes a rank-local partial output."""
     return isinstance(module, RowParallelLinear) and module.tp_size > 1
+
+
+def _output_rows(output: LinearOutput) -> torch.Tensor:
+    """Borrow writable packed rows from a native (output, bias) pair or a batched HF tensor."""
+    tensor = output if isinstance(output, torch.Tensor) else output[0]
+    return tensor.view(-1, tensor.shape[-1])
 
 
 class ProjectionHook:
@@ -120,7 +125,8 @@ class ProjectionHook:
 
     def reduced(self, hidden: torch.Tensor) -> LinearOutput:
         output = self.forward(hidden)
-        assert isinstance(output, tuple)
+        if isinstance(output, torch.Tensor):
+            return output.to(self.module.params_dtype)
         return output[0].to(self.module.params_dtype), output[1]
 
     def install(self, callback: Callable[[torch.Tensor], LinearOutput]) -> None:
@@ -165,7 +171,8 @@ class _EmbeddingRows:
 
     def capture(self, module: torch.nn.Module, args: tuple[torch.Tensor, ...]) -> None:
         """Copy the embedding stream once per model invocation, in its packed row order."""
-        self.values[: len(args[0])].copy_(args[0])
+        hidden = args[0].flatten(0, -2)
+        self.values[: len(hidden)].copy_(hidden)
 
     def close(self) -> None:
         """Remove the model hook when the overlay closes."""
@@ -270,10 +277,11 @@ class _StaticProjectionGroup:
         _STATIC_GROUPS[self.table.data_ptr()] = self
         self.hook.install(self.forward)
 
-    def forward(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.nn.Parameter | None]:
+    def forward(self, hidden: torch.Tensor) -> LinearOutput:
         base = self.forward_base(hidden)
-        assert isinstance(base, tuple)
-        static_projection(hidden, self.pools, self.table, base[0])
+        hidden = hidden.flatten(0, -2)
+        output = _output_rows(base)
+        static_projection(hidden, self.pools, self.table, output)
         return base
 
     def emit(self, hidden: torch.Tensor, pools: list[torch.Tensor], output: torch.Tensor) -> None:
@@ -476,22 +484,23 @@ class ProjectionReader:
 
     def forward_mlp(self, value: torch.Tensor) -> torch.Tensor:
         assert self.mlp_base is not None
-        self.mlp_input = value
+        self.mlp_input = value.flatten(0, -2)
         try:
             return self.mlp_base(value)
         finally:
             self.mlp_input = None
 
-    def forward(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.nn.Parameter | None]:
+    def forward(self, hidden: torch.Tensor) -> LinearOutput:
         base = self.forward_base(hidden)
-        assert isinstance(base, tuple)
+        hidden = hidden.flatten(0, -2)
+        output = _output_rows(base)
         if self.segments:
-            self.run_segments(hidden.detach(), base[0])
+            self.run_segments(hidden.detach(), output)
         elif self.pinned:
             desired = hidden if self.mlp is None or self.static_instance else self.mlp_input
             assert desired is not None
             buffers = self.pools if self.decode is None else self.decode.buffers
-            pinned_projection(hidden, desired, buffers, self.table, base[0], self.captured, self.desired)
+            pinned_projection(hidden, desired, buffers, self.table, output, self.captured, self.desired)
         return base
 
     def run_segments(self, hidden: torch.Tensor, output: torch.Tensor) -> None:

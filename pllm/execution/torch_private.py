@@ -317,7 +317,7 @@ def _carry_storage(value: torch.Tensor) -> tuple[torch.UntypedStorage, dict[int,
 
 def _carry_addresses_match(source: torch.Tensor, target: torch.Tensor) -> bool:
     return (
-        (not source.numel() or source.storage_offset() == target.storage_offset())
+        (not source.numel() or bool(source.storage_offset() == target.storage_offset()))
         and source.is_conj() == target.is_conj()
         and source.is_neg() == target.is_neg()
         and _carry_storage(source) == _carry_storage(target)

@@ -61,8 +61,8 @@ def model_config(tmp_path, monkeypatch):
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
-                "architectures": ["Qwen2ForCausalLM"],
-                "model_type": "qwen2",
+                "architectures": ["Qwen3ForCausalLM"],
+                "model_type": "qwen3",
                 "hidden_size": 8,
                 "num_hidden_layers": 10,
                 "vocab_size": 32,

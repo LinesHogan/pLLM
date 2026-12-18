@@ -16,12 +16,13 @@ import torch
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
+from pllm.backends.vllm import compat
 from pllm.backends.vllm.checkpoint import CheckpointLoader as CheckpointLoader
 from pllm.backends.vllm.control import BackendCompletions, CompletionRows, control_key
 from pllm.backends.vllm.hidden_taps import (
@@ -30,7 +31,8 @@ from pllm.backends.vllm.hidden_taps import (
     HiddenTapLayout,
     HiddenTaps,
 )
-from pllm.backends.vllm.kv_layout import LAYOUT_ENV, install_layouts, sink_first
+from pllm.backends.vllm.kv_layout import LAYOUT_ENV, install_layouts
+from pllm.backends.vllm.model_shape import minicpmo_version
 from pllm.backends.vllm.overlay_graph import (
     OverlayGraphRunner,
 )
@@ -51,6 +53,11 @@ from pllm.execution.position_state import PositionAnnouncement
 from pllm.execution.ptts.slot_pools import SlotPools
 from pllm.execution.state_execution import StateDiagnostics
 
+if not compat.VLLM_035:
+    from vllm.v1.kv_cache_interface import KVCacheSpec
+
+    from pllm.backends.vllm.kv_layout import sink_first
+
 if TYPE_CHECKING:
     from pllm.execution.workload_lowering import WorkloadContext
     from pllm.workload import BackendDeployment, Workload
@@ -70,6 +77,10 @@ class WorkloadModelRunner(OverlayGraphRunner):
     installs: int = 0
 
     def load_model(self, load_dummy_weights: bool = False) -> None:
+        if TAPS_ENV in os.environ and "MiniCPMO" in self.model_config.architectures:
+            # The stock factory only parses dotted strings and defaults a missing version to 2.6.
+            version = minicpmo_version(self.model_config)
+            self.model_config.hf_config.update({"version": version})
         super().load_model(load_dummy_weights)
         self.completion_targets: dict[str, CompletionRows] = {}
         self._completion_rows: dict[str, CompletionRows] = {}
@@ -82,7 +93,7 @@ class WorkloadModelRunner(OverlayGraphRunner):
             os.environ.get(POSITION_ENV, '{"states": []}'), PositionAnnouncement
         ).states
         if self.position_states:
-            self.decoder.kv_writable("a PositionState")
+            self.decoder.replay_model("a PositionState")
             if self.cache_config.cache_dtype != "auto":
                 raise ValueError("PositionState requires cache_dtype=auto in the model dtype")
         self.position_layers = tuple(
@@ -228,9 +239,11 @@ class WorkloadModelRunner(OverlayGraphRunner):
             return self.decoder.compute_logits(hidden_states)
         return session.compute_logits(hidden_states)
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        """Keep prompt-sink groups separate so full-attention blocks cannot be reclaimed."""
-        return sink_first(super().get_kv_cache_spec())
+    if not compat.VLLM_035:
+
+        def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+            """Keep prompt-sink groups separate so full-attention blocks cannot be reclaimed."""
+            return sink_first(super().get_kv_cache_spec())
 
     def initialize_kv_cache(
         self,
@@ -272,7 +285,8 @@ class WorkloadModelRunner(OverlayGraphRunner):
                 target = self.completion_targets.get(control_key(request.sampling_params))
                 if target is not None:
                     target.request_id = request.req_id
-                    target.prompt_length = len(request.prompt_token_ids or ())
+                    slot = self.req_states.req_id_to_index[request.req_id]
+                    target.prompt_length = int(self.req_states.prompt_len.np[slot])
                     self._completion_rows[request.req_id] = target
         session = self.workload_session
         if session is not None:

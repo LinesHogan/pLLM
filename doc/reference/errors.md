@@ -150,9 +150,10 @@ pLLM 在构建负载时（`pllm.explain`、`pllm.make_llm`、`pllm.testing.check
 
 | 报错（原文） | 为什么 | 改法 |
 | --- | --- | --- |
-| `pLLM runs on vLLM 0.27 through 0.34; install a supported 0.27..0.34 release instead of vLLM ...` | pLLM 接入 vLLM V1 版本的 worker、runner 和调度器内部，只支持对齐范围内的版本 | 安装 0.27.0 到 0.34.0 之间的 vLLM 版本（及匹配的 PyTorch / CUDA 驱动） |
+| `pLLM runs on vLLM 0.27 through 0.35; install a supported 0.27..0.35 release instead of vLLM ...` | pLLM 接入 vLLM V1 版本的 worker、runner 和调度器内部，只支持对齐范围内的版本 | 安装 0.27.0 到 0.35.0 之间的 vLLM 版本（及匹配的 PyTorch / CUDA 驱动） |
 | `...: choose one of the supported vLLM decoders: ...` | pLLM 只接受已核对过归一化、残差、KV 与投影结构的 vLLM 解码器类 | 换成列出的解码器家族，见[支持矩阵](support-matrix.md) |
 | `pLLM runs vLLM's own model classes, not subclasses of them` | 子类可能改变投影布局或 logits | 用列出的模型类本身 |
+| `... is a read-only multimodal wrapper. Remove ... or choose a supported text decoder` | 当前多模态包装模型不开放该项模型改写 | 移除报错指出的功能，或改用支持该改写的纯文本解码器 |
 | `... needs separate KV projections (...); hidden taps, sampler stages, activation patches and sublayer residuals still run on this model` | DeepSeek V2/V3（MLA + MoE）和 gpt-oss 没有可按常规方式切片的独立 KV 或稠密 MLP 投影 | 在这些模型上使用读取、采样引导、激活补丁、子层 `@pllm.custom_residual` 或 MLA `@pllm.custom_attention`（DeepSeek V2/V3），或换稠密 / KV-MoE 模型 |
 | `... recomputes layer state from KV pages, but ... keeps Gated DeltaNet recurrent state outside them; choose a decoder with KV attention in every layer` | Qwen3.5 的线性注意力状态不在分页 KV 里，无法仅靠 KV 页重放层状态 | 换用每层均为 KV 注意力的稠密或 KV-MoE 模型 |
 | `projection shapes for this architecture are decided at make_llm; use a dense or KV MoE config for CPU checks` | 仅凭 `config.json` 的投影形状推导覆盖稠密、KV-MoE 与 Qwen3.5 混合配置 | CPU 检查用同尺寸的稠密或 KV-MoE 配置，目标模型在 `make_llm` 时检查 |

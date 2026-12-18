@@ -5,6 +5,7 @@ from hashlib import sha256
 
 import torch
 
+from pllm.backends.vllm.admission import admit_architecture_requirements
 from pllm.backends.vllm.architecture import kv_rejection
 from pllm.backends.vllm.hidden_taps import HiddenTapLayout
 from pllm.backends.vllm.model_shape import ModelShape
@@ -59,6 +60,7 @@ def compile_facts(
     blas_workspace_bytes: int = 0,
 ) -> BackendCompileFacts:
     """Derive reservations and capabilities without allocating tensors or querying a device."""
+    admit_architecture_requirements(shape.architecture, requirements)
     feature = "a PositionState" if requirements.position_states else "a @pllm.custom_forward"
     if requirements.position_states or requirements.custom_forward:
         if rejection := shape.read_only_reason or kv_rejection(shape.architecture):

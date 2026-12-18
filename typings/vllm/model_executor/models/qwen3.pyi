@@ -6,15 +6,14 @@ from transformers import Qwen3Config
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from vllm.model_executor.models._decoder import DecoderAttention, DecoderLayer
-from vllm.model_executor.models.qwen2 import Qwen2MLP, Qwen2Model
+from vllm.model_executor.models._decoder import DecoderAttention, DecoderLayer, DecoderMLP, DecoderModel
 
 class Qwen3Attention(DecoderAttention):
     q_norm: RMSNorm
     k_norm: RMSNorm
 
-class Qwen3DecoderLayer(DecoderLayer[Qwen3Attention, Qwen2MLP]): ...
-class Qwen3Model(Qwen2Model[Qwen3DecoderLayer]): ...
+class Qwen3DecoderLayer(DecoderLayer[Qwen3Attention, DecoderMLP]): ...
+class Qwen3Model(DecoderModel[Qwen3DecoderLayer]): ...
 
 class Qwen3ForCausalLM(Module):
     model: Qwen3Model

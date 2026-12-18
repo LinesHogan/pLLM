@@ -324,6 +324,7 @@ def backend_requirements_of(context: WorkloadContext) -> BackendRequirements:
             name for shared in context.shared_layers.values() for name in shared.checkpoint_exclude
         ),
         shared_layer_groups=tuple(group for shared in context.shared_layers.values() for group in shared.groups),
+        trains_in_forward=trains_in_forward,
         has_dynamic_parameter_targets=has_dynamic_parameter_targets,
         parameter_targets=tuple(
             target for delta in context.adapters.values() if delta.route is None for target in delta.targets

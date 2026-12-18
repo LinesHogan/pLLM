@@ -3,8 +3,42 @@
 from collections.abc import Iterator
 
 from pllm.backends.vllm import compat
+from pllm.backends.vllm.architecture import is_multimodal_wrapper, uses_transformers
 from pllm.config import ModelConfig
 from pllm.execution.compile_facts import BackendRequirements
+
+
+def admit_architecture_requirements(architecture: str, requirements: BackendRequirements) -> None:
+    """Reject programs that require a decoder interface the selected model does not expose."""
+    if uses_transformers(architecture):
+        for used, feature in (
+            (requirements.position_states, "PositionState"),
+            (requirements.custom_forward, "@pllm.custom_forward"),
+            (requirements.custom_residual, "@pllm.custom_residual"),
+        ):
+            if used:
+                raise ValueError(
+                    f"{feature} requires native two-stream decoder layers. vLLM runs {architecture} through "
+                    "Transformers with a single residual stream. Choose Qwen3ForCausalLM"
+                )
+    if not is_multimodal_wrapper(architecture):
+        return
+    for used, feature in (
+        (requirements.trains_in_forward, "@pllm.train_in_forward"),
+        (requirements.has_parameter_targets, "parameter overlays"),
+        (requirements.activation_layers, "ActivationPatch"),
+        (requirements.custom_forward, "@pllm.custom_forward"),
+        (requirements.custom_residual, "@pllm.custom_residual"),
+        (requirements.custom_attention, "@pllm.custom_attention"),
+        (requirements.kv_layouts, "KVLayout"),
+        (requirements.position_states, "PositionState"),
+        (requirements.causal_training, "causal training"),
+        (requirements.shared_layer_groups, "SharedLayers"),
+    ):
+        if used:
+            raise ValueError(
+                f"{architecture} is a read-only multimodal wrapper. Remove {feature} or choose a supported text decoder"
+            )
 
 
 def model_hooks(requirements: BackendRequirements) -> bool:

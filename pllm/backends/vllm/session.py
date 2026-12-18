@@ -181,7 +181,7 @@ class VllmSession:
         self.custom_forward: VllmCustomForward | None = None
         if custom_forward_task is not None:
             self.custom_forward = VllmCustomForward(
-                decoder.kv_writable("a @pllm.custom_forward"),
+                decoder.replay_model(),
                 custom_forward_task,
                 self.driver,
                 plan.scheduled(custom_forward_task.symbol).anchor_id,

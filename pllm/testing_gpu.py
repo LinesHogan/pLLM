@@ -22,7 +22,7 @@ from vllm import SamplingParams
 
 import pllm
 from pllm.backends.vllm.checkpoint import load_options
-from pllm.backends.vllm.compat import enable_batch_invariance
+from pllm.backends.vllm.compat import VLLM_035, enable_batch_invariance
 from pllm.backends.vllm.model_shape import ModelShape
 from pllm.backends.vllm.overlay_graph import GraphOptions, graph_options
 from pllm.backends.vllm.runtime import VllmLlm, probe_backend, vllm_engine
@@ -88,9 +88,14 @@ def check_probe(
             if capacity.layout.keep == "none":
                 assert attention.kv_sharing_target_layer_name is not None
                 continue
-            spec = attention.get_kv_cache_spec(runner.vllm_config)
-            assert spec is not None
-            blocks = spec.max_memory_usage_bytes(runner.vllm_config) // spec.page_size_bytes
+            if VLLM_035:
+                layer = attention.get_kv_cache_config(runner.vllm_config)
+                assert layer is not None
+                blocks = layer.max_memory_usage_bytes(runner.vllm_config) // layer.spec.page_size_bytes
+            else:
+                spec = attention.get_kv_cache_spec(runner.vllm_config)
+                assert spec is not None
+                blocks = spec.max_memory_usage_bytes(runner.vllm_config) // spec.page_size_bytes
             if abs(blocks - capacity.blocks) > 1:
                 failures.append(
                     f"[explain/KV] layer {capacity.layout.layer}: {capacity.blocks} predicted blocks vs {blocks} native blocks"

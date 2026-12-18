@@ -18,11 +18,12 @@ pLLM 的底层运行时直接按 vLLM 的**具体模型类**进行准入判断�
 
 | 架构类别 | 准入的具体模型类 | 适用模型示例 |
 | --- | --- | --- |
-| **全功能稠密** | `Qwen2ForCausalLM`、`LlamaForCausalLM`、`Qwen3ForCausalLM`、`MistralForCausalLM`、`Phi3ForCausalLM`、`Glm4ForCausalLM`、`Gemma2ForCausalLM`、`Gemma3ForCausalLM` | Qwen2 / Qwen2.5、Llama 2 / 3、Qwen3（稠密版）、Mistral、Phi-3、GLM-4、Gemma 2 / 3 |
-| **稀疏 KV-MoE** | `MixtralForCausalLM`、`Qwen2MoeForCausalLM`、`Qwen3MoeForCausalLM` | Mixtral、Qwen2-MoE、Qwen3-MoE |
+| **全功能稠密** | `Qwen2ForCausalLM`、`LlamaForCausalLM`、`Qwen3ForCausalLM`、`MistralForCausalLM`、`Phi3ForCausalLM`、`Glm4ForCausalLM`、`Gemma2ForCausalLM`、`Gemma3ForCausalLM`（vLLM 0.35 另覆盖对应单残差流 `TransformersForCausalLM`） | Qwen2 / Qwen2.5、Llama 2 / 3、Qwen3（稠密版）、Mistral、Phi-3、GLM-4、Gemma 2 / 3 |
+| **稀疏 KV-MoE** | `MixtralForCausalLM`、`Qwen2MoeForCausalLM`、`Qwen3MoeForCausalLM`（vLLM 0.35 另覆盖 `TransformersMoEForCausalLM` 内的 `Qwen2MoeModel`） | Mixtral、Qwen2-MoE、Qwen3-MoE |
 | **混合架构** | `Qwen3_5ForCausalLM`、`Qwen3_5MoeForCausalLM` | Qwen3.5 稠密版与 MoE 版（Gated DeltaNet + 全注意力） |
 | **潜变量 MLA** | `DeepseekV2ForCausalLM`、`DeepseekV3ForCausalLM` | DeepSeek V2 / V3（支持潜变量 `@pllm.custom_attention` 与非 `value` 子层残差） |
 | **滑动窗融合** | `GptOssForCausalLM` | gpt-oss（支持只读、`ActivationPatch` 与非 `value` 子层残差） |
+| **多模态只读包装** | `Qwen2_5OmniThinkerForConditionalGeneration`、`MiniCPMO`（2.6 / 4.5） | Qwen2.5-Omni Thinker（交错图文/音频/视频）、MiniCPM-o 2.6 / 4.5 |
 
 如果传入未准入的架构或派生子类，引擎初始化时会直接拒绝并明确提示。
 
@@ -95,6 +96,17 @@ assert testing.check(ObserveResidual(), config).passed
 - **技术说明与受限原因**：
   - **DeepSeek V2 / V3 的潜变量 `@pllm.custom_attention`**：MLA 将 KV 压缩为潜变量 `c_kv` 与解耦旋转位置编码部分存储于分页缓存，无独立 `v_proj`。pLLM 在执行自定义注意力时直接以压缩潜变量为存储单元，并通过吸收矩阵 `W_UK_T` / `W_UV` 在不显式还原全量 KV 缓存的情况下完成分数与加权和计算（要求 `keep="all"` 且不支持静态 `window` 缓冲）。
   - **不支持 `Adapter`、整模型因果训练与 `@pllm.custom_forward`**：DeepSeek 的专家层按路由拆分、gpt-oss 使用带 sink 的滑动窗口 attention 与 MXFP4 专家投影，均未开放参数覆盖与整模型训练。
+
+### 多模态包装模型（`Qwen2_5OmniThinker` 与 `MiniCPMO`）
+
+多模态模型在 vLLM 中通常为双层结构：外层负责视觉/音频编码器与多维位置编码，内层嵌套标准语言解码器。pLLM 对外层保持原生只读执行，只将隐状态观测、采样效果与状态通道挂接在核验通过的内层解码器上：
+
+| 包装模型类 | 内层入口 | 已核验内层解码器 | 开放能力与边界 |
+| :--- | :--- | :--- | :--- |
+| `Qwen2_5OmniThinkerForConditionalGeneration` | `.language_model` | `Qwen2ForCausalLM` / `TransformersForCausalLM`（vLLM 0.35 亦兼容 `Qwen3ForCausalLM`） | 隐状态读取、`@pllm.export`、`RequestState`、`@pllm.write`、采样效果与 `@pllm.train`；不开放模型内部改写 |
+| `MiniCPMO`（2.6 / 4.5） | `.llm` | 2.6 对应 Qwen2 系内层；4.5 对应 `Qwen3ForCausalLM` | 同上；配置中的 `version` 须明确写成 `"2.6"` / `"4.5"` 或 `(2, 6)` / `(4, 5)` |
+
+通过 `ModelConfig(limit_mm_per_prompt=..., mm_processor_kwargs=...)` 声明媒体上限与处理器选项，并在启动 GPU 引擎前先用 `pllm.explain(workload, config)` 检查准入结果。
 
 各算法与模型能力的系统梳理，见[能力地图](../guides/capability-map.md)。
 
