@@ -164,3 +164,32 @@ def test_native_tables_reject_fortran_and_unaligned_buffers():
         _core.row_plan(
             np.asfortranarray(np.zeros((7, 2), dtype=np.int64)), empty, empty, empty, empty, empty, empty, empty, False
         )
+
+
+def test_seeded_prefix_replay_suppresses_updates_and_resets_on_readmission():
+    import numpy as np
+
+    from pllm.contracts.packed_rows import RowLabeler
+
+    labeler = RowLabeler()
+    identity = RequestIdentity("shadow", 0, 0, "branch")
+
+    def replay(done, count, keep=True):
+        ids = np.array([labeler.ids[identity.request_id]], dtype=np.int64)
+        scheduled, prompt, computed = (np.array([n], dtype=np.int32) for n in (count, 4, done))
+        batch = labeler.prepare(scheduled, prompt, computed, ids, 0, keep).row_batch
+        return [row.recomputed for row in batch.rows], batch.tap_selected[tap_selection((HiddenPhase.ALL,))].tolist()
+
+    labeler.admit(identity, frontier=5)
+    slot = labeler.ids[identity.request_id]
+    assert replay(0, 4) == ([True] * 4, [])
+    assert replay(4, 3) == ([True, False, False], [1, 2])
+    assert replay(5, 2) == ([True, True], [])
+    labeler.retire(identity)
+    with pytest.raises(ValueError, match="frontier"):
+        labeler.admit(identity, frontier=-1)
+    assert not labeler.ids
+    labeler.admit(identity, frontier=2)
+    assert labeler.ids[identity.request_id] == slot
+    assert replay(0, 3, keep=False) == ([False] * 3, [0, 1, 2])
+    assert replay(0, 3) == ([True, True, False], [2])

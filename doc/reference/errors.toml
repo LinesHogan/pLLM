@@ -1051,3 +1051,59 @@ why = '''The decision result has an unsupported dtype or shape.'''
 fix = '''Return `torch.int32[rows]` codes or `torch.float32[rows, K]` scores with `1 <= K <= 16`.'''
 why_zh = '''决策返回值的 dtype 或形状不符合定宽契约'''
 fix_zh = '''返回一维 `torch.int32[rows]` 编码或 1 至 16 列的 `torch.float32[rows, K]` 分数'''
+
+[[section.error]]
+message = '''... requires vLLM 0.32 or newer'''
+why = '''Resumable sequences and speculative trials require streaming input support from vLLM 0.32+.'''
+fix = '''Install a supported vLLM release from 0.32 onward.'''
+why_zh = '''可续接序列与试算分支依赖 vLLM 0.32 及以上版本的流式输入支持'''
+fix_zh = '''升级到受支持的 vLLM 0.32 或更新版本'''
+
+[[section.error]]
+message = '''streaming requires token or multimodal decoder inputs'''
+why = '''The rendered prompt has an unsupported decoder input type.'''
+fix = '''Pass text, token IDs or a supported multimodal prompt to `prepare_media()`.'''
+why_zh = '''渲染后的输入类型不能用于流式解码'''
+fix_zh = '''向 `prepare_media()` 传入文本、token ID 或受支持的多模态提示'''
+
+[[section.error]]
+message = '''prepared media belongs to a different engine'''
+why = '''A `PreparedMedia` object is bound to the engine that rendered it.'''
+fix = '''Call `prepare_media()` on the destination engine.'''
+why_zh = '''`PreparedMedia` 绑定到创建它的引擎实例'''
+fix_zh = '''在目标引擎上重新调用 `prepare_media()`'''
+
+[[section.error]]
+message = '''advance pending inputs before rebasing'''
+why = '''The sequence still holds unconsumed appended inputs.'''
+fix = '''Call `advance()` before `rebase()`.'''
+why_zh = '''序列仍有未推进消费的待处理输入'''
+fix_zh = '''先调用 `advance()` 再调用 `rebase()`'''
+
+[[section.error]]
+message = '''cannot cancel a ... trial'''
+why = '''Promotion has already started or completed, or the trial failed with an uncertain commit.'''
+fix = '''Call `cancel()` before `promote()`, and do not reuse a failed trial.'''
+why_zh = '''试算分支已开始/完成晋升，或因不确定提交而失效，无法撤销'''
+fix_zh = '''若需取消，请在 `promote()` 之前调用 `cancel()`，不要复用已失效分支'''
+
+[[section.error]]
+message = '''fork requires dense state fields'''
+why = '''Route forks share dense state pages via copy-on-write.'''
+fix = '''Declare state that needs to be forked with dense fields.'''
+why_zh = '''路由分叉依赖稠密状态页的写时复制'''
+fix_zh = '''将需要参与分叉的状态字段声明为稠密字段'''
+
+[[section.error]]
+message = '''cannot fork destructive in-place fields'''
+why = '''Destructive in-place writes cannot preserve the parent version during a trial.'''
+fix = '''Use non-destructive copy-on-write state fields when combining with trials.'''
+why_zh = '''破坏性原地覆写字段在试算期间无法保留父分支版本'''
+fix_zh = '''配合试算使用时关闭原地破坏性覆写，保留写时复制'''
+
+[[section.error]]
+message = '''PageBundle admission capacity is exhausted'''
+why = '''Active state lineages reached the admission limit.'''
+fix = '''Reduce concurrent routes or release idle route state with `release_route()`.'''
+why_zh = '''并发状态分支数达到了页包准入上限'''
+fix_zh = '''减少并发路由数，或用 `release_route()` 释放空闲路由状态'''

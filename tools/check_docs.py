@@ -86,7 +86,16 @@ CONFIG_CLASSES = (
 API_GROUPS = (
     (
         "引擎与负载",
-        ("make_llm", "make_async_llm", "explain", "Workload", "ModelConfig", "ExecutionOptions", "KVOffload"),
+        (
+            "make_llm",
+            "make_async_llm",
+            "RebaseReceipt",
+            "explain",
+            "Workload",
+            "ModelConfig",
+            "ExecutionOptions",
+            "KVOffload",
+        ),
     ),
     (
         "读什么：输入标记",

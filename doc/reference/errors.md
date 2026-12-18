@@ -215,4 +215,12 @@ pLLM 在构建负载时（`pllm.explain`、`pllm.make_llm`、`pllm.testing.check
 | --- | --- | --- |
 | `at most one @pllm.decision method is allowed per workload` | 一个负载只允许声明一个决策通道 | 将多个控制输出合并到一个 `@pllm.decision` 方法中 |
 | `@pllm.decision ... must return torch.int32[rows] or torch.float32[rows, K] with 1 <= K <= 16, got ...` | 决策返回值的 dtype 或形状不符合定宽契约 | 返回一维 `torch.int32[rows]` 编码或 1 至 16 列的 `torch.float32[rows, K]` 分数 |
+| `... requires vLLM 0.32 or newer` | 可续接序列与试算分支依赖 vLLM 0.32 及以上版本的流式输入支持 | 升级到受支持的 vLLM 0.32 或更新版本 |
+| `streaming requires token or multimodal decoder inputs` | 渲染后的输入类型不能用于流式解码 | 向 `prepare_media()` 传入文本、token ID 或受支持的多模态提示 |
+| `prepared media belongs to a different engine` | `PreparedMedia` 绑定到创建它的引擎实例 | 在目标引擎上重新调用 `prepare_media()` |
+| `advance pending inputs before rebasing` | 序列仍有未推进消费的待处理输入 | 先调用 `advance()` 再调用 `rebase()` |
+| `cannot cancel a ... trial` | 试算分支已开始/完成晋升，或因不确定提交而失效，无法撤销 | 若需取消，请在 `promote()` 之前调用 `cancel()`，不要复用已失效分支 |
+| `fork requires dense state fields` | 路由分叉依赖稠密状态页的写时复制 | 将需要参与分叉的状态字段声明为稠密字段 |
+| `cannot fork destructive in-place fields` | 破坏性原地覆写字段在试算期间无法保留父分支版本 | 配合试算使用时关闭原地破坏性覆写，保留写时复制 |
+| `PageBundle admission capacity is exhausted` | 并发状态分支数达到了页包准入上限 | 减少并发路由数，或用 `release_route()` 释放空闲路由状态 |
 <!-- end of generated errors -->

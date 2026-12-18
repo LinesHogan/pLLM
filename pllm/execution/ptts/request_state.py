@@ -31,6 +31,17 @@ class StateAddress:
 
 
 @dataclass(frozen=True, slots=True, eq=False)
+class RouteBranch:
+    """A directory-issued handle to a private route and its exact committed base."""
+
+    parent: RequestIdentity
+    child: RequestIdentity
+    base_generation: int
+    base_refs: StateRefs
+    child_refs: StateRefs
+
+
+@dataclass(frozen=True, slots=True, eq=False)
 class ResourceSelection:
     """One resource's exact refs and numeric row-to-state projection."""
 
@@ -129,6 +140,13 @@ class RequestStateDirectory:
             np.array([key_field_mask(state.key_fields) for state in states], dtype=np.int64)
         )
         self._keys: list[dict[int, RequestStateKey | None]] = [{} for _ in states]
+        self._route_resources = tuple(
+            i
+            for i, state in enumerate(states)
+            if state.scope is StateScope.REQUEST and RequestKeyField.ROUTE in state.key_fields
+        )
+        self._branches: dict[str, RouteBranch] = {}
+        self._route_generations: dict[str, int] = {}
 
     @property
     def state(self) -> SemanticState | None:
@@ -198,6 +216,10 @@ class RequestStateDirectory:
         pin_instances: bool = True,
     ) -> PagePublication | None:
         """Initialize and publish new lineages, then install their holders and optional inference pins."""
+        for identity in identities:
+            branch = self._branches.get(identity.route)
+            if branch is not None and branch.child != identity:
+                raise ValueError("cannot join a private branch route")
         addresses = self._addresses(identities)
         if not identities:
             new = tuple(key for key in addresses if key.key is None)
@@ -288,6 +310,112 @@ class RequestStateDirectory:
     def latest_refs(self, identities: tuple[RequestIdentity, ...]) -> tuple[StateRef, ...]:
         return tuple(self.arena.latest(self._lineages[key]) for key in self._addresses(identities))
 
+    def _route_addresses(self, identity: RequestIdentity) -> tuple[StateAddress, ...]:
+        return tuple(
+            StateAddress(state.resource, RequestStateKey.project(identity, state.key_fields))
+            for state in (self.states[i] for i in self._route_resources)
+        )
+
+    def _route_refs(self, addresses: tuple[StateAddress, ...]) -> StateRefs:
+        return StateRefs.of(tuple(self.arena.latest(self._lineages[address]) for address in addresses))
+
+    def _install_route(self, addresses: tuple[StateAddress, ...], words: Indices, refs: StateRefs) -> None:
+        assert refs.rows is not None
+        for resource, address, ref, row in zip(self._route_resources, addresses, refs, refs.rows, strict=True):
+            self._lineages[address] = ref.lineage_id
+            # Preserve earlier selections' key tables while the numeric projection moves to the new row.
+            self._keys[resource] = self._keys[resource] | {ref.lineage_id: address.key}
+            self._projection.bind(words, resource, ref.layout_id, ref.lineage_id, int(row))
+
+    def fork_route(self, parent: RequestIdentity, child: RequestIdentity) -> RouteBranch:
+        """Share a committed route's dense roots with an independent temporary route."""
+        if parent.request_id == child.request_id or parent.route == child.route:
+            raise ValueError("parent and child need distinct request identities and routes")
+        if parent.route in self._branches:
+            raise ValueError("fork requires a committed parent route")
+        if any(address.key is not None and address.key.route == child.route for address in self._lineages):
+            raise ValueError("child route already exists")
+        # Only the compiled read distance creates retained history. Its old lineage IDs cannot be remapped.
+        if any(task.read_distance > 0 for task in self.arena.plan.schedule.tasks):
+            raise ValueError("cannot fork a route with lag history")
+        parents = self._route_addresses(parent)
+        if not parents or any(address not in self._lineages for address in parents):
+            raise ValueError("parent must have committed route-keyed state")
+        children = self._route_addresses(child)
+        words = identity_words(child)
+        base = self._route_refs(parents)
+        roots = self.arena.fork(base)
+        branch = RouteBranch(parent, child, self._route_generations.get(parent.route, 0), base, roots)
+        self._install_route(children, words, roots)
+        for address in children:
+            self._identity_holds[address.resource, child] = address
+        self._branches[child.route] = branch
+        return branch
+
+    def bind_branch(self, branch: RouteBranch, child: RequestIdentity) -> RouteBranch:
+        """Exchange the provisional child for the engine-assigned identity before admission."""
+        if self._branches.get(branch.child.route) is not branch:
+            raise ValueError("route branch is not live in this directory")
+        if child.route != branch.child.route or child.request_id == branch.parent.request_id:
+            raise ValueError("expected a distinct child request on the private route")
+        addresses = self._route_addresses(child)
+        if any(self._identity_holds.get((address.resource, branch.child)) != address for address in addresses):
+            raise ValueError("binding the child would change a private route key")
+        for address in addresses:
+            del self._identity_holds[address.resource, branch.child]
+            self._identity_holds[address.resource, child] = address
+        rebound = replace(branch, child=child)
+        self._branches[child.route] = rebound
+        return rebound
+
+    def _branch_roots(self, branch: RouteBranch) -> tuple[tuple[StateAddress, ...], StateRefs]:
+        if self._branches.get(branch.child.route) is not branch:
+            raise ValueError("route branch is not live in this directory")
+        children = self._route_addresses(branch.child)
+        route_resources = {address.resource for address in children}
+        # Removing the private route holds before the child's local state and inference pins would strand them.
+        if branch.child in self._inference_pins or any(
+            identity == branch.child and resource not in route_resources for resource, identity in self._identity_holds
+        ):
+            raise ValueError("retire the child request before promoting or discarding its route branch")
+        roots = self._route_refs(children)
+        if not np.array_equal(roots.lineages, branch.child_refs.lineages):
+            raise ValueError("private route roots changed")
+        return children, replace(roots, rows=branch.child_refs.rows)
+
+    def _remove_branch(self, branch: RouteBranch, children: tuple[StateAddress, ...]) -> None:
+        for address in children:
+            self._identity_holds.pop((address.resource, branch.child), None)
+            self._forget_key(address)
+        del self._branches[branch.child.route]
+
+    def promote(self, branch: RouteBranch) -> None:
+        """Replace all committed roots together, provided no base or branch writer is active."""
+        children, roots = self._branch_roots(branch)
+        parent = branch.parent
+        parents = self._route_addresses(parent)
+        if (
+            self._route_generations.get(parent.route, 0) != branch.base_generation
+            or any(address not in self._lineages for address in parents)
+            or self._route_refs(parents) != branch.base_refs
+        ):
+            raise ValueError("stale route branch base")
+        words = identity_words(parent)
+        self.arena.retire(branch.base_refs, successors=roots)
+        # Projection retirement is by lineage. Drop the temporary binding before reusing its row
+        # under the parent key, which every existing parent holder already references.
+        self._remove_branch(branch, children)
+        for address in parents:
+            self._forget_key(address)
+        self._install_route(parents, words, roots)
+        self._route_generations[parent.route] = branch.base_generation + 1
+
+    def discard(self, branch: RouteBranch) -> None:
+        """Release private roots even if the child request has already retired."""
+        children, roots = self._branch_roots(branch)
+        self.arena.retire(roots)
+        self._remove_branch(branch, children)
+
     def select(self, rows: PackedRows, history: tuple[StateRefs, ...] = ()) -> RequestStateSelection:
         """Project numeric rows and select exact versions, rewinding inputs for declared lag."""
         batch = rows.batch
@@ -351,12 +479,38 @@ class RequestStateDirectory:
                 self._keys[resource] = keys
                 break
 
+    def release_route(self, route: str) -> int:
+        """Retire every dormant root on one route, including composite keys."""
+        if not route:
+            raise ValueError("provide a non-empty route")
+        if route in self._branches or any(branch.parent.route == route for branch in self._branches.values()):
+            raise RuntimeError(f"finish the live branch before releasing route {route!r}")
+        if any(identity.route == route for _, identity in self._identity_holds) or any(
+            identity.route == route for identity in self._inference_pins
+        ):
+            raise RuntimeError(f"retire active requests before releasing route {route!r}")
+        addresses = tuple(key for key in self._lineages if key.key is not None and key.key.route == route)
+        if addresses:
+            self.arena.retire(self._route_refs(addresses))
+            for address in addresses:
+                self._forget_key(address)
+        self._route_generations.pop(route, None)
+        return len(addresses)
+
     def retire_dormant(self) -> tuple[StateRef, ...]:
         held = set(self._identity_holds.values())
-        dormant = tuple(key for key in self._lineages if key.key is not None and key not in held)
+        dormant = tuple(
+            key
+            for key in self._lineages
+            if key.key is not None and key not in held and key.key.route not in self._branches
+        )
         refs = tuple(self.arena.latest(self._lineages[key]) for key in dormant)
         if refs:
             self.arena.retire(StateRefs.of(refs))
         for key in dormant:
             self._forget_key(key)
+        if self._route_generations:
+            routes = {address.key.route for address in self._lineages if address.key is not None}
+            for route in self._route_generations.keys() - routes:
+                del self._route_generations[route]
         return refs

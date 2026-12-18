@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from itertools import count
@@ -27,25 +27,33 @@ from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.output_processor import RequestOutputCollector
 from vllm.v1.engine.parallel_sampling import ParentRequest
 
-from pllm.backends.vllm.compat import admit_parallel, build_openai_server_app, init_openai_server_state
+from pllm.backends.vllm.compat import (
+    admit_parallel,
+    admit_resumable,
+    build_openai_server_app,
+    init_openai_server_state,
+)
 from pllm.backends.vllm.control import (
     CONTROL_KEY,
     BackendCompletions,
     BackendDecisions,
     BackendImport,
     BackendOnlineImport,
+    BackendReleaseRoute,
     BackendTrain,
     DecisionRequest,
     completion_hidden,
     decision_outputs,
     import_versions,
     reported_result,
+    route_roots,
     train_result,
     unwrap_feeds,
 )
 from pllm.backends.vllm.prefix_cache import CachePolicy, OnlineRequest, read_online
 from pllm.backends.vllm.runtime import (
     WORKER_CLASS,
+    AsyncPromptInput,
     BackendCommand,
     agreed_install_result,
     agreed_worker_state,
@@ -54,7 +62,17 @@ from pllm.backends.vllm.runtime import (
     engine_environment,
     free_cuda_garbage,
     install_from_probes,
+    validate_prompt,
     workload_engine_setup,
+)
+from pllm.backends.vllm.sequence import (
+    PreparedMedia as PreparedMedia,
+    ResumableSequence as ResumableSequence,
+    SequenceCapacity as SequenceCapacity,
+    SpeculativeTrial as SpeculativeTrial,
+    UnitBoundary as UnitBoundary,
+    UnitStats as UnitStats,
+    prepare_media_input,
 )
 from pllm.config import ModelConfig
 from pllm.contracts.backend_attachment import BackendAttachment
@@ -77,7 +95,7 @@ _logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
-class _Submission:
+class Submission:
     """Worker inputs and internal child ids for one external async request."""
 
     requests: tuple[tuple[str, int], ...]
@@ -106,22 +124,23 @@ class _WorkloadAsyncLLM(AsyncLLM):
     _pllm_prompt_counter: count[int] | None = None
     _pllm_parent_prompts: dict[str, tuple[int, str]] | None = None
     _pllm_hooked: bool = False
+    _pllm_stream_identities: dict[str, OnlineRequest]
 
-    _submissions: dict[str, _Submission] | None = None
+    _submissions: dict[str, Submission] | None = None
 
     @asynccontextmanager
     async def submission(
-        self, request_id: str, samples: int, update: BackendImport | None, *, capture: bool
-    ) -> AsyncGenerator[_Submission]:
+        self, request_id: str, samples: int, update: BackendImport | None, *, capture: bool, control_key: str = ""
+    ) -> AsyncGenerator[Submission]:
         """Stage each child's control input before vLLM allocates its internal request id."""
         self._hook_requests()
         if self._submissions is None:
             self._submissions = {}
         if request_id in self._submissions:
             raise ValueError(f"duplicate online request {request_id}")
-        keys = tuple(uuid4().hex for _ in range(samples))
+        keys = (control_key,) if control_key else tuple(uuid4().hex for _ in range(samples))
         requests = tuple((key, 0) for key in keys)
-        submission = _Submission(requests, self._allocate_prompt_index() if self.pllm_policy is None else 0)
+        submission = Submission(requests, self._allocate_prompt_index() if self.pllm_policy is None else 0)
         self._submissions[request_id] = submission
         try:
             if update is not None:
@@ -142,6 +161,8 @@ class _WorkloadAsyncLLM(AsyncLLM):
             raise
         finally:
             del self._submissions[request_id]
+            for identity in submission.identities.values():
+                self._pllm_stream_identities.pop(identity.request_id, None)
             if update is not None:
                 await self._stage_command(BackendCommand.STAGE_ONLINE_IMPORT, BackendOnlineImport(keys, None))
 
@@ -170,7 +191,9 @@ class _WorkloadAsyncLLM(AsyncLLM):
 
     def _hook_requests(self) -> None:
         if not self._pllm_hooked:
+            self._pllm_stream_identities = {}
             register_request = self.output_processor.add_request
+            abort_requests = self.output_processor.abort_requests
 
             def add_request(
                 request: EngineCoreRequest,
@@ -179,15 +202,40 @@ class _WorkloadAsyncLLM(AsyncLLM):
                 request_index: int = 0,
                 queue: RequestOutputCollector | None = None,
             ) -> None:
+                registered_online: OnlineRequest | None = None
+                retire_stream = False
                 if request.request_id not in self.output_processor.request_states:
                     self._stamp_request(request, parent_req, request_index)
+                    if request.resumable and self.pllm_policy is not None:
+                        registered_online = read_online(request.sampling_params)
+                        assert registered_online is not None
                     if self._submissions:
                         submission = self._submissions.get(request.external_req_id or request.request_id)
                         if submission is not None:
                             submission.stamp(request, request_index)
+                elif self.pllm_policy is not None and request.request_id in self._pllm_stream_identities:
+                    identity = self._pllm_stream_identities[request.request_id]
+                    params = self.pllm_policy.online_sampling(request.sampling_params, identity)
+                    if params.extra_args:
+                        params.extra_args.pop(CONTROL_KEY, None)
+                    request.sampling_params = params
+                    retire_stream = not request.resumable
                 register_request(request, prompt, parent_req, request_index, queue)
+                # Commit stream identity changes only after registration succeeds, avoiding leaks on failure.
+                if registered_online is not None:
+                    self._pllm_stream_identities[request.request_id] = registered_online
+                elif retire_stream:
+                    self._pllm_stream_identities.pop(request.request_id, None)
+
+            def hooked_abort(request_ids: Iterable[str], internal: bool = False) -> list[str]:
+                aborted = abort_requests(request_ids, internal)
+                # Aborted streaming requests never send a final resumable=False sentinel.
+                for request_id in aborted:
+                    self._pllm_stream_identities.pop(request_id, None)
+                return aborted
 
             self.output_processor.add_request = add_request
+            self.output_processor.abort_requests = hooked_abort
             self._pllm_hooked = True
 
     def _allocate_prompt_index(self) -> int:
@@ -236,7 +284,7 @@ class _WorkloadAsyncLLM(AsyncLLM):
         )
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, weakref_slot=True)
 class AsyncVllmLlm:
     """Async continuous-batching engine handle returned by `pllm.make_async_llm`."""
 
@@ -278,6 +326,10 @@ class AsyncVllmLlm:
             if self.compile_facts is not None
             else self.engine.model_config.get_vocab_size()
         )
+
+    @property
+    def model_id(self) -> str:
+        return self._config.model
 
     def require_open(self) -> _WorkloadAsyncLLM:
         if self._closed:
@@ -333,9 +385,30 @@ class AsyncVllmLlm:
                 raise
             exc.add_note(f"model cleanup also failed: {cleanup}")
 
+    def sequence(
+        self, *, route: str = "", sampling_params: SamplingParams | None = None, release_route_on_exit: bool = False
+    ) -> ResumableSequence:
+        """Open a single-sample streaming request with explicit unit boundaries."""
+        admit_resumable("sequence")
+        self.require_open()
+        return ResumableSequence(
+            self, route, sampling_params or SamplingParams(), self._config, release_route_on_exit=release_route_on_exit
+        )
+
+    async def release_route(self, route: str) -> int:
+        """Retire dormant route state on every worker and return the number of roots per rank."""
+        if not route:
+            raise ValueError("provide a non-empty route")
+        replies = await self.command(BackendCommand.RELEASE_ROUTE, encode_boundary(BackendReleaseRoute(route)))
+        return route_roots(replies)
+
+    async def prepare_media(self, prompt: AsyncPromptInput) -> PreparedMedia:
+        """Render a reusable decoder input independently of any sequence or trial."""
+        return await prepare_media_input(self, prompt)
+
     async def stream(
         self,
-        prompt: str,
+        prompt: AsyncPromptInput,
         sampling_params: SamplingParams | None = None,
         *,
         request_id: str | None = None,
@@ -343,8 +416,7 @@ class AsyncVllmLlm:
         state_import: StateImport[torch.Tensor] | None = None,
     ) -> AsyncIterator[RequestOutput]:
         """Submit one asynchronous request and yield RequestOutput chunks as tokens generate."""
-        if not prompt:
-            raise ValueError("provide non-empty prompts")
+        validate_prompt(prompt)
         await self.start()
         params = SamplingParams() if sampling_params is None else sampling_params.clone()
         if route:
@@ -359,7 +431,9 @@ class AsyncVllmLlm:
             async for output in self._outputs(prompt, params, req_id):
                 yield output
 
-    async def _outputs(self, prompt: str, params: SamplingParams, req_id: str) -> AsyncIterator[RequestOutput]:
+    async def _outputs(
+        self, prompt: AsyncPromptInput, params: SamplingParams, req_id: str
+    ) -> AsyncIterator[RequestOutput]:
         finished = False
         try:
             async for output in self.engine.generate(prompt, params, req_id):
@@ -371,7 +445,7 @@ class AsyncVllmLlm:
 
     async def generate(
         self,
-        prompt: str,
+        prompt: AsyncPromptInput,
         sampling_params: SamplingParams | None = None,
         *,
         request_id: str | None = None,
@@ -389,7 +463,7 @@ class AsyncVllmLlm:
 
     async def generate_completions(
         self,
-        prompts: str | list[str],
+        prompts: AsyncPromptInput | Sequence[AsyncPromptInput],
         sampling_params: SamplingParams,
         *,
         group_id: str,
@@ -397,9 +471,11 @@ class AsyncVllmLlm:
         completion_device: torch.device | None = None,
     ) -> CompletionInput:
         """Generate each prompt's samples and collect their final hidden rows in prompt order."""
-        texts = [prompts] if isinstance(prompts, str) else prompts
-        if not group_id or not texts or any(not text for text in texts):
+        texts = [prompts] if isinstance(prompts, (str, Mapping)) else prompts
+        if not group_id or not texts:
             raise ValueError("provide non-empty prompts and a non-empty group_id")
+        for text in texts:
+            validate_prompt(text)
         if routes is not None and len(routes) != len(texts):
             raise ValueError("provide one route per prompt")
         await self.start()
@@ -413,7 +489,9 @@ class AsyncVllmLlm:
         hidden = torch.cat([batch.hidden for batch in batches])
         return CompletionInput(CompletionBatch(entries), hidden.to(completion_device or torch.device("cpu")))
 
-    async def _completion(self, prompt: str, params: SamplingParams, group_id: str, route: str) -> CompletionInput:
+    async def _completion(
+        self, prompt: AsyncPromptInput, params: SamplingParams, group_id: str, route: str
+    ) -> CompletionInput:
         key = f"pllm-{next(self._request_ids)}"
         async with self.engine.submission(key, params.n, None, capture=True) as submission:
             output = await self.generate(prompt, params, request_id=key, route=route)

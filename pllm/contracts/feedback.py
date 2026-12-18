@@ -8,6 +8,19 @@ from typing import Protocol
 from pllm.contracts.request_identity import RequestIdentity
 
 
+@dataclass(frozen=True, slots=True)
+class RebaseReceipt:
+    """Summary of one context reset performed by `ResumableSequence.rebase()`."""
+
+    sequence_id: str
+    previous_generation: int
+    context_generation: int
+    dropped_prefix_tokens: int
+    anchor_tokens: int
+    preserved_route_state: bool
+    rebase_ms: float
+
+
 class FinishReason(StrEnum):
     STOP = "stop"
     LENGTH = "length"

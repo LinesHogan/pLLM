@@ -17,6 +17,7 @@ from pllm.config import (
     KVOffload as KVOffload,
     ModelConfig as ModelConfig,
 )
+from pllm.contracts.feedback import RebaseReceipt as RebaseReceipt
 from pllm.execution.declaration import Dimensions as Dimensions
 from pllm.execution.scan import scan as scan
 from pllm.explanation import explain as explain
@@ -129,6 +130,7 @@ __all__ = [
     "ModelConfig",
     "ExecutionOptions",
     "KVOffload",
+    "RebaseReceipt",
     "Workload",
     "Phase",
     "on",

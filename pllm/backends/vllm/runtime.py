@@ -20,7 +20,7 @@ from uuid import uuid4
 import torch
 from vllm import RequestOutput, SamplingParams
 from vllm.entrypoints.llm import LLM
-from vllm.inputs import TextPrompt, TokensPrompt
+from vllm.inputs import MultiModalInput, TextPrompt, TokensInput, TokensPrompt
 
 from pllm.backends.vllm.admission import admit_workload
 from pllm.backends.vllm.checkpoint import load_options
@@ -98,6 +98,7 @@ WORKER_CLASS = "pllm.worker.GPUWorker"
 
 
 PromptInput = str | TextPrompt | TokensPrompt
+AsyncPromptInput = PromptInput | TokensInput | MultiModalInput
 
 
 def validate_prompt(prompt: str | Mapping[str, Any]) -> None:
@@ -134,6 +135,11 @@ class BackendCommand(StrEnum):
     FEED = "feed"
     STAGE_COMPLETIONS = "stage_completions"
     FINISH_COMPLETIONS = "finish_completions"
+    SEQUENCE = "sequence"
+    RELEASE_ROUTE = "release_route"
+    BEGIN_TRIAL = "begin_trial"
+    PROMOTE_TRIAL = "promote_trial"
+    DISCARD_TRIAL = "discard_trial"
     COLLECT_DECISIONS = "collect_decisions"
 
 
