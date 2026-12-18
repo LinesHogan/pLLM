@@ -56,6 +56,7 @@ VLLM_031 = VLLM_MINOR == (0, 31)
 VLLM_033_PLUS = VLLM_MINOR >= (0, 33)
 VLLM_034_PLUS = VLLM_MINOR >= (0, 34)
 VLLM_035 = VLLM_MINOR >= (0, 35)
+VLLM_RESUMABLE_CAPABLE = VLLM_MINOR >= (0, 32)
 VLLM_TP_CAPABLE = VLLM_MINOR >= (0, 32)
 GUMBEL_MODE = 0 if VLLM_MINOR <= (0, 28) else 1 if VLLM_MINOR <= (0, 31) else 2 if VLLM_MINOR <= (0, 33) else 3
 
@@ -67,6 +68,11 @@ def marlin_has_g_idx(kernel: MarlinLinearKernel) -> bool:
     if VLLM_028_030:
         return bool(VLLM_MINOR <= (0, 29) and kernel.config.has_g_idx)
     return False
+
+
+def admit_resumable(feature: str) -> None:
+    if not VLLM_RESUMABLE_CAPABLE:
+        raise ValueError(f"{feature} requires vLLM 0.32 or newer")
 
 
 def admit_parallel(config: ModelConfig, requirements: BackendRequirements = BackendRequirements()) -> None:

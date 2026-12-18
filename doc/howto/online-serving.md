@@ -144,6 +144,29 @@ asyncio.run(main())
 
 当调用方提前跳出 `async for ... in llm.stream(...)`（或上层协程因客户端断连被取消）时，`stream()` 会在退出时自动向引擎发出 `abort(request_id)`，释放该请求占用的 KV 块与非持久请求状态。对于不需要逐段流式消费的场景，可直接 `await llm.generate(prompt, params, route=...)`。
 
+### 在同一条请求上交替追加输入与推进生成（`llm.sequence()`）
+
+`llm.stream()` 适合单次请求后流式返回回答的场景。如果需要在生成中途持续喂入工具返回、新画面帧或音频段，同时保留物理 KV 并在上下文逼近上限时主动重建，可使用 `llm.sequence()`（vLLM `>= 0.32`）：
+
+```python
+# check-docs: skip: runs async GPU sequence with route state
+from vllm import SamplingParams
+
+
+async def run_turns(llm, route: str, first_ids: list[int], next_prompt) -> tuple:
+    params = SamplingParams(n=1, temperature=0.0)
+    async with llm.sequence(route=route, sampling_params=params, release_route_on_exit=True) as seq:
+        await seq.append_tokens(first_ids)
+        first = await seq.advance(max_new_tokens=1)
+        prepared = await llm.prepare_media(next_prompt)
+        if prepared.token_count + 4 > seq.capacity.remaining_tokens:
+            await seq.rebase(anchor=prepared, preserve_route_state=True)
+        else:
+            await seq.append_prepared(prepared)
+        second = await seq.advance(max_new_tokens=4)
+        return first, second
+```
+
 ---
 
 ## 确认运行符合预期
@@ -165,5 +188,7 @@ asyncio.run(main())
 | `RequestState`（含 `request_id`、`prompt_index`、`route`）、`@pllm.write`、`@pllm.train`、`@pllm.train_in_forward` | ✓ | 请求独立到达与退出，状态页自动分配与回收 |
 | `ActivationPatch`、`Adapter`、`@pllm.custom_residual`、`@pllm.custom_attention`、`@pllm.custom_forward` | ✓ | `RequestState` 与共享 `InstanceState` 均保留在图内（`@pllm.custom_forward` 使用切片图） |
 | `init=pllm.Imported()`、`init=pllm.Fed(...)`、`pllm.causal_model`、`pllm.batch` 宿主批次 | ✓（`make_async_llm` 控制面） | 支持在途 `import_state()`、`feed()` 与 `train_batch()`（也可按单次调用随请求附带 `state_import`）；与模型能力边界同见[支持矩阵](../reference/support-matrix.md) |
+| `@pllm.decision` 可靠决策输出 | ✓ | 按位置顺序交付到 `Completion.decisions` / `UnitBoundary.decisions`，不丢弃、保持 CUDA graph |
+| `llm.sequence()` / `prepare_media()` / `rebase()` / `begin_trial()` / `release_route()` | ✓（`make_async_llm`，需 vLLM >= 0.32） | 支持交错输入增量推进、异步媒体准备、上下文重建、路由显式释放与 CoW 试算取消 |
 
 在线准入与运行期限制的报错原文、原因和改法，见报错目录的 [请求与运行时](../reference/errors.md#请求与运行时)。

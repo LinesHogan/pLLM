@@ -23,6 +23,14 @@ pllm.make_async_llm(config: 'ModelConfig', *, workload: 'Workload | None' = None
 
 An async continuous-batching vLLM engine handle (`async with make_async_llm(...) as llm:`).
 
+### `pllm.RebaseReceipt`
+
+```text
+pllm.RebaseReceipt(sequence_id: str, previous_generation: int, context_generation: int, dropped_prefix_tokens: int, anchor_tokens: int, preserved_route_state: bool, rebase_ms: float)
+```
+
+Summary of one context reset performed by `ResumableSequence.rebase()`.
+
 ### `pllm.explain`
 
 ```text

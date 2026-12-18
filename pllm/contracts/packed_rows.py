@@ -244,9 +244,9 @@ class RowLabeler:
         self.identities = np.empty(0, dtype=np.object_)
         self.slots = np.empty(0, dtype=np.int64)
 
-    def admit(self, identity: RequestIdentity) -> None:
-        """Intern a newly admitted request generation."""
-        index = self.native.admit(identity_words(identity))
+    def admit(self, identity: RequestIdentity, frontier: int = 0) -> None:
+        """Intern a request with updates already materialized for offsets below frontier."""
+        index = self.native.admit(identity_words(identity), frontier)
         self.ids[identity.request_id] = index
         if index >= len(self.identities):
             identities = np.empty(max(16, 2 * index), dtype=np.object_)

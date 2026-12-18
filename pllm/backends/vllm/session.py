@@ -17,7 +17,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 
 from pllm.backends.vllm.activation import VllmActivationPatch
 from pllm.backends.vllm.architecture import Decoder, lm_head_module
-from pllm.backends.vllm.control import DecisionBatch, DecisionRequest, control_key
+from pllm.backends.vllm.control import BackendBeginTrial, BackendSequence, DecisionBatch, DecisionRequest, control_key
 from pllm.backends.vllm.custom_attention import CustomAttention
 from pllm.backends.vllm.custom_forward import VllmCustomForward
 from pllm.backends.vllm.decisions import DecisionCollector
@@ -181,6 +181,8 @@ class VllmSession:
             if attention is not None and attention.methods and self.model_sites is not None
             else None
         )
+        self._frontiers: dict[str, int] = {}
+        self._sequence_requests: dict[str, str] = {}
         self.driver = StepDriver(deployment.execution, attachment)
         spec = attachment.spec.decision
         self.decisions = None if spec is None else DecisionCollector(spec, deployment.execution.device)
@@ -235,6 +237,52 @@ class VllmSession:
     def updated_apply_count(self) -> int:
         return 0 if self.parameter_overlay is None else self.parameter_overlay.updated_apply_count
 
+    def sequence(self, command: BackendSequence) -> None:
+        key = command.control_key
+        if command.close:
+            if request_id := self._sequence_requests.get(key):
+                self.driver.retire_online(request_id)
+            self._forget_sequence(key)
+            return
+        if not key or key in self._frontiers or self.driver.has_trial_key(key):
+            raise ValueError("sequence control key must be non-empty and unique")
+        if (
+            type(command.committed_prefix) is not int
+            or command.committed_prefix < 0
+            or (command.committed_prefix > 0 and self.driver.preemption != "keep")
+        ):
+            raise ValueError("sequence replay frontier needs a non-negative integer and preemption='keep'")
+        self._frontiers[key] = command.committed_prefix
+
+    def _forget_sequence(self, key: str) -> None:
+        self._frontiers.pop(key, None)
+        self._sequence_requests.pop(key, None)
+        self.discard_decisions((), generation=key)
+
+    def begin_trial(self, command: BackendBeginTrial) -> int:
+        if command.control_key in self._frontiers:
+            raise ValueError("duplicate trial control key")
+        # StepDriver is the single worker-side registry for active trials and their frontiers.
+        return self.driver.begin_trial(
+            command.trial_id, command.parent_route, command.child_route, command.committed_prefix, command.control_key
+        )
+
+    def promote_trial(self, trial_id: str) -> int:
+        key = self.driver.trial_control_key(trial_id)
+        count = self.driver.promote_trial(trial_id)
+        if key is not None:
+            self._forget_sequence(key)
+        return count
+
+    def discard_trial(self, trial_id: str) -> None:
+        key = self.driver.trial_control_key(trial_id)
+        self.driver.discard_trial(trial_id)
+        if key is not None:
+            self._forget_sequence(key)
+
+    def release_route(self, route: str) -> int:
+        return self.driver.release_route(route)
+
     @torch.inference_mode(False)
     def before_execute(self, scheduler_output: SchedulerOutput, completion_keys: Collection[str] = ()) -> None:
         new: list[str] = []
@@ -256,10 +304,13 @@ class VllmSession:
                 key = control_key(params)
                 online_staged.append((identity, key))
                 if self.decisions is not None:
-                    decision_entries.append((identity, key or uuid4().hex, key in completion_keys))
+                    retain = key in completion_keys or key in self._frontiers or self.driver.has_trial_key(key)
+                    decision_entries.append((identity, key or uuid4().hex, retain))
             new.append(request.req_id)
         for identity, key in online_staged:
-            self.driver.stage_online(identity, import_key=key)
+            self.driver.stage_online(identity, import_key=key, frontier=self._frontiers.get(key, 0))
+            if key in self._frontiers:
+                self._sequence_requests[key] = identity.request_id
         self.driver.schedule(scheduler_output.finished_req_ids, scheduler_output.preempted_req_ids or set(), new)
         # Commit collector lifecycle only after driver scheduling succeeds, avoiding half-admitted state.
         if self.decisions is not None:

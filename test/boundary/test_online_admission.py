@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -261,6 +262,7 @@ def test_async_generate_uses_final_only_without_mutating_caller_params() -> None
 class _StubWorkloadAsyncLLM(_WorkloadAsyncLLM):
     def __init__(self, processor: OutputProcessor) -> None:
         self.output_processor = processor
+        self.model_config = SimpleNamespace(is_encoder_decoder=False, is_diffusion=False, get_vocab_size=lambda: 1000)
 
     def shutdown(self, timeout: float | None = None) -> None:
         pass

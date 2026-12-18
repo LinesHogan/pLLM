@@ -597,6 +597,21 @@ class PageBundleArena:
             raise WindowBackpressure(str(error)) from error
         return self._prepare(prepared, StateRefs.of(()), stream)
 
+    def fork(self, refs: StateRefs) -> StateRefs:
+        """Publish new lineages sharing the current dense pages and their readiness events."""
+        self._require_live()
+        # Reclaim completed remote-read pins before checking CoW headroom, matching prepare_admission.
+        self.collect_completed()
+        for resource in {self.resource_names[self._ledger.resource(int(lineage))] for lineage in refs.lineages}:
+            if any(field.sparse_dim is not None for field in self.pools[resource].layout.fields):
+                raise ValueError("fork requires dense state fields")
+            if self.destructive_in_place_fields(resource):
+                raise ValueError("cannot fork destructive in-place fields")
+        try:
+            return _refs(self._ledger.fork(_ref_columns(refs)))
+        except _core.PageCapacity as error:
+            raise WindowBackpressure(str(error)) from error
+
     def prepare_transition(
         self,
         sources: StateRefs,
@@ -1079,10 +1094,11 @@ class PageBundleArena:
         self.collect_completed()
         return receipt not in self.pending_releases
 
-    def retire(self, refs: StateRefs) -> None:
+    def retire(self, refs: StateRefs, *, successors: StateRefs | None = None) -> None:
         self._require_live()
         stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
-        self._release_events(self._ledger.retire(_ref_columns(refs)), stream)
+        replacements = None if successors is None else _ref_columns(successors)
+        self._release_events(self._ledger.retire(_ref_columns(refs), replacements), stream)
         self.collect_completed()
 
     def collect_completed(self, *, wait: bool = False) -> None:

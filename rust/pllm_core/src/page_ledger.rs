@@ -99,6 +99,61 @@ impl Table {
         }
     }
 
+    fn check_capacity(&self, pool: &Pool, count: usize, fork: bool) -> PyResult<()> {
+        let admitted = self
+            .rows
+            .iter()
+            .filter(|r| matches!(r.status, 1 | 2))
+            .count();
+        if admitted + count > self.max_lineages {
+            return Err(PyRuntimeError::new_err(
+                "PageBundle admission capacity is exhausted",
+            ));
+        }
+        // A retired pin may still occupy a row even when several lineages share its slots.
+        if self.rows.len() - self.row_of.len() < count {
+            return Err(PageCapacity::new_err(
+                "page table capacity is held by live owners",
+            ));
+        }
+        if fork && self.destructive.contains(&true) {
+            return Err(PyValueError::new_err(
+                "cannot fork destructive in-place fields",
+            ));
+        }
+        // A fork shares its initial pages but still needs a private destination per idle writer.
+        let initial = if fork { 0 } else { count };
+        let headroom = if self.mutable {
+            count
+                + self
+                    .rows
+                    .iter()
+                    .filter(|r| r.status == 1 || (r.status == 2 && !r.writing))
+                    .count()
+        } else {
+            0
+        };
+        for field in 0..pool.width {
+            let need = initial + if self.destructive[field] { 0 } else { headroom };
+            if pool.free_count(field) < need {
+                return Err(PageCapacity::new_err(
+                    "page capacity is held by live owners; retry admission asynchronously",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn free_rows(&self, count: usize) -> Vec<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.status == 0)
+            .map(|(i, _)| i)
+            .take(count)
+            .collect()
+    }
+
     fn reclaim(&mut self, rows: &[usize]) {
         for &index in rows {
             let row = &mut self.rows[index];
@@ -402,53 +457,58 @@ impl Arena {
                 .iter()
                 .filter(|&&r| r as usize == resource)
                 .count();
-            let admitted = table
-                .rows
-                .iter()
-                .filter(|r| r.status == 1 || r.status == 2)
-                .count();
-            if admitted + count > table.max_lineages {
-                self.admission_failures += 1;
-                return Err(PyRuntimeError::new_err(
-                    "PageBundle admission capacity is exhausted",
-                ));
-            }
-        }
-        for (resource, table) in self.tables.iter().enumerate() {
-            let count = resources
-                .iter()
-                .filter(|&&r| r as usize == resource)
-                .count();
-            if count == 0 {
-                continue;
-            }
-            let headroom = if table.mutable {
-                count
-                    + table
-                        .rows
-                        .iter()
-                        .filter(|r| r.status == 1 || (r.status == 2 && !r.writing))
-                        .count()
-            } else {
-                0
-            };
-            // Destructive in-place fields reserve 1 page per lineage (no CoW headroom);
-            // sibling CoW fields still require headroom for private write destinations.
-            if (0..pools[resource].width).any(|f| {
-                let need = if table.destructive[f] {
-                    count
-                } else {
-                    count + headroom
-                };
-                pools[resource].free_count(f) < need
-            }) {
-                self.admission_failures += 1;
-                return Err(PageCapacity::new_err(
-                    "page capacity is held by live owners; retry admission asynchronously",
-                ));
+            if count > 0 {
+                if let Err(error) = table.check_capacity(pools[resource], count, false) {
+                    self.admission_failures += 1;
+                    return Err(error);
+                }
             }
         }
         Ok(())
+    }
+
+    fn fork(&mut self, pools: &mut [&mut Pool], refs: &Refs<'_>) -> PyResult<Vec<i64>> {
+        let mut groups = self.select(refs, true, false)?;
+        for group in &groups {
+            self.tables[group.resource].check_capacity(
+                pools[group.resource],
+                group.rows.len(),
+                true,
+            )?;
+        }
+
+        // Lineage changes without an update, so pllm.version() must start at the source version.
+        let children: Vec<_> = (0..refs.lineages.len())
+            .map(|i| StateRef {
+                lineage: self.next_lineage + i as i64,
+                ..refs.get(i)
+            })
+            .collect();
+        let by_source: HashMap<_, _> = refs.lineages.iter().copied().zip(&children).collect();
+        self.next_lineage += children.len() as i64;
+        for group in &mut groups {
+            let table = &mut self.tables[group.resource];
+            let rows = table.free_rows(group.rows.len());
+            for ((state, &source), &row) in group.refs.iter_mut().zip(&group.rows).zip(&rows) {
+                *state = *by_source[&state.lineage];
+                let base = &table.rows[source];
+                table.rows[row] = Row {
+                    lineage: state.lineage,
+                    version: state.version,
+                    slots: base.slots.clone(),
+                    generations: base.generations.clone(),
+                    readiness: base.readiness,
+                    status: 2,
+                    ..Row::default()
+                };
+                table.row_of.insert(state.lineage, row);
+            }
+            group.rows = rows;
+            // A published child owns every field. Reader pins omit writer_fields and would allow
+            // the parent's next in-place update to overwrite the child's optimizer state.
+            group.hold(table, pools[group.resource]);
+        }
+        Ok(ref_columns(&children, &groups))
     }
 
     fn prepare_transition(
@@ -940,14 +1000,7 @@ fn admit_pages(
     refs: Vec<StateRef>,
     waits: &mut Vec<i64>,
 ) -> PyResult<Pages> {
-    let rows: Vec<_> = table
-        .rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.status == 0)
-        .map(|(i, _)| i)
-        .take(refs.len())
-        .collect();
+    let rows = table.free_rows(refs.len());
     assert_eq!(rows.len(), refs.len());
     for (&row, state) in rows.iter().zip(&refs) {
         table.rows[row].lineage = state.lineage;
@@ -1242,6 +1295,12 @@ impl PageLedger {
         })
     }
 
+    fn fork<'py>(&mut self, py: Python<'py>, refs: RefColumns<'py>) -> PyResult<Matrix<'py>> {
+        let refs = Refs::read(&refs)?;
+        let columns = self.with_pools(py, |arena, pools| arena.fork(pools, &refs))?;
+        Ok(matrix(py, columns, 4, refs.lineages.len()))
+    }
+
     #[pyo3(signature = (resources, completed, stream=0))]
     fn prepare_admission<'py>(
         &mut self,
@@ -1378,10 +1437,20 @@ impl PageLedger {
         Ok(events.into_pyarray(py))
     }
 
-    fn retire<'py>(&mut self, py: Python<'py>, refs: RefColumns<'py>) -> PyResult<Array<'py>> {
+    #[pyo3(signature = (refs, successors=None))]
+    fn retire<'py>(
+        &mut self,
+        py: Python<'py>,
+        refs: RefColumns<'py>,
+        successors: Option<RefColumns<'py>>,
+    ) -> PyResult<Array<'py>> {
         let refs = Refs::read(&refs)?;
         let events = self.with_pools(py, |arena, pools| {
-            let pages = arena.select(&refs, true, true)?;
+            // Promotion may only drop the base when every replacement is committed and idle.
+            if let Some(columns) = &successors {
+                arena.select(&Refs::read(columns)?, true, false)?;
+            }
+            let pages = arena.select(&refs, true, successors.is_none())?;
             for group in &pages {
                 let table = &mut arena.tables[group.resource];
                 assert!(group.rows.iter().all(|&r| !table.rows[r].writing));
@@ -1626,6 +1695,103 @@ mod tests {
             versions: version,
             rows: None,
         }
+    }
+
+    #[test]
+    fn fork_keeps_writer_slots_versions_and_waits_until_child_cow() {
+        let (mut arena, mut pool) = fixture(false, 4);
+        arena.tables[0].mutable = true;
+        let update = arena
+            .prepare_transition(&mut [&mut pool], &refs(&[0]), None, None, &[], &[], None)
+            .unwrap();
+        arena.publish(&mut [&mut pool], update.id, 71);
+        let free = pool.free_count(0);
+        let child = arena.fork(&mut [&mut pool], &refs(&[1])).unwrap();
+        assert_eq!(child, [0, 2, 1, 1]);
+        let rows = &arena.tables[0].rows;
+        let slot = rows[0].slots[0] as usize;
+        assert_eq!(rows[1].slots, rows[0].slots);
+        assert_eq!(rows[1].generations, rows[0].generations);
+        assert_eq!(rows[1].readiness, 71);
+        assert_eq!(pool.holder_count(0, slot), 2);
+        assert_eq!(pool.free_count(0), free);
+
+        let child = Refs {
+            lineages: &[2],
+            ..refs(&[1])
+        };
+        let write = arena
+            .prepare_transition(&mut [&mut pool], &child, None, None, &[0], &[], None)
+            .unwrap();
+        assert!(arena.writes[&write.id].reused.is_empty());
+        arena.publish(&mut [&mut pool], write.id, 72);
+        let rows = &arena.tables[0].rows;
+        assert_eq!(rows[0].slots[0] as usize, slot);
+        assert_ne!(rows[1].slots, rows[0].slots);
+        assert_eq!((rows[0].version, rows[1].version), (1, 2));
+        assert!(pool.is_sole_owner(0, slot));
+    }
+
+    #[test]
+    fn fork_checks_all_resources_before_installing_any_holds() {
+        let table = |capacity| Table {
+            layout: 0,
+            max_lineages: 2,
+            mutable: true,
+            pinned: vec![true],
+            destructive: vec![false],
+            rows: (0..capacity).map(|_| Row::default()).collect(),
+            row_of: HashMap::new(),
+        };
+        let mut arena = Arena::new(vec![table(4), table(3)]);
+        let mut pools = [&mut Pool::new(vec![4]), &mut Pool::new(vec![3])];
+        let admission = arena.prepare_admission(&mut pools, &[0, 1]).unwrap();
+        arena.publish(&mut pools, admission.id, 0);
+        let sources = Refs {
+            layouts: &[0, 0],
+            lineages: &[2, 1],
+            versions: &[0, 0],
+            rows: None,
+        };
+        let (held, _, _) = pools[1].allocate(0, 1).unwrap();
+        assert!(arena.fork(&mut pools, &sources).is_err());
+        pools[1].release_holds(&held, &[true], 0, 1);
+        arena.tables[1].max_lineages = 1;
+        assert!(arena.fork(&mut pools, &sources).is_err());
+        arena.tables[1].max_lineages = 2;
+        for (table, pool) in arena.tables.iter().zip(&pools) {
+            assert_eq!(table.row_of.len(), 1);
+            assert!(pool.is_sole_owner(0, 0));
+        }
+        assert_eq!(
+            arena.fork(&mut pools, &sources).unwrap(),
+            [0, 0, 3, 4, 0, 0, 1, 1]
+        );
+        assert_eq!(arena.tables[1].row_of[&3], 1);
+        assert_eq!(arena.tables[0].row_of[&4], 1);
+    }
+
+    #[test]
+    fn fork_rejects_invalid_sources_without_consuming_ids() {
+        let (mut arena, mut pool) = fixture(true, 4);
+        let mut pools = [&mut pool];
+        let duplicate = Refs {
+            layouts: &[0, 0],
+            lineages: &[1, 1],
+            versions: &[0, 0],
+            rows: None,
+        };
+        assert!(arena.fork(&mut pools, &duplicate).is_err());
+        let write = arena
+            .prepare_transition(&mut pools, &refs(&[0]), None, None, &[], &[], None)
+            .unwrap();
+        assert!(arena.fork(&mut pools, &refs(&[0])).is_err());
+        arena.publish(&mut pools, write.id, 0);
+        assert!(arena.fork(&mut pools, &refs(&[0])).is_err());
+        arena.tables[0].rows[0].poisoned = true;
+        assert!(arena.fork(&mut pools, &refs(&[1])).is_err());
+        assert_eq!(arena.next_lineage, 2);
+        assert_eq!(arena.tables[0].row_of.len(), 1);
     }
 
     #[test]

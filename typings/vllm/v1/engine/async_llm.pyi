@@ -5,7 +5,8 @@ from typing import Literal, Protocol, overload
 
 from vllm import RequestOutput, SamplingParams
 from vllm.config import ModelConfig as VllmModelConfig, VllmConfig
-from vllm.engine.protocol import EngineClient
+from vllm.engine.protocol import EngineClient, StreamingInput
+from vllm.inputs import EngineInput, PromptType
 from vllm.tasks import SupportedTask
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.output_processor import RequestOutputCollector
@@ -17,6 +18,7 @@ class _OutputProcessor(Protocol):
         [EngineCoreRequest, str | None, ParentRequest | None, int, RequestOutputCollector | None],
         None,
     ]
+    abort_requests: Callable[[Iterable[str], bool], list[str]]
 
 class AsyncLLM(EngineClient):
     vllm_config: VllmConfig
@@ -32,7 +34,7 @@ class AsyncLLM(EngineClient):
     async def get_supported_tasks(self) -> tuple[SupportedTask, ...]: ...
     def generate(
         self,
-        prompt: str,
+        prompt: PromptType | EngineInput | AsyncGenerator[StreamingInput, None],
         sampling_params: SamplingParams,
         request_id: str,
     ) -> AsyncGenerator[RequestOutput, None]: ...

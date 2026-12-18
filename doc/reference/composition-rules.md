@@ -40,6 +40,8 @@
 | 组件要求的 `publish_lag` 与引擎不同 | 整个引擎只有一个 `publish_lag` | 所有组件用同一个值 |
 | `Adapter`、`ActivationPatch`、`@pllm.custom_forward`、`@pllm.custom_residual` 交给 `pllm.host.make_host` | 它们作用在模型的 forward 里，宿主训练没有模型 | 用 `pllm.make_llm` |
 | 同一负载内声明多个 `@pllm.decision`；或 `@pllm.decision` 配合 `tokens="all"` / `rows=` / 梯度 | 一个负载只有一个定宽决策通道，且需完整覆盖当前阶段所有有效行 | 合并为一个 `@pllm.decision` 方法，改用 `tokens="prefill"` 或 `"decode"` |
+| `seq.begin_trial()` 与 `preemption="reset"`、非 `route` 键控可变状态、`publish_lag > 0` 或破坏性原地写入字段 | 试算需要写时复制隔离父分支状态与干净重放 | 设 `ExecutionOptions(publish_lag=0)`，可变状态加 `key_fields=("route",)` 并确认 `explain(...).preemption == "keep"` |
+| `llm.release_route(route)` 与在途/已准入请求或活动试算 | 路由状态仍被存活使用者持有 | 先退出序列并结束试算分支，再释放路由 |
 
 ## 与引擎设置的组合
 

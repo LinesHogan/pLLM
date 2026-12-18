@@ -245,6 +245,14 @@ weights, so run it first. The tables are generated from [errors.toml](../referen
 | --- | --- | --- |
 | `at most one @pllm.decision method is allowed per workload` | A workload has one decision channel. | Combine the outputs into one decision method. |
 | `@pllm.decision ... must return torch.int32[rows] or torch.float32[rows, K] with 1 <= K <= 16, got ...` | The decision result has an unsupported dtype or shape. | Return `torch.int32[rows]` codes or `torch.float32[rows, K]` scores with `1 <= K <= 16`. |
+| `... requires vLLM 0.32 or newer` | Resumable sequences and speculative trials require streaming input support from vLLM 0.32+. | Install a supported vLLM release from 0.32 onward. |
+| `streaming requires token or multimodal decoder inputs` | The rendered prompt has an unsupported decoder input type. | Pass text, token IDs or a supported multimodal prompt to `prepare_media()`. |
+| `prepared media belongs to a different engine` | A `PreparedMedia` object is bound to the engine that rendered it. | Call `prepare_media()` on the destination engine. |
+| `advance pending inputs before rebasing` | The sequence still holds unconsumed appended inputs. | Call `advance()` before `rebase()`. |
+| `cannot cancel a ... trial` | Promotion has already started or completed, or the trial failed with an uncertain commit. | Call `cancel()` before `promote()`, and do not reuse a failed trial. |
+| `fork requires dense state fields` | Route forks share dense state pages via copy-on-write. | Declare state that needs to be forked with dense fields. |
+| `cannot fork destructive in-place fields` | Destructive in-place writes cannot preserve the parent version during a trial. | Use non-destructive copy-on-write state fields when combining with trials. |
+| `PageBundle admission capacity is exhausted` | Active state lineages reached the admission limit. | Reduce concurrent routes or release idle route state with `release_route()`. |
 <!-- end of generated errors -->
 
 ## Anti-patterns

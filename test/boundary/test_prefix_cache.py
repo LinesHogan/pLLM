@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm import SamplingParams
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue
@@ -31,6 +32,44 @@ def request(prompt, size=4, policy=POLICY, **kwargs):
     result._block_hasher = RequestBlockHasher(size, HASH, policy)
     result.update_block_hashes()
     return result
+
+
+def media(modality, identifier, offset, length):
+    return MultiModalFeatureSpec(
+        data=None, modality=modality, identifier=identifier, mm_position=PlaceholderRange(offset, length)
+    )
+
+
+def test_resumed_image_before_audio_matches_one_shot_and_distinguishes_images():
+    def resume(image):
+        features = [media("image", image, 5, 5), media("audio", "sound", 10, 4)]
+        incoming = request(16, mm_features=features)
+        expected = incoming.block_hashes.copy()
+        for blocks in (1, 2, 3):
+            del incoming.block_hashes[blocks:]
+            incoming.update_block_hashes()
+            assert incoming.block_hashes == expected
+        return incoming.block_hashes
+
+    left, right = resume("first"), resume("second")
+    assert left[0] == right[0]
+    assert all(a != b for a, b in zip(left[1:], right[1:], strict=True))
+
+
+def test_overlapping_media_cannot_supply_complete_prefix_keys():
+    with pytest.raises(ValueError, match="non-overlapping media spans or disable prefix caching"):
+        request(16, mm_features=[media("video", "clip", 2, 12), media("audio", "sound", 3, 5)])
+
+
+def test_streaming_prompt_hash_uses_appended_chunk_before_count_refresh():
+    incoming = request(3)
+    incoming.prompt_token_ids.extend([1] * 5)
+    incoming._all_token_ids.extend([1] * 5)
+    incoming.update_block_hashes()
+    assert incoming.block_hashes == request(8).block_hashes
+    incoming.num_prompt_tokens = 8
+    incoming.append_output_token_ids([1] * 4)
+    assert incoming.block_hashes[-1] != request(12).block_hashes[-1]
 
 
 @pytest.mark.parametrize("size", (2, 4, 8))

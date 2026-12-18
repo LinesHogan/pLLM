@@ -3,11 +3,13 @@
 import os
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Literal
 
 from vllm import SamplingParams
 from vllm.config import VllmConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
+from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_utils import BlockHash, generate_block_hash_extra_keys, hash_block_tokens
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -97,8 +99,22 @@ class RequestBlockHasher:
 
     def __call__(self, request: Request) -> list[BlockHash]:
         start = len(request.block_hashes) * self.block_size
-        cursor = -1 if start else 0
+        if start and start + self.block_size > request.num_tokens:
+            return []
+        # vLLM stops at an unfinished span, so overlapping media can silently disappear from a block key.
+        for left, right in pairwise(request.mm_features):
+            if left.mm_position.offset + left.mm_position.length > right.mm_position.offset:
+                raise ValueError(
+                    "Overlapping multimodal placeholders produce incomplete cache keys. "
+                    "Use separate, non-overlapping media spans or disable prefix caching."
+                )
+        # A resumed block can still cover an earlier image even when audio follows it.
+        cursor = get_mm_features_in_window(request.mm_features, start, start + self.block_size)[0]
         parent = request.block_hashes[-1] if request.block_hashes else None
+        # Streaming sessions append the next prompt chunk before refreshing num_prompt_tokens.
+        prompt_len = (
+            len(request.prompt_token_ids) if request.prompt_token_ids is not None else request.num_prompt_tokens
+        )
         hashes: list[BlockHash] = []
         for start in range(start, request.num_tokens - self.block_size + 1, self.block_size):
             end = start + self.block_size
@@ -106,8 +122,8 @@ class RequestBlockHasher:
             keys = extras or ()
             if start == 0:
                 keys += (("pllm.workload", self.policy.namespace, self.policy.generated_kv),)
-            if self.policy.role_sensitive and self.policy.generated_kv == "isolate" and end > request.num_prompt_tokens:
-                keys += (("pllm.generated-boundary", request.num_prompt_tokens),)
+            if self.policy.role_sensitive and self.policy.generated_kv == "isolate" and end > prompt_len:
+                keys += (("pllm.generated-boundary", prompt_len),)
             parent = hash_block_tokens(self.hash_function, parent, request.all_token_ids[start:end], keys or None)
             hashes.append(parent)
         return hashes
