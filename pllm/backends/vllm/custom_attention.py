@@ -140,7 +140,7 @@ class CustomAttention:
         from pllm.backends.vllm.flashinfer_attention import attention_impl
 
         program = self.program
-        model = decoder.kv_writable("@pllm.custom_attention")
+        model = decoder.dense_attention_model("@pllm.custom_attention", program.layouts)
         for layer in sorted(program.methods):
             attention = model.model.layers[layer].self_attn.attn
             impl = attention_impl(attention)

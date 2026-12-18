@@ -1,0 +1,694 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Open-Skydive · Real-Time Aim-Lab on pLLM</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#090f18;--panel:#101927;--panel2:#0d1522;--line:#223247;--text:#e8f0fa;--dim:#8ba2bc;
+  --mint:#58e8be;--blue:#3c94ff;--red:#f23848;--green:#2cd876;--yellow:#f8cd30;--violet:#b99aff;--rose:#ff6c8e;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 system-ui,-apple-system,sans-serif;overflow-x:hidden}
+header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 18px;border-bottom:1px solid var(--line);background:var(--panel2)}
+header h1{margin:0;font-size:17px;letter-spacing:-.4px;display:flex;align-items:center;gap:8px}
+.dot-logo{width:10px;height:10px;border-radius:50%;background:var(--mint);box-shadow:0 0 10px var(--mint)}
+.pill{font:11px ui-monospace,monospace;padding:3px 9px;border-radius:999px;border:1px solid var(--line);color:var(--dim);white-space:nowrap}
+.pill.ok{color:var(--mint);border-color:#265b4c;background:#0e2720}
+.pill.warn{color:var(--yellow);border-color:#685222;background:#261d0b}
+.pill.danger{color:var(--rose);border-color:#842e47;background:#2f101b}
+.push{margin-left:auto}
+.layout{display:grid;grid-template-columns:minmax(580px,1.55fr) minmax(320px,0.75fr);gap:14px;padding:14px 18px 20px;max-width:1540px;margin:auto;align-items:start}
+@media(max-width:1080px){.layout{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:10px;min-width:0}
+.card h2{margin:0;font-size:11.5px;text-transform:uppercase;letter-spacing:.9px;color:var(--dim);display:flex;align-items:center;justify-content:space-between}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+button,input{font:inherit;border-radius:8px;border:1px solid #304258;background:#172334;color:var(--text);padding:6px 11px}
+button{cursor:pointer;font-weight:600;transition:all .14s}
+button:hover:not(:disabled){border-color:var(--mint)}
+button:disabled{opacity:.38;cursor:not-allowed}
+button.play{background:var(--mint);color:#06231b;border-color:transparent}
+button.play.paused{background:#223246;color:var(--text);border-color:#3a506b}
+.color-btn{display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:999px;font-size:12px}
+.color-btn .swatch{width:10px;height:10px;border-radius:50%}
+.color-btn.active{border-width:2px;box-shadow:0 0 12px rgba(255,255,255,.15);transform:translateY(-1px)}
+.color-btn[data-c=red].active{border-color:var(--red);background:#341219}
+.color-btn[data-c=blue].active{border-color:var(--blue);background:#102542}
+.color-btn[data-c=green].active{border-color:var(--green);background:#0f2e1d}
+.color-btn[data-c=yellow].active{border-color:var(--yellow);background:#33280d}
+.scoreboard{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.score-box{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:7px 10px}
+.score-box small{display:block;font:10px ui-monospace,monospace;color:var(--dim);text-transform:uppercase}
+.score-box b{font:18px ui-monospace,monospace}
+.score-box.blocked b{color:var(--rose)}
+.stage-wrap{position:relative;width:100%;aspect-ratio:4/3;background:#080e16;border:1px solid var(--line);border-radius:10px;overflow:hidden;cursor:grab;user-select:none}
+.stage-wrap:active{cursor:grabbing}
+#display-canvas{width:100%;height:100%;display:block}
+.hint-bar{font:11.5px ui-monospace,monospace;color:var(--dim);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px}
+input[type=text]{flex:1;min-width:180px}
+.live-action{background:#0b1320;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:12px/1.4 ui-monospace,monospace;color:#cfe2f7;min-height:42px;word-break:break-word}
+.kv-bar{height:14px;background:#080e18;border:1px solid var(--line);border-radius:6px;overflow:hidden;display:flex}
+.kv-seg{height:100%;transition:width .2s}
+.stats2{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+.stat{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:6px 9px}
+.stat small{display:block;font:10px ui-monospace,monospace;color:var(--dim);text-transform:uppercase}
+.stat b{font:15px ui-monospace,monospace}
+.probe-row{display:grid;grid-template-columns:68px 1fr 42px;gap:7px;align-items:center;font:11.5px ui-monospace,monospace}
+.probe-track{height:8px;background:#09101a;border-radius:999px;overflow:hidden;border:1px solid var(--line)}
+.probe-fill{height:100%;background:var(--mint);transition:width .16s}
+#waterfall{width:100%;height:132px;background:#070d15;border:1px solid var(--line);border-radius:8px;display:block}
+#event-log{max-height:110px;overflow-y:auto;font:11px/1.45 ui-monospace,monospace;color:var(--dim);display:flex;flex-direction:column;gap:3px}
+.log-item{padding:2px 6px;border-radius:4px;background:#0c1420}
+.log-item.hit{color:var(--mint)}
+.log-item.block{color:var(--rose)}
+.log-item.kv{color:var(--yellow)}
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="dot-logo"></span>Open-Skydive Aim-Lab</h1>
+  <span class="pill" id="model-pill">connecting…</span>
+  <span class="pill ok" id="gate-pill">GATE OPEN · epoch 0</span>
+  <span class="pill" id="vllm-pill">vLLM</span>
+  <span class="push pill" id="conn-pill">connecting…</span>
+</header>
+
+<main class="layout">
+  <!-- Main Interactive Aim-Lab Arena -->
+  <section class="card">
+    <div class="row">
+      <button id="btn-play" class="play">⏸ AI Running</button>
+      <button id="btn-step" title="Fire one AI cycle when paused">Step 1 Shot</button>
+      <button id="btn-offscreen" title="Move active-color targets outside viewport to watch AI pan the camera">Hunt Off-Screen</button>
+      <div class="push row" id="color-pills">
+        <button class="color-btn active" data-c="red"><span class="swatch" style="background:var(--red)"></span>RED [1]</button>
+        <button class="color-btn" data-c="blue"><span class="swatch" style="background:var(--blue)"></span>BLUE [2]</button>
+        <button class="color-btn" data-c="green"><span class="swatch" style="background:var(--green)"></span>GREEN [3]</button>
+        <button class="color-btn" data-c="yellow"><span class="swatch" style="background:var(--yellow)"></span>YELLOW [4]</button>
+      </div>
+    </div>
+
+    <div class="scoreboard">
+      <div class="score-box"><small>Hits / Shots</small><b id="sc-hits">0 / 0</b></div>
+      <div class="score-box"><small>Accuracy</small><b id="sc-acc">—</b></div>
+      <div class="score-box"><small>Avg Shot ms</small><b id="sc-ms">—</b></div>
+      <div class="score-box blocked"><small>Stale Blocked</small><b id="sc-blocked">0</b></div>
+    </div>
+
+    <div class="stage-wrap" id="stage-wrap">
+      <canvas id="display-canvas" width="672" height="504"></canvas>
+    </div>
+
+    <div class="row">
+      <input id="cmd-input" type="text" placeholder='Natural language interrupt (e.g. "Switch to blue targets", "改点绿点")…'>
+      <button id="btn-cmd">Interrupt</button>
+    </div>
+    <div class="hint-bar">
+      <span>Drag arena or WASD to pan camera (triggers CoW barge-in mid-shot!)</span>
+      <span>Shift+Click arena to spawn target · Keys 1-4 switch color</span>
+    </div>
+  </section>
+
+  <!-- Right Telemetry Sidebar: Real pLLM Internals -->
+  <section class="card">
+    <h2><span>Live VLM Action &amp; CoW Trial</span><span id="trial-pill" class="pill">idle</span></h2>
+    <div id="live-action" class="live-action">Waiting for first viewport frame…</div>
+    <div class="row" style="font-size:12px;color:var(--dim)">
+      <label class="row" style="gap:5px"><input id="chk-spec" type="checkbox" checked>CoW Trials</label>
+      <label class="row" style="gap:5px"><input id="chk-compact" type="checkbox" checked>Auto-Compact KV</label>
+      <span class="push pill" id="barge-stat">barge-in —</span>
+    </div>
+
+    <h2><span>KV Pool &amp; Decoupled Coords</span><span id="gen-pill" class="pill">gen 0</span></h2>
+    <div class="kv-bar" id="kv-bar"></div>
+    <div class="stats2">
+      <div class="stat"><small>kv_pos (physical)</small><b id="st-kv">0 / 0</b></div>
+      <div class="stat"><small>stream_pos (logical)</small><b id="st-stream">0</b></div>
+      <div class="stat"><small>free_kv_blocks</small><b id="st-free">—</b></div>
+      <div class="stat"><small>compactions</small><b id="st-compacts">0</b></div>
+    </div>
+    <div class="row">
+      <button id="btn-compact" disabled>Compact KV Now</button>
+      <button id="btn-rebase">Rebase Context</button>
+    </div>
+
+    <h2><span>@pllm.decision Control Probe</span><span id="probe-pos" class="pill">pos —</span></h2>
+    <div id="probes"></div>
+
+    <h2><span>Execution Waterfall (ms)</span><span class="pill">CPU ∥ GPU</span></h2>
+    <svg id="waterfall" viewBox="0 0 340 132"></svg>
+
+    <h2><span>Event Feed</span></h2>
+    <div id="event-log"></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const WORLD_W = 1400, WORLD_H = 840;
+const VIEW_W = 560, VIEW_H = 420;
+const PROBE_LABELS = ['acquire', 'fire', 'pan', 'recenter'];
+const COLOR_HEX = {red: '#f23644', blue: '#3490ff', green: '#2cd876', yellow: '#f8cd30'};
+const COLOR_RING = {red: '#ffb4ba', blue: '#afdaff', green: '#b4ffd2', yellow: '#fff2af'};
+const COLORS = ['red', 'blue', 'green', 'yellow'];
+const LANES = [
+  {name: 'CPU Prep', color: '#b99aff'},
+  {name: 'Main GPU', color: '#58e8be'},
+  {name: 'Trial',    color: '#3c94ff'},
+  {name: 'Gate',     color: '#ff6c8e'},
+  {name: 'KV Ops',   color: '#f8cd30'},
+];
+const SPAN_COLORS = ['#3b82f6', '#10b981', '#8b5cf6', '#f59e0b', '#06b6d4', '#ec4899'];
+
+// Offscreen clean 560x420 canvas sent to the VLM (pure arena pixels, zero HUD clutter).
+const captureCanvas = document.createElement('canvas');
+captureCanvas.width = VIEW_W;
+captureCanvas.height = VIEW_H;
+const capCtx = captureCanvas.getContext('2d');
+
+const dispCanvas = $('display-canvas');
+const dCtx = dispCanvas.getContext('2d');
+
+// Game state
+let ws = null;
+let playing = true;
+let inFlight = false;
+let epoch = 0;
+let targetColor = 'red';
+let cam = {x: 420, y: 210, targetX: 420, targetY: 210};
+let crosshair = {x: VIEW_W / 2, y: VIEW_H / 2, tx: VIEW_W / 2, ty: VIEW_H / 2, flash: 0};
+let targets = [];
+let particles = [];
+let banners = [];
+let spans = [];
+let hits = 0, shots = 0, shotMsSum = 0;
+let nextSendAt = 0;
+let dragging = false, dragStart = null, lastBargeAt = 0;
+const keys = {};
+
+function rand(min, max) { return min + Math.random() * (max - min); }
+
+function spawnTarget(color, x = null, y = null, insideView = false) {
+  let tx = x, ty = y;
+  if (tx === null || ty === null) {
+    if (insideView) {
+      tx = cam.x + rand(70, VIEW_W - 70);
+      ty = cam.y + rand(65, VIEW_H - 65);
+    } else {
+      tx = rand(60, WORLD_W - 60);
+      ty = rand(60, WORLD_H - 60);
+    }
+  }
+  const angle = rand(0, Math.PI * 2);
+  const speed = rand(0.12, 0.28);
+  targets.push({id: Math.random().toString(36).slice(2, 8), color, x: tx, y: ty, r: 21, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed});
+}
+
+function initArena() {
+  targets = [];
+  // Ensure immediate targets of all 4 colors in the starting viewport + extra targets across the world.
+  spawnTarget('red', cam.x + 145, cam.y + 135);
+  spawnTarget('blue', cam.x + 410, cam.y + 145);
+  spawnTarget('green', cam.x + 170, cam.y + 305);
+  spawnTarget('yellow', cam.x + 390, cam.y + 295);
+  for (const c of COLORS) {
+    spawnTarget(c, null, null, false);
+    spawnTarget(c, null, null, false);
+  }
+}
+initArena();
+
+function clampCam() {
+  cam.x = Math.max(0, Math.min(WORLD_W - VIEW_W, cam.x));
+  cam.y = Math.max(0, Math.min(WORLD_H - VIEW_H, cam.y));
+  cam.targetX = Math.max(0, Math.min(WORLD_W - VIEW_W, cam.targetX));
+  cam.targetY = Math.max(0, Math.min(WORLD_H - VIEW_H, cam.targetY));
+}
+
+function visibleTargetsOf(color) {
+  return targets.filter(t => t.color === color && t.x >= cam.x + 18 && t.x <= cam.x + VIEW_W - 18 && t.y >= cam.y + 18 && t.y <= cam.y + VIEW_H - 18);
+}
+
+function offscreenDirection(color) {
+  if (visibleTargetsOf(color).length > 0) return null;
+  const pool = targets.filter(t => t.color === color);
+  if (pool.length === 0) { spawnTarget(color, null, null, false); return offscreenDirection(color); }
+  const cx = cam.x + VIEW_W / 2, cy = cam.y + VIEW_H / 2;
+  let best = pool[0], bestD = Infinity;
+  for (const t of pool) {
+    const d = Math.hypot(t.x - cx, t.y - cy);
+    if (d < bestD) { bestD = d; best = t; }
+  }
+  const dx = best.x - cx, dy = best.y - cy;
+  if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? 'right' : 'left';
+  return dy >= 0 ? 'down' : 'up';
+}
+
+function edgeBeaconRect(dir) {
+  if (dir === 'right') return {x: VIEW_W - 96, y: VIEW_H / 2 - 26, w: 90, h: 52, label: `${targetColor.toUpperCase()} ▶`};
+  if (dir === 'left')  return {x: 6, y: VIEW_H / 2 - 26, w: 90, h: 52, label: `◀ ${targetColor.toUpperCase()}`};
+  if (dir === 'up')    return {x: VIEW_W / 2 - 58, y: 6, w: 116, h: 44, label: `▲ ${targetColor.toUpperCase()}`};
+  return {x: VIEW_W / 2 - 60, y: VIEW_H - 50, w: 120, h: 44, label: `▼ ${targetColor.toUpperCase()}`};
+}
+
+function renderViewportTo(ctx, offDir) {
+  ctx.fillStyle = '#0d1522';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  // Subtle world-anchored grid so camera motion is immediately visible.
+  ctx.strokeStyle = '#182436';
+  ctx.lineWidth = 1;
+  const ox = -(cam.x % 56), oy = -(cam.y % 56);
+  for (let x = ox; x < VIEW_W; x += 56) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, VIEW_H); ctx.stroke(); }
+  for (let y = oy; y < VIEW_H; y += 56) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(VIEW_W, y); ctx.stroke(); }
+
+  for (const t of targets) {
+    const vx = t.x - cam.x, vy = t.y - cam.y;
+    if (vx < -30 || vx > VIEW_W + 30 || vy < -30 || vy > VIEW_H + 30) continue;
+    ctx.beginPath();
+    ctx.arc(vx, vy, t.r, 0, Math.PI * 2);
+    ctx.fillStyle = COLOR_HEX[t.color];
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = COLOR_RING[t.color];
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(vx, vy, 4, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+  }
+
+  if (offDir) {
+    const b = edgeBeaconRect(offDir);
+    ctx.fillStyle = COLOR_HEX[targetColor];
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.roundRect(b.x, b.y, b.w, b.h, 10);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 13px ui-monospace,monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2);
+    ctx.textAlign = 'left';
+  }
+}
+
+function addBanner(text, color, x = VIEW_W / 2, y = 44) {
+  banners.push({text, color, x, y, life: 1.0});
+}
+
+function logEvent(text, cls = '') {
+  const el = document.createElement('div');
+  el.className = 'log-item ' + cls;
+  el.textContent = text;
+  $('event-log').prepend(el);
+  while ($('event-log').children.length > 24) $('event-log').lastChild.remove();
+}
+
+function triggerBargeIn(reason, extra = {}) {
+  const now = performance.now();
+  if (reason === 'camera_pan' && now - lastBargeAt < 180) return;
+  lastBargeAt = now;
+  epoch += 1;
+  inFlight = false;
+  nextSendAt = now + 220;
+  send({type: 'barge_in', epoch, reason, ...extra});
+}
+
+function switchColor(color, customText = null) {
+  targetColor = color;
+  document.querySelectorAll('.color-btn').forEach(b => b.classList.toggle('active', b.dataset.c === color));
+  epoch += 1;
+  inFlight = false;
+  nextSendAt = performance.now() + 120;
+  send({type: 'directive', color, text: customText, reason: 'color_switch'});
+  addBanner(`TARGET → ${color.toUpperCase()}`, COLOR_HEX[color]);
+  logEvent(`Directive switched → ${color.toUpperCase()}`, 'block');
+}
+
+function applyAction(msg) {
+  inFlight = false;
+  if (msg.epoch < epoch) return; // Stale client-side safety guard.
+  const offDir = offscreenDirection(targetColor);
+
+  if (msg.kind === 'pan') {
+    cam.targetX += msg.dx || 240;
+    cam.targetY += msg.dy || 0;
+    clampCam();
+    addBanner('AI PANNING CAMERA', '#f8cd30');
+    logEvent(`AI PAN (${Math.round(msg.dx)}, ${Math.round(msg.dy)}) · ${msg.shot_ms}ms`, 'kv');
+    nextSendAt = performance.now() + 260;
+    return;
+  }
+
+  if (msg.kind === 'click' && msg.x !== null && msg.y !== null) {
+    crosshair.tx = msg.x;
+    crosshair.ty = msg.y;
+    crosshair.flash = 1.0;
+
+    // Check if the AI clicked the edge radar beacon to pan the camera!
+    if (offDir) {
+      const b = edgeBeaconRect(offDir);
+      if (msg.x >= b.x - 16 && msg.x <= b.x + b.w + 16 && msg.y >= b.y - 16 && msg.y <= b.y + b.h + 16) {
+        const panVec = {right: [280, 0], left: [-280, 0], up: [0, -210], down: [0, 210]}[offDir];
+        cam.targetX += panVec[0];
+        cam.targetY += panVec[1];
+        clampCam();
+        addBanner(`AI PAN ${offDir.toUpperCase()} (${msg.shot_ms}ms)`, '#f8cd30', msg.x, msg.y);
+        logEvent(`AI clicked ${offDir.toUpperCase()} beacon · ${msg.shot_ms}ms`, 'kv');
+        nextSendAt = performance.now() + 260;
+        return;
+      }
+    }
+
+    // Check real pixel hit against active-color targets in viewport!
+    shots += 1;
+    shotMsSum += msg.shot_ms || 0;
+    const worldX = cam.x + msg.x, worldY = cam.y + msg.y;
+    let hitIdx = -1, bestErr = Infinity;
+    targets.forEach((t, idx) => {
+      if (t.color !== targetColor) return;
+      const err = Math.hypot(t.x - worldX, t.y - worldY);
+      if (err <= t.r + 10 && err < bestErr) { bestErr = err; hitIdx = idx; }
+    });
+
+    if (hitIdx >= 0) {
+      const hit = targets[hitIdx];
+      hits += 1;
+      for (let i = 0; i < 16; i++) {
+        const a = rand(0, Math.PI * 2), sp = rand(1.5, 4.8);
+        particles.push({x: hit.x - cam.x, y: hit.y - cam.y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, color: COLOR_HEX[hit.color], life: 1.0});
+      }
+      targets.splice(hitIdx, 1);
+      // 70% spawn inside viewport for fast streaks, 30% outside viewport to force real camera panning!
+      spawnTarget(hit.color, null, null, Math.random() < 0.72);
+      const tag = msg.via_trial ? 'CoW' : 'KV';
+      addBanner(`HIT! ${bestErr.toFixed(0)}px · ${msg.shot_ms}ms [${tag}]`, COLOR_HEX[hit.color], msg.x, msg.y - 16);
+      logEvent(`HIT ${hit.color.toUpperCase()} err=${bestErr.toFixed(1)}px · ${msg.shot_ms}ms (${tag})`, 'hit');
+    } else {
+      addBanner(`MISS · ${msg.shot_ms}ms`, '#ff6c8e', msg.x, msg.y - 14);
+      logEvent(`MISS at (${msg.x.toFixed(0)},${msg.y.toFixed(0)}) · ${msg.shot_ms}ms`, '');
+    }
+    $('sc-hits').textContent = `${hits} / ${shots}`;
+    $('sc-acc').textContent = `${Math.round((hits / Math.max(1, shots)) * 100)}%`;
+    $('sc-ms').textContent = `${Math.round(shotMsSum / Math.max(1, shots))}`;
+  }
+  nextSendAt = performance.now() + 180;
+}
+
+function sendFrame(force = false) {
+  if (!ws || ws.readyState !== WebSocket.OPEN || inFlight) return;
+  const offDir = offscreenDirection(targetColor);
+  renderViewportTo(capCtx, offDir);
+  inFlight = true;
+  send({type: 'frame', epoch, force, image: captureCanvas.toDataURL('image/jpeg', 0.85)});
+}
+
+function tick() {
+  // Smooth keyboard panning
+  let kbMoved = false;
+  if (keys['KeyA'] || keys['ArrowLeft'])  { cam.targetX -= 9; kbMoved = true; }
+  if (keys['KeyD'] || keys['ArrowRight']) { cam.targetX += 9; kbMoved = true; }
+  if (keys['KeyW'] || keys['ArrowUp'])    { cam.targetY -= 9; kbMoved = true; }
+  if (keys['KeyS'] || keys['ArrowDown'])  { cam.targetY += 9; kbMoved = true; }
+  if (kbMoved) { clampCam(); triggerBargeIn('camera_pan'); }
+
+  // Smooth camera & crosshair interpolation
+  cam.x += (cam.targetX - cam.x) * 0.22;
+  cam.y += (cam.targetY - cam.y) * 0.22;
+  clampCam();
+  crosshair.x += (crosshair.tx - crosshair.x) * 0.35;
+  crosshair.y += (crosshair.ty - crosshair.y) * 0.35;
+  crosshair.flash = Math.max(0, crosshair.flash - 0.06);
+
+  // Gentle target drift inside world bounds
+  for (const t of targets) {
+    t.x += t.vx; t.y += t.vy;
+    if (t.x < 40 || t.x > WORLD_W - 40) t.vx *= -1;
+    if (t.y < 40 || t.y > WORLD_H - 40) t.vy *= -1;
+  }
+
+  // Render viewport onto scaled display canvas
+  const offDir = offscreenDirection(targetColor);
+  renderViewportTo(capCtx, offDir);
+  dCtx.clearRect(0, 0, dispCanvas.width, dispCanvas.height);
+  dCtx.drawImage(captureCanvas, 0, 0, dispCanvas.width, dispCanvas.height);
+
+  const sx = dispCanvas.width / VIEW_W, sy = dispCanvas.height / VIEW_H;
+
+  // Hit particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy; p.life -= 0.045;
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    dCtx.globalAlpha = p.life;
+    dCtx.fillStyle = p.color;
+    dCtx.beginPath(); dCtx.arc(p.x * sx, p.y * sy, 4 * p.life, 0, Math.PI * 2); dCtx.fill();
+  }
+  dCtx.globalAlpha = 1;
+
+  // Animated tactical crosshair
+  const cx = crosshair.x * sx, cy = crosshair.y * sy;
+  if (crosshair.flash > 0) {
+    dCtx.strokeStyle = `rgba(255,255,255,${crosshair.flash})`;
+    dCtx.lineWidth = 3;
+    dCtx.beginPath(); dCtx.arc(cx, cy, 12 + (1 - crosshair.flash) * 26, 0, Math.PI * 2); dCtx.stroke();
+  }
+  dCtx.strokeStyle = '#58e8be';
+  dCtx.lineWidth = 2;
+  dCtx.beginPath();
+  dCtx.moveTo(cx - 14, cy); dCtx.lineTo(cx - 5, cy);
+  dCtx.moveTo(cx + 5, cy);  dCtx.lineTo(cx + 14, cy);
+  dCtx.moveTo(cx, cy - 14); dCtx.lineTo(cx, cy - 5);
+  dCtx.moveTo(cx, cy + 5);  dCtx.lineTo(cx, cy + 14);
+  dCtx.stroke();
+
+  // Translucent tactical Mini-Map (top-right, display-only!)
+  const mw = 140, mh = 84, mx = dispCanvas.width - mw - 10, my = 10;
+  dCtx.fillStyle = 'rgba(7,12,20,0.78)';
+  dCtx.strokeStyle = '#2d415a';
+  dCtx.lineWidth = 1.5;
+  dCtx.fillRect(mx, my, mw, mh);
+  dCtx.strokeRect(mx, my, mw, mh);
+  for (const t of targets) {
+    dCtx.fillStyle = COLOR_HEX[t.color];
+    dCtx.beginPath();
+    dCtx.arc(mx + (t.x / WORLD_W) * mw, my + (t.y / WORLD_H) * mh, t.color === targetColor ? 3.2 : 2, 0, Math.PI * 2);
+    dCtx.fill();
+  }
+  dCtx.strokeStyle = '#ffffff';
+  dCtx.lineWidth = 1.5;
+  dCtx.strokeRect(mx + (cam.x / WORLD_W) * mw, my + (cam.y / WORLD_H) * mh, (VIEW_W / WORLD_W) * mw, (VIEW_H / WORLD_H) * mh);
+
+  // Floating HUD banners
+  for (let i = banners.length - 1; i >= 0; i--) {
+    const b = banners[i];
+    b.y -= 0.45; b.life -= 0.018;
+    if (b.life <= 0) { banners.splice(i, 1); continue; }
+    dCtx.globalAlpha = Math.min(1, b.life * 1.4);
+    dCtx.font = 'bold 14px ui-monospace,monospace';
+    dCtx.textAlign = 'center';
+    dCtx.fillStyle = b.color;
+    dCtx.fillText(b.text, Math.max(90, Math.min(dispCanvas.width - 90, b.x * sx)), Math.max(24, b.y * sy));
+  }
+  dCtx.globalAlpha = 1;
+  dCtx.textAlign = 'left';
+
+  // Continuous AI frame dispatch
+  if (playing && !inFlight && !dragging && performance.now() >= nextSendAt) {
+    sendFrame(true);
+  }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+// Pointer drag to pan camera + Shift-click to spawn target
+$('stage-wrap').onpointerdown = e => {
+  const rect = dispCanvas.getBoundingClientRect();
+  const vx = ((e.clientX - rect.left) / rect.width) * VIEW_W;
+  const vy = ((e.clientY - rect.top) / rect.height) * VIEW_H;
+  if (e.shiftKey) {
+    spawnTarget(targetColor, cam.x + vx, cam.y + vy);
+    addBanner(`SPAWNED ${targetColor.toUpperCase()}`, COLOR_HEX[targetColor], vx, vy);
+    return;
+  }
+  dragging = true;
+  dragStart = {x: e.clientX, y: e.clientY, camX: cam.targetX, camY: cam.targetY};
+  $('stage-wrap').setPointerCapture(e.pointerId);
+};
+$('stage-wrap').onpointermove = e => {
+  if (!dragging || !dragStart) return;
+  const dx = e.clientX - dragStart.x, dy = e.clientY - dragStart.y;
+  if (Math.hypot(dx, dy) > 6) {
+    cam.targetX = dragStart.camX - dx * 1.5;
+    cam.targetY = dragStart.camY - dy * 1.5;
+    clampCam();
+    triggerBargeIn('camera_pan');
+  }
+};
+$('stage-wrap').onpointerup = () => { dragging = false; dragStart = null; };
+
+window.addEventListener('keydown', e => {
+  if (document.activeElement === $('cmd-input')) return;
+  keys[e.code] = true;
+  if (e.key === '1') switchColor('red');
+  else if (e.key === '2') switchColor('blue');
+  else if (e.key === '3') switchColor('green');
+  else if (e.key === '4') switchColor('yellow');
+  else if (e.code === 'Space') { e.preventDefault(); $('btn-play').click(); }
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+function renderProbes(decision) {
+  const box = $('probes');
+  box.innerHTML = '';
+  const scores = decision?.scores || {};
+  $('probe-pos').textContent = decision ? `pos ${decision.position} · ${decision.top}` : 'pos —';
+  for (const label of PROBE_LABELS) {
+    const val = Number(scores[label] ?? 0);
+    const row = document.createElement('div');
+    row.className = 'probe-row';
+    row.innerHTML = `<span>${label}</span><div class="probe-track"><div class="probe-fill" style="width:${(val*100).toFixed(1)}%"></div></div><span>${(val*100).toFixed(0)}%</span>`;
+    box.appendChild(row);
+  }
+}
+renderProbes(null);
+
+function renderWaterfall() {
+  const svg = $('waterfall');
+  svg.innerHTML = '';
+  const ns = 'http://www.w3.org/2000/svg';
+  const el = (tag, attrs, txt) => {
+    const n = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    if (txt !== undefined) n.textContent = txt;
+    svg.appendChild(n);
+  };
+  const maxT = Math.max(100, ...spans.map(s => s.end));
+  const minT = Math.max(0, maxT - 10000);
+  const scale = t => 60 + 274 * ((t - minT) / Math.max(1, maxT - minT));
+  LANES.forEach((l, i) => {
+    const y = 18 + i * 24;
+    el('text', {x: 4, y: y + 4, fill: l.color, 'font-size': 9.5, 'font-family': 'ui-monospace,monospace'}, l.name);
+    el('line', {x1: 60, y1: y + 10, x2: 336, y2: y + 10, stroke: '#192638'});
+  });
+  for (const s of spans) {
+    if (s.end < minT) continue;
+    const idx = LANES.findIndex(l => l.name === s.lane);
+    if (idx < 0) continue;
+    const y = 12 + idx * 24;
+    const x1 = scale(Math.max(minT, s.t)), w = Math.max(2.5, scale(s.end) - x1);
+    el('rect', {x: x1, y, width: w, height: 11, rx: 2, fill: s.kind === 'barge_in' ? '#ff4f7a' : LANES[idx].color, opacity: 0.9});
+  }
+}
+
+function updateState(s) {
+  $('model-pill').textContent = `${s.model} (${s.family})`;
+  $('vllm-pill').textContent = s.vllm_035 ? 'vLLM 0.35 · compact ON' : 'vLLM 0.32';
+  $('gen-pill').textContent = `gen ${s.context_generation}`;
+  $('st-kv').textContent = `${s.kv_pos} / ${s.max_model_len}`;
+  $('st-stream').textContent = String(s.stream_pos);
+  $('st-free').textContent = s.free_kv_blocks === null ? 'n/a' : String(s.free_kv_blocks);
+  $('st-compacts').textContent = String(s.compactions);
+  $('sc-blocked').textContent = String(s.stale_blocked);
+
+  const g = $('gate-pill');
+  g.textContent = `GATE ${s.gate} · epoch ${s.epoch}`;
+  g.className = 'pill ' + (s.gate === 'OPEN' ? 'ok' : 'danger');
+  $('trial-pill').textContent = s.trial_active ? 'CoW trial live' : s.compacted_since_rebase ? 'compacted' : 'ready';
+  $('btn-compact').disabled = !s.can_compact;
+
+  const bar = $('kv-bar');
+  bar.innerHTML = '';
+  (s.spans || []).forEach((sp, i) => {
+    const pct = Math.max(0, ((sp.end - sp.start) / Math.max(1, s.max_model_len)) * 100);
+    const seg = document.createElement('div');
+    seg.className = 'kv-seg';
+    seg.style.width = pct.toFixed(2) + '%';
+    seg.style.background = SPAN_COLORS[i % SPAN_COLORS.length];
+    seg.title = `${sp.label}: [${sp.start}, ${sp.end})`;
+    bar.appendChild(seg);
+  });
+  if (s.decision) renderProbes(s.decision);
+}
+
+function send(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.onopen = () => { $('conn-pill').textContent = 'live'; $('conn-pill').className = 'push pill ok'; nextSendAt = performance.now() + 200; };
+  ws.onclose = () => { $('conn-pill').textContent = 'disconnected'; $('conn-pill').className = 'push pill danger'; inFlight = false; };
+  ws.onmessage = ev => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === 'state') updateState(msg);
+    else if (msg.type === 'span') { spans.push(msg.span); if (spans.length > 140) spans.shift(); renderWaterfall(); }
+    else if (msg.type === 'stream_delta') { $('live-action').textContent = `[${msg.lane}] ${msg.text}`; if (msg.decision) renderProbes(msg.decision); }
+    else if (msg.type === 'action') { $('live-action').textContent = msg.raw || `${msg.kind}(${msg.x},${msg.y})`; applyAction(msg); }
+    else if (msg.type === 'frame_skipped') { inFlight = false; nextSendAt = performance.now() + 250; }
+    else if (msg.type === 'barge_in') {
+      if (msg.blocked_stale_shot) {
+        addBanner(`BLOCKED STALE SHOT (${msg.local_stop_ms.toFixed(3)}ms)`, '#ff6c8e');
+        logEvent(`BARGE-IN (${msg.reason}) blocked stale shot in ${msg.local_stop_ms.toFixed(3)} ms`, 'block');
+      }
+    } else if (msg.type === 'trial_cancelled') {
+      $('barge-stat').textContent = `${msg.local_stop_ms.toFixed(2)} / ${msg.cancel_settle_ms.toFixed(0)} ms`;
+    } else if (msg.type === 'compacted') {
+      addBanner(`KV COMPACT: +${msg.freed_blocks} BLOCKS FREED`, '#f8cd30');
+      logEvent(`COMPACT kept=${msg.kept_tokens} dropped=${msg.dropped_tokens} freed=${msg.freed_blocks} (${msg.free_blocks_before}→${msg.free_blocks_after})`, 'kv');
+    } else if (msg.type === 'rebased') {
+      logEvent(`REBASE gen=${msg.context_generation} · route state preserved`, 'kv');
+    } else if (msg.type === 'error') {
+      inFlight = false;
+      logEvent('ERR: ' + msg.message, 'block');
+    }
+  };
+}
+
+$('btn-play').onclick = () => {
+  playing = !playing;
+  $('btn-play').textContent = playing ? '⏸ AI Running' : '▶ Resume AI';
+  $('btn-play').classList.toggle('paused', !playing);
+  if (playing) nextSendAt = performance.now() + 50;
+};
+$('btn-step').onclick = () => sendFrame(true);
+$('btn-offscreen').onclick = () => {
+  // Relocate every target of the active color well outside the current viewport so the AI must pan!
+  targets.forEach(t => {
+    if (t.color !== targetColor) return;
+    t.x = cam.x + VIEW_W + rand(140, 320);
+    if (t.x > WORLD_W - 60) t.x = Math.max(60, cam.x - rand(140, 320));
+    t.y = cam.y + rand(80, VIEW_H - 80);
+  });
+  triggerBargeIn('targets_moved');
+  addBanner(`${targetColor.toUpperCase()} MOVED OFF-SCREEN`, '#f8cd30');
+};
+document.querySelectorAll('.color-btn').forEach(btn => { btn.onclick = () => switchColor(btn.dataset.c); });
+$('btn-cmd').onclick = () => {
+  const txt = $('cmd-input').value.trim();
+  if (!txt) return;
+  $('cmd-input').value = '';
+  let nextColor = targetColor;
+  const low = txt.toLowerCase();
+  if (low.includes('red') || low.includes('红')) nextColor = 'red';
+  else if (low.includes('blue') || low.includes('蓝')) nextColor = 'blue';
+  else if (low.includes('green') || low.includes('绿')) nextColor = 'green';
+  else if (low.includes('yellow') || low.includes('黄')) nextColor = 'yellow';
+  switchColor(nextColor, txt);
+};
+$('cmd-input').onkeydown = e => { if (e.key === 'Enter') $('btn-cmd').click(); };
+$('chk-spec').onchange = () => send({type: 'options', speculative_mode: $('chk-spec').checked});
+$('chk-compact').onchange = () => send({type: 'options', auto_compact: $('chk-compact').checked});
+$('btn-compact').onclick = () => send({type: 'compact', keep_recent: 1});
+$('btn-rebase').onclick = () => send({type: 'rebase', preserve_route_state: true});
+
+connect();
+</script>
+</body>
+</html>

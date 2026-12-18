@@ -16,6 +16,7 @@ def encode_mrv2_rows(
     *,
     step_id: int,
     keep: bool,
+    stream_shift: np.ndarray | None = None,
 ) -> PackedSamplerRowBatch:
     """Label actual prompt positions, including generated history in recomputed prefills."""
     count = input_batch.num_reqs
@@ -25,10 +26,14 @@ def encode_mrv2_rows(
     assert np.array_equal(input_batch.cu_num_logits_np, np.arange(count + 1))
     logits = input_batch.logits_indices
     assert logits.ndim == 1 and logits.device.type == "cuda" and logits.numel() == count
+    computed = input_batch.num_computed_tokens_np
+    if stream_shift is not None:
+        prompt_lengths = prompt_lengths + stream_shift
+        computed = computed + stream_shift
     return labeler.prepare(
         input_batch.num_scheduled_tokens,
         prompt_lengths,
-        input_batch.num_computed_tokens_np,
+        computed,
         labeler.slots[input_batch.idx_mapping_np],
         step_id,
         keep,

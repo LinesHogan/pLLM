@@ -89,6 +89,7 @@ API_GROUPS = (
         (
             "make_llm",
             "make_async_llm",
+            "CompactReceipt",
             "RebaseReceipt",
             "explain",
             "Workload",

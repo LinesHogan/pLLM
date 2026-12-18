@@ -26,6 +26,10 @@ class KVLayout:
         return "all"
 
 
+def read_only_layouts(layouts: tuple[KVLayout, ...]) -> bool:
+    return all(layout.keep == "all" and not layout.sink for layout in layouts)
+
+
 def expand_layouts(layouts: tuple[KVLayout, ...], layers: int) -> tuple[KVLayout, ...]:
     """Expand the all-layers declaration once model geometry is available."""
     return tuple(

@@ -47,6 +47,7 @@ from vllm.scalar_type import scalar_types
 from pllm.backends.vllm import compat
 from pllm.backends.vllm.marlin import dequantize
 from pllm.contracts.hidden_locator import HiddenLayerKind, HiddenSite
+from pllm.contracts.kv_layout import KVLayout, read_only_layouts
 from pllm.contracts.packed_hidden import PackedHiddenResourceBinding
 from pllm.contracts.parameter_overlay import Projection
 
@@ -226,6 +227,16 @@ class Decoder:
         assert isinstance(model, KvLM)
         return model
 
+    def dense_attention_model(self, feature: str, layouts: tuple[KVLayout, ...]) -> KvLM:
+        """Allow reads on the stock Thinker decoder without granting rewrite access."""
+        if (
+            self.is_multimodal_wrapper
+            and supports_attention_reads(self.architecture, layouts)
+            and isinstance(self.model, KvLM)
+        ):
+            return self.model
+        return self.kv_writable(feature)
+
     def replay_model(self, feature: str = "@pllm.custom_forward") -> NativeKvLM:
         """Two-stream layer replay and PositionState need the native (positions, hidden, residual) interface."""
         model = self.kv_writable(feature)
@@ -404,10 +415,16 @@ class MultimodalWrapperSpec:
 
 
 _OMNI = "Qwen2_5OmniThinkerForConditionalGeneration"
+_QWEN2_VL = "Qwen2VLForConditionalGeneration"
+_QWEN2_5_VL = "Qwen2_5_VLForConditionalGeneration"
+_QWEN3_VL = "Qwen3VLForConditionalGeneration"
 # 0.35's init_vllm_registered_model also builds nested Qwen2 as native Qwen3 with Qwen2 attention.
 _QWEN2_INNER = (Qwen2Backbone, Qwen3ForCausalLM) if compat.VLLM_035 else (Qwen2Backbone,)
 MULTIMODAL_WRAPPERS = (
     MultimodalWrapperSpec(_OMNI, "language_model", {_OMNI: _QWEN2_INNER}),
+    MultimodalWrapperSpec(_QWEN2_VL, "language_model", {_QWEN2_VL: _QWEN2_INNER}),
+    MultimodalWrapperSpec(_QWEN2_5_VL, "language_model", {_QWEN2_5_VL: _QWEN2_INNER}),
+    MultimodalWrapperSpec(_QWEN3_VL, "language_model", {_QWEN3_VL: (Qwen3ForCausalLM,)}),
     MultimodalWrapperSpec("MiniCPMO", "llm", {"MiniCPMO2_6": _QWEN2_INNER, "MiniCPMO4_5": (Qwen3ForCausalLM,)}),
 )
 
@@ -418,6 +435,10 @@ def multimodal_wrapper(name: str) -> MultimodalWrapperSpec | None:
 
 def is_multimodal_wrapper(name: str) -> bool:
     return multimodal_wrapper(name) is not None
+
+
+def supports_attention_reads(name: str, layouts: tuple[KVLayout, ...]) -> bool:
+    return name == _OMNI and read_only_layouts(layouts)
 
 
 def admit_architecture(name: str) -> str | None:
@@ -467,6 +488,34 @@ def bind_model(model: nn.Module) -> Decoder:
             if type(model) is not Qwen2_5OmniThinkerForConditionalGeneration:
                 raise ValueError(f"expected the stock vLLM {name} wrapper")
             inner = model.language_model
+        elif name == _QWEN2_VL:
+            from vllm.model_executor.models.qwen2_vl import Qwen2VLForConditionalGeneration
+
+            if type(model) is not Qwen2VLForConditionalGeneration:
+                raise ValueError(f"expected the stock vLLM {name} wrapper")
+            inner = model.language_model
+        elif name == _QWEN2_5_VL:
+            from vllm.model_executor.models.qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
+
+            if type(model) is not Qwen2_5_VLForConditionalGeneration:
+                raise ValueError(f"expected the stock vLLM {name} wrapper")
+            inner = model.language_model
+        elif name == _QWEN3_VL:
+            from vllm.model_executor.models.qwen3_vl import Qwen3LLMForCausalLM, Qwen3VLForConditionalGeneration
+
+            if type(model) is not Qwen3VLForConditionalGeneration:
+                raise ValueError(f"expected the stock vLLM {name} wrapper")
+            inner = model.language_model
+            if type(inner) is not Qwen3LLMForCausalLM:
+                raise ValueError(f"{name}.language_model must be the stock vLLM Qwen3LLMForCausalLM")
+            return Decoder(
+                inner,
+                inner.compute_logits,
+                read_only,
+                tuple(norm.forward for norm in sublayer_norms(inner)),
+                architecture=wrapper.registry_name,
+                wrapper_class=type(model),
+            )
         else:
             from vllm.model_executor.models.minicpmo import MiniCPMO2_6, MiniCPMO4_5
 

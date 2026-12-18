@@ -24,6 +24,7 @@ from vllm.multimodal.inputs import MultiModalKwargsItem, MultiModalKwargsItems, 
 from vllm.renderers.inputs.preprocess import parse_model_prompt
 from vllm.sampling_params import RequestOutputKind
 
+from pllm.backends.vllm import compat
 from pllm.backends.vllm.compat import admit_resumable
 from pllm.backends.vllm.control import (
     BackendBeginTrial,
@@ -36,10 +37,11 @@ from pllm.backends.vllm.control import (
     reported_result,
     route_roots,
 )
+from pllm.backends.vllm.kv_compact import CompactRequest, PackedBlocks, validated_spans
 from pllm.backends.vllm.runtime import AsyncPromptInput, BackendCommand, validate_prompt
 from pllm.config import ModelConfig
-from pllm.contracts.codec import encode_boundary
-from pllm.contracts.feedback import DecisionOutput, RebaseReceipt
+from pllm.contracts.codec import decode_boundary, encode_boundary
+from pllm.contracts.feedback import CompactReceipt, DecisionOutput, RebaseReceipt
 
 if TYPE_CHECKING:
     from pllm.backends.vllm.serving import AsyncVllmLlm, Submission
@@ -193,6 +195,7 @@ async def prepare_media_input(llm: AsyncVllmLlm, prompt: AsyncPromptInput) -> Pr
 class _History:
     parts: list[_Part] = field(default_factory=list[_Part])
     boundary: UnitBoundary | None = None
+    dropped: int = 0
 
     @property
     def prefix(self) -> int:
@@ -233,7 +236,7 @@ class _Sequence:
 
     @property
     def capacity(self) -> SequenceCapacity:
-        prefix, tail = self.history.prefix, int(self.history.tail is not None)
+        prefix, tail = self.history.prefix - self.history.dropped, int(self.history.tail is not None)
         limit = self.config.max_model_len
         return SequenceCapacity(
             prefix, tail, self._pending_size, limit - prefix - tail - self._pending_size, limit, self.context_generation
@@ -360,9 +363,10 @@ class _Sequence:
                 await self._start_stream(params)
             self._queue.put_nowait(StreamingInput(prompt, params))
             boundary = await self._read_unit(delta, max_new_tokens, started)
-            self.history.parts.extend(parts)
-            if len(boundary.token_ids) > 1:
-                self.history.parts.append(tokens_input(list(boundary.token_ids[:-1])))
+            if not self.history.dropped:
+                self.history.parts.extend(parts)
+                if len(boundary.token_ids) > 1:
+                    self.history.parts.append(tokens_input(list(boundary.token_ids[:-1])))
             self.history.boundary = boundary
             self._pending.clear()
             self._pending_size = 0
@@ -453,6 +457,52 @@ class ResumableSequence(_Sequence):
                         raise
                     exc.add_note(f"route cleanup also failed: {cleanup}")
 
+    async def compact(self, *, keep_spans: Sequence[tuple[int, int]]) -> CompactReceipt:
+        """Keep ordered half-open spans of the committed KV, preserving the rotary cursor and pending tail."""
+        self.check_ready()
+        if not compat.VLLM_035:
+            raise ValueError("install vLLM 0.35 to compact a parked sequence")
+        if self.config.enable_prefix_caching or self.config.kv_offload is not None:
+            raise ValueError("compact requires enable_prefix_caching=False and kv_offload=None")
+        if self._pending:
+            raise RuntimeError("advance pending inputs before compacting")
+        started = perf_counter()
+        if self._submission is None or 0 not in self._submission.identities:
+            raise RuntimeError("advance to a parked streaming boundary before compacting")
+        old_len = self.capacity.committed_tokens
+        spans = validated_spans(old_len, keep_spans)
+        request_id = self._submission.identities[0].request_id
+        self.busy = True
+        try:
+            return await _settle(self._compact(CompactRequest(request_id, old_len, spans), started))
+        finally:
+            self.busy = False
+
+    async def _compact(self, command: CompactRequest, started: float) -> CompactReceipt:
+        try:
+            client = self.llm.require_open().engine_core
+            result = await client.call_utility_async("pllm_kv", encode_boundary(command))
+            blocks = decode_boundary(result, PackedBlocks)
+        except BaseException:
+            # A rank may have already written pages. Never resume an ambiguous commit.
+            self.failed = True
+            await self.stop_stream()
+            raise
+        kept = sum(end - start for start, end in command.spans)
+        dropped = command.old_len - kept
+        self.history.dropped += dropped
+        self.history.parts.clear()
+        return CompactReceipt(
+            self.sequence_id,
+            kept,
+            dropped,
+            blocks.old_blocks,
+            blocks.new_blocks,
+            blocks.old_blocks - blocks.new_blocks,
+            blocks.copied_tokens,
+            _elapsed_ms(started),
+        )
+
     async def rebase(
         self,
         *,
@@ -510,6 +560,8 @@ class ResumableSequence(_Sequence):
 
     def check_trial(self) -> None:
         self.check_ready()
+        if self.history.dropped:
+            raise RuntimeError("rebase before starting a trial after KV compaction")
         if self._pending:
             raise RuntimeError("advance pending inputs before beginning a speculative trial")
 

@@ -8,28 +8,39 @@ pLLM 的定位不是一个收录海量现成算法的黑盒算法库，而是连
 
 ---
 
-## 1. 按分数驱逐 KV 显存与 KV Cache 的连续性（H2O、SnapKV）
+## 1. 按分数驱逐 KV 显存与无空洞 KV 压紧
 
 ### 要解决的问题
 
-在长序列生成中，KV 缓存的物理显存占用与上下文长度呈线性增长。以 H2O、SnapKV、PyramidKV 为代表的“按分数动态驱逐”算法，希望在自回归生成过程中持续统计每个历史 token 的累积注意力分数，并据此在物理显存中直接释放那些注意力权重低于阈值的“不重要”token，仅保留开头若干注意力和关键 heavy hitters，从而在理论上把显存占用压到极低水平。
+在长序列与持续多模态流中，KV 缓存的物理显存占用随历史长度线性增长。以 H2O、SnapKV、PyramidKV 为代表的算法希望丢弃历史中不再重要的 token 并真正回收物理显存；而在持续视觉/音频流里，系统同样需要周期性淘汰过期的早期画面帧，同时精确保留系统提示词与最近画面。
 
 ### pLLM 的选择
 
-pLLM 不支持按注意力分数动态释放 KV 物理显存。
+- **不支持解码步内物理“挖洞”**：pLLM 不在 PagedAttention 物理块中间抠除零散槽位，也不在单步解码内按注意力分数动态重排块表；
+- **提供两类无空洞、数学等价的替代路径，以及一类主动重置路径**：
+  1. **方法 1（数学等价的逻辑稀疏读取 / 数值参照 Oracle）**：通过 `@pllm.custom_attention()` 与 `kv.attend(q, topk=indices)` 按需挑选历史位置（含 `Qwen2_5OmniThinker` 上的只读 eager 路径）；
+  2. **方法 2（数学等价的停驻边界无空洞 Post-RoPE 压紧，`seq.compact(keep_spans=...)`，vLLM 0.35）**：在单元停驻边界上，以整块零拷贝重映射（2A）或逐层连续打包（2B）重新排实保留的 Post-RoPE KV，并把尾部整块归还调度器空闲池；
+  3. **方法 3（主动重建上下文 + 持久路由记忆，`seq.rebase()`）**：主动放弃旧 KV 并以锚点开启新一代上下文，将长期记忆保留在按 `route` 隔离的 `RequestState` 中（改变模型可见历史，不承诺与原注意力等价）。
 
-### 为什么这样选
+### 为什么不在块内挖洞，以及方法 2 为何与方法 1 数学等价
 
-vLLM 的底层显存管理模型（PagedAttention）建立在一项核心约定之上：**每个请求的 KV 缓存是逻辑上从位置 0 开始的一整段连续序列**。
+原生分页注意力假设每个请求的有效历史是一段从 `0` 开始的连续区间 `[0, N)`，凭线性公式直接算物理槽位（$\text{block} = \lfloor i / B \rfloor,\ \text{offset} = i \bmod B$）。如果在解码中途按分数在块中间零散挖洞：半空的物理块既无法归还显存池，又要重写整个 FlashAttention / FlashInfer 内核并破坏 CUDA Graph 的静态内存契约。
 
-1. **逻辑计数与槽位绑定**：引擎仅用一个标量整数记录该请求“已经计算了多少个 token”。每一层每个 token 应该写在物理页块表的哪一页、哪一槽，以及旋转位置编码（RoPE）对应的绝对位置，都是由这个连续递增的计数直接推出的。每个请求在 vLLM 内部的块表只会向后追加分配新页，从不设计从中间抠除某一槽位的机制。
-2. **中间留洞破坏分页索引**：如果根据注意力分数丢弃序列中间任意分散的 token，就会在这段连续内存中形成“空洞”。这不仅需要彻底重构底层 PagedAttention 算子的块查找与步长计算逻辑，而且每一步驱逐哪些 token 依赖于当前步运行时的数值计算，无法提前推断。
-3. **破坏 CUDA Graph 捕获**：如果在解码的每一步动态释放中间页块、重新压缩排列块表，就必须在 GPU 与 CPU 之间触发阻塞式的元数据同步，或者破坏 CUDA Graph 所依赖的静态张量指针与内存布局，直接摧毁图模式的吞吐收益。
+**但在停驻单元边界上，并不需要“物理挖洞”**——将保留下来的 KV 压缩成连续区间，同时维持原有的 RoPE 位置游标，就能在**零空洞、不修改注意力内核**的前提下取得与逻辑掩码完全等价的数学结果（直观块图解见 [跨轮会话与 KV 生命周期：无空洞压紧](sessions-and-kv.md#4-面对-max_model_len-上限三种上下文管理策略与无空洞-kv-压紧原理)）：
 
-### 替代方案
+1. **为什么保留的 Key 绝不能重新旋转 RoPE**：设保留位置为有序下标 $S = (s_0, \ldots, s_{M-1}) \subseteq [0, N)$，$K_i$ 是写入缓存时已施加过 RoPE 的键向量。对后续查询 $q$，方法 1（不搬内存，仅用掩码遮住已删位置）的注意力输出为：
 
-- **稀疏读取（省算力与访存带宽，不省显存容量）**：使用 [`@pllm.custom_attention`](../guides/forward-structure.md)，在方法体内部调用 `kv.attend(q, topk=...)` 或自定义打分逻辑（如 Quest 算法）。在每一层每个注意力头内，只挑选得分最高的前 $K$ 个位置参与注意力计算，其余位置直接跳过读取。这能成倍降低注意力内核的 FLOP 与访存带宽，完全在 GPU 上运行且兼容 CUDA Graph，详见 [10 自定义注意力](../examples/10_custom_attention.ipynb)。
-- **规则驱动的规整物理释放（真正释放物理显存）**：如果目标是真正降低单请求的显存占用上限，应使用与底层块管理模式对齐的静态 KV 布局。例如滑动窗口（`keep="window", window=N`）、保留 prompt 加最近生成窗口（`sink=True`，即 R-SWA），或者奇数层直接复用偶数层 KV 的跨层共享（`keep="none", source=k`）。这些规则在块的边界对齐释放，不需要在块内挖洞。
+   $$A_S(q) = \frac{\sum_{i \in S} \exp(q^\top K_i / \sqrt{d})\, V_i}{\sum_{i \in S} \exp(q^\top K_i / \sqrt{d})}.$$
+
+   方法 2 将保留下来的已旋转键与值按原序重排到连续槽位 $K'_j = K_{s_j},\, V'_j = V_{s_j}\ (0 \le j < M)$（整块对齐时走 **2A 零拷贝块表重映射**；非对齐时走 **2B 无竞态 gather→scatter 连续打包**），并归还尾部 $\lceil N / B \rceil - \lceil M / B \rceil$ 个整块。只要后续新 token 的 Query **继续沿用原始 RoPE 位置索引**（而不是按压缩后的物理下标重新编号），$q$ 与每个保留键之间的相对位置差就与方法 1 逐位一致。
+2. **三套坐标解耦守恒**：记删去 $D = N - M$ 个位置，累计逻辑偏移 $F$，旋转位置偏移 $\delta$，压紧后同步更新 $N' = N - D,\ F' = F + D,\ \delta' = \delta + D$，于是物理槽位 `kv_pos` $= N' = M$ 保持紧凑无洞，逻辑位置 `stream_pos` $= N' + F' = N + F$ 单调递增，RoPE 位置游标 `rope_pos` $= N' + \delta' = N + \delta$ 连续递增（3D M-RoPE 仅对新增后缀计算相对三维网格再叠加原游标）。
+
+> [!NOTE]
+> 切勿把“将剩余 token 重新 prefill 一遍”当作方法 1/2 的等价物：保留下来的历史 token 在最初计算时曾通过因果注意力依赖被删位置，重算得到的 KV 数值并不相同。同时，压紧当前要求关闭前缀缓存与 KV offload、单一全注意力组与独占可写块，详见 [可续接会话与可回滚试算：做法 A](../guides/resumable-sessions.md#做法-a无空洞物理压紧-seqcompactvllm-035) 与 [跨轮会话与 KV 生命周期](sessions-and-kv.md#4-面对-max_model_len-上限三种上下文管理策略与无空洞-kv-压紧原理)。
+
+### 静态几何布局的适用场景
+
+如果算法本身是规则驱动的（如滑动窗口 `keep="window", window=N`、保留 prompt 加窗口 `sink=True`、跨层共享 `keep="none", source=k`），无需在单元边界手动压紧，直接声明静态 KV 布局即可在每个解码步由 vLLM 自动按块回收：
 
 ```python
 from dataclasses import dataclass
@@ -189,27 +200,37 @@ Use @pllm.custom_forward(tokens="decode") for active=: skipped prompt tokens wou
 
 ---
 
-## 6. MTP、投机解码与解码外环控制
+## 6. MTP、逐 Token 投机解码与单元边界试算的分界
 
 ### 要解决的问题
 
-多 Token 预测（Multi-Token Prediction / MTP）、投机解码（Speculative Decoding，如草稿模型投机或 Medusa 多头投机）以及基于树状搜索的可回滚解码（Rollback / Tree Speculation），希望在单步推理中同时预测多个未来 token，或者根据验证结果将请求的生成进度与已写入的 KV 缓存向后回滚若干步。
+多 Token 预测（Multi-Token Prediction / MTP）、草稿模型投机解码或 Medusa/树状投机希望在单步推理内并行验证多条候选 token 并按位置回滚；而交互式代理则希望在等待语音端点或环境反馈时，提前运行一段完整候选后缀，确认后晋升、被打断时无损取消。
 
 ### pLLM 的选择
 
-pLLM 目前不支持接管外层解码调度循环的算法（包括草稿生成与验证循环、KV 缓存回滚和动态树状分支展开）。
+- **支持单元边界试算（`seq.begin_trial()`，vLLM `>= 0.32`）**：应用可在停驻边界分叉出私有后缀与写时复制 `RequestState` 分支，确认后调用 `promote()` 原子合并，或在途调用 `cancel()` 无损回收；
+- **不支持接管引擎内部的逐 token 草稿验证循环（MTP、草稿模型投机、树状投机）**。
 
 ### 为什么这样选
 
-pLLM 的定位是**模型前向内部与单步推理周围的可编程扩展底座**。它介入的生命周期是单步推理时间线（从请求准入、前向计算、隐藏状态读写、残差流改写、注意力拦截到采样前后处理与在线梯度反向）。
+这两种“投机”表面听起来相似，但在引擎里的位置完全不同：
 
-投机解码与回滚算法的本质是**改变外层调度循环的控制状态机**：它们需要管理草稿模型的调度流、候选树的分支剪枝、生成位置计数器的减小、以及物理 KV 块表的事务性回滚操作。这些控制逻辑属于服务调度器（Scheduler）与批处理引擎的外环状态机，超出了单步前向建模底座的职责范围。
+```text
+原生 MTP / 树状投机（归属上游 vLLM 解码循环）
+  └─ 发生在“单步 decode 内部”：改写草稿前向、树掩码并行验证、拒绝采样与逐 token 接受状态机
+
+单元边界试算 SpeculativeTrial（由 pLLM 提供）
+  └─ 发生在“应用单元边界上”：复用原生自回归解码，拉出一条独立后缀 + CoW 路由状态分支；
+     应用按真实外部事件（语音确认 / 打断）决定整段 promote() 或 cancel()
+```
+
+`SpeculativeTrial` 不试图取代 vLLM 内部的逐 token 加速引擎，而是解决交互式系统里“**外部世界还没确认、但我已经想先算一段草稿，又怕污染主干状态**”的问题（CoW 状态隔离与重放边界原理见 [跨轮会话与 KV 生命周期](sessions-and-kv.md#5-试算分支speculativetrial如何在抢跑与打断之间做到零污染)）。
 
 ### 替代方案
 
-- 若生产环境需要通过投机解码提升整体吞吐，应使用 vLLM 原生内置的投机解码服务架构。
-- 若需要在当前步改变候选概率或根据中间层预测修正分布，可以使用 `@pllm.add_logits` 在词表上注入修正偏置，或使用 `@pllm.guide_sampling` 进行对比重加权。
-- 若算法包含多轮交互、候选重采样或验证反馈，可以在宿主侧构建反馈循环（参见 [05 反馈循环](../tutorials/05_host_feedback.ipynb)），由外部宿主驱动批量生成与参数更新。
+- 需要逐 token 加速吞吐时，使用 vLLM 原生投机解码配置；
+- 需要在交互式边界提前生成候选后缀并保留可回滚状态时，使用 [`seq.begin_trial()`](../guides/resumable-sessions.md#第-4-步在不确定边界上抢跑与即时打断begin_trial)；
+- 需要按中间层预测在当前步修正候选分布时，使用 `@pllm.add_logits` 或 `@pllm.guide_sampling`；需要多轮采样与投票反馈时，使用宿主循环（[05 反馈循环](../tutorials/05_host_feedback.ipynb)）。
 
 ---
 
@@ -260,7 +281,7 @@ pLLM 的高效与零拷贝能力建立在底层模型精细结构的不变性契
 
 ### 替代方案
 
-- 使用 [支持矩阵](../reference/support-matrix.md) 中已准入的原生模型架构（如 `Qwen2ForCausalLM`、`LlamaForCausalLM`、`Qwen3ForCausalLM`、`Qwen3MoeForCausalLM` 等）。
+- 使用 [支持矩阵](../reference/support-matrix.md) 中已准入的原生文本模型类，或已核验的只读多模态包装模型（`Qwen2_5OmniThinkerForConditionalGeneration`、`MiniCPMO` 2.6 / 4.5，外层编码器保持原生执行，内层解码器开放观测、决策、路由状态及 Omni 只读 `@pllm.custom_attention`）。
 - 若权重属于兼容家族，确保模型目录下的 `config.json` 中的 `architectures` 字段指向标准的 vLLM 原生类名称。
 
 ---
@@ -370,6 +391,26 @@ disable prefix caching when using parameter overlays or activation patches
 ---
 
 这些限制对应的报错原文和改法见[报错目录](../reference/errors.md)。
+
+---
+
+## 能力边界总览：暂未实现 vs 不适合由 pLLM 实现
+
+评估一个未支持的特性时，必须严格区分**两类边界**——前者是 pLLM 架构内可以继续演进的工程缺口，后者则属于上游引擎、模型训练、硬件驱动或应用运行时的职责：
+
+| 分类 | 能力 | 边界说明与归属 |
+| :--- | :--- | :--- |
+| **Bucket A：pLLM 可实现，但当前暂未实现** | KV 压紧扩展至更多布局 | 当前支持 vLLM 0.35 单一稠密全注意力组、未量化 KV 与独占可写块；混合/滑动窗/MLA 组、量化 KV 与写时复制共享块尚未接通 |
+| Bucket A | 压紧与前缀缓存 / offload 组合 | 当前要求关闭 APC 与 KV offload；支持共享块需要额外的所有权与前缀哈希一致性协议 |
+| Bucket A | 单元边界自动选区压紧与压紧后直接试算 | `seq.compact()` 当前接收显式 `keep_spans`，压紧后需先 `rebase()` 再 `begin_trial()`；按注意力分数自动选区及基于块表的压紧分支尚待接通 |
+| Bucket A | 多分支并行试算与嵌套试算 | 当前每条序列仅允许一个活动 `SpeculativeTrial` |
+| Bucket A | 更多多模态包装器、改写与图捕获 | 当前准入 Omni 与 MiniCPMO 2.6/4.5；Omni 只读 `@pllm.custom_attention` 要求 eager，MiniCPMO 暂未开放该路径，包装器上的模型改写与更多 VLM 家族可逐步扩展 |
+| **Bucket B：不适合 pLLM 实现** | 逐步块内物理 KV 挖洞 | 归属上游 vLLM 块管理器与注意力内核；停驻边界的数学等价需求已由无空洞压紧（方法 1 / 2）覆盖，主动重置上下文则由方法 3（`seq.rebase()`）承担 |
+| Bucket B | 原生 MTP、草稿模型与树状投机解码 | 归属上游 vLLM 解码调度器与预训练模型架构；`begin_trial()` 解决的是应用单元边界试算 |
+| Bucket B | 实时音视频采集、编解码与音频播放队列 | 归属硬件驱动、媒体管线与应用运行时；pLLM 消费已准备好的媒体输入 |
+| Bucket B | 视觉差分策略（Delta-Vision）与屏幕语义 | 图像差分、光标遮罩、确认帧策略归属应用侧（参考 `examples/open_skydive/vision.py`） |
+| Bucket B | 外部动作安全闸门与幂等账本 | 授权、时效、依赖核验与不可逆副作用管理归属应用执行层（参考 `examples/open_skydive/protocol.py`） |
+| Bucket B | 模型基础任务能力与预训练 | 3B 模型在复杂视觉规划或端到端指令上的准确率归属模型训练与应用评测，探针或调度框架本身不能替代模型能力 |
 
 ---
 

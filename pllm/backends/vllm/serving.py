@@ -10,7 +10,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from itertools import count
 from types import TracebackType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
 
 import torch
@@ -27,6 +27,7 @@ from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.output_processor import RequestOutputCollector
 from vllm.v1.engine.parallel_sampling import ParentRequest
 
+from pllm.backends.vllm import compat
 from pllm.backends.vllm.compat import (
     admit_parallel,
     admit_resumable,
@@ -52,7 +53,7 @@ from pllm.backends.vllm.control import (
 )
 from pllm.backends.vllm.prefix_cache import CachePolicy, OnlineRequest, read_online
 from pllm.backends.vllm.runtime import (
-    WORKER_CLASS,
+    SCHEDULED_WORKER_OPTIONS,
     AsyncPromptInput,
     BackendCommand,
     agreed_install_result,
@@ -76,7 +77,7 @@ from pllm.backends.vllm.sequence import (
 )
 from pllm.config import ModelConfig
 from pllm.contracts.backend_attachment import BackendAttachment
-from pllm.contracts.codec import encode_boundary
+from pllm.contracts.codec import decode_boundary, encode_boundary
 from pllm.contracts.feedback import Completion, CompletionBatch, FinishReason
 from pllm.contracts.host_batch import HostBatch, StateImport
 from pllm.contracts.request_identity import RequestIdentity, RequestKeyField
@@ -114,8 +115,14 @@ class Submission:
         request.sampling_params = params
 
 
+class _KvClient(Protocol):
+    async def call_utility_async(self, method: Literal["pllm_kv"], payload: str) -> str: ...
+
+
 class _WorkloadAsyncLLM(AsyncLLM):
     """AsyncLLM subclass stamping pLLM cache policy and online identity onto every outgoing request."""
+
+    engine_core: _KvClient
 
     pllm_policy: CachePolicy | None = None
     pllm_sample_limit: int | None = None
@@ -402,6 +409,13 @@ class AsyncVllmLlm:
         replies = await self.command(BackendCommand.RELEASE_ROUTE, encode_boundary(BackendReleaseRoute(route)))
         return route_roots(replies)
 
+    async def free_kv_blocks(self) -> int:
+        """Read the scheduler's physical free block count between steps."""
+        if not compat.VLLM_035:
+            raise ValueError("free_kv_blocks requires vLLM 0.35")
+        result = await self.require_open().engine_core.call_utility_async("pllm_kv", "")
+        return decode_boundary(result, int)
+
     async def prepare_media(self, prompt: AsyncPromptInput) -> PreparedMedia:
         """Render a reusable decoder input independently of any sequence or trial."""
         return await prepare_media_input(self, prompt)
@@ -629,7 +643,7 @@ def create_async_llm(
         requirements = None
         eager_reason = ""
         cuda_graphs = config.cuda_graphs is not False
-        engine_options: dict[str, Any] = {"worker_cls": WORKER_CLASS}
+        engine_options: dict[str, Any] = dict(SCHEDULED_WORKER_OPTIONS)
         environment: dict[str, str] = {}
     else:
         requirements = workload.backend_requirements()
