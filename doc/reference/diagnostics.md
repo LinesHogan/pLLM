@@ -67,6 +67,7 @@ print(report.eager_reason == "", report.workload_host_syncs, [export.rows for ex
 | `preemption`、`recompute_rejection` | `preempt` 行 |
 | `workload_host_syncs` | 同步次数；`None` 表示无法在 CPU 上确认 |
 | `exports` | 每个导出的行数、列数、字节、事件数 |
+| `decision` | `None` 或 `DecisionSpec(name, dtype, width, phase, rows)`（含 `.bytes` 每步载荷预算）；文本报告对应 `decision` 行 |
 | `escape_hatches` | `timing` 行：设置、取值、是否默认、后果 |
 | `custom_ops`、`attention`、`kv_capacity`、`kernels` | 对应的 `op`、`attention layer`、`KV layer`、`kernels` 行 |
 | `limitations` | `note` 行 |

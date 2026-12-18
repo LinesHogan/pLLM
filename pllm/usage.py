@@ -33,6 +33,7 @@ from pllm.execution.method_effects import (
     SITE_TENSORS,
     CustomAttention,
     CustomResidual,
+    Decision,
     Effect,
     Export,
     Gradient,
@@ -658,6 +659,15 @@ def write(*, state: str, fields: tuple[str, ...]) -> Callable[[F], F]:
     return _mark(effect=lambda owner: Write(state=state, fields=fields))
 
 
+def decision(fn: F, /) -> F:
+    """Deliver int32[rows] codes or float32[rows, K] scores (1 <= K <= 16) in Completion.decisions.
+
+    Runs after forward for each fresh prompt ending or decode row selected by the inputs.
+    Positions identify consumed tokens, including the last prompt token for prefill.
+    """
+    return _mark(effect=lambda owner: Decision())(fn)
+
+
 @overload
 def export(fn: F, /) -> F: ...
 
@@ -1134,6 +1144,7 @@ __all__ = [
     "Phase",
     "on",
     "write",
+    "decision",
     "export",
     "add_logits",
     "guide_sampling",

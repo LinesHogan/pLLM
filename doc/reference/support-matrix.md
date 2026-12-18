@@ -59,7 +59,7 @@ Kimi K2.x 的 INT4 文本塔可以切成六层的 DeepSeek V3 切片做结构测
 
 | 写法 | 模型 forward |
 | --- | --- |
-| 读取与导出、采样效果、请求状态训练（反向与 AdamW 一起捕获）、`@pllm.write` | vLLM 的 CUDA graph |
+| 读取与导出、`@pllm.decision`、采样效果、请求状态训练（反向与 AdamW 一起捕获）、`@pllm.write` | vLLM 的 CUDA graph |
 | `ActivationPatch`、基于 `RequestState` 或 `InstanceState` 的 `Adapter`、`@pllm.custom_residual`、`@pllm.custom_attention`、按 token 历史查表 | vLLM 的 CUDA graph（vLLM 捕获模型原本的算子与覆盖读表，不做 inductor 融合） |
 | `@pllm.custom_forward` | 不用 vLLM 的整模型 graph；pLLM 按层段调度并捕获自己的切片图 |
 | `cuda_graphs=False` | eager |

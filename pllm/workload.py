@@ -148,7 +148,7 @@ class Workload:
                 custom_attention=bool(declaration.attention.methods),
             ).check_prefix_cache()
         timeline = _fund_attachment(declaration, facts, reserve_resources(declaration, facts, options), options)
-        facts = replace(facts, timeline=timeline)
+        facts = replace(facts, timeline=timeline, decision=declaration.effects.decision)
         declaration.select_capture(facts.timeline.task_resources)
         return facts, declaration
 

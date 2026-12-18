@@ -124,6 +124,20 @@ class Write(Effect):
 
 
 @dataclass(frozen=True)
+class Decision(Effect):
+    kind: ClassVar[str] = "decision"
+    phase: ClassVar[When | None] = When.AFTER_FORWARD
+
+    def declare(self, operation: Operation) -> None:
+        binding = operation.context.binding
+        if binding.has_decision:
+            raise ValueError("at most one @pllm.decision method is allowed per workload")
+        if binding.host or operation.phase is not When.AFTER_FORWARD or operation.rows or operation.gradient:
+            raise ValueError("@pllm.decision runs after forward on every eligible row, without selectors or gradients")
+        operation.tensor(result_schema="decision@1", decision=True)
+
+
+@dataclass(frozen=True)
 class Export(Effect):
     kind: ClassVar[str] = "export"
 

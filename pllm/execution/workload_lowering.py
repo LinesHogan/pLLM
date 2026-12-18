@@ -163,6 +163,7 @@ class Operation:
         update_kind: StateEffectKind = StateEffectKind.UPDATE_MAYBE,
         output_kind: SemanticOutputKind = SemanticOutputKind.TEMPORARY,
         result_schema: str = "",
+        decision: bool = False,
         export: TensorExport | None = None,
         sampler_stage: SamplerStage | None = None,
         sampler_beta: float = 0.0,
@@ -207,6 +208,7 @@ class Operation:
             effect=update_kind,
             output_kind=output_kind,
             result_schema=result_schema,
+            decision=decision,
             export=export,
             sampler_stage=sampler_stage,
             sampler_beta=sampler_beta,
@@ -1101,9 +1103,12 @@ def reserve_resources(
                 "training on CausalTrainBatch/WeightedRowBatch inputs cannot be funded under "
                 "ExecutionOptions.execution_peak_budget_bytes yet; leave execution_peak_budget_bytes unset"
             )
-        timeline = facts.timeline
-    else:
-        timeline = derive_resources(declaration, facts, options)
+    # Even beside host training, a decision runs on model steps and needs its usual shape probe and capture.
+    timeline = (
+        facts.timeline
+        if declaration.graph.trains_on_batch and not declaration.has_decision
+        else derive_resources(declaration, facts, options)
+    )
     resident = declaration.template_bytes + declaration.attention.storage_bytes + _model_site_bytes(declaration, facts)
     return replace(
         timeline,

@@ -11,6 +11,7 @@ from vllm.v1.core.kv_cache_utils import get_max_concurrency_for_kv_cache_config
 from pllm.backends.vllm import compat
 from pllm.backends.vllm.control import (
     BackendCompletions,
+    BackendDecisions,
     BackendImport,
     BackendOnlineImport,
     BackendTrain,
@@ -75,6 +76,14 @@ class GPUWorker(compat.Worker):
                     return reported_call(
                         lambda: runner.finish_completions(decode_boundary(payload, BackendCompletions), self.rank)
                     )
+                case BackendCommand.COLLECT_DECISIONS:
+                    return reported_call(
+                        lambda: encode_boundary(
+                            runner.require_session().collect_decisions(
+                                decode_boundary(payload, BackendDecisions).requests
+                            )
+                        )
+                    )
                 case BackendCommand.PROBE:
                     return encode_boundary(probe_backend(decode_boundary(payload, BackendRequirements), runner))
                 case BackendCommand.INSTALL:
@@ -98,6 +107,7 @@ class GPUWorker(compat.Worker):
                         stage.identities,
                         None if stage.completion is None or self.rank != 0 else stage.completion.map(peer, stream),
                         samples_per_prompt=stage.samples_per_prompt,
+                        generation=stage.generation,
                     )
                 case BackendCommand.FINISH:
                     runner.require_session().finish_requests()

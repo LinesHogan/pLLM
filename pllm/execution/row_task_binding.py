@@ -430,6 +430,7 @@ def declare_tensor(
     result_schema: str = "",
     effect: StateEffectKind = StateEffectKind.UPDATE_MAYBE,
     carries: Mapping[str, LayoutFieldId] = {},
+    decision: bool = False,
     export: TensorExport | None = None,
     sampler_stage: SamplerStage | None = None,
     sampler_beta: float = 0.0,
@@ -439,6 +440,8 @@ def declare_tensor(
     """Declare a tensor task with its final inputs, effects and output adapter. A rows= selector passes the inputs
     of the method it gates as `gated`, so it runs on that method's rows."""
     phase = _input_phase(b, name, (*inputs.values(), *gated.values()), when, export)
+    if decision and phase is None:
+        phase = HiddenPhase.DECODE
     sources = _task_sources(inputs, phase, update, carries)
     policy = MathContract() if math is None else math
     if policy.parameter_gradient_rows and any(
@@ -464,6 +467,7 @@ def declare_tensor(
             StateResource(""),
         ),
         tuple_output=tuple_output,
+        decision=decision,
         export=export,
         sampler_stage=sampler_stage,
         sampler_beta=sampler_beta,

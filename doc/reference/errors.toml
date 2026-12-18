@@ -1033,3 +1033,21 @@ why = '''`check_on_gpu` found the GPU kernel's results outside the tolerance of 
 fix = '''Compare the kernel with the reference: accumulation precision (float32 intermediates) and indexing.'''
 why_zh = '''`check_on_gpu` 发现 GPU 算子与 CPU 参考实现的差异超出该 dtype 的容差'''
 fix_zh = '''对照参考实现检查算子：累加精度（中间结果用 float32）和索引'''
+
+[[section]]
+en = "Decisions"
+zh = "决策输出"
+
+[[section.error]]
+message = '''at most one @pllm.decision method is allowed per workload'''
+why = '''A workload has one decision channel.'''
+fix = '''Combine the outputs into one decision method.'''
+why_zh = '''一个负载只允许声明一个决策通道'''
+fix_zh = '''将多个控制输出合并到一个 `@pllm.decision` 方法中'''
+
+[[section.error]]
+message = '''@pllm.decision ... must return torch.int32[rows] or torch.float32[rows, K] with 1 <= K <= 16, got ...'''
+why = '''The decision result has an unsupported dtype or shape.'''
+fix = '''Return `torch.int32[rows]` codes or `torch.float32[rows, K]` scores with `1 <= K <= 16`.'''
+why_zh = '''决策返回值的 dtype 或形状不符合定宽契约'''
+fix_zh = '''返回一维 `torch.int32[rows]` 编码或 1 至 16 列的 `torch.float32[rows, K]` 分数'''
