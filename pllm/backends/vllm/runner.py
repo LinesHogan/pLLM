@@ -212,6 +212,9 @@ class WorkloadModelRunner(OverlayGraphRunner):
             target = self.completion_targets.pop(key, None)
             if target is not None:
                 self._completion_rows.pop(target.request_id, None)
+                if self.workload_session is not None:
+                    request_ids = () if target.request_id == key else (target.request_id,)
+                    self.workload_session.discard_decisions(request_ids, generation=key)
                 rows.append(target)
             elif not command.discard:
                 raise ValueError(f"completion request {key} was not staged")
@@ -352,7 +355,7 @@ class WorkloadModelRunner(OverlayGraphRunner):
                 session.parameter_overlay.deactivate_decode()
             return super().execute_model(*arguments)
         try:
-            session.before_execute(scheduler_output)
+            session.before_execute(scheduler_output, self.completion_targets.keys())
             return super().execute_model(*arguments)
         except Exception:
             session.abort_active()

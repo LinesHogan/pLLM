@@ -120,7 +120,7 @@ def test_minicpmo_requires_exact_version(monkeypatch, version):
 class _RouteProbe(pllm.Workload):
     memory = pllm.RequestState({"bias": (4,)}, key_fields=("route",), optimizer=pllm.AdamW(lr=0.01))
 
-    @pllm.export(name="scores", max_cols=4)
+    @pllm.decision
     def scores(self, x=pllm.residual(0, after="attention"), y=pllm.residual(0), h=pllm.final_hidden()):
         return (x + y + h)[:, :4].float()
 
@@ -130,11 +130,11 @@ class _RouteProbe(pllm.Workload):
 
 
 @pytest.mark.parametrize("architecture", [OMNI, "MiniCPMO"])
-def test_allowed_taps_export_and_post_forward_route_training(monkeypatch, architecture):
+def test_allowed_taps_decision_and_post_forward_route_training(monkeypatch, architecture):
     _config(monkeypatch, architecture, "2.6")
     config = pllm.ModelConfig("fixture", max_model_len=16, max_num_seqs=2, max_num_batched_tokens=16)
     report = pllm.explain(_RouteProbe(), config)
-    assert report.model.architecture == architecture
+    assert report.model.architecture == architecture and report.decision.name == "scores"
     assert len(report.taps) == 3
     assert testing.check(_RouteProbe(), config).passed
 

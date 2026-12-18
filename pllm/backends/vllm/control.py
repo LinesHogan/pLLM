@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from traceback import format_exception
@@ -11,7 +12,16 @@ from typing import TypeVar
 import torch
 from vllm import SamplingParams
 
-from pllm.contracts.codec import decode_pickle_b64, decode_tensor_b64, encode_pickle_b64, encode_tensor_b64
+from pllm.contracts.backend_attachment import DecisionSpec
+from pllm.contracts.codec import (
+    decode_boundary,
+    decode_pickle_b64,
+    decode_tensor_b64,
+    encode_pickle_b64,
+    encode_tensor_b64,
+)
+from pllm.contracts.feedback import DecisionOutput
+from pllm.contracts.hidden_locator import HiddenPhase
 from pllm.contracts.host_batch import HostBatch, StateImport, map_host_batch
 from pllm.contracts.tensor_layout import TensorDType
 from pllm.execution.shared_tensor import SharedTensor
@@ -110,6 +120,83 @@ class BackendCompletions:
 
     requests: tuple[tuple[str, int], ...]
     discard: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionRequest:
+    request_id: str
+    generation: str
+    prompt_length: int
+    generated: int
+
+    def positions(self, spec: DecisionSpec) -> tuple[int, ...]:
+        if not self.generation or self.prompt_length < 1 or self.generated < 1:
+            raise ValueError("missing decision generation, prompt or completion tokens")
+        # The prompt ending predicts the first token. The final sampled token was never consumed.
+        if spec.phase is HiddenPhase.PREFILL:
+            return (self.prompt_length - 1,)
+        return tuple(range(self.prompt_length, self.prompt_length + self.generated - 1))
+
+
+@dataclass(frozen=True, slots=True)
+class BackendDecisions:
+    requests: tuple[DecisionRequest, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionBatch:
+    entries: tuple[tuple[str, str, DecisionOutput], ...]
+
+
+def _scores_agree(
+    first: tuple[tuple[float, ...], ...],
+    other: tuple[tuple[float, ...], ...],
+    *,
+    rel_tol: float = 1e-3,
+    abs_tol: float = 1e-4,
+) -> bool:
+    if len(first) != len(other):
+        return False
+    return all(
+        len(row_a) == len(row_b)
+        and all(math.isclose(a, b, rel_tol=rel_tol, abs_tol=abs_tol) for a, b in zip(row_a, row_b, strict=True))
+        for row_a, row_b in zip(first, other, strict=True)
+    )
+
+
+def decision_outputs(
+    replies: Sequence[str], command: BackendDecisions, spec: DecisionSpec
+) -> dict[str, tuple[DecisionOutput, ...]]:
+    """Require every rank to acknowledge the same generation, consumed positions, and agreed values."""
+    if not replies or not command.requests:
+        raise ValueError("missing required decision reply")
+    outputs: dict[str, tuple[DecisionOutput, ...]] = {}
+    for reply in replies:
+        batch = decode_boundary(reported_result(reply, str), DecisionBatch)
+        if len(batch.entries) != len(command.requests):
+            raise ValueError("missing decision request")
+        for (key, generation, output), request in zip(batch.entries, command.requests, strict=True):
+            if (key, generation) != (request.request_id, request.generation):
+                raise ValueError(f"stale decision generation for {request.request_id}")
+            if output.name != spec.name or output.positions != request.positions(spec):
+                raise ValueError(f"missing or mismatched decision positions for {key}")
+            if output.positions and (
+                bool(output.codes) != (spec.dtype is TensorDType.INT32)
+                or any(len(row) != spec.width for row in output.scores)
+            ):
+                raise ValueError(f"invalid decision layout for {key}")
+            existing = outputs.get(key)
+            if existing is None:
+                outputs[key] = (output,)
+            else:
+                first = existing[0]
+                if output.codes != first.codes:
+                    raise ValueError(f"TP workers disagreed on decision codes for {key}")
+                if output.scores and not _scores_agree(first.scores, output.scores):
+                    raise ValueError(f"TP workers disagreed on decision scores for {key}")
+    if len(outputs) != len(command.requests):
+        raise ValueError("duplicate decision requests")
+    return outputs
 
 
 @dataclass(slots=True)

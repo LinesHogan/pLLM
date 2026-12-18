@@ -129,6 +129,8 @@ class VersionChecks:
             if task.sampler_stage is not None:
                 self.sampler_versions.setdefault(point, set()).update(versions)
                 names.extend((f"sampler {task.symbol}", f"sampler weight {task.symbol}"))
+            if task.decision:
+                names.append(f"decision {task.symbol}")
             if task.export is not None:
                 names.append(f"export {task.export.name}")
             for name in names:

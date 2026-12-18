@@ -1,15 +1,16 @@
-# 结果去哪：导出、logits、采样引导与写状态
+# 结果去哪：导出、决策、logits、采样引导与写状态
 
 在 pLLM 中，一个方法负责读取张量并完成数学运算。但大模型推理处于连续批处理（continuous batching）与 CUDA Graph 回放的高并发执行环境中：方法计算出的张量如果不做显式声明，框架无法获知应当将其发往何处、以何种生命周期保存、何时发布给后续步骤或外部进程。
 
-除通过梯度与优化器更新权重的在线训练（详见 [在线训练](training.md)）外，pLLM 提供了四种面向非训练结果的效果装饰器，分别对应四种不同的消费去向：
+除通过梯度与优化器更新权重的在线训练（详见 [在线训练](training.md)）外，pLLM 提供了五种面向非训练结果的效果装饰器，分别对应五种不同的消费去向：
 
 1. **`@pllm.export`**：将张量安全、有界地异步导出到宿主机 CPU，供监控、特征落盘与分析；
-2. **`@pllm.add_logits`**：在采样过滤前向模型 logits 注入逐 token 偏置（如 DoLa 对比解码）；
-3. **`@pllm.guide_sampling`**：输出隐藏状态预测，由 LM head 投影后引导 top-k / top-p 过滤后的采样分布（如 ESamp 在线蒸馏）；
-4. **`@pllm.write`**：使用自定义张量数学直接覆写状态字段并原子发布新版本，无需优化器与反向传播。
+2. **`@pllm.decision`**：将定宽激活探针分数或离散动作码按精确 token 位置可靠交付给控制面（`Completion.decisions`），不丢弃、不截断、不依赖采样回调；
+3. **`@pllm.add_logits`**：在采样过滤前向模型 logits 注入逐 token 偏置（如 DoLa 对比解码）；
+4. **`@pllm.guide_sampling`**：输出隐藏状态预测，由 LM head 投影后引导 top-k / top-p 过滤后的采样分布（如 ESamp 在线蒸馏）；
+5. **`@pllm.write`**：使用自定义张量数学直接覆写状态字段并原子发布新版本，无需优化器与反向传播。
 
-本文逐一解析这四种效果的语义、契约、运行成本与边界限制。
+本文逐一解析这五种效果的语义、契约、运行成本与边界限制。
 
 ```python
 from collections import defaultdict
@@ -153,7 +154,31 @@ llm.select_trace(TraceSelection())
 
 ---
 
-## 2. 注入词表偏置：`@pllm.add_logits`
+## 2. 位置关联的可靠控制决策：`@pllm.decision`
+
+`@pllm.export` 是面向遥测的尽力投递通道（队列满或超出 `max_rows` 会丢弃）；当宿主机需要依据每步激活探针结果驱动控制流时，必须使用 **`@pllm.decision`**。
+
+| 维度 | `@pllm.export`（遥测） | `@pllm.decision`（控制信号） |
+| :--- | :--- | :--- |
+| **可靠性** | 尽力投递，满载丢弃 | 缺行、错位或非有限值直接 fail-closed 报错，已交付位置按代回收 |
+| **返回契约** | 任意列宽浮点/整型 | 每个负载至多一个；`torch.int32[rows]` 或 `torch.float32[rows, K]`（`1 <= K <= 16`） |
+| **作用阶段** | `"prefill"` / `"decode"` / `"all"` | 仅 `"prefill"` 或 `"decode"`（不支持 `"all"` 与 `rows=` 截断） |
+| **交付出口** | `on_export` / `trace_snapshot()` | `Completion.decisions`（`tuple[DecisionOutput, ...]`，含精确 `positions`） |
+
+```python
+class GateProbe(pllm.Workload):
+    @pllm.decision
+    def gate(self, h: torch.Tensor = pllm.final_hidden(tokens="prefill")) -> torch.Tensor:
+        return h[:, :4].float()
+
+
+assert pllm.explain(GateProbe(), CONFIG).decision is not None
+assert testing.check(GateProbe(), CONFIG).passed
+```
+
+---
+
+## 3. 注入词表偏置：`@pllm.add_logits`
 
 ### 概念与定义
 

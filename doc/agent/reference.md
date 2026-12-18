@@ -140,6 +140,30 @@ rows = torch.stack([prompt_ends[index] for index in range(len(texts))])
 print(rows.shape)  # torch.Size([6, 896])
 ```
 
+## Emit reliable position-correlated decisions
+
+| Name | Meaning |
+| --- | --- |
+| `@pllm.decision` | Deliver a mandatory, position-correlated per-row decision from workload math with zero extra transformer forwards. Must return `int32[rows]` (discrete codes) or `float32[rows, K]` (`1 <= K <= 16` scores). Supports `tokens="prefill"` and `tokens="decode"` (rejects `tokens="all"`). At most one `@pllm.decision` method per workload. Missing, stale-generation, or nonfinite outputs fail closed instead of dropping rows. |
+| `pllm.host.DecisionOutput` | Frozen per-request decision record delivered in `pllm.host.Completion.decisions`: `name`, ordered consumed token `positions`, and either `codes` (`tuple[int, ...]`) or finite `scores` (`tuple[tuple[float, ...], ...]`). |
+
+```python
+class ActionGate(pllm.Workload):
+    head = pllm.InstanceState({"w": (4, 896), "b": (4,)}, dtype=torch.float32, init=pllm.Zeros())
+
+    @pllm.decision
+    def gate(
+        self,
+        h: torch.Tensor = pllm.final_hidden(tokens="prefill"),
+        w: torch.Tensor = pllm.parameter("head", "w"),
+        b: torch.Tensor = pllm.parameter("head", "b"),
+    ) -> torch.Tensor:
+        return h.float() @ w.transpose(0, 1) + b
+
+
+print(testing.check(ActionGate(), CONFIG).passed)
+```
+
 ## Own state per request or per instance
 
 | Name | Meaning |
@@ -817,6 +841,8 @@ pllm.on(phase: 'Phase | Callable[[Any], Phase]') -> 'Callable[[F], F]'
     Run the method in `phase`; needed for methods without an effect or to move an effect's phase.
 pllm.write(*, state: 'str', fields: 'tuple[str, ...]') -> 'Callable[[F], F]'
     Atomically publish a tuple of computed fields; request values have a leading request axis.
+pllm.decision(fn: 'F', /) -> 'F'
+    Deliver int32[rows] codes or float32[rows, K] scores (1 <= K <= 16) in Completion.decisions.
 pllm.export(*, name: 'str | Callable[[Any], str]' = 'value', every: 'int | Callable[[Any], int]' = 1, max_rows: 'int | Callable[[Any], int]' = 1, max_cols: 'int | Callable[[Any], int]' = 16, enabled: 'bool | Callable[[Any], bool]' = True, overflow: "Literal['drop', 'block']" = 'drop') -> 'Callable[[F], F]'
     Deliver bounded observations of executed forward rows to on_export.
 pllm.add_logits(*, rows: 'str' = '') -> 'Callable[[F], F]'
@@ -936,8 +962,10 @@ pllm.host.WeightedRowBatch(hidden: ~T, targets: ~T, weights: ~T)
 pllm.host.CausalTrainBatch(input_ids: ~T, labels: ~T, attention_mask: Optional[~T] = None, weights: Optional[~T] = None)
     Token sequences for host training; optional floating weights have one value per sequence.
 pllm.host.BarrierState: READY | BLOCKED
-pllm.host.Completion(identity: pllm.contracts.request_identity.RequestIdentity, output_index: int, group_id: str, token_ids: tuple[int, ...], text: str, finish_reason: pllm.contracts.feedback.FinishReason)
+pllm.host.Completion(identity: pllm.contracts.request_identity.RequestIdentity, output_index: int, group_id: str, token_ids: tuple[int, ...], text: str, finish_reason: pllm.contracts.feedback.FinishReason, decisions: tuple[pllm.contracts.feedback.DecisionOutput, ...] = ())
 pllm.host.CompletionBatch(entries: tuple[pllm.contracts.feedback.Completion, ...])
+pllm.host.DecisionOutput(name: str, positions: tuple[int, ...], codes: tuple[int, ...] = (), scores: tuple[tuple[float, ...], ...] = ())
+    One decision's values in consumed token order for a single completion.
 pllm.host.ControlReason: CORRECT_OUTPUT | POSITIVE_FEEDBACK | INSTANCE_STOPPED | FEEDBACK_UPDATE | RETRY_LIMIT | FEEDBACK_QUEUE_FULL | MAJORITY_ANSWER | NON_MAJORITY_ANSWER | MISSING_ANSWER | REWARD_READY | NO_REWARD
 pllm.host.FinishReason: STOP | LENGTH | ERROR
 pllm.host.RetryAction: ACCEPT | RETRY | STOP

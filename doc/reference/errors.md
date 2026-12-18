@@ -208,4 +208,11 @@ pLLM 在构建负载时（`pllm.explain`、`pllm.make_llm`、`pllm.testing.check
 | `[neutral] guide_sampling still declares a sampler stage; set its beta to zero.` | `neutral=` 的负载仍在引导采样，常见原因是装饰器写了 `beta=beta`，读到的是类的默认值 | 用设置方法：`beta=strength`，`def strength(self) -> float: return self.beta` |
 | `pLLM misrouted rows before ...: its per-request inputs already differ.` | 多半是自己的代码：原地写参数，或混用不同状态的行 | 先排除自己的代码；排除后这是框架的 bug，把报错报告给我们 |
 | `[device equivalence] ...: ...` | `check_on_gpu` 发现 GPU 算子与 CPU 参考实现的差异超出该 dtype 的容差 | 对照参考实现检查算子：累加精度（中间结果用 float32）和索引 |
+
+## 决策输出
+
+| 报错（原文） | 为什么 | 改法 |
+| --- | --- | --- |
+| `at most one @pllm.decision method is allowed per workload` | 一个负载只允许声明一个决策通道 | 将多个控制输出合并到一个 `@pllm.decision` 方法中 |
+| `@pllm.decision ... must return torch.int32[rows] or torch.float32[rows, K] with 1 <= K <= 16, got ...` | 决策返回值的 dtype 或形状不符合定宽契约 | 返回一维 `torch.int32[rows]` 编码或 1 至 16 列的 `torch.float32[rows, K]` 分数 |
 <!-- end of generated errors -->

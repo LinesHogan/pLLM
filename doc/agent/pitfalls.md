@@ -238,6 +238,13 @@ weights, so run it first. The tables are generated from [errors.toml](../referen
 | `[neutral] guide_sampling still declares a sampler stage; set its beta to zero.` | The neutral workload still guides. Often the [setting trap](#silent-traps-code-that-runs-but-does-something-else): `beta=beta` reads the class default. | Make `beta` a method of the workload (`beta=strength`). |
 | `pLLM misrouted rows before ...: its per-request inputs already differ.` | Usually your code: tensor math that mixes different states' rows, or an index computed from `pllm.index` used across states. | Rule out your code first; if the method is row-local, report the message as a framework bug. |
 | `[device equivalence] ...: ...` | `check_on_gpu` found the GPU kernel's results outside the tolerance of its CPU reference for that dtype. | Compare the kernel with the reference: accumulation precision (float32 intermediates) and indexing. |
+
+### Decisions
+
+| Message | Why | Fix |
+| --- | --- | --- |
+| `at most one @pllm.decision method is allowed per workload` | A workload has one decision channel. | Combine the outputs into one decision method. |
+| `@pllm.decision ... must return torch.int32[rows] or torch.float32[rows, K] with 1 <= K <= 16, got ...` | The decision result has an unsupported dtype or shape. | Return `torch.int32[rows]` codes or `torch.float32[rows, K]` scores with `1 <= K <= 16`. |
 <!-- end of generated errors -->
 
 ## Anti-patterns

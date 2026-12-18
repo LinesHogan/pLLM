@@ -391,7 +391,9 @@ class TensorDeclaration:
             },
             self.step_row_reader(),
             self.bind_prepare(),
-            lambda data, invocation: self.result(data, invocation) if self.graph.states else invocation.value,
+            lambda data, invocation: (
+                self.result(data, invocation) if self.graph.states or self.effects.decision else invocation.value
+            ),
             lambda previous, incoming: replace(
                 previous, step=incoming.step, rows=incoming.rows, plan=None, training=None
             ),
@@ -400,6 +402,11 @@ class TensorDeclaration:
             parameter_overlay=self.overlay_math,
             overlay_operators=dict(self.overlay_operators),
         )
+
+    @property
+    def has_decision(self) -> bool:
+        """Known before the memory probe resolves the decision's dtype and width."""
+        return any(task.decision for task in self.tensor_tasks.values())
 
     @property
     def has_exports(self) -> bool:
@@ -538,6 +545,7 @@ class TensorDeclaration:
             tasks,
             optimizer,
             capture=step_capture,
+            decision_spec=self.effects.decision if task.decision else None,
             device=torch.device("cpu") if facts is None else facts.device,
             filter_rows=task.phase is not None and task.phase is not self.row_phase(),
             all_rows=task.symbol in self.model_site_tasks,
@@ -612,6 +620,7 @@ class TensorDeclaration:
         return (
             task.training is None
             and task.export is None
+            and not task.decision
             and task.symbol not in self.model_site_tasks
             and not task.differentiable
             and not task.policy.forward_rows
@@ -729,8 +738,15 @@ class TensorDeclaration:
 
         return prepare
 
-    @staticmethod
-    def result(data: TensorFrame, invocation: InvocationOutput) -> StepResult:
+    def result(self, data: TensorFrame, invocation: InvocationOutput) -> StepResult:
+        spec = self.effects.decision
+        # A standalone host import or training call runs only its batch tasks, without a model forward.
+        if spec is not None and (data.step.batch is None or data.step.hidden is not None or data.decision is not None):
+            expected = data.step.rows.producer_rows(spec.phase)
+            if data.decision is not None:
+                data.decision.validate(spec, expected)
+            elif expected:
+                raise ValueError(f"decision {spec.name!r} is missing required rows for step {data.step.rows.step_id}")
         return StepResult(
             invocation.value if data.training is None else data.training.output.detach(),
             invocation,
@@ -739,6 +755,7 @@ class TensorDeclaration:
             data.parameter_gradient_fields,
             {} if data.training is None else data.training.metrics,
             data.parameters,
+            data.decision,
         )
 
     def state(
@@ -1147,14 +1164,14 @@ class TensorDeclaration:
     def affects_model(self) -> bool:
         """Whether a declared effect reaches the model, its sampler, training or exports; guidance with beta=0 does
         not, since it declares no sampler stage."""
-        return not self.effects.empty or bool(self.sites.rewrites) or bool(self.attention.methods)
+        return not self.effects.empty or self.has_decision or bool(self.sites.rewrites) or bool(self.attention.methods)
 
     def finish(self) -> tuple[SemanticGraph, TensorLayoutRequest, BackendAttachmentSpec]:
         """Return the graph, layouts and backend effects of a workload that affects the model."""
         if not self.affects_model:
             raise ValueError(
                 "the workload has no effect on the model: add @pllm.train, @pllm.add_logits, @pllm.guide_sampling, "
-                "@pllm.export, @pllm.train_in_forward, @pllm.custom_residual, @pllm.custom_attention, a custom_forward or a "
+                "@pllm.export, @pllm.decision, @pllm.train_in_forward, @pllm.custom_residual, @pllm.custom_attention, a custom_forward or a "
                 "pllm.model.ActivationPatch/Adapter"
             )
         return self.graph, self.layouts, self.effects

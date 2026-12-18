@@ -49,7 +49,7 @@ from pllm.execution.step_input import StepInput
 from pllm.execution.task_memory import seeded_site_state
 from pllm.execution.tensor_declaration import TensorDeclaration
 from pllm.execution.tensor_executor import reads_rows
-from pllm.execution.tensor_frame import TensorFrame
+from pllm.execution.tensor_frame import StepResult, TensorFrame
 from pllm.execution.tensor_task import TensorTask
 from pllm.execution.token_program import Segment, TokenProgram
 from pllm.execution.trace import TraceEventKind
@@ -191,6 +191,8 @@ class _Run:
                     self.shared_values.update(
                         (*point[:2], name) for name in (f"sampler {task.symbol}", f"sampler weight {task.symbol}")
                     )
+                if task.decision:
+                    self.shared_values.add((*point[:2], f"decision {task.symbol}"))
                 if task.export is not None:
                     self.shared_values.add((*point[:2], f"export {task.export.name}"))
 
@@ -632,7 +634,10 @@ def _drive_step(
     if resolve_routed is not None:
         value = resolve_routed(value, context)
     driver.after_forward(value, None)
+    spec = driver.attachment.spec.decision
     if driver.step is None:
+        if spec is not None and value.rows.producer_rows(spec.phase):
+            run.failures.append(f"skipped decision {spec.name} at step {value.rows.step_id}")
         run.timing.skip()
         return False
     context = driver.context()
@@ -655,7 +660,19 @@ def _drive_step(
     versions = tuple(
         (group.resource, ref) for group in context.selection.groups if group.keys != (None,) for ref in group.refs
     )
-    driver.commit()
+    result = driver.commit()
+    if spec is not None:
+        expected = value.rows.producer_rows(spec.phase)
+        if isinstance(result, StepResult) and result.decision is not None:
+            result.decision.validate(spec, expected)
+            rows = result.decision
+            for identity, position, tensor in zip(rows.identities, rows.positions, rows.values, strict=True):
+                key = identity.request_id, position, f"decision {spec.name}"
+                if driver.preemption == "keep" and key in run.values:
+                    run.failures.append(f"duplicate decision for {identity.request_id} at position {position}")
+                run.values[key] = tensor.clone()
+        elif expected:
+            run.failures.append(f"missing decision {spec.name} at step {value.rows.step_id}")
     _check_idle_state(execution, versions, run, observed, value)
     for event in execution.trace.snapshot().events:
         if event.kind is TraceEventKind.TENSOR and event.step_id == value.rows.step_id:
@@ -1077,7 +1094,7 @@ def _component_independence(workload: Workload, config: ModelConfig) -> list[str
             kind = next(
                 (
                     kind
-                    for kind in ("sampler weight", "sampler", "method", "state", "export")
+                    for kind in ("sampler weight", "sampler", "method", "state", "export", "decision")
                     if output.startswith(kind + " ")
                 ),
                 None,

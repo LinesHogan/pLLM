@@ -17,6 +17,7 @@ import numpy.typing as npt
 import torch
 
 from pllm import _core
+from pllm.contracts.backend_attachment import DecisionSpec
 from pllm.contracts.packed_rows import PackedRows
 from pllm.contracts.semantic_graph import StateResource, StateSelectionInputSource, TaskResultInputSource, TaskSymbol
 from pllm.contracts.tensor_layout import LayoutFieldId
@@ -25,6 +26,7 @@ from pllm.execution.cuda_stream import PinnedStaging
 from pllm.execution.state_execution import StateTaskContext
 from pllm.execution.step_capture import StepCapture
 from pllm.execution.tensor_frame import (
+    DecisionRows,
     FixedRows,
     ParameterGradients,
     RowIndex,
@@ -128,7 +130,7 @@ def reads_rows(task: TensorTask, tasks: Mapping[TaskSymbol, TensorTask]) -> bool
 
     Only such tasks have a fixed row table; the rest evaluate directly.
     """
-    return any(port.rowwise for item in task.dependencies(tasks) for port in item.ports.values())
+    return task.decision or any(port.rowwise for item in task.dependencies(tasks) for port in item.ports.values())
 
 
 @dataclass
@@ -150,6 +152,8 @@ class TensorExecutor:
     table: torch.Tensor | None = None
     pools: tuple[torch.Tensor, ...] = ()
     results: tuple[torch.Tensor, ...] = ()
+    decision_spec: DecisionSpec | None = None
+    decision_buffer: torch.Tensor | None = None
     forward_weights: torch.Tensor | None = None
     gradients: torch.Tensor | None = None
     # Device [applied updates, trained rows] of the last training body.
@@ -415,6 +419,17 @@ class TensorExecutor:
                 else None
             )
             self.results = tuple(operands.results[self.task.symbol, name] for name in self.task.outputs)
+            if self.decision_buffer is not None:
+                # A view of a tap or state can be overwritten before commit. Capture the copy too.
+                (value,) = self.results
+                if (
+                    value.shape != self.decision_buffer.shape
+                    or value.dtype != self.decision_buffer.dtype
+                    or value.device != self.decision_buffer.device
+                ):
+                    raise ValueError(f"@pllm.decision {task.symbol} changed its planned shape, dtype or device")
+                self.decision_buffer.copy_(value)
+                self.results = (self.decision_buffer,)
             return
         with torch.enable_grad():
             self.inputs, own = self.task.read(frame, operands)
@@ -552,20 +567,37 @@ class TensorExecutor:
     def _replay(self, data: TensorFrame, batch: TensorBatch, capture_key: tuple[int, ...]) -> None:
         assert self.capture is not None and self.table is not None
         table = self.table
+        buffers = tuple(self.staged_results.values())
+        if self.decision_spec is not None:
+            if self.decision_buffer is None:
+                self.decision_buffer = torch.empty(
+                    self.decision_spec.shape(self.rows), dtype=self.decision_spec.dtype.torch, device=table.device
+                )
+            buffers = (*buffers, self.decision_buffer)
         self.capture.run(
             lambda: self.execute_body(data, batch),
             table,
             self.views[self.task.resource][2],
             capture_key,
             lambda: self.staging.copy_to(table),
-            tuple(self.staged_results.values()),
+            buffers,
         )
 
     def _output(
         self, frame: TensorFrame, parent: TensorBatch, data: TensorFrame, batch: TensorBatch, source_rows: int
     ) -> TaskOutput:
         """Write the body's outputs, with changed states numbered in the caller's selection."""
+        if self.task.decision:
+            result = self.results[0]
+            if not result.ndim or result.shape[0] != self.rows:
+                raise ValueError(
+                    f"@pllm.decision {self.task.symbol} must return one value per row, got {tuple(result.shape)} for {self.rows} rows"
+                )
         output = self.write_outputs(data, batch, source_rows)
+        if self.task.decision:
+            frame.decision = DecisionRows(
+                data.rows.identities, tuple(data.rows.token_offsets.tolist()), batch.results[self.task.symbol, "value"]
+            )
         frame.parameter_gradient_fields = data.parameter_gradient_fields
         if batch.selection is not parent.selection:
             positions = parent.selection.refs.positions(batch.selection.refs)

@@ -212,7 +212,11 @@ def run_step(
     feedback: SamplerFeedback | None = None,
     stream: torch.cuda.Stream | None = None,
 ) -> TensorOutput:
-    """Execute every anchor of one step, completing the sampler with `feedback` when the workload reads it."""
+    """Execute every anchor of one step, completing the sampler with `feedback` when the workload reads it.
+
+    For @pllm.decision workloads, StepResult.decision pairs owned values with request identities and consumed
+    token offsets. It is None on steps with no fresh rows of the requested phase.
+    """
     return execution.step(value, stream, feedback=feedback)
 
 

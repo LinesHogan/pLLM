@@ -31,10 +31,13 @@ from pllm.backends.vllm.compat import admit_parallel, build_openai_server_app, i
 from pllm.backends.vllm.control import (
     CONTROL_KEY,
     BackendCompletions,
+    BackendDecisions,
     BackendImport,
     BackendOnlineImport,
     BackendTrain,
+    DecisionRequest,
     completion_hidden,
+    decision_outputs,
     import_versions,
     reported_result,
     train_result,
@@ -414,6 +417,23 @@ class AsyncVllmLlm:
         key = f"pllm-{next(self._request_ids)}"
         async with self.engine.submission(key, params.n, None, capture=True) as submission:
             output = await self.generate(prompt, params, request_id=key, route=route)
+            decisions = None
+            spec = None if self.backend_attachment is None else self.backend_attachment.spec.decision
+            if spec is not None:
+                command = BackendDecisions(
+                    tuple(
+                        DecisionRequest(
+                            submission.identities[sample.index].request_id,
+                            submission.requests[sample.index][0],
+                            len(output.prompt_token_ids or ()),
+                            len(sample.token_ids),
+                        )
+                        for sample in output.outputs
+                    )
+                )
+                decisions = decision_outputs(
+                    await self.command(BackendCommand.COLLECT_DECISIONS, encode_boundary(command)), command, spec
+                )
             replies = await self.command(
                 BackendCommand.FINISH_COMPLETIONS, encode_boundary(BackendCompletions(submission.requests))
             )
@@ -426,6 +446,7 @@ class AsyncVllmLlm:
                     tuple(sample.token_ids),
                     sample.text,
                     FinishReason(sample.finish_reason),
+                    () if decisions is None else decisions[submission.identities[sample.index].request_id],
                 )
                 for sample in sorted(output.outputs, key=lambda sample: sample.index)
             )

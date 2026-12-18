@@ -10,6 +10,7 @@
 | --- | --- |
 | 多个 `@pllm.train`，各训各的状态 | 同一种训练方式（都在请求行上，或都在宿主批次上） |
 | `@pllm.export` 与任何效果 | 导出只读 |
+| `@pllm.decision` 与 `@pllm.export`、采样效果、`@pllm.write` 或 `@pllm.train` | 决策在 `Phase.AFTER_FORWARD` 读取当前前向激活，不改变本步采样分布 |
 | 多个 `@pllm.add_logits`（包括来自不同组件的） | 先在过滤前相加，再应用采样引导；加法与顺序无关 |
 | `@pllm.add_logits` / `@pllm.guide_sampling` 与 `Adapter`、`ActivationPatch`、`@pllm.train_in_forward` | 采样效果在 forward 之后，模型改写在 forward 之中 |
 | 一个 `@pllm.custom_forward` 与一个训练 overlay、一个 `ActivationPatch` | custom forward 运行的每一层都经过它们；`Adapter` 的增量在每次投影调用时施加 |
@@ -38,6 +39,7 @@
 | 一步之内两个方法互读对方的结果 | 一步内的结果只能单向流动 | 去掉其中一个读取，或把它移到下一步读状态 |
 | 组件要求的 `publish_lag` 与引擎不同 | 整个引擎只有一个 `publish_lag` | 所有组件用同一个值 |
 | `Adapter`、`ActivationPatch`、`@pllm.custom_forward`、`@pllm.custom_residual` 交给 `pllm.host.make_host` | 它们作用在模型的 forward 里，宿主训练没有模型 | 用 `pllm.make_llm` |
+| 同一负载内声明多个 `@pllm.decision`；或 `@pllm.decision` 配合 `tokens="all"` / `rows=` / 梯度 | 一个负载只有一个定宽决策通道，且需完整覆盖当前阶段所有有效行 | 合并为一个 `@pllm.decision` 方法，改用 `tokens="prefill"` 或 `"decode"` |
 
 ## 与引擎设置的组合
 
