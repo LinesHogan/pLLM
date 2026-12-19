@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING, ClassVar
 
 import torch
 
-from pllm.backends.ascend import LogitsProgram, TokenHistory
 from pllm.workload import Workload, read_workload
+
+from .logits_program import LogitsProgram, TokenHistory
 
 if version("vllm").partition("+")[0] != "0.22.1":
     raise ImportError("the experimental Ascend processor targets vLLM 0.22.1 (V1), not the CUDA runner")

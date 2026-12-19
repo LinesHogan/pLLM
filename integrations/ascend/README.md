@@ -1,6 +1,6 @@
 # Experimental vLLM-Ascend V1 integration
 
-The sampler math lives in `pllm.backends.ascend`. The opt-in V1 processor and smoke test run from this source checkout, independently of `pllm.make_llm`. The target environment is
+The experimental bridge, including the sampler math in `logits_program.py`, runs from this source checkout and is not part of the pLLM wheel. The opt-in V1 processor and smoke test are independent of `pllm.make_llm`. The target environment is
 
 - Python 3.11, PyTorch and `torch_npu` 2.10.0
 - CANN 9.0.0
@@ -41,4 +41,4 @@ The smoke test uses Qwen2.5-0.5B-Instruct prompts. Compare `baseline` in both `P
 - This PR does not add model hooks, intermediate-layer reads, request state, online training, TTT, graph capture, or multi-device state.
 - A successful smoke run establishes basic execution on the tested configuration only; it does not establish throughput gains, task-quality gains, full pLLM parity or support for other model families and runtime versions.
 
-The core sampler backend has no runtime vLLM/NPU dependency. vLLM imports are confined to this opt-in integration package.
+The sampler implementation has no runtime vLLM or `torch_npu` import; the vLLM adapter and smoke test live in this same integration directory.

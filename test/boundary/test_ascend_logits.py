@@ -4,7 +4,7 @@ import pytest
 import torch
 
 import pllm
-from pllm.backends.ascend import LogitsProgram
+from integrations.ascend.logits_program import LogitsProgram
 from pllm.workload import read_workload
 
 
